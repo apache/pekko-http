@@ -236,6 +236,35 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
       Await.result(terminated, 3.seconds) shouldBe Http.HttpConnectionTerminated
     }
+
+    "honor the deadline armed by request completion while draining after read completion" in
+    assertAllStagesStopped {
+      val client = new Setup(oneByteEntityChunks = true)
+      val response = client.receiveCompletedResponse()
+      // Completing the request source arms the completion deadline before the transport closes.
+      client.requests.sendComplete()
+      val beforeReadCompletion = drainTimeout * 3 / 5
+      advanceTime(beforeReadCompletion)
+      client.peer.sendComplete()
+      client.wire.expectComplete()
+      client.responses.expectComplete()
+
+      val chunks = readFirstRetainedByte(response)
+      // The read completion deadline is a full drain timeout away; only the earlier one is due now.
+      advanceTime(drainTimeout - beforeReadCompletion)
+      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+    }
+
+    "keep a retained entity when the connection is terminated after read completion" in assertAllStagesStopped {
+      val client = new Setup
+      val response = client.receiveCompletedResponse()
+      client.finishReading()
+      // The writer is already closed, so the voluntary GOAWAY of this termination cannot be sent.
+      val terminated = client.terminate(drainTimeout)
+
+      expectBodyAndTrailer(response)
+      Await.result(terminated, 3.seconds) shouldBe Http.HttpConnectionTerminated
+    }
   }
 
   private def directClientWithUnansweredRequest(): Setup = {

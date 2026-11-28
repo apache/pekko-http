@@ -350,7 +350,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         case _ => // no deadline, wait for open requests to complete
       }
 
-      def frameOutFinished(): Unit = if (!clientReadClosed) {
+      def frameOutFinished(): Unit = {
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
@@ -360,10 +360,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         shutdownStreamHandling()
       }
 
-      override def pushFrameOut(event: FrameEvent): Unit = {
-        pingState.onDataFrameSeen()
-        push(frameOut, event)
-      }
+      override def pushFrameOut(event: FrameEvent): Unit =
+        // A client draining after read EOF has already closed the writer, e.g. when a termination
+        // requested during the drain tries to send its GOAWAY. Nothing can be sent to the peer any more.
+        if (!clientReadClosed) {
+          pingState.onDataFrameSeen()
+          push(frameOut, event)
+        }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
       setHandler(frameOut, multiplexer)
