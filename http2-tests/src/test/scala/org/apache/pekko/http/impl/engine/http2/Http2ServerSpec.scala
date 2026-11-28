@@ -556,13 +556,19 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         user.expectRequest()
         val response =
           HttpResponse(StatusCodes.OK,
+            headers = Seq(pekko.http.scaladsl.model.headers.Trailer(Seq("etag", "x-result"))),
             entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("Hello")))
             .addAttribute(AttributeKeys.trailer, Trailer(Seq(etag, RawHeader("X-Result", "Complete"))))
         user.emitResponse(streamId, response)
 
-        network.expectHeaderBlock(streamId, endStream = false)
-        network.expectDATA(streamId, endStream = false, ByteString("Hello"))
-        val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId)
+        val initialResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false)
+        initialResponseHeaders.filter { case (name, _) =>
+          name == "trailer" || name == "etag" || name == "x-result"
+        } shouldEqual Seq("trailer" -> "etag, x-result")
+        val (endStream, body) = network.expectDATAFrame(streamId)
+        endStream shouldBe false
+        body shouldBe ByteString("Hello")
+        val trailingResponseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
         trailingResponseHeaders shouldEqual Seq("etag" -> etag.value, "x-result" -> "Complete")
       })
 
@@ -860,6 +866,37 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         pairs.keySet should not contain "content-length"
       })
     }
+
+    "preserve conditional GET 304 metadata in the terminal header block".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        val streamId = 1
+        val etag = ETag("cached")
+        val condition = headers.`If-None-Match`(headers.EntityTagRange(etag.etag))
+        network.sendHEADERS(streamId, endStream = true,
+          headers = Seq(
+            RawHeader(":method", "GET"),
+            RawHeader(":scheme", "https"),
+            RawHeader(":authority", "www.example.com"),
+            RawHeader(":path", "/cached"),
+            condition))
+
+        val request = user.expectRequest()
+        request.method shouldEqual HttpMethods.GET
+        request.header[headers.`If-None-Match`] shouldEqual Some(condition)
+        val cacheControl = headers.`Cache-Control`(CacheDirectives.`max-age`(60))
+        val vary = RawHeader("Vary", "Accept-Encoding")
+        user.emitResponse(streamId, HttpResponse(StatusCodes.NotModified, headers = Seq(etag, vary, cacheControl)))
+
+        val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+        val expectedFields = Seq(
+          ":status" -> "304",
+          "etag" -> "\"cached\"",
+          "vary" -> "Accept-Encoding",
+          "cache-control" -> "max-age=60")
+        expectedFields.foreach { case (name, value) =>
+          responseHeaders.filter(_._1 == name) shouldEqual Seq(name -> value)
+        }
+      })
 
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
