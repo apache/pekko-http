@@ -68,3 +68,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The default HTTP/1 response reason-phrase limit (`pekko.http.parsing.max-response-reason-length`) increased
   from 64 to 512 bytes. Explicit overrides still take precedence
   ([PR1647](https://github.com/apache/pekko-http/pull/1647)).
+
+* `encodeResponse` and `encodeResponseWith` now add `Vary: Accept-Encoding` when a response is eligible for
+  coding negotiation, even if it is sent without coding. This separates cache variants and can change exact-header
+  assertions. If an outer directive also adds this member, a second `Vary` line can appear; remove only the
+  redundant `Accept-Encoding` member from application-supplied `Vary` fields.

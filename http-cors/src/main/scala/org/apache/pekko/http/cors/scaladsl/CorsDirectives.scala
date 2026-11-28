@@ -21,6 +21,7 @@ import org.apache.pekko
 import pekko.http.cors.javadsl
 import pekko.http.cors.scaladsl.model.HttpOriginMatcher
 import pekko.http.cors.scaladsl.settings.CorsSettings
+import pekko.http.impl.util.VarySupport
 import pekko.http.scaladsl.model.{ HttpMethod, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model.headers._
@@ -94,13 +95,8 @@ trait CorsDirectives {
     // Even wildcard responses depend on Origin being present: generic requests do not receive CORS headers.
     // Preserve existing Vary fields and avoid adding a redundant Origin when Origin or * is already listed.
     val varyByOrigin = mapResponseHeaders { headers =>
-      val variesByOrigin = headers.exists { header =>
-        header.is("vary") && header.value.split(',').exists { field =>
-          val name = field.trim
-          name == "*" || name.equalsIgnoreCase("Origin")
-        }
-      }
-      if (variesByOrigin) headers else RawHeader("Vary", "Origin") +: headers
+      if (VarySupport.alreadyVariesBy(headers, "Origin")) headers
+      else RawHeader("Vary", "Origin") +: headers
     }
 
     varyByOrigin & extractRequest.flatMap[Unit] { request =>
