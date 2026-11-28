@@ -17,6 +17,9 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
+import java.io.ByteArrayOutputStream
+import java.util.zip.GZIPOutputStream
+
 import scala.annotation.nowarn
 import scala.concurrent.duration._
 
@@ -193,6 +196,25 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
     }
     "decode with the default coders if none are given" in {
       body(Coders.decodeMessage(encoded(Coders.Gzip))) shouldEqual smallText
+    }
+    "decode a chunked gzip response with its footer in a separate chunk" in {
+      val expected = "compressed report"
+      val target = new ByteArrayOutputStream()
+      val encoder = new GZIPOutputStream(target)
+      try encoder.write(ByteString(expected).toArray)
+      finally encoder.close()
+
+      val gzipMember = ByteString.fromArray(target.toByteArray)
+      // RFC 1952 places CRC32 and ISIZE in the last eight octets of the gzip member.
+      val (compressedData, footer) = gzipMember.splitAt(gzipMember.length - 8)
+      val entity = HttpEntity.Chunked(
+        ContentTypes.`text/plain(UTF-8)`,
+        Source(List(HttpEntity.Chunk(compressedData), HttpEntity.Chunk(footer))))
+      val response = HttpResponse(headers = List(`Content-Encoding`(HttpEncodings.gzip)), entity = entity)
+
+      val decoded = Coders.decodeMessage(response)
+      body(decoded) shouldEqual expected
+      decoded.headers.exists(_.is("content-encoding")) shouldBe false
     }
     "leave a message without Content-Encoding unchanged" in {
       val response = HttpResponse(entity = HttpEntity(smallText))
