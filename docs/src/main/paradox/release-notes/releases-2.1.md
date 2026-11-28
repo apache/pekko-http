@@ -50,3 +50,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
+
+* On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
+  header exactly once, even if response processing changes the header list. Application changes
+  to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
+  by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
