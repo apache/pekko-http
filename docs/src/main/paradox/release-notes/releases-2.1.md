@@ -59,3 +59,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
+
+* An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
+  even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
+  `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
+  still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
