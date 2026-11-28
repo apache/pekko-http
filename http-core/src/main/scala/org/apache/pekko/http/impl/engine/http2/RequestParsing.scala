@@ -90,6 +90,10 @@ private[http2] object RequestParsing {
         checkRequiredPseudoHeader(":method", method)
         checkRequiredPseudoHeader(":path", pathAndRawQuery)
 
+        // RFC 10008 sections 2 and 2.1: check before entity construction can supply a fallback type.
+        if (method == HttpMethods.QUERY && contentType.isEmpty)
+          parseError("QUERY request requires a valid Content-Type header")
+
         if (cookies != null) {
           // Compress 'cookie' headers if present
           headers += parseHeaderPair(httpHeaderParser, "cookie", cookies.toString)

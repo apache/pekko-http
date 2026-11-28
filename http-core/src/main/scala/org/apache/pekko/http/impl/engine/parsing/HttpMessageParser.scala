@@ -304,7 +304,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             if (isLastMessage) terminate()
             else startNewMessage(input, lineEnd)
           case header if headerCount < settings.maxHeaderCount =>
-            parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
+            parseTrailer(extension, lineEnd, headerParser.parseResponseTrailer(header) :: headers, headerCount + 1)
           case _ => failEntityStream(
               s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
         }

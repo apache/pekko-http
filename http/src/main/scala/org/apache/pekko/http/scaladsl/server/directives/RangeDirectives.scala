@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.annotation.InternalApi
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -49,7 +50,25 @@ trait RangeDirectives {
    *
    * @group range
    */
-  def withRangeSupport: Directive0 =
+  def withRangeSupport: Directive0 = withByteRangeSupport(forQuery = false, lastModifiedIsStrong = false)
+
+  /**
+   * Applies byte ranges to the selected response of a QUERY request, without changing GET or other methods.
+   * When using `conditional`, wrap this directive with it: preconditions must run first. The outer directive
+   * passes its selected-result validators through internal request attributes, so they are available before it
+   * adds them to the response. A validator already present on the response takes precedence. If neither source
+   * supplies a matching strong validator, If-Range leaves an otherwise successful 200 response intact.
+   * By default only a matching strong ETag permits a partial response with If-Range. Set
+   * `lastModifiedIsStrong` only if the resource guarantees that its Last-Modified timestamp is a strong validator.
+   *
+   * @see [[https://www.rfc-editor.org/rfc/rfc10008.html#section-2.8]]
+   * @since 2.1.0
+   * @group range
+   */
+  final def withQueryRangeSupport(lastModifiedIsStrong: Boolean = false): Directive0 =
+    withByteRangeSupport(forQuery = true, lastModifiedIsStrong = lastModifiedIsStrong)
+
+  private def withByteRangeSupport(forQuery: Boolean, lastModifiedIsStrong: Boolean): Directive0 =
     extractRequestContext.flatMap { ctx =>
       val settings = ctx.settings
       implicit val log = ctx.log
@@ -135,39 +154,89 @@ trait RangeDirectives {
         case _                  => None
       }
 
+      def queryRangeAllowed(request: HttpRequest, response: HttpResponse): Boolean =
+        request.header[`If-Range`] match {
+          case Some(`If-Range`(Left(tag))) =>
+            val selectedTag = response.header[ETag].map(_.etag).orElse {
+              // An explicit response field takes precedence over conditional's default field.
+              if (response.headers.exists(_.is("etag"))) None
+              else request.attribute(RangeDirectives.queryIfRangeEntityTag)
+            }
+            selectedTag.exists(EntityTag.matches(_, tag, weakComparison = false))
+          case Some(`If-Range`(Right(date))) if lastModifiedIsStrong =>
+            val selectedDate = response.header[`Last-Modified`].map(_.date).orElse {
+              if (response.headers.exists(_.is("last-modified"))) None
+              else request.attribute(RangeDirectives.queryIfRangeLastModified)
+            }
+            selectedDate.contains(date)
+          case _ => !request.headers.exists(_.is("if-range"))
+        }
+
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
           mapRouteResultWithPF {
-            case Complete(HttpResponse(OK, headers, entity, protocol)) =>
-              universal(entity) match {
+            case Complete(response @ HttpResponse(OK, headers, entity, _))
+                if !forQuery || queryRangeAllowed(ctx.request, response) =>
+              if (forQuery && ranges.size > rangeCountLimit)
+                ctx.reject(TooManyRangesRejection(rangeCountLimit))
+              else universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
-                  ranges.filter(satisfiable(length)) match {
+                  val supportedRanges = if (forQuery && length == 0) Nil else ranges.filter(satisfiable(length))
+                  supportedRanges match {
                     case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
                     case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
                     case satisfiableRanges     =>
                       ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
                   }
-                case None =>
+                case None if forQuery => ctx.complete(response)
+                case None             =>
                   // Ranges not supported for Chunked or CloseDelimited responses
                   ctx.reject(UnsatisfiableRangeRejection(ranges, -1)) // FIXME: provide better error
               }
           }
         }
 
-      def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
-        if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
+      if (!forQuery) {
+        // Preserve the original GET routing composition, including method-rejection cancellation.
+        def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
+          if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
 
-      extract(rangeHeaderOfGetRequests).flatMap {
-        case Some(Range(RangeUnits.Bytes, ranges)) =>
-          if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
-          else reject(TooManyRangesRejection(rangeCountLimit))
-        case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
+        extract(rangeHeaderOfGetRequests).flatMap {
+          case Some(Range(RangeUnits.Bytes, ranges)) =>
+            if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
+            else reject(TooManyRangesRejection(rangeCountLimit))
+          case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
+        }
+      } else if (ctx.request.method != HttpMethods.QUERY) pass
+      else {
+        val advertiseRanges = mapResponse { response =>
+          if (response.status == PartialContent ||
+            (response.status == OK && response.entity.isInstanceOf[UniversalEntity]))
+            response.withDefaultHeaders(RangeDirectives.acceptByteRangesHeaders)
+          else response
+        }
+        ctx.request.header[Range] match {
+          case Some(Range(RangeUnits.Bytes, ranges)) => advertiseRanges & applyRanges(ranges)
+          case _                                     => advertiseRanges
+        }
       }
     }
 }
 
 object RangeDirectives extends RangeDirectives {
+
+  /** INTERNAL API: carries the default ETag from conditional evaluation to QUERY range selection. */
+  @InternalApi
+  private[pekko] val queryIfRangeEntityTag: AttributeKey[EntityTag] =
+    AttributeKey[EntityTag]("pekko.http.query-if-range-entity-tag")
+
+  /** INTERNAL API: carries the default Last-Modified date to QUERY range selection. */
+  @InternalApi
+  private[pekko] val queryIfRangeLastModified: AttributeKey[DateTime] =
+    AttributeKey[DateTime]("pekko.http.query-if-range-last-modified")
+  private val acceptByteRangesHeader = `Accept-Ranges`(RangeUnits.Bytes)
+  private val acceptByteRangesHeaders = List(acceptByteRangesHeader)
   private val respondWithAcceptByteRangesHeader: Directive0 =
-    RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
+    RespondWithDirectives.respondWithHeader(acceptByteRangesHeader)
 }

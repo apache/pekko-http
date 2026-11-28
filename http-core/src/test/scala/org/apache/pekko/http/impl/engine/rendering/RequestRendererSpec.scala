@@ -54,6 +54,18 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
         }
       }
 
+      "render a QUERY body separately from URI query parameters" in new TestSetup() {
+        HttpRequest(QUERY, "/reports?tenant=blue", entity = HttpEntity("limit=2")) should renderTo {
+          """QUERY /reports?tenant=blue HTTP/1.1
+            |Host: test.com:8080
+            |User-Agent: pekko-http/1.0.0
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 7
+            |
+            |limit=2"""
+        }
+      }
+
       "supply the root path for an empty origin-form path and preserve the query" in new TestSetup() {
         val cases = Seq(Uri./ -> "/", Uri("?") -> "/?", Uri("?page=2") -> "/?page=2")
         for ((uri, target) <- cases)

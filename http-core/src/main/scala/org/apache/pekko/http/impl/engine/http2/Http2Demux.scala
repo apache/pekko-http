@@ -67,8 +67,9 @@ private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, master
     val headerParser = masterHttpHeaderParser.createShallowCopy()
     Some(LastChunk(extension = "",
       headers.keyValuePairs.map {
-        case (name, value: HttpHeader) => value
-        case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
+        case (_, value: HttpHeader) => headerParser.parseResponseTrailer(value)
+        case (name, value)          =>
+          headerParser.parseResponseTrailer(parseHeaderPair(headerParser, name, value.asInstanceOf[String]))
       }.toList))
   }
 

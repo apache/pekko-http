@@ -40,6 +40,34 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     pekko.http.parsing.header-cache.Host = 300
   """) {
   s"The HttpHeaderParser (mode: $mode)" should {
+    "defer response Accept-Query modeling until the whole field is available" in {
+      val headerParser = HttpHeaderParser.forResponse(ParserSettings(system), system.log)
+      val values = List("\"text/plain\";charset=\"UTF-8\"", "application/json")
+      val fields = values.map { value =>
+        headerParser.parseHeaderLine(ByteString(s"Accept-Query: $value${newLine}x"))()
+        val field = headerParser.resultHeader
+        field shouldBe a[RawHeader]
+        field.value shouldBe value
+        field
+      }
+
+      val other = RawHeader("x-example", "preserved")
+      val headers = List(fields.head, other, fields.last)
+      headerParser.parseResponseFields(headers) match {
+        case (modeled: `Accept-Query`) :: `other` :: Nil =>
+          modeled.mediaRanges.map(_.mainType) shouldBe List("text", "application")
+          modeled.mediaRanges.head.params shouldBe Map("charset" -> "UTF-8")
+        case result => fail(s"Expected one modeled Accept-Query in the first field position, got $result")
+      }
+      headerParser.parseResponseTrailer(fields.head) match {
+        case modeled: `Accept-Query` => modeled.mediaRanges.map(_.mainType) shouldBe List("text")
+        case result                  => fail(s"Expected the trailer to be modeled separately, got $result")
+      }
+      val unmodeled = HttpHeaderParser.forResponse(ParserSettings(system).withModeledHeaderParsing(false), system.log)
+      unmodeled.parseResponseFields(headers) shouldBe headers
+      unmodeled.parseResponseTrailer(fields.head) shouldBe fields.head
+    }
+
     "insert the 1st value" in new TestSetup(testSetupMode = TestSetupMode.Unprimed) {
       insert("Hello", "Hello")
       check {
