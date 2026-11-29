@@ -98,6 +98,52 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves a path-relative Location in a 301 before the next application request" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(uri = Uri("/guide/old")))
+        expectWireData(
+          """GET /guide/old HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 301 Moved Permanently
+            |Location: current
+            |Content-Length: 0
+            |
+            |""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.MovedPermanently
+        val location = response.header[Location].getOrElse(fail("Expected a modeled Location header"))
+        location.uri.isRelative shouldBe true
+        location.uri.toString shouldBe "current"
+
+        requestsSub.sendNext(HttpRequest(uri = Uri("/health")))
+        expectWireData(
+          """GET /health HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |
+            |""")
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Length: 5
+            |
+            |ready""")
+
+        val nextResponse = expectResponse()
+        nextResponse.status shouldBe StatusCodes.OK
+        val entity = nextResponse.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("ready")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
       "has a request with default entity" in new TestSetup {
         val probe = TestPublisher.manualProbe[ByteString]()
         requestsSub.sendNext(HttpRequest(PUT,
