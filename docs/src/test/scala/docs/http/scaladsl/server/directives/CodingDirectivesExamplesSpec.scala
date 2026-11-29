@@ -14,7 +14,7 @@
 package docs.http.scaladsl.server.directives
 
 import org.apache.pekko
-import pekko.http.scaladsl.coding.{ Coder, Coders, Gzip }
+import pekko.http.scaladsl.coding.{ Coder, Coders }
 import pekko.http.scaladsl.model.{ HttpEntity, HttpResponse }
 import pekko.http.scaladsl.model.headers.{ `Accept-Encoding`, `Content-Encoding`, HttpEncoding, HttpEncodings }
 import pekko.http.scaladsl.model.headers.HttpEncodings._

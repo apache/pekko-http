@@ -18,9 +18,9 @@ import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.HttpEncodings
 
-@InternalApi // used by javadsl.coding.Coder
-@deprecated("Actual implementation of Deflate is internal API, use Coders.Deflate instead", since = "Akka HTTP 10.2.0")
-class Deflate private[http] (compressionLevel: Int, val messageFilter: HttpMessage => Boolean) extends Coder
+@InternalApi
+private[coding] class Deflate private[http] (compressionLevel: Int, val messageFilter: HttpMessage => Boolean)
+    extends Coder
     with StreamDecoder with BuiltInResponseDecoder {
   def this(messageFilter: HttpMessage => Boolean) = {
     this(DeflateCompressor.DefaultCompressionLevel, messageFilter)
@@ -30,9 +30,8 @@ class Deflate private[http] (compressionLevel: Int, val messageFilter: HttpMessa
   private[http] def newCompressor: DeflateCompressor = new DeflateCompressor(compressionLevel)
   def newDecompressorStage(maxBytesPerChunk: Int) = () => new DeflateDecompressor(maxBytesPerChunk)
 
-  @InternalApi // used by javadsl.coding.Coder
+  @InternalApi
   private[http] def withLevel(level: Int): Deflate = new Deflate(level, messageFilter)
 }
-@InternalApi // used by javadsl.coding.Coder
-@deprecated("Actual implementation of Deflate is internal API, use Coders.Deflate instead", since = "Akka HTTP 10.2.0")
-object Deflate extends Deflate(Encoder.DefaultFilter)
+@InternalApi
+private[coding] object Deflate extends Deflate(Encoder.DefaultFilter)

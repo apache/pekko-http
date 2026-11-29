@@ -18,9 +18,9 @@ import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.HttpEncodings
 
-@InternalApi // used by javadsl.coding.Coder
-@deprecated("Actual implementation of Gzip is internal, use Coders.Gzip instead", since = "Akka HTTP 10.2.0")
-class Gzip private[http] (compressionLevel: Int, val messageFilter: HttpMessage => Boolean) extends Coder
+@InternalApi
+private[coding] class Gzip private[http] (compressionLevel: Int, val messageFilter: HttpMessage => Boolean)
+    extends Coder
     with StreamDecoder with BuiltInResponseDecoder {
   def this(messageFilter: HttpMessage => Boolean) = {
     this(GzipCompressor.DefaultCompressionLevel, messageFilter)
@@ -30,15 +30,14 @@ class Gzip private[http] (compressionLevel: Int, val messageFilter: HttpMessage 
   private[http] def newCompressor: GzipCompressor = new GzipCompressor(compressionLevel)
   def newDecompressorStage(maxBytesPerChunk: Int) = () => new GzipDecompressor(maxBytesPerChunk)
 
-  @InternalApi // used by javadsl.coding.Coder
+  @InternalApi
   private[http] def withLevel(level: Int): Gzip = new Gzip(level, messageFilter)
 }
 
 /**
  * An encoder and decoder for the HTTP 'gzip' encoding.
  */
-@InternalApi // used by javadsl.coding.Coder
-@deprecated("Actual implementation of Gzip is internal API, use Coders.Gzip instead", since = "Akka HTTP 10.2.0")
-object Gzip extends Gzip(Encoder.DefaultFilter) {
+@InternalApi
+private[coding] object Gzip extends Gzip(Encoder.DefaultFilter) {
   def apply(messageFilter: HttpMessage => Boolean) = new Gzip(messageFilter)
 }

@@ -19,7 +19,6 @@ package org.apache.pekko.http.scaladsl.coding
 
 import java.io.{ InputStream, OutputStream }
 
-import scala.annotation.nowarn
 import scala.concurrent.duration._
 
 import com.github.luben.zstd.{ ZstdInputStream, ZstdOutputStream }
@@ -133,7 +132,6 @@ class ZstdSpec extends CoderSpec {
     windowBase + (windowBase / 8) * (windowDescriptor & 0x7)
   }
 
-  @nowarn("msg=deprecated")
   private def encoderWith(compressor: Compressor): Encoder =
     new Encoder {
       override def encoding: HttpEncoding = HttpEncodings.zstd

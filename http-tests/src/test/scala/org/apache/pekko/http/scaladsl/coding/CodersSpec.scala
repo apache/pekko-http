@@ -17,7 +17,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -128,7 +127,6 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
     }
 
     "preserve custom stream decoders' explicit choice of a compatible codec" in {
-      @nowarn("msg=deprecated")
       val custom = new StreamDecoder {
         val encoding = HttpEncoding.custom("x-application-gzip")
         protected def newDecompressorStage(maxBytesPerChunk: Int) = () => new GzipDecompressor(maxBytesPerChunk)

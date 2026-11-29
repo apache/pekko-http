@@ -18,7 +18,6 @@ import java.util.concurrent.{ CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip._
 
-import scala.annotation.nowarn
 import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.duration._
 
@@ -119,7 +118,6 @@ class DeflateSpec extends CoderSpec {
   private def decodeWith(inflater: TrackingInflater, bytes: ByteString): ByteString =
     decoderWith(inflater).decode(bytes)(SystemMaterializer(system).materializer).awaitResult(3.seconds.dilated)
 
-  @nowarn("msg=deprecated")
   private def encoderWith(tracking: TrackingDeflater): Deflate =
     new Deflate(Encoder.DefaultFilter) {
       override private[http] def newCompressor: DeflateCompressor = new DeflateCompressor() {
@@ -127,7 +125,6 @@ class DeflateSpec extends CoderSpec {
       }
     }
 
-  @nowarn("msg=deprecated")
   private def decoderWith(inflater: TrackingInflater): StreamDecoder =
     new StreamDecoder {
       override val encoding = HttpEncodings.deflate
@@ -168,7 +165,6 @@ class DeflateSpec extends CoderSpec {
   }
 
   private def encodeMessage(request: HttpRequest, compressionLevel: Int, noWrap: Boolean): HttpRequest = {
-    @nowarn("msg=deprecated .* is internal API")
     val deflaterWithoutWrapping = new Deflate(Encoder.DefaultFilter) {
       override def newCompressor = new DeflateCompressor(compressionLevel) {
         override lazy val deflater = new Deflater(compressionLevel, noWrap)

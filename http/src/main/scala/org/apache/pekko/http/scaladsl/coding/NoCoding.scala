@@ -25,10 +25,8 @@ import pekko.util.ByteString
 /**
  * An encoder and decoder for the HTTP 'identity' encoding.
  */
-@InternalApi // used by javadsl.coding.Coder
-@deprecated("Actual implementation of NoCoding is internal API, use Coders.NoCoding instead",
-  since = "Akka HTTP 10.2.0")
-object NoCoding extends Coder with StreamDecoder with BuiltInResponseDecoder {
+@InternalApi
+private[coding] object NoCoding extends Coder with StreamDecoder with BuiltInResponseDecoder {
   val encoding = HttpEncodings.identity
 
   override def encodeData[T](t: T)(implicit mapper: DataMapper[T]): T = t

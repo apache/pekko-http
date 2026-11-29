@@ -13,8 +13,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
-
 import org.apache.pekko
 import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.scaladsl.model.{ HttpHeader, HttpMessage }
@@ -22,7 +20,6 @@ import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding }
 import pekko.stream.scaladsl.Flow
 import pekko.util.ByteString
 
-@nowarn("msg=in package coding is deprecated")
 object Coders {
   def Gzip: Coder = pekko.http.scaladsl.coding.Gzip
   def Gzip(

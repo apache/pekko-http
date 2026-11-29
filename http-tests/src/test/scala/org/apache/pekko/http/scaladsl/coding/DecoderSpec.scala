@@ -13,7 +13,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -49,7 +48,6 @@ class DecoderSpec extends AnyWordSpec with CodecSpecSupport {
   def dummyDecompress(s: String): String = dummyDecompress(ByteString(s, "UTF8")).decodeString("UTF8")
   def dummyDecompress(bytes: ByteString): ByteString = DummyDecoder.decode(bytes).awaitResult(3.seconds.dilated)
 
-  @nowarn("msg=is internal API")
   case object DummyDecoder extends StreamDecoder {
     val encoding = HttpEncodings.compress
 

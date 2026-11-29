@@ -17,8 +17,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
-
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
@@ -58,7 +56,6 @@ private[http] final class Zstd private[http] (
 
   val encoding: HttpEncoding = HttpEncodings.zstd
 
-  @nowarn("msg=deprecated")
   private[http] def newCompressor: Compressor =
     new ZstdCompressor(compressionLevel, Zstd.windowLogFor(compressionLevel))
 
@@ -98,7 +95,6 @@ private[http] object Zstd {
  * only released by `cleanup`, and an encoder flow that is never materialized is never cleaned up.
  */
 @InternalApi
-@nowarn("msg=deprecated")
 private[coding] class ZstdCompressor(compressionLevel: Int, windowLog: Int) extends Compressor {
   private var underlyingCreated = false
   private lazy val underlying = {

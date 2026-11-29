@@ -13,7 +13,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -51,7 +50,6 @@ class EncoderSpec extends AnyWordSpec with CodecSpecSupport {
     def newCompressor = DummyCompressor
   }
 
-  @nowarn("msg=is internal API")
   case object DummyCompressor extends Compressor {
     def compress(input: ByteString) = input ++ ByteString("compressed")
     def flush() = ByteString.empty

@@ -22,6 +22,24 @@
 
 Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged so far.
 
+### Removed APIs
+
+These removals are source and binary incompatible with Pekko HTTP 2.0. Recompile applications and
+libraries that used the removed members against the replacement APIs before upgrading.
+
+* For HTTP 413 and 422, use Scala `ContentTooLarge` and `UnprocessableContent` or Java
+  `CONTENT_TOO_LARGE` and `UNPROCESSABLE_CONTENT`. The wire status codes are unchanged.
+* Replace the four-argument Scala `HttpMethod.custom` and Java `HttpMethods.custom` factories with
+  the five-argument overload. Choose `contentLengthAllowed` for the method explicitly; a fixed Boolean
+  is not equivalent to the old status-dependent rule.
+* In the Java routing DSL, use the `java.time.Duration` overloads of `withRequestTimeout`,
+  `extractStrictEntity` and `toStrictEntity` for finite durations. To disable the timeout, use
+  `withoutRequestTimeout`. This does not also install a timeout response handler.
+* The legacy Scala coding implementation types (`Gzip`, `Deflate`, `NoCoding`, `StreamDecoder`
+  and `Compressor`) are now package-internal. Use `Coders.Gzip`, `Coders.Deflate` and
+  `Coders.NoCoding` for built-in codecs, or `Coders.fromFlows` for a custom codec. The Java
+  `Coder` enum and its built-in variants are unchanged.
+
 ### Behavior Changes
 
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,

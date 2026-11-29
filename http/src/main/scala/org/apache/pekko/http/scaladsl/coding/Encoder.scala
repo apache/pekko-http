@@ -87,8 +87,7 @@ object Encoder {
 
 /** A stateful object representing ongoing compression. */
 @InternalApi
-@deprecated("Compressor is internal API and will be moved or removed in the future.", since = "Akka HTTP 10.2.0")
-abstract class Compressor {
+private[coding] abstract class Compressor {
 
   /**
    * Compresses the given input and returns compressed data. The implementation

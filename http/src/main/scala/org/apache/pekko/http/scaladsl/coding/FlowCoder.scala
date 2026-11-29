@@ -17,7 +17,6 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import scala.annotation.nowarn
 import scala.concurrent.Future
 
 import org.apache.pekko
@@ -76,7 +75,6 @@ private[http] final class FlowCoder(
     new FlowCoder(encoding, messageFilter, encodingFlow, decodeWithChunkSize, size)
 
   // All encoding entry points above delegate to the supplied graph, not the legacy synchronous compressor.
-  @nowarn("msg=deprecated")
   private[http] override def newCompressor: Compressor =
     throw new UnsupportedOperationException("Flow-based coders do not provide a legacy compressor")
 }
