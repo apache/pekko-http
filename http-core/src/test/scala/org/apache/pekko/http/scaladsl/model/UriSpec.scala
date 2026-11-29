@@ -956,6 +956,8 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri("ftp://host/").effectivePort shouldEqual 21
       Uri("http://host:9090/").effectivePort shouldEqual 9090
       Uri("https://host/").effectivePort shouldEqual 443
+      Uri("ws://host/").effectivePort shouldEqual 80
+      Uri("wss://host/").effectivePort shouldEqual 443
 
       Uri("https://host/").withPort(4450).effectivePort shouldEqual 4450
       Uri("https://host:3030/").withPort(4450).effectivePort shouldEqual 4450
