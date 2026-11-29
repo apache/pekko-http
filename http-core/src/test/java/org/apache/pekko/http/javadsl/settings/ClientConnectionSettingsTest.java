@@ -14,6 +14,8 @@
 package org.apache.pekko.http.javadsl.settings;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -40,6 +42,41 @@ public class ClientConnectionSettingsTest {
     } finally {
       TestKit.shutdownActorSystem(sys);
     }
+  }
+
+  @Test
+  public void testReadBackManagedWebSocketCompressionSetting() {
+    ClientConnectionSettings original = ClientConnectionSettings.create("");
+    ClientConnectionSettings enabled =
+        original.withWebsocketSettings(
+            original.getWebsocketSettings().withClientCompressionEnabled(true));
+
+    assertTrue(enabled.getWebsocketSettings().getClientCompressionEnabled());
+    assertFalse(original.getWebsocketSettings().getClientCompressionEnabled());
+    assertFalse(
+        enabled
+            .getWebsocketSettings()
+            .withClientCompressionEnabled(false)
+            .getClientCompressionEnabled());
+  }
+
+  @Test
+  public void testConfigureManagedWebSocketCompressionProgrammatically() {
+    ClientConnectionSettings original = ClientConnectionSettings.create("");
+    WebSocketSettings websocket = original.getWebsocketSettings();
+    WebSocketSettings tuned = websocket.withClientCompressionSettings(4096L, 3);
+    ClientConnectionSettings updated = original.withWebsocketSettings(tuned);
+
+    assertEquals(4096L, updated.getWebsocketSettings().getClientCompressionMaxAllocation());
+    assertEquals(3, updated.getWebsocketSettings().getClientCompressionLevel());
+    assertFalse(tuned.getClientCompressionEnabled());
+    assertEquals(256L * 1024, websocket.getClientCompressionMaxAllocation());
+    assertEquals(6, websocket.getClientCompressionLevel());
+    WebSocketSettings enabled = tuned.withClientCompressionEnabled(true);
+    assertTrue(enabled.getClientCompressionEnabled());
+    assertEquals(4096L, enabled.getClientCompressionMaxAllocation());
+    assertEquals(3, enabled.getClientCompressionLevel());
+    assertTrue(enabled.withClientCompressionSettings(8192L, 4).getClientCompressionEnabled());
   }
 
   @Test

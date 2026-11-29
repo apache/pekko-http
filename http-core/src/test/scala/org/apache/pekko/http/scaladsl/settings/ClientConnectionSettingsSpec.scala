@@ -23,6 +23,132 @@ import pekko.testkit.PekkoSpec
 
 class ClientConnectionSettingsSpec extends PekkoSpec {
   "ClientConnectionSettings" should {
+    "enable websocket compression only from an explicit client config override" in {
+      import pekko.http.impl.settings.WebSocketSettingsImpl
+
+      val section = system.settings.config.getConfig("pekko.http.client.websocket")
+      val older = section.withoutPath("compression")
+      WebSocketSettingsImpl.client(older).compression.clientEnabled shouldBe false
+      WebSocketSettingsImpl.client(section).compression.clientEnabled shouldBe false
+
+      val config = com.typesafe.config.ConfigFactory.parseString("compression.enabled = on").withFallback(section)
+      val javaSettings = pekko.http.javadsl.settings.WebSocketSettings.client(config)
+      javaSettings.asInstanceOf[WebSocketSettingsImpl].compression.clientEnabled shouldBe true
+      val scalaSettings = ClientConnectionSettings("pekko.http.client.websocket.compression.enabled = on")
+      scalaSettings.websocketSettings.clientCompressionEnabled shouldBe true
+      val enabledServer = WebSocketSettingsImpl.server(
+        config.withFallback(system.settings.config.getConfig("pekko.http.server.websocket")))
+      enabledServer.compression.enabled shouldBe true
+      enabledServer.compression.clientEnabled shouldBe false
+    }
+
+    "load client websocket compression limits and level independently of the opening timeout" in {
+      import pekko.http.impl.engine.ws.PerMessageDeflate
+      import pekko.http.impl.settings.WebSocketSettingsImpl
+      import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Extensions`
+
+      val defaults = system.settings.config.getConfig("pekko.http.client.websocket")
+      val overrides = com.typesafe.config.ConfigFactory.parseString("""
+        compression.enabled = on
+        compression.max-allocation = 512k
+        compression.permessage-deflate.compression-level = 3
+        opening-timeout = 10s
+        """)
+      val javaSettings = pekko.http.javadsl.settings.WebSocketSettings.client(overrides.withFallback(defaults))
+      val scalaSettings = ClientConnectionSettings("""
+        pekko.http.client.websocket {
+          compression.enabled = on
+          compression.max-allocation = 512k
+          compression.permessage-deflate.compression-level = 3
+          opening-timeout = 10s
+        }
+        """).websocketSettings
+      val responseHeaders = List(`Sec-WebSocket-Extensions`(List(PerMessageDeflate.ClientOffer)))
+      for (settings <- List(javaSettings, scalaSettings)) {
+        val impl = settings.asInstanceOf[WebSocketSettingsImpl]
+        impl.compression.clientEnabled shouldBe true
+        settings.getClientCompressionMaxAllocation shouldBe 512L * 1024
+        settings.getClientCompressionLevel shouldBe 3
+        impl.openingTimeout shouldBe 10.seconds
+
+        val negotiated =
+          PerMessageDeflate.negotiateClient(responseHeaders, impl.compression.clientOptions.codecSettings)
+        negotiated.map(_.map(_.settings.maxAllocation)) shouldBe Right(Some(512L * 1024))
+        negotiated.map(_.map(_.settings.compressionLevel)) shouldBe Right(Some(3))
+      }
+    }
+
+    "set managed client websocket compression from Java and Scala without changing the other settings" in {
+      import pekko.http.impl.settings.WebSocketSettingsImpl
+
+      val original = ClientConnectionSettings("""
+        pekko.http.client.websocket {
+          compression.max-allocation = 512k
+          compression.permessage-deflate.compression-level = 3
+          opening-timeout = 10s
+        }
+        """)
+      val javaClient: pekko.http.javadsl.settings.ClientConnectionSettings = original
+      val javaEnabled =
+        javaClient.withWebsocketSettings(javaClient.getWebsocketSettings.withClientCompressionEnabled(true))
+      val scalaEnabled =
+        original.withWebsocketSettings(original.websocketSettings.withClientCompressionEnabled(true))
+      scalaEnabled.websocketSettings.clientCompressionEnabled shouldBe true
+      for (settings <- List(javaEnabled.getWebsocketSettings, scalaEnabled.websocketSettings)) {
+        val impl = settings.asInstanceOf[WebSocketSettingsImpl]
+        settings.getClientCompressionEnabled shouldBe true
+        impl.compression.enabled shouldBe false
+        settings.getClientCompressionMaxAllocation shouldBe 512L * 1024
+        settings.getClientCompressionLevel shouldBe 3
+        impl.openingTimeout shouldBe 10.seconds
+        settings.withClientCompressionEnabled(false).getClientCompressionEnabled shouldBe false
+      }
+      original.websocketSettings.clientCompressionEnabled shouldBe false
+    }
+
+    "configure client websocket compression numerically without enabling it or resetting other settings" in {
+      val original = ClientConnectionSettings("pekko.http.client.websocket.opening-timeout = 10s")
+      val websocket = original.websocketSettings
+      val patched: WebSocketSettings = websocket.withClientCompressionSettings(4096L, 3)
+      val updated = original.withWebsocketSettings(patched)
+
+      updated.websocketSettings.clientCompressionMaxAllocation shouldBe 4096L
+      updated.websocketSettings.clientCompressionLevel shouldBe 3
+      updated.websocketSettings.clientCompressionEnabled shouldBe false
+      updated.websocketSettings.openingTimeout shouldBe 10.seconds
+      websocket.clientCompressionMaxAllocation shouldBe (256L * 1024)
+      websocket.clientCompressionLevel shouldBe 6
+      val tunedWhileEnabled = patched.withClientCompressionEnabled(true).withClientCompressionSettings(2048L, 4)
+      tunedWhileEnabled.clientCompressionEnabled shouldBe true
+      tunedWhileEnabled.withClientCompressionEnabled(false).clientCompressionMaxAllocation shouldBe 2048L
+
+      intercept[IllegalArgumentException] { websocket.withClientCompressionSettings(4096L, 10) }
+      intercept[IllegalArgumentException] { websocket.withClientCompressionSettings(-1L, 3) }
+    }
+
+    "keep client numeric settings separate from the server codec settings" in {
+      import pekko.http.impl.settings.WebSocketSettingsImpl
+
+      val overrides = com.typesafe.config.ConfigFactory.parseString("""
+        compression.enabled = on
+        compression.max-allocation = 16k
+        compression.permessage-deflate.compression-level = 4
+        """)
+      val config = overrides.withFallback(system.settings.config.getConfig("pekko.http.server.websocket"))
+      val server = WebSocketSettingsImpl.server(config)
+      val updated = server.withClientCompressionSettings(2048L, 3).withClientCompressionEnabled(true)
+        .asInstanceOf[WebSocketSettingsImpl]
+      updated.clientCompressionEnabled shouldBe true
+      updated.clientCompressionMaxAllocation shouldBe 2048L
+      updated.clientCompressionLevel shouldBe 3
+      updated.compression.enabled shouldBe true
+      updated.compression.maxAllocation shouldBe 16L * 1024
+      updated.compression.compressionLevel shouldBe 4
+      server.clientCompressionEnabled shouldBe false
+      server.clientCompressionMaxAllocation shouldBe (256L * 1024)
+      server.clientCompressionLevel shouldBe 6
+    }
+
     "round-trip an infinite idle-timeout through the Java API" in {
       val settings = ClientConnectionSettings(system).withIdleTimeout(Duration.Inf)
       settings.getIdleTimeout should ===(ChronoUnit.FOREVER.getDuration)

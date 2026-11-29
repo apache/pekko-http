@@ -148,6 +148,41 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
   /** Client-only opening upgrade response timeout. */
   def getOpeningTimeout: JDuration = JavaDurationConverter.toJava(self.openingTimeout)
 
+  /**
+   * Whether managed client-side permessage-deflate is enabled.
+   *
+   * @since 2.1.0
+   */
+  def getClientCompressionEnabled: Boolean = self.compression.clientEnabled
+
+  /**
+   * Enable or disable managed client-side permessage-deflate. Does not enable server compression.
+   *
+   * @since 2.1.0
+   */
+  def withClientCompressionEnabled(enabled: Boolean): WebSocketSettings =
+    copy(compression = self.compression.withClientEnabled(enabled))
+
+  /**
+   * Maximum inflated bytes per incoming managed client message. Zero disables the limit.
+   * @since 2.1.0
+   */
+  def getClientCompressionMaxAllocation: Long = self.compression.clientOptions.maxAllocation
+
+  /**
+   * Compression level for outgoing managed client messages, from 0 to 9.
+   * @since 2.1.0
+   */
+  def getClientCompressionLevel: Int = self.compression.clientOptions.compressionLevel
+
+  /**
+   * Set the incoming limit in bytes and the outgoing compression level without enabling compression.
+   * Zero disables the incoming limit; the outgoing level must be between 0 and 9.
+   * @since 2.1.0
+   */
+  def withClientCompressionSettings(maxAllocation: Long, compressionLevel: Int): WebSocketSettings =
+    copy(compression = self.compression.withClientTuning(maxAllocation, compressionLevel))
+
   /** Client-only opening upgrade response timeout; use `Duration.Inf` to disable it. */
   def withOpeningTimeout(newValue: Duration): WebSocketSettings = copy(openingTimeout = newValue)
 
