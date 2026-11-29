@@ -838,6 +838,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits; server_max_window_bits=10" =!=
         `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("permessage-deflate",
           Map("client_max_window_bits" -> "", "server_max_window_bits" -> "10"))))
+      "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=\"10\"" =!=
+        `Sec-WebSocket-Extensions`(Vector(WebSocketExtension("permessage-deflate",
+          Map("server_max_window_bits" -> "10")))).renderedTo("permessage-deflate; server_max_window_bits=10")
       "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits; server_max_window_bits=10, permessage-deflate; client_max_window_bits" =!=
         `Sec-WebSocket-Extensions`(Vector(
           WebSocketExtension("permessage-deflate",
