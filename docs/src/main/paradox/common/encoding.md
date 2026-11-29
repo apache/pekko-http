@@ -38,8 +38,11 @@ a hint whether content of a given media type would benefit from compression.
 Responses are not decoded automatically on the client-side.
 
 @scala[`Coders.decodeMessage`]@java[`Coder.decodeResponse`] decodes a response with the coder that matches its `Content-Encoding`
-header. Coding names are matched case-insensitively. A response with an unsupported encoding or more than one coding
-is returned unchanged, with its `Content-Encoding` header kept:
+header. Coding names are matched case-insensitively. For a single `x-gzip` response coding, a supplied decoder named
+`x-gzip` takes precedence over the fallback to a supplied `gzip` decoder. Both `gzip` and `x-gzip` can also be selected
+from a single application-supplied raw response field ([RFC 9110 §8.4.1.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4.1.3)).
+This compatibility fallback does not change request decoding. A response with an unsupported encoding or with more
+than one field or coding is returned unchanged, with its `Content-Encoding` headers kept:
 
 Scala
 :   @@snip [HttpClientDecodingExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/HttpClientDecodingExampleSpec.scala) { #single-request-decoding-example }

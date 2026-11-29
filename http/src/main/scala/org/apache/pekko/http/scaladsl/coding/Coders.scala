@@ -18,7 +18,7 @@ import scala.annotation.nowarn
 import org.apache.pekko
 import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.scaladsl.model.{ HttpHeader, HttpMessage }
-import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding }
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
 import pekko.stream.scaladsl.Flow
 import pekko.util.ByteString
 
@@ -104,25 +104,62 @@ object Coders {
    *
    * The message is returned unchanged if it has no `Content-Encoding` header, if none of `decoders` matches its
    * encoding, or if more than one field or coding is present. In those cases the headers and entity are preserved.
-   * Only flow-based coders also recognize a single application-supplied raw `Content-Encoding` header.
+   *
+   * For responses, a supplied `gzip` decoder can also decode `x-gzip` if no decoder matches that name directly.
+   * This applies to a single modeled coding or a single application-supplied raw gzip or gzip-alias field.
+   * Existing raw-field matches for flow-based coders take precedence. Request decoding is unchanged.
    *
    * @param decoders the decoders to choose from, [[Zstd]] is not one of the [[DefaultCoders]]
    * @since 2.0.0
    */
   def decodeMessage(message: HttpMessage, decoders: Seq[Decoder] = DefaultCoders): message.Self =
     singleContentEncodingHeader(message) match {
-      case Some(`Content-Encoding`(Seq(encoding))) =>
-        decoders.find(_.encoding.value.equalsIgnoreCase(encoding.value)) match {
-          case Some(decoder) => decoder.decodeMessage(message)
-          case None          => message.self
-        }
+      case Some(header @ `Content-Encoding`(Seq(encoding))) =>
+        decodeSingleCoding(message, header, encoding, decoders)
       case Some(_: `Content-Encoding`) => message.self
-      case Some(_)                     =>
+      case Some(header)                =>
         decoders.collectFirst {
           case flow: FlowCoder if flow.matchesSingleContentEncoding(message) => flow.decodeMessage(message)
-        }.getOrElse(message.self)
+        }.getOrElse {
+          if (message.isResponse)
+            `Content-Encoding`.parseFromValueString(header.value) match {
+              case Right(`Content-Encoding`(Seq(encoding))) if isGzip(encoding) || Decoder.isGzipAlias(encoding) =>
+                decodeSingleCoding(message, header, encoding, decoders)
+              case _ => message.self
+            }
+          else message.self
+        }
       case None => message.self
     }
+
+  private def isGzip(encoding: HttpEncoding): Boolean =
+    encoding.value.equalsIgnoreCase(HttpEncodings.gzip.value)
+
+  private def decodeSingleCoding(
+      message: HttpMessage,
+      header: HttpHeader,
+      encoding: HttpEncoding,
+      decoders: Seq[Decoder]): message.Self =
+    decoders.find(_.encoding.value.equalsIgnoreCase(encoding.value)) match {
+      case Some(decoder) if header.isInstanceOf[`Content-Encoding`]    => decoder.decodeMessage(message)
+      case Some(decoder)                                               => decodeWithModeledEncoding(message, header, encoding, decoder)
+      case None if message.isResponse && Decoder.isGzipAlias(encoding) =>
+        decoders.find(decoder => isGzip(decoder.encoding)) match {
+          case Some(decoder) => decodeWithModeledEncoding(message, header, HttpEncodings.gzip, decoder)
+          case None          => message.self
+        }
+      case None => message.self
+    }
+
+  private def decodeWithModeledEncoding(
+      message: HttpMessage, header: HttpHeader, encoding: HttpEncoding, decoder: Decoder): message.Self = {
+    val modeled = message.mapHeaders(_.map {
+      case `header` => `Content-Encoding`(encoding)
+      case other    => other
+    })
+    val decoded = decoder.decodeMessage(modeled)
+    if (decoded eq modeled) message.self else decoded
+  }
 
   private[coding] def singleContentEncodingHeader(message: HttpMessage): Option[HttpHeader] = {
     val headers = message.headers.iterator

@@ -40,6 +40,17 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
   private def body(response: HttpResponse): String =
     response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data.utf8String
 
+  private def gzipAliasHeaders: List[HttpHeader] =
+    HttpHeader.parse("Content-Encoding", "X-GZip") match {
+      case HttpHeader.ParsingResult.Ok(header: `Content-Encoding`, Nil) =>
+        List(header, RawHeader("cOnTeNt-EnCoDiNg", "X-GZip"))
+      case other => fail(s"Expected a modeled Content-Encoding header, got $other")
+    }
+
+  private def gzipEntity: HttpEntity.Strict =
+    HttpEntity(ContentTypes.`text/plain(UTF-8)`,
+      Coders.Gzip.encodeAsync(ByteString(smallText)).awaitResult(3.seconds.dilated))
+
   "Encoder.encodeMessage" should {
     for (coder <- Seq(Coders.Gzip, Coders.Deflate)) {
       s"preserve a pre-encoded request with a raw ${coder.encoding} Content-Encoding header" in {
@@ -204,6 +215,105 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
       decoded shouldEqual response
       decoded.encoding shouldEqual HttpEncodings.zstd
     }
+    "select a default or configured gzip decoder for a single modeled or raw gzip alias" in {
+      val entity = gzipEntity
+      val other = RawHeader("X-Other", "kept")
+      val configured = Coders.Gzip.withMaxBytesPerChunk(16)
+      for (header <- gzipAliasHeaders :+ RawHeader("Content-Encoding", "gzip")) {
+        val response = HttpResponse(headers = List(header, other), entity = entity)
+        for (decoded <- List(Coders.decodeMessage(response), Coders.decodeMessage(response, Seq(configured)))) {
+          decoded.headers shouldEqual List(other)
+          body(decoded) shouldEqual smallText
+        }
+      }
+    }
+
+    "prefer an exact custom gzip alias decoder over the canonical gzip fallback" in {
+      val entity = gzipEntity
+      for (header <- gzipAliasHeaders) {
+        var selected = false
+        val alias = new Decoder {
+          override val encoding = HttpEncoding.custom("x-gzip")
+          override def maxBytesPerChunk = Decoder.MaxBytesPerChunkDefault
+          override def withMaxBytesPerChunk(size: Int): Decoder = this
+          override def decoderFlow = Coders.Gzip.decoderFlow
+          override def decodeMessage(message: HttpMessage): message.Self = {
+            message.encoding.value shouldEqual "X-GZip"
+            selected = true
+            super.decodeMessage(message)
+          }
+        }
+        val response = HttpResponse(headers = List(header), entity = entity)
+
+        val decoded = Coders.decodeMessage(response, Seq(Coders.Gzip, alias))
+
+        selected shouldBe true
+        decoded.headers shouldEqual Nil
+        body(decoded) shouldEqual smallText
+      }
+    }
+
+    "select a configured flow-based gzip decoder for a single gzip alias" in {
+      val entity = gzipEntity
+      val gzip = Coders.Gzip
+      val flowBasedGzip = Coders.fromFlows(HttpEncodings.gzip, gzip.encoderFlow, _ => gzip.decoderFlow)
+      for (header <- gzipAliasHeaders) {
+        val response = HttpResponse(headers = List(header), entity = entity)
+        val decoded = Coders.decodeMessage(response, Seq(flowBasedGzip))
+
+        decoded.headers shouldEqual Nil
+        body(decoded) shouldEqual smallText
+      }
+    }
+
+    "preserve the original response when a gzip alias fallback leaves it untouched" in {
+      val entity = gzipEntity
+      for (header <- gzipAliasHeaders) {
+        var called = false
+        val selectiveGzip = new Decoder {
+          override val encoding = HttpEncodings.gzip
+          override def maxBytesPerChunk = Decoder.MaxBytesPerChunkDefault
+          override def withMaxBytesPerChunk(size: Int): Decoder = this
+          override def decoderFlow = Coders.Gzip.decoderFlow
+          override def decodeMessage(message: HttpMessage): message.Self = {
+            message.encoding shouldEqual HttpEncodings.gzip
+            called = true
+            message.self
+          }
+        }
+        val response = HttpResponse(headers = List(header), entity = entity)
+        (Coders.decodeMessage(response, Seq(selectiveGzip)) should be).theSameInstanceAs(response)
+        called shouldBe true
+      }
+    }
+
+    "leave a gzip alias unchanged on requests and without a matching response decoder" in {
+      val entity = gzipEntity
+      for (header <- gzipAliasHeaders) {
+        val request = HttpRequest(method = HttpMethods.POST, headers = List(header), entity = entity)
+        (Coders.decodeMessage(request) should be).theSameInstanceAs(request)
+
+        val response = HttpResponse(headers = List(header), entity = entity)
+        (Coders.decodeMessage(response, Nil) should be).theSameInstanceAs(response)
+        (Coders.decodeMessage(response, Seq(Coders.Deflate)) should be).theSameInstanceAs(response)
+      }
+    }
+
+    "leave layered gzip aliases for an explicitly selected decoder" in {
+      val inner = Coders.Deflate.encodeAsync(ByteString(smallText)).awaitResult(3.seconds.dilated)
+      val outer = Coders.Gzip.encodeAsync(inner).awaitResult(3.seconds.dilated)
+      val alias = HttpEncoding.custom("X-GZip")
+      val response = HttpResponse(
+        headers = List(`Content-Encoding`(HttpEncodings.deflate, alias)),
+        entity = HttpEntity(outer))
+
+      (Coders.decodeMessage(response) should be).theSameInstanceAs(response)
+
+      val partial = Coders.Gzip.decodeMessage(response)
+      partial.headers shouldEqual List(`Content-Encoding`(HttpEncodings.deflate))
+      partial.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data shouldEqual inner
+    }
+
     "leave a message with more than one encoding unchanged" in {
       val response = HttpResponse(
         entity = HttpEntity(ByteString("abc")),
