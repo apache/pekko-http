@@ -75,6 +75,25 @@ class MiscDirectivesSpec extends RoutingSpec {
   }
 
   "the selectPreferredLanguage directive" should {
+    "select the same language from split and comma-combined Accept-Language fields over HTTP/1.1" in {
+      val route = extractRequest { request =>
+        selectPreferredLanguage(Language("fr"), Language("de")) { language =>
+          // Observe the parsed field count to distinguish the split and combined requests.
+          complete(s"${request.headers[`Accept-Language`].size}:$language")
+        }
+      }
+      val split = List(RawHeader("Accept-Language", "fr;q=0.3"), RawHeader("Accept-Language", "de;q=0.9"))
+      val combined = List(RawHeader("Accept-Language", "fr;q=0.3, de;q=0.9"))
+
+      for ((requestHeaders, expected) <- List(split -> "2:de", combined -> "1:de")) {
+        Get().withHeaders(requestHeaders) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe StatusCodes.OK
+          responseAs[String] shouldBe expected
+        }
+      }
+    }
+
     "Accept-Language: de, en".test { selectFrom =>
       selectFrom("de", "en") shouldEqual "de"
       selectFrom("en", "de") shouldEqual "en"
