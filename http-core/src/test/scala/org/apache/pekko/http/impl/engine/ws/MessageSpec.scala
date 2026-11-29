@@ -557,6 +557,50 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           sub.sendComplete()
           expectFrameOnNetwork(Opcode.Continuation, ByteString.empty, fin = true)
         }
+        "send a masked Pong while an outbound binary message is waiting for its next fragment" in
+        new ClientTestSetup {
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings.withRandomFactoryFactory(() =>
+              new java.util.Random {
+                override def nextInt(): Int = 0xD4D95138
+              })
+
+          val first = ByteString("first")
+          val next = ByteString("second")
+          val ping = ByteString("ping")
+          val tail = Promise[ByteString]()
+
+          def expectClientFrame(opcode: Opcode, data: ByteString, fin: Boolean): Unit = {
+            val mask = expectFrameHeaderOnNetwork(opcode, data.size, fin)
+              .getOrElse(fail(s"Expected the client $opcode frame to be masked"))
+            netOut.expectBytes(maskedBytes(data, mask)._1)
+          }
+
+          try {
+            pushMessage(BinaryMessage(Source.single(first).concat(Source.future(tail.future))))
+            expectClientFrame(Opcode.Binary, first, fin = false)
+
+            pushInput(frame(Opcode.Ping, ping, fin = true, mask = false))
+            // The fixed test key masks the ASCII "ping" to a4 b0 3f 5f, regardless of earlier frames.
+            expectFrameHeaderOnNetwork(Opcode.Pong, ping.size, fin = true) shouldBe Some(0xD4D95138)
+            netOut.expectBytes(ByteString(0xA4, 0xB0, 0x3F, 0x5F))
+
+            tail.success(next)
+            expectClientFrame(Opcode.Continuation, next, fin = false)
+            expectClientFrame(Opcode.Continuation, ByteString.empty, fin = true)
+
+            pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+            expectComplete(messageIn)
+            messageOut.sendComplete()
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+            netIn.sendComplete()
+            netOut.expectComplete()
+          } finally {
+            tail.trySuccess(next)
+            messageIn.cancel()
+            netOut.cancel()
+          }
+        }
         "and mask input on the client side for empty frame" in new ClientTestSetup {
           pushMessage(BinaryMessage(ByteString.empty))
           expectMaskedFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = true)
