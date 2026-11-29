@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server.directives
 
 import org.apache.pekko
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, StatusCodes }
+import pekko.http.scaladsl.model.headers.Allow
 import pekko.http.scaladsl.server._
 import pekko.stream.scaladsl.Source
 
@@ -31,6 +32,26 @@ class MethodDirectivesSpec extends RoutingSpec {
     }
     "let PUT requests pass" in {
       Put() ~> getOrPut ~> check { response shouldEqual Ok }
+    }
+  }
+
+  "a 405 response" should {
+    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols }
+
+    "preserve an explicitly empty Allow on an HTTP/1.1 405 response" in {
+      val disabledResource = path("disabled") {
+        respondWithHeader(Allow()) {
+          complete(StatusCodes.MethodNotAllowed, "Resource temporarily disabled")
+        }
+      }
+
+      Get("/disabled") ~!> disabledResource ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.MethodNotAllowed
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods) shouldEqual Some(Seq.empty[HttpMethod])
+        responseAs[String] shouldEqual "Resource temporarily disabled"
+      }
     }
   }
 
