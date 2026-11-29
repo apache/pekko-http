@@ -46,10 +46,14 @@ trait SprayJsonSupport {
   implicit def sprayJsValueByteStringUnmarshaller[T]: FromByteStringUnmarshaller[JsValue] =
     Unmarshaller.withMaterializer[ByteString, JsValue](_ =>
       _ => { bs =>
-        // .compact so addressing into any address is very fast (also for large chunks)
-        // TODO we could optimise ByteStrings to better handle linear access like this (or provide ByteStrings.linearAccessOptimised)
-        // TODO IF it's worth it.
-        val parserInput = new SprayJsonByteStringParserInput(bs.compact)
+        val contiguous = bs match {
+          // already backed by a single array, so indexed access is fast as it is. Compacting a slice
+          // of a larger array would only copy the bytes.
+          case single: ByteString.ByteString1 => single
+          // .compact so addressing into any address is very fast (also for large chunks)
+          case other => other.compact
+        }
+        val parserInput = new SprayJsonByteStringParserInput(contiguous)
         FastFuture.successful(JsonParser(parserInput))
       })
   implicit def sprayJsonByteStringUnmarshaller[T](implicit reader: RootJsonReader[T]): FromByteStringUnmarshaller[T] =
