@@ -224,6 +224,19 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           HttpResponse(StatusCodes.custom(299, reason)))
       }
 
+      "an unregistered 299 response with a fixed-length body" in new Test {
+        val body = "result"
+        val input = s"HTTP/1.1 299 Custom Success${newLine}Content-Length: ${body.length}${newLine}${newLine}$body"
+
+        val responses = collectBlocking(rawParse(GET, input))
+        responses.size shouldBe 1
+        val response = responses.head.toOption.get
+        response.status.intValue shouldBe 299
+        response.status.isSuccess shouldBe true
+        response.entity shouldBe HttpEntity(ByteString(body))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "a response with a missing reason phrase" in new Test {
         s"HTTP/1.1 404 ${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(HttpResponse(NotFound))
         closeAfterResponseCompletion shouldEqual Seq(false)
