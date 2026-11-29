@@ -100,6 +100,41 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves a relative Content-Location in a 200 POST response" in new TestSetup {
+        val target = Uri("http://example.com/orders/")
+        requestsSub.sendNext(HttpRequest(POST, target.toRelative))
+        expectWireData(
+          """POST /orders/ HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Length: 0
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Location: receipts/42
+            |Content-Type: text/plain
+            |Content-Length: 10
+            |
+            |Receipt 42""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.OK
+        val receipt = response.header[`Content-Location`].getOrElse(fail("Expected a modeled Content-Location header"))
+        receipt.uri.isRelative shouldBe true
+        receipt.uri.toString shouldBe "receipts/42"
+        receipt.uri.resolvedAgainst(target).toString shouldBe "http://example.com/orders/receipts/42"
+        response.header("location") shouldBe None
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("Receipt 42")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
       "has a response with a chunked entity" in new TestSetup {
         sendStandardRequest()
         sendWireData(
