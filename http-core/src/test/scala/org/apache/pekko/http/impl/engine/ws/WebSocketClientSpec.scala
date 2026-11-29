@@ -117,6 +117,38 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       expectNetworkClose()
     }
 
+    Seq(
+      ("ws", 80, "example.org"),
+      ("ws", 443, "example.org:443"),
+      ("wss", 443, "example.org"),
+      ("wss", 80, "example.org:80")).foreach { case (scheme, port, host) =>
+      s"render the generated Host for $scheme://example.org:$port/ws" in {
+        // Parsing a URI string would remove the default port before the client sees it.
+        val target = Uri(
+          scheme = scheme,
+          authority = Uri.Authority(Uri.Host("example.org"), port),
+          path = Uri.Path("/ws"))
+        target.authority.port shouldBe port
+
+        Utils.assertAllStagesStopped {
+          new TestSetup with ClientProbes {
+            override def targetUri: Uri = target
+            try {
+              val expected = UpgradeRequestBytes.utf8String.replace("Host: example.org", s"Host: $host")
+              expectWireData(ByteString(expected))
+              sendWireData(UpgradeResponseBytes)
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+            } finally {
+              messagesOut.sendComplete()
+              messagesIn.cancel()
+              netOut.cancel()
+              netIn.sendComplete()
+            }
+          }
+        }
+      }
+    }
+
     "send the caller's Connection option when establishing a WebSocket connection" in {
       Utils.assertAllStagesStopped {
         val callerOption = "example-local-option"
