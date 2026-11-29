@@ -138,6 +138,15 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
         ContentType.parse("""text/plain; ; example="a;b"; charset=UTF8;""") shouldEqual
         ContentType.parse("""text/plain; example="a;b"; charset=UTF8""")
       }
+      "resolve bare and quoted registered charset aliases" in {
+        Seq("text/plain; charset=LaTiN1", "text/plain; charset=\"LaTiN1\"").foreach { value =>
+          withClue(s"$value: ") {
+            val contentType = ContentType.parse(value).fold(errors => fail(errors.mkString(", ")), identity)
+            contentType.charsetOption shouldEqual Some(HttpCharsets.`ISO-8859-1`)
+            contentType.value shouldEqual "text/plain; charset=ISO-8859-1"
+          }
+        }
+      }
       "render without empty parameter slots" in {
         ContentType.parse("application/json;").map(_.toString) shouldEqual Right("application/json")
       }
