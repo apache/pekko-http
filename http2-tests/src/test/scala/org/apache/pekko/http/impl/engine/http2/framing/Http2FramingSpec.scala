@@ -278,6 +278,18 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
           Http2Protocol.SettingIdentifier.SETTINGS_MAX_FRAME_SIZE -> 0x424242,
           Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS -> 0x123)))
       }
+
+      "with repeated values for the same setting" in {
+        val id = Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS
+        val frame = SettingsFrame(List(Setting(id, 64), Setting(id, 128)))
+        // A SETTINGS frame on stream 0 with two MAX_CONCURRENT_STREAMS entries, in wire order.
+        val bytes = hex"""00000c 04 00 00000000
+                           0003 00000040
+                           0003 00000080"""
+
+        parseToEvents(Seq(bytes)) shouldBe Seq(frame)
+        FrameRenderer.render(frame) shouldBe bytes
+      }
       // 6.5.3: An endpoint that receives a SETTINGS frame with any unknown or unsupported identifier MUST ignore that setting
       "with an experimental, unknown setting" in {
         // As observed being sent by grpcc in the first SETTINGS frame:
