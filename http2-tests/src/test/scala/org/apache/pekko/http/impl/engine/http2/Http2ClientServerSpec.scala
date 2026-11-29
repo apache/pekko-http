@@ -54,8 +54,8 @@ import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.StreamTcpException
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.{ StreamTcpException, TLSClosing }
+import pekko.stream.scaladsl.{ Flow, Sink, Source, TLS }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
 import pekko.testkit.EventFilter
@@ -119,6 +119,63 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           clientEngine.future.futureValue.getApplicationProtocol shouldBe alpn
           result shouldBe ((protocol, StatusCodes.OK, protocol.value))
         }
+      } finally binding.terminate(1.second).futureValue
+    }
+
+    "prefer h2 when a TLS client offers HTTP/1.1 before h2" in {
+      import system.dispatcher
+
+      val host = "pekko.example.org"
+      val serverRequest = Promise[HttpRequest]()
+      val binding = Http().newServerAt("localhost", 0)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .withSettings(ServerSettings(system).withEnableHttp2(true))
+        .bindSync { request =>
+          serverRequest.success(request)
+          HttpResponse(entity = "negotiated response")
+        }
+        .futureValue
+
+      try {
+        val port = binding.localAddress.getPort
+        val settings = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val clientEngine = Promise[SSLEngine]()
+        val tls = TLS(
+          () => {
+            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+            engine.setUseClientMode(true)
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array("http/1.1", "h2"))
+            engine.setSSLParameters(parameters)
+            clientEngine.success(engine)
+            engine
+          },
+          closing = TLSClosing.eagerClose)
+
+        // The public HTTP/2 builder would replace this client's offer with h2 only.
+        val connection = Http2Blueprint
+          .clientStack(settings, system.log, NoOpTelemetry, "https", Uri.Authority(Uri.Host(host), port))
+          .atop(Http2Blueprint.unwrapTls)
+          .atop(tls)
+          .join(settings.transport.connectTo(host, port, settings))
+
+        val result = Source.single(HttpRequest(uri = "/alpn-priority"))
+          .via(connection)
+          .mapAsync(1) { response =>
+            Unmarshal(response.entity).to[String].map(body => (response.protocol, response.status, body))
+          }
+          .runWith(Sink.head)
+          .futureValue
+
+        val engine = clientEngine.future.futureValue
+        engine.getSSLParameters.getApplicationProtocols.toList shouldBe List("http/1.1", "h2")
+        engine.getApplicationProtocol shouldBe "h2"
+
+        val request = serverRequest.future.futureValue
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.uri.path.toString shouldBe "/alpn-priority"
+        result shouldBe ((HttpProtocols.`HTTP/2.0`, StatusCodes.OK, "negotiated response"))
       } finally binding.terminate(1.second).futureValue
     }
 
