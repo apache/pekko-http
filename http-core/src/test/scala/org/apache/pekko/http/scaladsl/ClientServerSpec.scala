@@ -155,6 +155,50 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
+    "receive a declared ETag only after the streamed HTTP/1.1 response body" in Utils.assertAllStagesStopped {
+      val body = ByteString("report")
+      val etag = headers.ETag(headers.EntityTag("report-v1"))
+      val terminal = LastChunk(trailer = List(etag))
+      val releaseTrailer = Promise[LastChunk]()
+      val response = HttpResponse(
+        headers = List(headers.Trailer(Seq("ETag"))),
+        entity = Chunked(ContentTypes.`application/octet-stream`,
+          Source.single(Chunk(body))
+            .concat(Source.future(releaseTrailer.future))))
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bindSync(_ => response).awaitResult(timeout)
+      try {
+        val received = Source.single(HttpRequest(uri = "/report"))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { result =>
+            result.status shouldBe StatusCodes.OK
+            result.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            result.header[headers.Trailer].map(_.values) shouldBe Some(Seq("ETag"))
+            result.headers.exists(_.is("etag")) shouldBe false
+            result.entity match {
+              case chunked: Chunked =>
+                val parts = chunked.chunks.runWith(Sink.queue())
+                val observed = for {
+                  first <- parts.pull()
+                  _ = first shouldBe Some(Chunk(body))
+                  _ = releaseTrailer.success(terminal)
+                  last <- parts.pull()
+                  _ = last shouldBe Some(terminal)
+                  end <- parts.pull()
+                } yield end shouldBe None
+                observed.andThen { case _ => parts.cancel() }
+              case other => fail(s"Expected a chunked response entity, got $other")
+            }
+          }
+          .runWith(Sink.head)
+        received.awaitResult(timeout)
+      } finally {
+        val _ = releaseTrailer.trySuccess(terminal)
+        binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "preserve a declared trailer in an HTTP/1.1 response without body data" in Utils.assertAllStagesStopped {
       // This application test field permits a report result in the trailer section.
       val terminal = LastChunk(trailer = List(headers.RawHeader("X-Report-Result", "ready")))
