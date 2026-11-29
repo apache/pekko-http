@@ -124,6 +124,9 @@ trait CacheConditionDirectives {
               if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
               else if (isGetOrHead) complete304()
               else complete412()
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+              // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
+              step5()
             case _ => step4()
           }
         def step4(): Route =
