@@ -42,7 +42,7 @@ import pekko.http.scaladsl.model.headers.{
 }
 import pekko.http.scaladsl.model.ws.{ Message, TextMessage, WebSocketUpgrade }
 import pekko.http.scaladsl.model.{ DateTime, HttpResponse, StatusCodes }
-import pekko.http.scaladsl.settings.{ ServerSettings, WebSocketSettings }
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings, WebSocketSettings }
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -95,6 +95,67 @@ class WebSocketCompletionCloseSpec extends PekkoSpecWithMaterializer {
     frames.head.header.rsv1 shouldEqual false
     frames.head.data.utf8String shouldEqual "ready"
     FrameEventParser.parseCloseCode(frames.last.data) shouldEqual Some((code, reason))
+  }
+
+  "WebSocket completion close" should {
+    "close each side without a second Close when their Close frames cross" in {
+      def endpoint(serverSide: Boolean, settings: WebSocketSettings) = {
+        val messages = Flow.fromSinkAndSourceMat(TestSink[Message](), TestSource[Message]())(Keep.both)
+        val frames = WebSocket.stack(serverSide, settings.withCloseTimeout(1.hour), NoLogging)
+          .joinMat(messages)(Keep.right)
+        // A publisher sending against existing demand does not prove the receiving stack read the frame.
+        val inboundRead = Promise[FrameEvent]()
+        val ((frameIn, (appIn, appOut)), frameOut) = TestSource[FrameEvent]()
+          .map { frame =>
+            inboundRead.success(frame)
+            frame
+          }
+          .viaMat(frames)(Keep.both)
+          .toMat(TestSink[FrameEvent]())(Keep.both)
+          .run()
+        (frameIn, frameOut, appIn, appOut, inboundRead.future)
+      }
+
+      val (clientIn, clientOut, clientMessages, clientApp, clientRead) =
+        endpoint(serverSide = false, settings = ClientConnectionSettings(system).websocketSettings)
+      val (serverIn, serverOut, serverMessages, serverApp, serverRead) =
+        endpoint(serverSide = true, settings = ServerSettings(system).websocketSettings)
+
+      try {
+        clientMessages.request(1)
+        serverMessages.request(1)
+        clientOut.request(2)
+        serverOut.request(2)
+        clientApp.sendComplete()
+        serverApp.sendComplete()
+
+        // Hold back delivery until both stacks have sent their own Close.
+        val clientClose = clientOut.expectNext()
+        val serverClose = serverOut.expectNext()
+        List(clientClose, serverClose).foreach {
+          case frame: FrameStart =>
+            frame.header.opcode shouldEqual Protocol.Opcode.Close
+            frame.lastPart shouldBe true
+          case _ => fail("Expected a complete Close frame")
+        }
+
+        clientIn.sendNext(serverClose)
+        clientMessages.expectComplete()
+        clientRead.value.flatMap(_.toOption) shouldEqual Some(serverClose)
+        serverIn.sendNext(clientClose)
+        serverMessages.expectComplete()
+        serverOut.expectComplete()
+        serverIn.expectCancellation()
+        serverRead.value.flatMap(_.toOption) shouldEqual Some(clientClose)
+
+        // Model the server closing the transport without sending another frame.
+        clientIn.sendComplete()
+        clientOut.expectComplete()
+      } finally {
+        clientOut.cancel()
+        serverOut.cancel()
+      }
+    }
   }
 
   "Server WebSocket completion close" should {
