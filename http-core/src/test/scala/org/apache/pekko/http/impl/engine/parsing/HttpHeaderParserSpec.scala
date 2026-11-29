@@ -381,6 +381,21 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         "something; something")
     }
 
+    "model a valid Content-Language field by default" in new TestSetup() {
+      val parsed = parseAndCache(s"Content-Language: mi, en${newLine}x")()
+      val expected = Seq(Language("mi"), Language("en"))
+      parsed shouldEqual `Content-Language`(expected)
+      parsed match {
+        case `Content-Language`(languages) => languages shouldEqual expected
+        case other                         => fail(s"Expected a modeled Content-Language header, got $other")
+      }
+    }
+
+    "retain a valid Content-Language field as raw with modeled parsing disabled" in new TestSetup(
+      parserSettings = createParserSettings(system).withModeledHeaderParsing(false)) {
+      parseAndCache(s"Content-Language: mi, en${newLine}x")() shouldEqual RawHeader("Content-Language", "mi, en")
+    }
+
     "parse most headers to RawHeader when `modeled-header-parsing = off`" in new TestSetup(
       parserSettings = createParserSettings(system).withModeledHeaderParsing(false)) {
       // Connection, Host, and Expect should still be modelled
