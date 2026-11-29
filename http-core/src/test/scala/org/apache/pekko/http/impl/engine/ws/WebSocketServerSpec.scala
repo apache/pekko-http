@@ -569,7 +569,10 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           "compressed client message"),
         // RFC 7692 section 7.2.3.5: two data blocks with an empty block between them, in one message.
         InboundCase("multiple blocks in one frame",
-          () => ByteString(0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00), "Hello"))
+          () => ByteString(0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00), "Hello"),
+        // RFC 7692 section 7.2.3.3: a nonempty DEFLATE stored block, with RSV1 still set on the frame.
+        InboundCase("nonempty stored block",
+          () => ByteString(0x00, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00), "Hello"))
       for {
         inbound <- inboundCases
         twoNetworkChunks <- Seq(false, true)
@@ -599,7 +602,7 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
               |
               |""")
 
-            // two network chunks split the RFC vector inside its empty stored block
+            // The two-chunk variant splits transport data, not WebSocket fragmentation.
             if (twoNetworkChunks)
               sendWSFrameInTwoNetworkChunks(Protocol.Opcode.Text, inbound.payload(), fin = true, mask = true,
                 rsv1 = true)
