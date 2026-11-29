@@ -127,6 +127,10 @@ trait CacheConditionDirectives {
             case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
               step5()
+            case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
+              // The wildcard matches any current representation, which the modification date shows to exist,
+              // and If-None-Match takes precedence over If-Modified-Since.
+              if (isGetOrHead) complete304() else complete412()
             case _ => step4()
           }
         def step4(): Route =

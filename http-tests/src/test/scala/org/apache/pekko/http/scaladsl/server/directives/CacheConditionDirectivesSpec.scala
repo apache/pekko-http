@@ -222,6 +222,29 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
           header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
         }
       }
+
+      s"return NotModified for ${method.value} with a wildcard If-None-Match but no ETag, ignoring If-Modified-Since" in {
+        // The date alone would select the representation, as it was modified after the given time.
+        val request = HttpRequest(method = method,
+          headers = List(`If-None-Match`.`*`, `If-Modified-Since`(timestamp - 1000)))
+        request ~> timestampedOnly ~> check {
+          status shouldEqual NotModified
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+    }
+
+    "return PreconditionFailed for PUT with a wildcard If-None-Match but no ETag" in {
+      Put() ~> `If-None-Match`.`*` ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+        headers shouldEqual Nil
+      }
+    }
+
+    "ignore a wildcard If-None-Match when neither an ETag nor a modification date is known" in {
+      Put() ~> `If-None-Match`.`*` ~> conditional(None, None) { completeOk } ~> check {
+        status shouldEqual OK
+      }
     }
   }
 
