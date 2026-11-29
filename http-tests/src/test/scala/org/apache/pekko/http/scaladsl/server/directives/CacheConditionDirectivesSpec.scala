@@ -233,6 +233,26 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "let a wildcard If-Match take precedence for a date-only PUT" in {
+      val request = Put("/report", HttpEntity("updated report"))
+      val stale = `If-Unmodified-Since`(timestamp - 1000)
+      val updates = new java.util.concurrent.atomic.AtomicInteger(0)
+      val update: Route = context => {
+        updates.incrementAndGet()
+        completeOk(context)
+      }
+      val route = conditional(timestamp) { update }
+
+      request ~> stale ~> route ~> check {
+        status shouldEqual PreconditionFailed
+        updates.get() shouldBe 0
+      }
+      request ~> `If-Match`.`*` ~> stale ~> route ~> check {
+        status shouldEqual OK
+        updates.get() shouldBe 1
+      }
+    }
+
     "not filter out a `Range` header if `If-Range` does match the timestamp" in {
       Get() ~> `If-Range`(timestamp) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }
