@@ -71,6 +71,20 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "return PreconditionFailed without invoking the inner route for PUT with If-None-Match wildcard" in {
+      val handlerInvoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val write: Route = context => {
+        handlerInvoked.set(true)
+        completeOk(context)
+      }
+      val route = conditional(tag) { write }
+
+      Put("/report", HttpEntity("updated report")) ~> `If-None-Match`.`*` ~> route ~> check {
+        status shouldEqual PreconditionFailed
+        handlerInvoked.get() shouldBe false
+      }
+    }
+
     "return NotModified for matching resources" in {
       Get() ~> `If-None-Match`.`*` ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual NotModified
