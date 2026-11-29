@@ -321,6 +321,30 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       responses mustContainLike { case (Success(x), 43) => requestUri(x) should endWith("/crash") }
     }
 
+    "deliver a 503 with Retry-After without retrying the GET" in new TestSetup(autoAccept = true) {
+      val attempts = new AtomicInteger
+      val retryAfter = `Retry-After`(1)
+      override def testServerHandler(connNr: Int): HttpRequest => HttpResponse = _ =>
+        if (attempts.incrementAndGet() == 1)
+          HttpResponse(StatusCodes.ServiceUnavailable, headers = List(retryAfter), entity = "scheduled maintenance")
+        else HttpResponse(StatusCodes.OK)
+
+      val (requestIn, responseOut, responseOutSub, pool) = cachedHostConnectionPool[Int](maxRetries = 1)
+      val timeout = 5.seconds.dilated
+      try {
+        responseOutSub.request(2)
+        requestIn.sendNext(HttpRequest(method = HttpMethods.GET, uri = "/service") -> 42)
+        requestIn.sendComplete()
+
+        val (Success(response), 42) = responseOut.expectNext()
+        response.status shouldBe StatusCodes.ServiceUnavailable
+        response.header[`Retry-After`] shouldBe Some(retryAfter)
+        response.entity.toStrict(timeout).awaitResult(timeout).data.utf8String shouldBe "scheduled maintenance"
+        responseOut.expectComplete()
+      } finally pool.shutdown().awaitResult(timeout)
+      attempts.get() shouldBe 1
+    }
+
     "respect the configured `maxRetries` value" in new TestSetup(autoAccept = true) {
       val (requestIn, responseOut, responseOutSub, _) = cachedHostConnectionPool[Int](maxRetries = 4)
 
