@@ -905,6 +905,8 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     "If-Range" in {
       """If-Range: "abcdefg"""" =!= `If-Range`(Left(EntityTag("abcdefg")))
       """If-Range: Wed, 13 Jul 2011 08:12:31 GMT""" =!= `If-Range`(Right(DateTime(2011, 7, 13, 8, 12, 31)))
+      "If-Range: Sun Nov  6 08:49:37 1994" =!=
+        `If-Range`(Right(DateTime(1994, 11, 6, 8, 49, 37))).renderedTo("Sun, 06 Nov 1994 08:49:37 GMT")
     }
 
     "If-Unmodified-Since" in {
