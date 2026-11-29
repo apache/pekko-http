@@ -30,6 +30,10 @@ To serve files from a classpath directory use @ref[getFromResourceDirectory](get
 
 Note that it's not required to wrap this directive with `get` as this directive will only respond to `GET` requests.
 
+When a file response carries a modeled `Last-Modified` header, Pekko HTTP uses the current time if its cached automatic
+`Date` is earlier than that validator. This also applies to `304 Not Modified` responses. A typed `Date` header supplied
+by the application takes precedence. See [RFC 9110 §8.8.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.2.1).
+
 @@@ note
 The file's contents will be read using an Apache Pekko Streams *`Source`* which *automatically uses
 a pre-configured dedicated blocking io dispatcher*, which separates the blocking file operations from the rest of the stream.

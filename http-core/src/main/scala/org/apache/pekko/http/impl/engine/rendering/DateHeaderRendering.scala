@@ -22,7 +22,7 @@ import org.apache.pekko
 import pekko.actor.{ ClassicActorSystemProvider, Scheduler }
 import pekko.annotation.InternalApi
 import pekko.http.impl.util.Rendering.CrLf
-import pekko.http.impl.util.{ ByteArrayRendering, StringRendering }
+import pekko.http.impl.util.ByteArrayRendering
 import pekko.http.scaladsl.model.{ DateTime, headers }
 
 /** INTERNAL API */
@@ -34,22 +34,38 @@ import pekko.http.scaladsl.model.{ DateTime, headers }
 
 /** INTERNAL API */
 @InternalApi private[http] object DateHeaderRendering {
+  private trait CachedRendering extends DateHeaderRendering {
+    def forLastModified(lastModified: DateTime): DateHeaderRendering
+  }
+
+  // This only affects automatically generated Date. Never use Last-Modified itself as a clock sample.
+  def forLastModified(rendering: DateHeaderRendering, lastModified: DateTime): DateHeaderRendering =
+    if (lastModified eq null) rendering
+    else
+      rendering match {
+        case cached: CachedRendering => cached.forLastModified(lastModified)
+        case _                       => rendering
+      }
+
   def apply(now: () => Long = () => System.currentTimeMillis())(
       implicit system: ClassicActorSystemProvider): DateHeaderRendering =
     apply(system.classicSystem.scheduler, now)(system.classicSystem.dispatcher)
 
   def apply(scheduler: Scheduler, now: () => Long)(implicit ec: ExecutionContext): DateHeaderRendering = {
-    def renderValue(): String =
-      DateTime(now()).renderRfc1123DateTimeString(new StringRendering).get
+    def sampleDate(): DateTime = DateTime(now())
 
     sealed trait DateState
 
     // Date has not been used for a while
     case object Idle extends DateState
-    case class AutoUpdated(value: String) extends DateState {
+    case class AutoUpdated(date: DateTime) extends DateState with DateHeaderRendering {
       var wasUsed: Boolean = false
+      val value: String = date.toRfc1123DateTimeString
       val headerPair: (String, String) = "date" -> value
       val headerBytes: Array[Byte] = (new ByteArrayRendering(48) ~~ headers.Date ~~ value ~~ CrLf).get
+      override def renderHeaderPair(): (String, String) = headerPair
+      override def renderHeaderBytes(): Array[Byte] = headerBytes
+      override def renderHeaderValue(): String = value
     }
     val dateState = new AtomicReference[DateState](Idle)
     val updateInterval = 1.second
@@ -65,7 +81,7 @@ import pekko.http.scaladsl.model.{ DateTime, headers }
       dateState.get() match {
         case a: AutoUpdated =>
           if (a.wasUsed) {
-            dateState.set(AutoUpdated(renderValue()))
+            dateState.set(AutoUpdated(sampleDate()))
             scheduleAutoUpdate()
           } else
             dateState.set(Idle) // wasn't retrieved, no reason to continue autoupdating
@@ -73,7 +89,7 @@ import pekko.http.scaladsl.model.{ DateTime, headers }
           new IllegalStateException("Should not happen, invariant is either state == Idle or scheduled both never both")
       }
 
-    def get(rendered: String): AutoUpdated =
+    def get(rendered: DateTime): AutoUpdated =
       dateState.get() match {
         case a: AutoUpdated =>
           // might not be instantly visible on updater thread
@@ -81,7 +97,7 @@ import pekko.http.scaladsl.model.{ DateTime, headers }
           a.wasUsed = true
           a
         case s @ Idle =>
-          val r = if (rendered ne null) rendered else renderValue()
+          val r = if (rendered ne null) rendered else sampleDate()
           val newValue = AutoUpdated(r)
           newValue.wasUsed = true
           // use CAS to avoid that multiple accessing threads schedule multiple timers
@@ -92,10 +108,21 @@ import pekko.http.scaladsl.model.{ DateTime, headers }
           }
       }
 
-    new DateHeaderRendering {
+    new CachedRendering {
       override def renderHeaderPair(): (String, String) = get(null).headerPair
       override def renderHeaderBytes(): Array[Byte] = get(null).headerBytes
       override def renderHeaderValue(): String = get(null).value
+
+      override def forLastModified(lastModified: DateTime): DateHeaderRendering = {
+        val cached = get(null)
+        if (cached.date >= lastModified) cached
+        else {
+          val sampled = sampleDate()
+          // A fresh clock reading can still be within the cached second.
+          if (sampled.clicks == cached.date.clicks) cached
+          else AutoUpdated(sampled)
+        }
+      }
     }
   }
 
