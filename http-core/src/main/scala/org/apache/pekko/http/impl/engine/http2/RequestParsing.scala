@@ -76,9 +76,10 @@ private[http2] object RequestParsing {
     }
 
     { subStream =>
-      // `hostHeaders` holds the `host` headers of the request, most recent first. They are also in `headers`, at
-      // their original position. `rec` collects them while it traverses the header block, so that they can be
-      // compared with `:authority` here without scanning all the headers a second time.
+      // `hostHeaders` holds all the `host` headers of the request, most recent first, including raw ones whose value
+      // did not parse. They are also in `headers`, at their original position. `rec` collects them while it traverses
+      // the header block, so that they can be compared with `:authority` here without scanning all the headers a
+      // second time.
       def createRequest(
           method: HttpMethod,
           scheme: String,
