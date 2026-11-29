@@ -675,6 +675,33 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         }
       }
 
+      "close when a compressed server message exceeds the configured client allocation limit" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings = {
+              val defaults = super.settings
+              defaults.withWebsocketSettings(
+                defaults.websocketSettings.withClientCompressionSettings(4L, 3).withOpeningTimeout(10.seconds.dilated))
+            }
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(2)
+              sendWireData(withSelectedExtension("permessage-deflate; server_no_context_takeover"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              // Independent raw DEFLATE encodings of "abcd" and "vwxyz", with no shared context.
+              sendWireData(compressedText("4a4c4a4e0100"))
+              messagesIn.expectNext(TextMessage("abcd"))
+              sendWireData(compressedText("2a2bafa8ac0200"))
+              expectMaskedCloseFrame(Protocol.CloseCodes.ProtocolError)
+              closeNetworkInput()
+              expectNetworkClose()
+            } finally cleanup()
+          }
+        }
+      }
+
       "decode a fragmented compressed server message across a Ping and reply with a masked Pong" in {
         Utils.assertAllStagesStopped {
           new CompressionSetup {
