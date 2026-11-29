@@ -144,6 +144,46 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves a path-relative Location and body in a 308 response to a POST" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(POST, Uri("/reports/source")))
+        expectWireData(
+          """POST /reports/source HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Length: 0
+            |
+            |""")
+
+        sendWireData(
+          """HTTP/1.1 308 Permanent Redirect
+            |Location: published
+            |Content-Type: text/plain
+            |Content-Length: 5
+            |
+            |moved""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.PermanentRedirect
+        val location = response.header[Location].getOrElse(fail("Expected a modeled Location header"))
+        location.uri.isRelative shouldBe true
+        location.uri.toString shouldBe "published"
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("moved")
+
+        sendStandardRequest()
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Length: 0
+            |
+            |""")
+        expectResponse().status shouldBe StatusCodes.OK
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
       "has a request with default entity" in new TestSetup {
         val probe = TestPublisher.manualProbe[ByteString]()
         requestsSub.sendNext(HttpRequest(PUT,
