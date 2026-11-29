@@ -27,8 +27,8 @@ import pekko.http.scaladsl.util.FastFuture._
 
 /**
  * Provides directives for securing an inner route using the standard Http authentication headers `WWW-Authenticate`
- * and `Authorization`. Most prominently, HTTP Basic authentication and OAuth 2.0 Authorization Framework
- * as defined in RFC 7617 and RFC 6750, respectively.
+ * and `Authorization`. The supported schemes include HTTP Basic authentication (RFC 7617)
+ * and OAuth 2.0 bearer token authentication (RFC 6750).
  *
  * See: <a href="https://www.rfc-editor.org/rfc/rfc7617.html">RFC 7617</a>.
  * See: <a href="https://www.rfc-editor.org/rfc/rfc6750.html">RFC 6750</a>.

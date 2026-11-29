@@ -29,8 +29,8 @@ abstract class CacheConditionDirectives extends BasicDirectives {
    * Wraps its inner route with support for Conditional Requests as defined
    * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * It uses the precondition evaluation order described in
-   * https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -44,8 +44,8 @@ abstract class CacheConditionDirectives extends BasicDirectives {
    * Wraps its inner route with support for Conditional Requests as defined
    * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * It uses the precondition evaluation order described in
-   * https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -59,8 +59,8 @@ abstract class CacheConditionDirectives extends BasicDirectives {
    * Wraps its inner route with support for Conditional Requests as defined
    * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * It uses the precondition evaluation order described in
-   * https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -74,8 +74,8 @@ abstract class CacheConditionDirectives extends BasicDirectives {
    * Wraps its inner route with support for Conditional Requests as defined
    * by https://www.rfc-editor.org/rfc/rfc9110.html#section-13.
    *
-   * It uses the precondition evaluation order described in
-   * https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2.
+   * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
+   * for the specification's precondition evaluation order.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
