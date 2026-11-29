@@ -161,6 +161,33 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "The 'complete' directive" should {
+    "respect media-range precedence for split and combined Accept fields over HTTP/1.1" in {
+      val plainText = ContentTypes.`text/plain(UTF-8)`
+      val json = ContentTypes.`application/json`
+      val representations: ToEntityMarshaller[Int] = Marshaller.oneOf(
+        Marshaller.withFixedContentType(plainText)((value: Int) => HttpEntity(plainText, value.toString)),
+        Marshaller.withFixedContentType(json)((value: Int) => HttpEntity(json, s"""{"value":$value}""")))
+      val route = extractRequest { request =>
+        val count = request.headers.count(_.isInstanceOf[Accept])
+        complete(StatusCodes.OK, List(RawHeader("X-Test-Accept-Fields", count.toString)), 42)(representations)
+      }
+
+      // The exact text/plain range takes precedence over text/* even though its quality is lower.
+      val split = List(
+        RawHeader("Accept", "application/json;q=0.8, text/*;q=0.9"),
+        RawHeader("Accept", "text/plain;q=0.3"))
+      val combined = List(RawHeader("Accept", "application/json;q=0.8, text/*;q=0.9, text/plain;q=0.3"))
+      for ((fields, count) <- List(split -> "2", combined -> "1")) {
+        Get().withHeaders(fields) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          header("X-Test-Accept-Fields").map(_.value) shouldEqual Some(count)
+          contentType shouldEqual json
+          responseAs[String] shouldEqual """{"value":42}"""
+        }
+      }
+    }
+
     "properly marshal failed Futures even in a NoContent context (#589)" in {
       def doSomethingWhichReturnsAFailedFuture(): Future[String] =
         Future.failed(new Exception("oops"))
