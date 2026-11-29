@@ -33,7 +33,8 @@ private[sprayjson] final class SprayJsonByteStringParserInput(bytes: ByteString)
 
   override def length: Int = bytes.size
   override def sliceString(start: Int, end: Int): String =
-    bytes.slice(start, end - start).decodeString(StandardCharsets.UTF_8)
+    // decodes straight from the backing array, without an intermediate ByteString
+    bytes.decodeString(StandardCharsets.UTF_8, start, end)
   override def sliceCharArray(start: Int, end: Int): Array[Char] =
     StandardCharsets.UTF_8.decode(bytes.slice(start, end).asByteBuffer).array()
 }
