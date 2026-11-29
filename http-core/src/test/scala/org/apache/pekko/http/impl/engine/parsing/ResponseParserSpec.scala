@@ -144,6 +144,27 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           `Cache-Control`(CacheDirectives.`max-age`(60)))
       }
 
+      "a response with selecting fields or a wildcard in Vary" in new Test {
+        def varyValues(input: String): Seq[String] =
+          collectBlocking(rawParse(GET, prep(input))) match {
+            case Seq(Right(response)) => response.headers.filter(_.is("vary")).map(_.value)
+            case responses            => fail(s"Expected one parsed response, got $responses")
+          }
+
+        varyValues(
+          """HTTP/1.1 200 OK
+            |Vary: Accept-Encoding, Accept-Language
+            |Content-Length: 0
+            |
+            |""") shouldEqual Seq("Accept-Encoding, Accept-Language")
+        varyValues(
+          """HTTP/1.1 200 OK
+            |Vary: *
+            |Content-Length: 0
+            |
+            |""") shouldEqual Seq("*")
+      }
+
       "preserve split WebSocket version response fields" in new Test {
         def versions(fieldValues: String*): Seq[Seq[Int]] = {
           val fields = fieldValues.map(value => s"Sec-WebSocket-Version: $value")
