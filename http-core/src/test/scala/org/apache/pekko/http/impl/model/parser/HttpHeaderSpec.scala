@@ -894,6 +894,20 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       javaHeader.value() shouldBe value
     }
 
+    "Location distinguishes absent and explicitly empty fragments" in {
+      Seq(
+        ("/guide", None, java.util.Optional.empty[String]()),
+        ("/guide#", Some(""), java.util.Optional.of(""))).foreach {
+        case (value, fragment, javaFragment) =>
+          val expected = Location(Uri(path = Uri.Path.Empty / "guide", fragment = fragment))
+          withClue(s"Location: $value: ") {
+            HttpHeader.parse("Location", value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+            val javaHeader = pekko.http.javadsl.model.HttpHeader.parse("Location", value)
+            javaHeader.asInstanceOf[pekko.http.javadsl.model.headers.Location].getUri().fragment() shouldBe javaFragment
+          }
+      }
+    }
+
     "Location" in {
       "Location: https://spray.io/secure" =!= Location(Uri("https://spray.io/secure"))
       "Location: /en-us/default.aspx" =!= Location(Uri("/en-us/default.aspx"))
