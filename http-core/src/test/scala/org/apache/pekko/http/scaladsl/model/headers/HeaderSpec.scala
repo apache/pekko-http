@@ -277,6 +277,15 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "Link should render ordinary title data with RFC quoted-pairs" in {
+    val uri = Uri("/guide")
+    Link(uri, LinkParams.next, LinkParams.title("""Guide "Blue" \ Notes""")).value shouldEqual
+    """</guide>; rel=next; title="Guide \"Blue\" \\ Notes""""
+
+    Link(uri, LinkParams.next, LinkParams.title("Guide Notes")).value shouldEqual
+    """</guide>; rel=next; title="Guide Notes""""
+  }
+
   "All request headers should" - {
 
     "render in request" in {

@@ -120,7 +120,7 @@ object LinkParams {
   final case class title(title: String) extends LinkParam {
     def value: AnyRef = title
 
-    def render[R <: Rendering](r: R): r.type = r ~~ "title=\"" ~~ title ~~ '"'
+    def render[R <: Rendering](r: R): r.type = r ~~ "title=" ~~#! title
   }
 
   /**
