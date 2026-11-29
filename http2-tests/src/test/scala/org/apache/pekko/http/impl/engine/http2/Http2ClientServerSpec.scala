@@ -373,6 +373,32 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "keep typed Accept-Encoding out of streamed response trailers" in new TestSetup {
+      val body = ByteString("monthly summary")
+      val accepted = headers.`Accept-Encoding`(HttpEncodings.gzip)
+      val completion = headers.RawHeader("x-rendering-result", "complete")
+      val parts = Source(List(HttpEntity.Chunk(body), HttpEntity.LastChunk(trailer = List(accepted, completion))))
+      val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, parts)
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/reports"))
+        expectServerRequest().sendResponse(HttpResponse(entity = entity))
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        val received = response.entity match {
+          case HttpEntity.Chunked(_, chunks) => chunks.runWith(Sink.seq).futureValue
+          case other                         => fail(s"Expected a chunked response, got ${other.getClass.getSimpleName}")
+        }
+        received.collect { case chunk: HttpEntity.Chunk => chunk.data }.foldLeft(ByteString.empty)(_ ++ _) shouldBe body
+        received.collect { case HttpEntity.LastChunk(_, trailer) => trailer } shouldBe Seq(Seq(completion))
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "support multiple interleaved concurrent streams" in new TestSetup {
       val reqPub1 = sendClientRequestWithEntityStream("request-1")
 

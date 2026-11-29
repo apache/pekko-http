@@ -192,7 +192,11 @@ private[http2] object HttpMessageRendering {
         else suppress()
       // The modeled Accept field only opts into initial response headers.
       case "accept" if isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.Accept] => false
-      case _                                                                                                  => true
+      // The modeled Accept-Encoding field also opts into initial response headers only.
+      case "accept-encoding"
+          if isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.`Accept-Encoding`] =>
+        false
+      case _ => true
     }
   }
 

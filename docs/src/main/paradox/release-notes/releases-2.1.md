@@ -31,6 +31,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The `Accept`, `Accept-Charset`, `Accept-Encoding`, and `Accept-Language` headers now recognize an uppercase
   `Q` parameter as a quality weight, just like lowercase `q`, as specified by [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
 
+* Pekko HTTP now renders modeled `Accept-Encoding` headers in initial HTTP/1.1 and HTTP/2 responses when
+  supplied by an application, including when a handler copies the header from the request. The renderer
+  does not add this header on its own.
+
 * Server `Accept` negotiation now compares media parameter names case-insensitively, per
   [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
   before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.
