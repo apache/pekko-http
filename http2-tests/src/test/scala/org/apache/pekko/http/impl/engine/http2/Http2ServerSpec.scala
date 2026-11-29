@@ -2272,6 +2272,34 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           restoredBlock.take(3) shouldBe ByteString(0x3F, 0xE1, 0x1F)
           expectResponseFields(restoredBlock)
           network.decoder.getMaxHeaderTableSize() shouldBe 4096
+
+          // Keep the next two responses at capacity zero before restoring it again.
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 0)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(0)
+          val zeroBlock = responseHeaderBlock(7)
+          // Size update to zero, static :status, then an ordinary literal without indexing.
+          zeroBlock.take(3) shouldBe ByteString(0x20, 0x89, 0x00)
+          expectResponseFields(zeroBlock)
+          val stillZeroBlock = responseHeaderBlock(9)
+          stillZeroBlock.take(2) shouldBe ByteString(0x89, 0x00)
+          expectResponseFields(stillZeroBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 0
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 4096)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(4096)
+          val reenabledBlock = responseHeaderBlock(11)
+          // Re-enable the table and insert the ordinary field again instead of reusing its old entry.
+          reenabledBlock.take(5) shouldBe ByteString(0x3F, 0xE1, 0x1F, 0x89, 0x40)
+          expectResponseFields(reenabledBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 4096
+
+          val reusedBlock = responseHeaderBlock(13)
+          expectResponseFields(reusedBlock)
+          // The current dynamic index can depend on the automatically added Date field.
+          reusedBlock.head shouldBe 0x89.toByte
+          (reusedBlock(1) & 0x80) shouldBe 0x80
         })
 
       "react on invalid SETTINGS_INITIAL_WINDOW_SIZE with FLOW_CONTROL_ERROR".inAssertAllStagesStopped(
