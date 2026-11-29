@@ -2234,11 +2234,45 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 7
         })
 
-      "received SETTINGS_HEADER_TABLE_SIZE" in new TestSetup with RequestResponseProbes {
-        network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, Math.pow(2, 15).toInt) // 32768, valid value (between 2^14 and 2^24 - 1)
+      "received SETTINGS_HEADER_TABLE_SIZE should resize the table across header blocks".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          private val response =
+            HttpResponse(StatusCodes.NoContent, headers = List(RawHeader("x-example", "value")))
 
-        network.expectSettingsAck() // TODO check that the setting was indeed applied
-      }
+          private def responseHeaderBlock(streamId: Int): ByteString = {
+            network.sendRequest(streamId, HttpRequest(uri = "https://www.example.com/"))
+            user.expectRequest()
+            user.emitResponse(streamId, response)
+            network.expectHeaderBlock(streamId)
+          }
+
+          private def expectResponseFields(block: ByteString): Unit = {
+            network.decodeHeaders(block).filterNot(_._1 == "date") shouldBe
+            Seq(":status" -> "204", "x-example" -> "value")
+            // End this block without resetting the connection's dynamic table.
+            network.decoder.endHeaderBlock() shouldBe false
+          }
+
+          // Populate the connection's dynamic table before its size changes.
+          expectResponseFields(responseHeaderBlock(1))
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 32)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(32)
+          val shrunkBlock = responseHeaderBlock(3)
+          // RFC 7541 section 6.3: the leading size updates use a 5-bit integer prefix.
+          shrunkBlock.take(2) shouldBe ByteString(0x3F, 0x01)
+          expectResponseFields(shrunkBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 32
+
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 4096)
+          network.expectSettingsAck()
+          network.decoder.setMaxHeaderTableSize(4096)
+          val restoredBlock = responseHeaderBlock(5)
+          restoredBlock.take(3) shouldBe ByteString(0x3F, 0xE1, 0x1F)
+          expectResponseFields(restoredBlock)
+          network.decoder.getMaxHeaderTableSize() shouldBe 4096
+        })
 
       "react on invalid SETTINGS_INITIAL_WINDOW_SIZE with FLOW_CONTROL_ERROR".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
