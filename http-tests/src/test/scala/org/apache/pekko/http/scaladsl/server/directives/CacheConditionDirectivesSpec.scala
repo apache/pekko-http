@@ -206,6 +206,23 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         headers should contain theSameElementsAs (List(`Last-Modified`(timestamp)))
       }
     }
+
+    for (method <- List(HttpMethods.GET, HttpMethods.HEAD)) {
+      s"ignore If-Modified-Since for ${method.value} with a concrete If-None-Match but no ETag" in {
+        val request = HttpRequest(method = method, headers = List(`If-None-Match`(EntityTag("old")), ifModifiedSince))
+        request ~> timestampedOnly ~> check {
+          status shouldEqual OK
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+
+      s"honor If-Modified-Since for ${method.value} without an If-None-Match or ETag" in {
+        HttpRequest(method = method, headers = List(ifModifiedSince)) ~> timestampedOnly ~> check {
+          status shouldEqual NotModified
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+    }
   }
 
 }
