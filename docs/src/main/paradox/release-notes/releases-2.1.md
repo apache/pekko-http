@@ -22,6 +22,12 @@
 
 Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged so far.
 
+### API Compatibility
+
+* `RangeUnit.create` in Java now returns `RangeUnits.BYTES` for ASCII case variants of `bytes`.
+  The built-in unit's Java `name()` and Scala `name` now return `bytes` rather than `Bytes`.
+  HTTP header rendering is unchanged ([PR1765](https://github.com/apache/pekko-http/pull/1765)).
+
 ### Behavior Changes
 
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
