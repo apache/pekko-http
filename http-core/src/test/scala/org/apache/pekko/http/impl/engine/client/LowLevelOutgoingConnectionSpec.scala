@@ -593,6 +593,26 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
     }
 
     "handle several requests on one persistent connection".which {
+      "preserve case-distinct opaque ETags" in new TestSetup {
+        for ((wireTag, expectedTag, expectedWeak) <- List(
+            ("\"AbC\"", "AbC", false),
+            ("\"aBc\"", "aBc", false),
+            ("W/\"AbC\"", "AbC", true))) {
+          sendStandardRequest()
+          sendWireData(s"HTTP/1.1 200 OK\nETag: $wireTag\nContent-Length: 0\n\n")
+
+          val response = expectResponse()
+          response.status shouldBe StatusCodes.OK
+          val tag = response.header[ETag].map(header => (header.etag.tag, header.etag.weak))
+          tag shouldBe Some((expectedTag, expectedWeak))
+        }
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
       "has a first response that was chunked" in new TestSetup {
         requestsSub.sendNext(HttpRequest())
         expectWireData(
