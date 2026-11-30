@@ -78,6 +78,13 @@ object Http2Spec {
     // #http2ClientWithPriorKnowledge
     Http().connectionTo("localhost").toPort(8080).http2WithPriorKnowledge()
     // #http2ClientWithPriorKnowledge
+
+    // #clientGracefulClose
+    import org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings
+
+    val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withSendGoAwayOnGracefulClose(true))
+    Http().connectionTo("localhost").toPort(8443).withClientConnectionSettings(settings).http2()
+    // #clientGracefulClose
   }
 
   {

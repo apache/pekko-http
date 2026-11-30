@@ -31,6 +31,7 @@ import pekko.actor.Cancellable
 import pekko.event.{ Logging, LoggingAdapter }
 import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
+  GoAwayFrame,
   ParsedHeadersFrame,
   PingFrame,
   Setting,
@@ -38,7 +39,7 @@ import pekko.http.impl.engine.http2.FrameEvent.{
   SettingsFrame
 }
 import pekko.http.impl.engine.http2.Http2ClientPendingAdmissionSpec.CompletionRegistrationScheduler
-import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
+import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
@@ -96,7 +97,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
   private val waitLimit = 5.seconds
 
   "An HTTP/2 client" should {
-    "resume a parked request after the first response body completes at a fixed peer limit" in assertAllStagesStopped {
+    def resumeParkedRequest(sendGoAway: Boolean): Unit = assertAllStagesStopped {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
       val settings = ClientConnectionSettings(system).mapHttp2Settings { h2 =>
         // Keep standard windows so the one-byte response does not emit window updates.
@@ -104,6 +105,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
           .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize)
           .withPingInterval(Duration.Zero)
           .withCompletionTimeout(completionMarker)
+          .withSendGoAwayOnGracefulClose(sendGoAway)
       }
       (settings.http2Settings.completionTimeout eq completionMarker) shouldBe true
 
@@ -167,6 +169,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
 
         val secondId = expectRequest(wire.expectNext(), "/second")
         (secondId > firstId) shouldBe true
+        if (sendGoAway) wire.expectNext() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
         val second = renderResponse(HttpResponse(status = StatusCodes.NoContent).addAttribute(Http2.streamId, secondId))
         second.initialHeaders.endStream shouldBe true
         peer.sendNext(second.initialHeaders)
@@ -180,6 +183,12 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         responses.cancel()
       }
     }
+
+    "resume a parked request after the first response body completes at a fixed peer limit" in
+    resumeParkedRequest(sendGoAway = false)
+
+    "send graceful GOAWAY after the last parked request headers" in
+    resumeParkedRequest(sendGoAway = true)
 
     "retire a parked entity after its connection materializer has stopped" in {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
