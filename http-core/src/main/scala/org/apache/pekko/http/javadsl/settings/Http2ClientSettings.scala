@@ -43,6 +43,21 @@ trait Http2ClientSettings { self: scaladsl.settings.Http2ClientSettings.Http2Cli
   def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ClientSettings =
     (self: scaladsl.settings.Http2ClientSettings).withHpackIndexingPolicy(policy)
 
+  /**
+   * Whether this client sends a server-wide OPTIONS request for an absolute HTTP(S) URI without a path or query.
+   * Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  def getSendAsteriskOptions: Boolean = self.sendAsteriskOptions
+
+  /**
+   * Enable server-wide OPTIONS for peers that support asterisk-form requests.
+   *
+   * @since 2.1.0
+   */
+  def withSendAsteriskOptions(enabled: Boolean): Http2ClientSettings = self.withSendAsteriskOptions(enabled)
+
   def requestEntityChunkSize: Int
   def withRequestEntityChunkSize(newValue: Int): Http2ClientSettings = self.copy(requestEntityChunkSize = newValue)
 

@@ -70,6 +70,7 @@ private[http2] class RequestRendering(
     connectionScheme: String = "", connectionAuthority: Uri.Authority = Uri.Authority.Empty)
     extends MessageRendering[HttpRequest] {
 
+  private val sendAsteriskOptions = settings.http2Settings.sendAsteriskOptions
   private val streamId = new AtomicInteger(1)
   protected override def nextStreamId(r: HttpRequest): Int = streamId.getAndAdd(2)
 
@@ -84,8 +85,14 @@ private[http2] class RequestRendering(
     // percent-decodes path segments when parsing and re-encodes them with a keep-set that leaves sub-delims raw, so
     // it cannot round-trip an encoded pchar (`%2B` renders as `+`). Callers that must reproduce the target
     // byte-for-byte -- AWS SigV4 signs the encoded path, for instance -- pass it through this header.
-    headerPairs += ":path" -> rawRequestTarget(request).getOrElse(
-      request.uri.toHttpRequestTargetOriginForm.toString)
+    headerPairs += ":path" -> rawRequestTarget(request).getOrElse {
+      val uri = request.uri
+      // RFC 9113 section 8.3.1 and erratum 9175: a query, even if empty, keeps the resource target.
+      if (sendAsteriskOptions && request.method.value == HttpMethods.OPTIONS.value && uri.path.isEmpty &&
+        uri.rawQueryString.isEmpty && (uri.scheme == "http" || uri.scheme == "https") && !uri.authority.host.isEmpty)
+        "*"
+      else uri.toHttpRequestTargetOriginForm.toString
+    }
     headerPairs
   }
 

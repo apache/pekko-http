@@ -18,6 +18,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.typesafe.config.Config;
+import com.typesafe.config.ConfigFactory;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -127,6 +129,27 @@ public class ClientConnectionSettingsTest {
     assertEquals(4096L, enabled.getClientCompressionMaxAllocation());
     assertEquals(3, enabled.getClientCompressionLevel());
     assertTrue(enabled.withClientCompressionSettings(8192L, 4).getClientCompressionEnabled());
+  }
+
+  @Test
+  public void testServerWideOptionsUsesConfigAndConnectionOverride() {
+    Config reference = ConfigFactory.defaultReference();
+    ClientConnectionSettings defaults = ClientConnectionSettings.create(reference);
+    ClientConnectionSettings configured =
+        ClientConnectionSettings.create(
+            ConfigFactory.parseString("pekko.http.client.http2.send-asterisk-options = on")
+                .withFallback(reference)
+                .resolve());
+
+    ClientConnectionSettings optedIn =
+        defaults.withHttp2Settings(defaults.getHttp2Settings().withSendAsteriskOptions(true));
+    ClientConnectionSettings optedOut =
+        configured.withHttp2Settings(configured.getHttp2Settings().withSendAsteriskOptions(false));
+
+    assertFalse(defaults.getHttp2Settings().getSendAsteriskOptions());
+    assertTrue(configured.getHttp2Settings().getSendAsteriskOptions());
+    assertTrue(optedIn.getHttp2Settings().getSendAsteriskOptions());
+    assertFalse(optedOut.getHttp2Settings().getSendAsteriskOptions());
   }
 
   @Test
