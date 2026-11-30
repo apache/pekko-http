@@ -175,6 +175,7 @@ private[http] class HttpResponseRendererFactory(
             var serverSeen: Boolean = false
             var transferEncodingSeen: Boolean = false
             var dateSeen: Boolean = false
+            var lastModified: DateTime = null
 
             val it = headers.iterator
             while (it.hasNext)
@@ -186,6 +187,10 @@ private[http] class HttpResponseRendererFactory(
                 case x: Date =>
                   render(x)
                   dateSeen = true
+
+                case x: `Last-Modified` =>
+                  render(x)
+                  if (lastModified eq null) lastModified = x.date
 
                 case x: `Content-Length` =>
                   suppressionWarning(log, x,
@@ -225,7 +230,8 @@ private[http] class HttpResponseRendererFactory(
               }
 
             if (!serverSeen) renderDefaultServerHeader(r)
-            if (!dateSeen) r ~~ dateHeaderRendering.renderHeaderBytes()
+            if (!dateSeen) r ~~
+            DateHeaderRendering.forLastModified(dateHeaderRendering, lastModified).renderHeaderBytes()
 
             // Do we close the connection after this response?
             closeIf {

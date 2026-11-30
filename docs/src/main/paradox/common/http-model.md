@@ -407,6 +407,9 @@ custom one by adding it to the request's `header` sequence.
 
 Date
 : The @apidoc[Date] response header is added automatically but can be overridden by supplying it manually.
+  In HTTP/1.1 and HTTP/2 server responses, when the cached `Date` is earlier than a modeled `Last-Modified`,
+  an automatically generated `Date` is sampled again at render time. An application-supplied `Date` and
+  `Last-Modified` are left unchanged.
 
 Connection
 : On the server-side Apache Pekko HTTP watches for explicitly added `Connection: close` response headers and as such honors

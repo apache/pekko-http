@@ -364,6 +364,123 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
     }
   }
 
+  "automatic response date" should {
+    import java.nio.file.attribute.FileTime
+    import java.util.concurrent.Executors
+    import java.util.concurrent.atomic.AtomicLong
+
+    import pekko.http.impl.engine.http2.{ Http2Blueprint, NoOpTelemetry }
+    import pekko.http.impl.engine.rendering.DateHeaderRendering
+    import pekko.http.impl.engine.server.HttpServerBluePrint
+    import pekko.http.scaladsl.Http
+    import pekko.http.scaladsl.model.HttpProtocols.{ `HTTP/1.1`, `HTTP/2.0` }
+    import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
+    import pekko.stream.scaladsl.{ Sink, Source, TLSPlacebo }
+    import pekko.stream.testkit.Utils.assertAllStagesStopped
+
+    def primedDate(cachedDate: DateTime): (DateHeaderRendering, AtomicLong) = {
+      val now = new AtomicLong(cachedDate.clicks)
+      val scheduler =
+        new ExplicitlyTriggeredScheduler(system.settings.config, system.log, Executors.defaultThreadFactory())
+      val rendering = DateHeaderRendering(scheduler, () => now.get())(system.dispatcher)
+      rendering.renderHeaderValue() shouldBe cachedDate.toRfc1123DateTimeString
+      (rendering, now)
+    }
+
+    def receive(protocol: HttpProtocol, rendering: DateHeaderRendering, route: Route,
+        request: HttpRequest): (HttpResponse, String) = {
+      val serverSettings = ServerSettings(system)
+      val connection = if (protocol == `HTTP/2.0`) {
+        val server = Http2Blueprint.serverStack(serverSettings, system.log, telemetry = NoOpTelemetry,
+          dateHeaderRendering = rendering).reversed
+          .join(Http2Blueprint.handleWithStreamIdHeader(1)(Route.toFunction(route))(system.dispatcher))
+        Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry).join(server)
+      } else {
+        val server = HttpServerBluePrint(serverSettings, system.log, isSecureConnection = false,
+          dateHeaderRendering = rendering).atop(TLSPlacebo()).reversed.join(Route.toFlow(route))
+        Http().clientLayer(Host("example.org")).atop(TLSPlacebo()).join(server)
+      }
+      val result = assertAllStagesStopped {
+        Source.single(request).via(connection).mapAsync(1) { response =>
+          response.entity.toStrict(routeTestTimeout.duration)
+            .map(entity => response -> entity.data.utf8String)(system.dispatcher)
+        }.runWith(Sink.head).futureValue
+      }
+      result._1.protocol shouldBe protocol
+      result
+    }
+
+    def checkDates(response: HttpResponse, lastModified: DateTime, date: DateTime): Unit = {
+      response.headers.collect { case Date(value) => value } shouldBe Seq(date)
+      response.headers.collect { case `Last-Modified`(value) => value } shouldBe Seq(lastModified)
+    }
+
+    "reuse the automatic Date rendering within a clock second" in {
+      val cachedDate = DateTime(2025, 10, 1, 12, 0, 0)
+      val lastModified = DateTime(2025, 10, 1, 12, 0, 10)
+      val (rendering, clock) = primedDate(cachedDate)
+      val cached = DateHeaderRendering.forLastModified(rendering, cachedDate)
+
+      clock.set(cachedDate.clicks + 250L)
+      val sameSecond = DateHeaderRendering.forLastModified(rendering, lastModified)
+      (sameSecond should be).theSameInstanceAs(cached)
+      sameSecond.renderHeaderPair() shouldBe ("date" -> "Wed, 01 Oct 2025 12:00:00 GMT")
+
+      clock.set(cachedDate.clicks + 1250L)
+      val nextSecond = DateHeaderRendering.forLastModified(rendering, lastModified)
+      nextSecond.renderHeaderPair() shouldBe ("date" -> "Wed, 01 Oct 2025 12:00:01 GMT")
+      rendering.renderHeaderPair() shouldBe ("date" -> "Wed, 01 Oct 2025 12:00:00 GMT")
+    }
+
+    for (protocol <- Seq(`HTTP/1.1`, `HTTP/2.0`)) {
+      for (conditional <- Seq(false, true)) {
+        val expectedStatus = if (conditional) StatusCodes.NotModified else StatusCodes.OK
+        s"render a fresh Date for a $protocol ${expectedStatus.intValue} file response if the cache predates its validator" in {
+          val file = Files.createTempFile("pekko-http-file-date", ".txt")
+          try {
+            val body = "An ordinary static file."
+            writeAllText(body, file.toFile)
+            val renderTime = DateTime.now
+            Files.setLastModifiedTime(file, FileTime.fromMillis((renderTime - 1.minute.toMillis).clicks))
+            val modifiedAt = DateTime(Files.getLastModifiedTime(file).toMillis)
+            val cachedDate = modifiedAt - 1.minute.toMillis
+            val (rendering, clock) = primedDate(cachedDate)
+            clock.set(renderTime.clicks)
+            val request = HttpRequest(uri = "http://example.org/file.txt",
+              headers = if (conditional) List(`If-Modified-Since`(modifiedAt)) else Nil)
+            val (response, receivedBody) = receive(protocol, rendering,
+              getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`), request)
+
+            response.status shouldBe expectedStatus
+            receivedBody shouldBe (if (conditional) "" else body)
+            renderTime should be > modifiedAt
+            checkDates(response, modifiedAt, renderTime)
+          } finally Files.deleteIfExists(file)
+        }
+      }
+
+      s"sample the render clock on reuse of the same $protocol response without overriding a supplied Date" in {
+        val cachedDate = DateTime(2025, 10, 1, 12, 0, 0)
+        val modifiedAt = cachedDate + 1.second.toMillis
+        val firstTime = modifiedAt + 1.second.toMillis
+        val secondTime = firstTime + 1.second.toMillis
+        val (rendering, clock) = primedDate(cachedDate)
+        val sharedResponse = HttpResponse(StatusCodes.NotModified, headers = List(`Last-Modified`(modifiedAt)))
+        val request = HttpRequest(uri = "http://example.org/file.txt",
+          headers = List(`If-Modified-Since`(modifiedAt)))
+
+        clock.set(firstTime.clicks)
+        checkDates(receive(protocol, rendering, complete(sharedResponse), request)._1, modifiedAt, firstTime)
+        clock.set(secondTime.clicks)
+        checkDates(receive(protocol, rendering, complete(sharedResponse), request)._1, modifiedAt, secondTime)
+        checkDates(receive(protocol, rendering, complete(sharedResponse.addHeader(Date(firstTime))), request)._1,
+          modifiedAt, firstTime)
+        val olderResponse = sharedResponse.withHeaders(List(`Last-Modified`(cachedDate)))
+        checkDates(receive(protocol, rendering, complete(olderResponse), request)._1, cachedDate, cachedDate)
+      }
+    }
+  }
+
   "getFromResource" should {
     "reject non-GET requests" in {
       Put() ~> getFromResource("some") ~> check { handled shouldEqual false }

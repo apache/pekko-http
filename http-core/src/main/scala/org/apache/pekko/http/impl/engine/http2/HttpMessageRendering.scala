@@ -247,6 +247,7 @@ private[http2] object HttpMessageRendering {
 
     val it = headersSeq.iterator
     var peerIdSeen, dateSeen = false
+    var lastModified: DateTime = null
     def addHeader(h: HttpHeader): Unit = headerPairs += h.lowercaseName -> h.value
 
     while (it.hasNext) {
@@ -269,6 +270,10 @@ private[http2] object HttpMessageRendering {
             case x: Date if isServer =>
               addHeader(x)
               dateSeen = true
+
+            case x: `Last-Modified` if isServer && shouldRenderAutoHeaders =>
+              addHeader(x)
+              if (lastModified eq null) lastModified = x.date
 
             case x: CustomHeader =>
               addHeader(x)
@@ -294,7 +299,7 @@ private[http2] object HttpMessageRendering {
     }
 
     if (shouldRenderAutoHeaders && !dateSeen && isServer) {
-      headerPairs += dateHeaderRendering.renderHeaderPair()
+      headerPairs += DateHeaderRendering.forLastModified(dateHeaderRendering, lastModified).renderHeaderPair()
     }
 
     if (shouldRenderAutoHeaders && !peerIdSeen) {
