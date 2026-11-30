@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.model.parser
 
+import scala.collection.mutable.LongMap
 import scala.util.control.NonFatal
 
 import org.parboiled2._
@@ -55,6 +56,12 @@ private[http] class HeaderParser(
     with WebSocketHeaders {
   import CharacterClasses._
 
+  // Keep the existing normalized value for field validation, grammar and RawHeader fallback.
+  // Only the modeled quoted-string rules can restore whitespace as data (RFC 9110 §§5.5, 5.6.3–4).
+  private var fieldValueHasQuote = false
+  private var linearWhitespaceEnd = 0
+  private var fieldWhitespace: HeaderParser.FieldWhitespace = null
+
   private var timeDependentDate = false
   protected override def markTimeDependentDate(): Unit = timeDependentDate = true
 
@@ -64,20 +71,57 @@ private[http] class HeaderParser(
   // Field values: https://www.rfc-editor.org/rfc/rfc9110.html#section-5.5
   // Historical reference for this rule: RFC 7230 erratum 4189.
   def `header-field-value`: Rule1[String] = rule {
-    FWS ~ clearSB() ~ `field-value` ~ FWS ~ EOI ~ push(sb.toString)
+    FWS ~ clearSB() ~ run {
+      fieldValueHasQuote = false
+      fieldWhitespace = null
+    } ~ `field-value` ~ FWS ~ EOI ~ push(sb.toString)
   }
   def `field-value` = {
     var fwsStart = cursor
     rule {
       zeroOrMore(`field-value-chunk`).separatedBy { // zeroOrMore because we need to also accept empty values
-        run { fwsStart = cursor } ~ FWS ~ &(`field-value-char`) ~ run { if (cursor > fwsStart) sb.append(' ') }
+        run { fwsStart = cursor } ~ FWS ~ &(`field-value-char`) ~ run { appendFieldWhitespace(fwsStart) }
       }
     }
   }
-  def `field-value-chunk` = rule { oneOrMore(`field-value-char` ~ appendSB()) }
+  def `field-value-chunk` = rule { oneOrMore(`field-value-char` ~ appendFieldChar()) }
   def `field-value-char` = rule { VCHAR | `obs-text` }
-  def FWS = rule { zeroOrMore(WSP) ~ zeroOrMore(`obs-fold`) }
+  def FWS = rule { zeroOrMore(WSP) ~ run { linearWhitespaceEnd = cursor } ~ zeroOrMore(`obs-fold`) }
   def `obs-fold` = rule { CRLF ~ oneOrMore(WSP) }
+
+  private def appendFieldChar(): Rule0 = rule { run(recordFieldChar(lastChar)) }
+
+  private def recordFieldChar(ch: Char): Unit = {
+    if (ch == DQUOTE) fieldValueHasQuote = true
+    sb.append(ch)
+  }
+
+  private def appendFieldWhitespace(start: Int): Unit = {
+    val end = cursor
+    if (end > start) {
+      // A quote is only a cheap hint to record candidate runs; the modeled grammar knows their role.
+      // Do not restore obsolete folds, which retain their existing normalization.
+      if (fieldValueHasQuote && end == linearWhitespaceEnd && (end > start + 1 || input.charAt(start) != SP)) {
+        if (fieldWhitespace eq null) fieldWhitespace = new HeaderParser.FieldWhitespace(input)
+        fieldWhitespace.add(sb.length(), start, end)
+      }
+      sb.append(SP)
+    }
+  }
+
+  protected override def hasCapturedFieldWhitespace: Boolean = fieldWhitespace ne null
+
+  protected override def appendQuotedFieldChar(allowTabs: Boolean): Rule0 = rule {
+    run(appendPreparedFieldChar(lastChar, allowTabs))
+  }
+
+  private def appendPreparedFieldChar(ch: Char, allowTabs: Boolean): Unit = {
+    if (ch != SP || !fieldWhitespace.appendAt(cursor - 1, allowTabs, sb)) sb.append(ch)
+  }
+
+  // The normalized value and its recorded spans come from this parser's successful header-field-value rule.
+  private[http] def parsePreparedField(headerName: String, value: String): HeaderParser.Result =
+    HeaderParser.parseFullValue(headerName, value, settings, () => (), fieldWhitespace)
 
   ///////////////// DynamicRuleHandler //////////////
 
@@ -131,22 +175,62 @@ private[http] object HeaderParser {
       headerName: String,
       settings: Settings): Option[(String, () => Unit) => HeaderParser.Result] =
     Some { (value: String, markTimeDependent: () => Unit) =>
-      import org.parboiled2.EOI
-      val v = value + EOI // this makes sure the parser isn't broken even if there's no trailing garbage in this value
-      val parser = new HeaderParser(v, settings)
-      val result = dispatch(parser, headerName)
-      if (parser.timeDependentDate) markTimeDependent()
-      result match {
-        case r @ Success(_) if parser.cursor == v.length => r
-        case r @ Success(_)                              =>
-          Failure(ErrorInfo(
-            "Header parsing error",
-            s"Rule for $headerName accepted trailing garbage. Is the parser missing a trailing EOI?"))
-        case Failure(e) =>
-          Failure(e.copy(summary = e.summary.filterNot(_ == EOI), detail = e.detail.filterNot(_ == EOI)))
-        case RuleNotFound => RuleNotFound
+      parseFullValue(headerName, value, settings, markTimeDependent, null)
+    }
+
+  private def parseFullValue(
+      headerName: String,
+      value: String,
+      settings: Settings,
+      markTimeDependent: () => Unit,
+      fieldWhitespace: FieldWhitespace): Result = {
+    import org.parboiled2.EOI
+    val v = value + EOI // this makes sure the parser isn't broken even if there's no trailing garbage in this value
+    val parser = new HeaderParser(v, settings)
+    if (fieldWhitespace ne null) parser.fieldWhitespace = fieldWhitespace
+    val result = dispatch(parser, headerName)
+    if (parser.timeDependentDate) markTimeDependent()
+    result match {
+      case r @ Success(_) if parser.cursor == v.length => r
+      case r @ Success(_)                              =>
+        Failure(ErrorInfo(
+          "Header parsing error",
+          s"Rule for $headerName accepted trailing garbage. Is the parser missing a trailing EOI?"))
+      case Failure(e) =>
+        Failure(e.copy(summary = e.summary.filterNot(_ == EOI), detail = e.detail.filterNot(_ == EOI)))
+      case RuleNotFound => RuleNotFound
+    }
+  }
+
+  private final class WhitespaceRun(val start: Int, val end: Int)
+
+  private final class FieldWhitespace(input: ParserInput) {
+    private val runs = new LongMap[WhitespaceRun](4)
+
+    def add(offset: Int, start: Int, end: Int): Unit =
+      runs.update(offset.toLong, new WhitespaceRun(start, end))
+
+    def appendAt(offset: Int, allowTabs: Boolean, destination: java.lang.StringBuilder): Boolean = {
+      // Look up by cursor, rather than consuming runs: the modeled parser can backtrack.
+      val run = runs.getOrElse(offset.toLong, null)
+      if (run eq null) false
+      else {
+        val originalLength = destination.length()
+        var i = run.start
+        while (i < run.end) {
+          val ch = input.charAt(i)
+          if (!allowTabs && ch == CharacterClasses.HTAB) {
+            // Structured Fields strings allow SP but not HTAB. Keep the previous normalization for those runs.
+            destination.setLength(originalLength)
+            return false
+          }
+          destination.append(ch)
+          i += 1
+        }
+        true
       }
     }
+  }
 
   def parseFull(headerName: String, value: String, settings: Settings = DefaultSettings): HeaderParser.Result =
     lookupParser(headerName, settings).map(_(value)).getOrElse(HeaderParser.RuleNotFound)

@@ -25,6 +25,8 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 
 private[parser] trait CommonRules extends StringBuilding { this: Parser =>
+  protected def hasCapturedFieldWhitespace: Boolean
+  protected def appendQuotedFieldChar(allowTabs: Boolean): Rule0
   protected def maxCommentParsingDepth: Int
   protected def markTimeDependentDate(): Unit = ()
   protected def rfc850Now: Instant = Instant.now()
@@ -56,8 +58,16 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def token: Rule1[String] = rule { capture(token0) ~ OWS }
 
   def `quoted-string`: Rule1[String] = rule {
-    DQUOTE ~ clearSB() ~ zeroOrMore(qdtext ~ appendSB() | `quoted-pair`) ~ push(sb.toString) ~ DQUOTE ~ OWS
+    DQUOTE ~ clearSB() ~ `quoted-string-content` ~ push(sb.toString) ~ DQUOTE ~ OWS
   }
+
+  private def `quoted-string-content`: Rule0 =
+    if (hasCapturedFieldWhitespace) {
+      rule {
+        zeroOrMore(
+          qdtext ~ appendQuotedFieldChar(true) | '\\' ~ (`quotable-base` | `obs-text`) ~ appendQuotedFieldChar(true))
+      }
+    } else rule { zeroOrMore(qdtext ~ appendSB() | `quoted-pair`) }
 
   def qdtext = rule { `qdtext-base` | `obs-text` }
 
