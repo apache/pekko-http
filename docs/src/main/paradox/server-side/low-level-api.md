@@ -81,6 +81,19 @@ The option does not change `bindFlow` or `connectionSource`: a supplied graph or
 retains its own scheduling. Choose either binding-level scheduling for a direct route or an
 explicitly scheduled route function when composing the two would introduce an unnecessary hop.
 
+### Integrating an external router
+
+Frameworks that bind a raw handler can use this overload without converting their routes to
+Pekko HTTP routes. For example, Play's Pekko HTTP backend binds a raw handler. If the backend
+opts in, that handler starts on the supplied executor, including Play's request conversion and
+handler lookup. The binding does not select an executor for individual Play actions or replace
+their execution contexts. Use [Play's thread pool configuration](https://www.playframework.com/documentation/3.0.x/ThreadPools)
+for application code that needs a separate pool.
+
+If only a selected operation or action needs isolation, schedule that work in the application or
+router instead, and keep the default binding. A binding-level executor applies to every request
+on the binding and does not provide a separate admission queue for a single route.
+
 <a id="http-low-level-server-side-example"></a>
 ## Request-Response Cycle
 
