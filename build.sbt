@@ -27,6 +27,10 @@ ThisBuild / reproducibleBuildsCheckResolver := Resolver.ApacheMavenStagingRepo
 // MiMa filters for changes made after 2.0.0 go in src/main/mima-filters/2.1.x.backwards.excludes (or a later 2.x directory)
 ThisBuild / pekkoMimaPreviousVersion := "2.0.0"
 
+// Scala 2's inliner can leave stale method bodies when compiling incrementally.
+ThisBuild / pekkoInlineEnabled :=
+  sys.props.get("pekko.scala2.optimizer").contains("true") && !sys.props.contains("pekko.no.inline")
+
 ThisBuild / javafmtFormatterCompatibleJavaVersion := 17
 ThisBuild / javafmtSortImports := false
 

@@ -50,7 +50,7 @@ jobs:
         run: sudo apt-get install -y graphviz
 
       - name: Publish to Apache Maven repo
-        run: sbt +publish
+        run: sbt -Dpekko.scala2.optimizer=true +publish
         env:
           NEXUS_USER: ${{ secrets.NEXUS_USER }}
           NEXUS_PW: ${{ secrets.NEXUS_PW }}
