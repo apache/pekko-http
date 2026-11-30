@@ -39,6 +39,21 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore If-Modified-Since for a successful POST" in {
+      val route = post {
+        conditional(timestamp) {
+          entity(as[String]) { report =>
+            complete(s"accepted: $report")
+          }
+        }
+      }
+
+      Post("/report", HttpEntity("updated report")) ~> ifModifiedSince ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "accepted: updated report"
+      }
+    }
+
     "return OK for non-matching resources" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
