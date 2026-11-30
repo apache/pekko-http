@@ -15,6 +15,7 @@ package org.apache.pekko.http.javadsl.settings;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
@@ -33,6 +34,55 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Test;
 
 public class ClientConnectionSettingsTest {
+
+  @Test
+  public void testConfigureHpackIndexingPolicy() {
+    HpackIndexingPolicy policy = (name, value) -> name.equals("x-label") && value.equals("test");
+    ClientConnectionSettings client = ClientConnectionSettings.create("");
+    assertTrue(client.getHttp2Settings().getHpackIndexingPolicy().isEmpty());
+    Http2ClientSettings clientHttp2 = client.getHttp2Settings().withHpackIndexingPolicy(policy);
+    assertSame(policy, clientHttp2.getHpackIndexingPolicy().orElseThrow());
+    assertSame(clientHttp2, client.withHttp2Settings(clientHttp2).getHttp2Settings());
+
+    ServerSettings server = ServerSettings.create("");
+    assertTrue(server.getHttp2Settings().getHpackIndexingPolicy().isEmpty());
+    Http2ServerSettings serverHttp2 = server.getHttp2Settings().withHpackIndexingPolicy(policy);
+    assertSame(policy, serverHttp2.getHpackIndexingPolicy().orElseThrow());
+    assertSame(serverHttp2, server.withHttp2Settings(serverHttp2).getHttp2Settings());
+  }
+
+  @Test
+  public void testReadHpackIndexingPoliciesFromConfiguredNames() {
+    String config =
+        "pekko.http.client.http2.hpack-no-index-headers = [\"X-Client-Label\"]\n"
+            + "pekko.http.server.http2.hpack-no-index-headers = [\"X-Server-Label\"]";
+    Http2ClientSettings client = ClientConnectionSettings.create(config).getHttp2Settings();
+    Http2ServerSettings server = ServerSettings.create(config).getHttp2Settings();
+    HpackIndexingPolicy clientPolicy = client.getHpackIndexingPolicy().orElseThrow();
+    HpackIndexingPolicy serverPolicy = server.getHpackIndexingPolicy().orElseThrow();
+
+    assertTrue(clientPolicy.skipInsertion("x-client-label", "ordinary"));
+    assertFalse(clientPolicy.skipInsertion("x-server-label", "ordinary"));
+    assertTrue(serverPolicy.skipInsertion("x-server-label", "ordinary"));
+    assertFalse(serverPolicy.skipInsertion("x-client-label", "ordinary"));
+
+    // A framework can extend the user policy without replacing its decisions.
+    Http2ServerSettings adapted =
+        server.withHpackIndexingPolicy(
+            (name, value) ->
+                serverPolicy.skipInsertion(name, value)
+                    || (name.equals("x-framework-label") && value.equals("generated")));
+    HpackIndexingPolicy adaptedPolicy = adapted.getHpackIndexingPolicy().orElseThrow();
+    assertTrue(adaptedPolicy.skipInsertion("x-server-label", "ordinary"));
+    assertTrue(adaptedPolicy.skipInsertion("x-framework-label", "generated"));
+    assertFalse(adaptedPolicy.skipInsertion("x-framework-label", "ordinary"));
+
+    HpackIndexingPolicy explicit = (name, value) -> false;
+    assertSame(
+        explicit, client.withHpackIndexingPolicy(explicit).getHpackIndexingPolicy().orElseThrow());
+    assertSame(
+        explicit, server.withHpackIndexingPolicy(explicit).getHpackIndexingPolicy().orElseThrow());
+  }
 
   @Test
   public void testCreateWithActorSystem() {

@@ -14,15 +14,35 @@
 package org.apache.pekko.http.javadsl.settings
 
 import java.time.Duration
+import java.util.Optional
 
 import scala.concurrent.duration.DurationLong
 import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 
 import org.apache.pekko
 import pekko.http.impl.util.JavaDurationConverter
 import pekko.http.scaladsl
 
 trait Http2ClientSettings { self: scaladsl.settings.Http2ClientSettings.Http2ClientSettingsImpl =>
+
+  /**
+   * Returns the effective outbound HPACK indexing policy, including a policy derived from configured header names.
+   * If neither a policy nor header names are configured, returns an empty Optional.
+   *
+   * @since 2.1.0
+   */
+  def getHpackIndexingPolicy: Optional[HpackIndexingPolicy] =
+    self.hpackPolicyOptions.map(_.policy).toJava
+
+  /**
+   * Sets the outbound HPACK indexing policy, replacing the configured header-name list or a previously supplied policy.
+   *
+   * @since 2.1.0
+   */
+  def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ClientSettings =
+    (self: scaladsl.settings.Http2ClientSettings).withHpackIndexingPolicy(policy)
+
   def requestEntityChunkSize: Int
   def withRequestEntityChunkSize(newValue: Int): Http2ClientSettings = self.copy(requestEntityChunkSize = newValue)
 
