@@ -322,6 +322,36 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "preserve Allow without sending content on an HTTP/2 HEAD 405 response" in new TestSetup {
+      override def serverSettings: ServerSettings = super.serverSettings.withTransparentHeadRequests(false)
+
+      override def handler: HttpRequest => Future[HttpResponse] = {
+        import Directives._
+        Route.toFunction(
+          path("report") {
+            post { complete("updated") }
+          })
+      }
+
+      def rejected(method: HttpMethod): HttpResponse = {
+        sendClientRequest(HttpRequest(method, "/report"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.MethodNotAllowed
+        response.headers.count(_.is("allow")) shouldBe 1
+        response.header[headers.Allow].map(_.methods.map(_.value)) shouldBe Some(Seq("POST"))
+        response
+      }
+
+      try {
+        rejected(HttpMethods.HEAD).entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+        val getBody = rejected(HttpMethods.GET).entity.toStrict(3.seconds).futureValue.data
+        getBody shouldBe ByteString("HTTP method not allowed, supported methods: POST")
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
     "wait for the streamed response to finish when discarding and then serve another request" in new TestSetup {
       sendClientRequest(HttpRequest(uri = "/discard"))
       val firstRequest = expectServerRequest()
