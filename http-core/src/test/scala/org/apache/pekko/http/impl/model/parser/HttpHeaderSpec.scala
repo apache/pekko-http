@@ -767,6 +767,27 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         .renderedTo("bytes */999999999999999999")
     }
 
+    "Content-Range distinguishes extension and byte ranges in the public model" in {
+      def parseJava(value: String): pekko.http.javadsl.model.headers.ContentRange =
+        pekko.http.javadsl.model.HttpHeader.parse("Content-Range", value)
+          .asInstanceOf[pekko.http.javadsl.model.headers.ContentRange]
+
+      val value = "items 2-4/12"
+      val expected = `Content-Range`(RangeUnits.Other("items"), ContentRange.Other("2-4/12"))
+      HttpHeader.parse("Content-Range", value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+
+      val extensionHeader = parseJava(value)
+      extensionHeader.rangeUnit().name() shouldBe "items"
+      val extensionRange = extensionHeader.contentRange()
+      extensionRange.isByteContentRange() shouldBe false
+      extensionRange.getOtherValue() shouldBe java.util.Optional.of("2-4/12")
+      extensionRange.isOther() shouldBe true
+
+      val byteRange = parseJava("bytes 2-4/12").contentRange()
+      byteRange.isByteContentRange() shouldBe true
+      byteRange.isOther() shouldBe false
+    }
+
     "Content-Range range unit casing" in {
       "Content-Range: ByTeS 0-1/10" =!= `Content-Range`(ContentRange(0, 1, 10)).renderedTo("bytes 0-1/10")
     }

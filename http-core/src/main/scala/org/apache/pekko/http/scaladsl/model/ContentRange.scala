@@ -77,7 +77,7 @@ object ContentRange {
   }
 
   /**
-   * An `other-range-resp`.
+   * An opaque range value for a range unit other than bytes.
    */
   final case class Other(override val value: String) extends ContentRange {
     def render[R <: Rendering](r: R): r.type = r ~~ value
@@ -87,6 +87,9 @@ object ContentRange {
 
     /** Java API */
     def getInstanceLength: OptionalLong = OptionalLong.empty()
+
+    /** Java API */
+    override def isOther: Boolean = true
 
     /** Java API */
     override def getOtherValue: Optional[String] = Optional.of(value)
