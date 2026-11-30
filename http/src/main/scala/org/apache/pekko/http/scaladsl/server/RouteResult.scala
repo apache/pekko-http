@@ -20,6 +20,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
 import pekko.http.javadsl
+import pekko.http.scaladsl.ServerBuilder.MaterializerAwareFlow
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.stream.scaladsl.Flow
 
@@ -49,7 +50,7 @@ object RouteResult {
    */
   implicit def routeToFlow(route: Route)(
       implicit system: ClassicActorSystemProvider): Flow[HttpRequest, HttpResponse, NotUsed] =
-    Route.toFlow(route)
+    new MaterializerAwareFlow(Route.materializerAwareHandler(route)).original
 
   /**
    * Turns a `Route` into a server function.
@@ -61,5 +62,5 @@ object RouteResult {
    */
   implicit def routeToFunction(route: Route)(
       implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] =
-    Route.toFunction(route)
+    Route.materializerAwareHandler(route)
 }
