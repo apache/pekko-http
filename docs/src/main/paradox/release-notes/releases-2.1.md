@@ -68,3 +68,7 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The default HTTP/1 response reason-phrase limit (`pekko.http.parsing.max-response-reason-length`) increased
   from 64 to 512 bytes. Explicit overrides still take precedence
   ([PR1647](https://github.com/apache/pekko-http/pull/1647)).
+
+* `HttpHeader.parse` now accepts standard `asctime` dates with a space-padded single-digit day.
+  For example, a valid `Expires` date no longer falls back to an already-expired value.
+  Cookie expiry parsing and canonical date rendering are unchanged.
