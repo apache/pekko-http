@@ -705,6 +705,30 @@ class HttpServerSpec extends PekkoSpec(
         }
       })
 
+    "preserve a relative Content-Location on GET and HEAD responses" in assertAllStagesStopped(new TestSetup {
+      val response = HttpResponse(headers = List(`Content-Location`(Uri("variants/manual.en"))), entity = "manual")
+
+      try {
+        for ((method, expectedBody) <- List("HEAD" -> "", "GET" -> "manual")) {
+          send(s"""$method /manual HTTP/1.1
+                  |Host: example.test
+                  |
+                  |""")
+          expectRequest().uri.path.toString shouldBe "/manual"
+          responses.sendNext(response)
+          expectResponseWithWipedDate(
+            s"""HTTP/1.1 200 OK
+               |Content-Location: variants/manual.en
+               |Server: pekko-http/test
+               |Date: XXXX
+               |Content-Type: text/plain; charset=UTF-8
+               |Content-Length: 6
+               |
+               |$expectedBody""")
+        }
+      } finally shutdownBlueprint()
+    })
+
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
     assertAllStagesStopped(
       new TestSetup {
