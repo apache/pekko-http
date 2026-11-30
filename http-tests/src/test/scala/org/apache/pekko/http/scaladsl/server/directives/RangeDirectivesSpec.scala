@@ -62,6 +62,18 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "preserve the single Content-Range and its partial body over HTTP/1.1" in {
+      val request = Get().withHeaders(Range(ByteRange(3, 5)))
+      request ~!> completeWithRangedBytes(10) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")) shouldEqual List(`Content-Range`(ContentRange(3, 5, 10)))
+        contentType shouldEqual ContentTypes.`application/octet-stream`
+        responseEntity.contentLengthOption shouldEqual Some(3L)
+        responseAs[Array[Byte]] shouldEqual Array[Byte](3, 4, 5)
+      }
+    }
+
     "return a partial response for a ranged request with a single range with undefined lastBytePosition" in {
       Get() ~> addHeader(Range(ByteRange.fromOffset(5))) ~> completeWithRangedBytes(10) ~> check {
         responseAs[Array[Byte]] shouldEqual Array[Byte](5, 6, 7, 8, 9)
