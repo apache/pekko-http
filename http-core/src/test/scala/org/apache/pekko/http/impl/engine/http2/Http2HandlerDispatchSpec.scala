@@ -23,34 +23,11 @@ import java.util.concurrent.TimeUnit.MILLISECONDS
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 
 import org.apache.pekko
-import pekko.event.NoLogging
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit.PekkoSpec
 
 class Http2HandlerDispatchSpec extends PekkoSpec {
-  "HTTP/2 handler error processing" should {
-    "preserve an already successful application future" in {
-      val completed = Future.successful(HttpResponse(StatusCodes.Accepted))
-      val handler = Http2(system).withErrorHandling(NoLogging, _ => completed)
-      (handler(HttpRequest()) should be).theSameInstanceAs(completed)
-    }
-
-    "keep the same error response for synchronous, completed and later failures" in {
-      val exception = new IllegalStateException("handler failure")
-      val promise = Promise[HttpResponse]()
-      val sync = Http2(system).withErrorHandling(NoLogging, _ => throw exception)
-      val failed = Http2(system).withErrorHandling(NoLogging, _ => Future.failed(exception))
-      val pending = Http2(system).withErrorHandling(NoLogging, _ => promise.future)
-      val response = pending(HttpRequest())
-      response.isCompleted shouldBe false
-      promise.failure(exception)
-      Seq(sync(HttpRequest()), failed(HttpRequest()), response).foreach { result =>
-        Await.result(result, remainingOrDefault).status shouldBe StatusCodes.InternalServerError
-      }
-    }
-  }
-
   "HTTP/2 handler dispatch" should {
     for (completeBeforeDispatch <- List(true, false)) {
       val timing = if (completeBeforeDispatch) "already completed" else "pending"

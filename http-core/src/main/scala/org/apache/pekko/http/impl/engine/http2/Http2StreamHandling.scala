@@ -161,13 +161,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def activeStreamCount(): Int = streamStates.size
 
   /** Called by Http2ServerDemux to let the state machine handle StreamFrameEvents */
-  def handleStreamEvent(e: StreamFrameEvent): Unit = {
-    val streamId = e.streamId
-    val frameType = e.frameTypeName
-    val oldState = beginStateTransition(streamId)
-    val newState = oldState.handle(e)
-    finishStateTransition(streamId, oldState, newState, "handleStreamEvent", frameType)
-  }
+  def handleStreamEvent(e: StreamFrameEvent): Unit =
+    updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
@@ -187,16 +182,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (streamFor(stream.streamId) != Closed) {
       multiplexer.pushControlFrame(stream.initialHeaders)
 
-      val streamId = stream.streamId
       if (stream.initialHeaders.endStream) {
-        val oldState = beginStateTransition(streamId)
-        val newState = oldState.handleOutgoingCreatedAndFinished(stream.correlationAttributes)
-        finishStateTransition(streamId, oldState, newState, "handleOutgoingCreatedAndFinished")
+        updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes),
+          "handleOutgoingCreatedAndFinished")
       } else {
         val outStream = OutStream(stream)
-        val oldState = beginStateTransition(streamId)
-        val newState = oldState.handleOutgoingCreated(outStream, stream.correlationAttributes)
-        finishStateTransition(streamId, oldState, newState, "handleOutgoingCreated")
+        updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes),
+          "handleOutgoingCreated")
         // A strict empty entity has no DATA to schedule and no upstream completion callback to send its trailers.
         outStream.endStreamIfPossible().foreach { frame =>
           multiplexer.pushControlFrame(frame)
@@ -219,11 +211,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
-  def handleOutgoingEnded(streamId: Int): Unit = {
-    val oldState = beginStateTransition(streamId)
-    val newState = oldState.handleOutgoingEnded()
-    finishStateTransition(streamId, oldState, newState, "handleOutgoingEnded")
-  }
+  def handleOutgoingEnded(streamId: Int): Unit =
+    updateState(streamId, _.handleOutgoingEnded(), "handleOutgoingEnded")
 
   def handleOutgoingFailed(streamId: Int, cause: Throwable): Unit =
     updateState(streamId, _.handleOutgoingFailed(cause), "handleOutgoingFailed")
@@ -269,11 +258,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.keys.foreach(streamId => updateState(streamId.toInt, handle, event, eventArg))
 
   private def updateState(
-      streamId: Int, handle: StreamState => StreamState, event: String, eventArg: AnyRef = null): Unit = {
-    val oldState = beginStateTransition(streamId)
-    val newState = handle(oldState)
-    finishStateTransition(streamId, oldState, newState, event, eventArg)
-  }
+      streamId: Int, handle: StreamState => StreamState, event: String, eventArg: AnyRef = null): Unit =
+    updateStateAndReturn(streamId, x => (handle(x), ()), event, eventArg)
 
   // Calling multiplexer.enqueueOutStream directly out of the state machine is not allowed, because it might try to
   // reenter the state machine with `pullNextState`. This call defers enqueuing until the current state machine operation
@@ -298,22 +284,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   private var stateMachineRunning = false
-  private def beginStateTransition(streamId: Int): StreamState = {
-    require(!stateMachineRunning, "State machine already running")
-    stateMachineRunning = true
-    streamFor(streamId)
-  }
-
   private def updateStateAndReturn[R](streamId: Int, handle: StreamState => (StreamState, R), event: String,
       eventArg: AnyRef = null): R = {
-    val oldState = beginStateTransition(streamId)
-    val (newState, ret) = handle(oldState)
-    finishStateTransition(streamId, oldState, newState, event, eventArg)
-    ret
-  }
+    require(!stateMachineRunning, "State machine already running")
+    stateMachineRunning = true
 
-  private def finishStateTransition(streamId: Int, oldState: StreamState, newState: StreamState, event: String,
-      eventArg: AnyRef = null): Unit = {
+    val oldState = streamFor(streamId)
+
+    val (newState, ret) = handle(oldState)
     newState match {
       case Closed   => streamClosed(streamId)
       case newState => streamStates.put(streamId, newState)
@@ -332,6 +310,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (streamStates.contains(streamId))
         multiplexer.enqueueOutStream(streamId)
     }
+    ret
   }
 
   /** Retain only complete incoming client entities and report whether a request had no final response. */
