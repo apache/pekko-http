@@ -15,7 +15,7 @@ package docs.http.scaladsl
 
 import org.apache.pekko
 import pekko.http.impl.util.ExampleHttpContexts
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCode, StatusCodes }
 
 //#bindAndHandleSecure
 import scala.concurrent.Future
@@ -79,6 +79,30 @@ object Http2Spec {
     Http().connectionTo("localhost").toPort(8080).http2WithPriorKnowledge()
     // #http2ClientWithPriorKnowledge
   }
+
+  // #http2EarlyHintsObserver
+  def observeEarlyHints(host: String)(implicit system: ActorSystem): Future[StatusCode] = {
+    import scala.util.Failure
+
+    import org.apache.pekko.http.scaladsl.model.EarlyHintsObserver
+    import org.apache.pekko.stream.scaladsl.{ Sink, Source }
+
+    import system.dispatcher
+
+    val observer = EarlyHintsObserver.source(8)
+      .to(Sink.foreach(hint => println(hint.headers)))
+      .run()
+    val request = HttpRequest(uri = "/").addAttribute(EarlyHintsObserver.attributeKey, observer)
+
+    Source.single(request)
+      .via(Http().connectionTo(host).http2())
+      .mapAsync(1) { response =>
+        response.discardEntityBytes().future.map(_ => response.status)
+      }
+      .runWith(Sink.head)
+      .andThen { case Failure(_) => observer.complete() }
+  }
+  // #http2EarlyHintsObserver
 
   {
     // #trailingHeaders

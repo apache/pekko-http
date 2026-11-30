@@ -18,6 +18,7 @@ import javax.net.ssl.SSLSession
 
 import scala.annotation.tailrec
 import scala.collection.immutable.VectorBuilder
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -29,9 +30,10 @@ import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.`Tls-Session-Info`
+import pekko.http.scaladsl.model.headers.{ `Content-Type`, `Tls-Session-Info` }
 import pekko.http.scaladsl.settings.ParserSettings
-import pekko.stream.Attributes
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
+import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.util.OptionVal
 
 @InternalApi
@@ -41,6 +43,30 @@ private[http2] object ResponseParsing {
 
   def expectHeadResponse(stream: Http2SubStream): Http2SubStream =
     stream.withCorrelationAttributes(stream.correlationAttributes.updated(headRequestKey, HeadRequest))
+
+  // The adjacent response mapper owns abandonment of the last unclaimed handoff.
+  final class ParseStage(makeParser: Attributes => Http2SubStream => HttpResponse)
+      extends GraphStageWithMaterializedValue[FlowShape[Http2SubStream, HttpResponse],
+        EarlyHintsDelivery.ParserLifetime] {
+    private val in = Inlet[Http2SubStream]("Http2ResponseParsing.in")
+    private val out = Outlet[HttpResponse]("Http2ResponseParsing.out")
+    override val shape = FlowShape(in, out)
+
+    override def createLogicAndMaterializedValue(inheritedAttributes: Attributes)
+        : (GraphStageLogic, EarlyHintsDelivery.ParserLifetime) = {
+      val lifetime = new EarlyHintsDelivery.ParserLifetime
+      val logic = new GraphStageLogic(shape) with InHandler with OutHandler {
+        private val parse = makeParser(inheritedAttributes)
+        override def onPull(): Unit = pull(in)
+        override def onPush(): Unit =
+          try push(out, parse(grab(in)))
+          catch { case NonFatal(ex) => failStage(ex) }
+        override def postStop(): Unit = lifetime.stop()
+        setHandlers(in, out, this)
+      }
+      (logic, lifetime)
+    }
+  }
 
   def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ParserSettings, attributes: Attributes)
       : Http2SubStream => HttpResponse =
@@ -62,6 +88,13 @@ private[http2] object ResponseParsing {
         attributes.get[HttpAttributes.TLSSessionInfo].map(_.session)
       else
         None
+
+    // Only library-materialized observers are offered hints. Never invoke a user implementation on the connection.
+    val observer = subStream.correlationAttributes.get(EarlyHintsObserver.attributeKey) match {
+      case Some(value) => EarlyHintsObserver.materializedObserverOrNull(value)
+      case None        => null
+    }
+    val receipt = if (observer eq null) null else EarlyHintsDelivery.receiptOf(subStream)
 
     @tailrec
     def rec(
@@ -88,19 +121,38 @@ private[http2] object ResponseParsing {
             subStream.createResponseEntityWithTrailers(contentType)
           else subStream.createEntity(contentLength, contentType)
 
-        // user access to tls session info
-        if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
+        val responseHeaders =
+          if ((observer ne null) && status == StatusCodes.EarlyHints) {
+            val receivedHeaders = headers.result()
+            if (receipt eq null) PersistentConnection.markEarlyHintsReceived(correlationAttributes, observer)
+            observer.publish(receivedHeaders)
+            // TLS session metadata is local, not a field from the 103 response.
+            if (tlsSessionInfoHeader.isDefined) receivedHeaders :+ tlsSessionInfoHeader.get
+            else receivedHeaders
+          } else {
+            if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
+            headers.result()
+          }
+        val responseAttributes = if (observer eq null) correlationAttributes
+        else if (receipt ne null)
+          correlationAttributes - EarlyHintsObserver.attributeKey - EarlyHintsDelivery.receiptKey
+        else correlationAttributes - EarlyHintsObserver.attributeKey
 
         val response = HttpResponse(
           status = status,
-          headers = headers.result(),
+          headers = responseHeaders,
           entity = entity,
           HttpProtocols.`HTTP/2.0`).withAttributes(
-          if (isHeadResponse) correlationAttributes - headRequestKey else correlationAttributes)
-        sslSessionAttribute match {
+          if (isHeadResponse) responseAttributes - headRequestKey else responseAttributes)
+        val parsedResponse = sslSessionAttribute match {
           case Some(sslSession) => response.addAttribute(AttributeKeys.sslSession, SslSessionInfo(sslSession))
           case None             => response
         }
+        // The ordered parser already offered all preceding hints. In a paired stage the final
+        // reservation settles after parsing, including on abandonment.
+        if ((observer ne null) && (receipt eq null) && !Http2ResponseStatus.isInformational(status.intValue))
+          observer.complete()
+        parsedResponse
 
       } else remainingHeaders.head match {
         case (":status", statusCodeValue: String) =>
@@ -109,16 +161,18 @@ private[http2] object ResponseParsing {
           rec(remainingHeaders.tail, statusCodeValue.toInt, contentType, contentLength, seenRegularHeader, headers)
 
         case ("content-type", contentTypeValue: ContentType) =>
-          if (contentType.isEmpty)
+          if (contentType.isEmpty) {
+            if ((observer ne null) && status == StatusCodes.EarlyHints) headers += `Content-Type`(contentTypeValue)
             rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength, seenRegularHeader,
               headers)
-          else
+          } else
             malformedResponse("HTTP message must not contain more than one content-type header")
 
         case ("content-type", ct: String) =>
           if (contentType.isEmpty) {
             val contentTypeValue =
               ContentType.parse(ct).getOrElse(malformedResponse(s"Invalid content-type: '$ct'"))
+            if ((observer ne null) && status == StatusCodes.EarlyHints) headers += `Content-Type`(contentTypeValue)
             rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength, seenRegularHeader,
               headers)
           } else malformedResponse("HTTP message must not contain more than one content-type header")
@@ -145,12 +199,19 @@ private[http2] object ResponseParsing {
             headers += httpHeader)
       }
 
-    subStream.initialHeaders.headerParseErrorDetails match {
+    def parseHeaders(): HttpResponse = subStream.initialHeaders.headerParseErrorDetails match {
       // a field HeaderDecompression rejected leaves no headers behind, which would otherwise be reported as a
       // missing ':status' rather than as what was wrong
       case Some(info) => malformedResponse(info.summary)
       case None       => rec(subStream.initialHeaders.keyValuePairs)
     }
+
+    if ((receipt ne null) && receipt.handoff.claim(subStream)) {
+      // Run the original validation and synchronous offer before settling. A parser failure
+      // still propagates as that same failure, and abandons the invalid model.
+      try parseHeaders()
+      finally receipt.settle()
+    } else parseHeaders()
   }
 
   private def malformedResponse(msg: String): Nothing =

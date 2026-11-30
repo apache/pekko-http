@@ -29,6 +29,8 @@ import pekko.http.scaladsl.model.{
   AttributeKey,
   AttributeKeys,
   ContentTypes,
+  EarlyHints,
+  EarlyHintsObserver,
   HttpEntity,
   HttpHeader,
   HttpMethod,
@@ -551,56 +553,290 @@ class Http2PersistentInterimSpec extends PekkoSpecWithMaterializer with ScalaFut
   implicit val executionContext: scala.concurrent.ExecutionContext = system.dispatcher
 
   "A managed HTTP/2 connection" should {
-    "retain request associations across ordinary interim statuses" in StreamTestKit.assertAllStagesStopped {
-      class Network extends Http2FrameHpackSupport {
-        val fromNet = TestPublisher.probe[ByteString]()
-        val frameProbeDelegate = Http2FrameProbe()
-        def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+    "retain request associations across ordinary interim statuses" in checkInterimResponses(observeHints = false)
+    "notify the opted-in request before final HTTP/2 responses" in checkInterimResponses(observeHints = true)
+    "complete the observer when managed connection attempts are exhausted before dispatch" in
+    StreamTestKit.assertAllStagesStopped {
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      val failingConnection = Flow.fromSinkAndSource(Sink.ignore, Source.maybe[HttpResponse])
+        .mapMaterializedValue(_ => Future.failed[Http.OutgoingConnection](new IllegalStateException("no connection")))
+      val settings = ClientConnectionSettings(system).http2Settings.withMaxPersistentAttempts(1)
+      val request = HttpRequest(uri = "https://example.com/unavailable").addAttribute(requestId, RequestId(1))
+        .addAttribute(EarlyHintsObserver.attributeKey, observer)
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      Source.fromPublisher(requests).via(PersistentConnection.managedConnection(failingConnection, settings))
+        .runWith(Sink.fromSubscriber(responses))
+      try {
+        hints.request(1)
+        responses.request(1)
+        requests.sendNext(request)
+        val response = responses.expectNext()
+        response.status shouldBe StatusCodes.ServiceUnavailable
+        response.attribute(requestId) shouldBe Some(RequestId(1))
+        response.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+        responses.expectError()
+        requests.expectCancellation()
+        hints.expectComplete()
+      } finally {
+        hints.cancel()
+        responses.cancel()
       }
-      val settings = ClientConnectionSettings(system)
-      val address = new InetSocketAddress("localhost", 12345)
+    }
+
+    "drain Early Hints before reporting a managed request lost on peer EOF" in StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).withIdleTimeout(Duration.Inf)
+        .mapHttp2Settings(_.withCompletionTimeout(5.seconds))
       val connections = TestProbe()
-      val connectionFlow = Flow.fromMaterializer { (_, _) =>
-        val network = new Network
-        connections.ref ! network
-        val transport = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
-        Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry).join(transport)
-          .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
-      }.mapMaterializedValue(_.flatten)
       val input = TestPublisher.probe[HttpRequest]()
       val output = TestSubscriber.probe[HttpResponse]()
+      val siblingHints = TestSubscriber.probe[EarlyHints]()
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val siblingObserver = EarlyHintsObserver.source(1).toMat(Sink.fromSubscriber(siblingHints))(Keep.left).run()
+      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      val firstLink = "</managed-first.css>; rel=preload"
+      val secondLink = "</managed-second.css>; rel=preload"
       Source.fromPublisher(input)
-        .via(PersistentConnection.managedConnection(connectionFlow, settings.http2Settings))
+        .via(PersistentConnection.managedConnection(connectToProbe(settings, connections), settings.http2Settings))
         .runWith(Sink.fromSubscriber(output))
-      output.request(3)
-      input.sendNext(HttpRequest(uri = "https://example.com/one").addAttribute(requestId, RequestId(1)))
-      val network = connections.expectMsgType[Network]
+
+      var network: Network = null
+      var peerInputCompleted = false
       try {
+        // Spend the manager's first response pull, then leave no further demand.
+        output.request(1)
+        input.sendNext(HttpRequest(uri = "http://example.com/bootstrap").addAttribute(requestId, RequestId(1)))
+        network = connections.expectMsgType[Network]
         network.expectBytes(Http2Protocol.ClientConnectionPreface)
         network.expectSETTINGS()
-        network.expectDecodedResponseHEADERSPairs(1)
+        network.expectDecodedResponseHEADERSPairs(1) should contain(":path" -> "/bootstrap")
         network.sendFrame(FrameEvent.SettingsFrame(Nil))
         network.expectSettingsAck()
-        input.sendNext(HttpRequest(uri = "https://example.com/two").addAttribute(requestId, RequestId(2)))
-        network.expectDecodedResponseHEADERSPairs(3)
-        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103")))
-        network.sendHEADERS(3, endStream = false, Seq(RawHeader(":status", "102")))
-        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103")))
-        network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "201")))
-        network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
-        val second = output.expectNext()
-        second.status shouldBe StatusCodes.Created
-        second.attribute(requestId) shouldBe Some(RequestId(2))
-        val first = output.expectNext()
-        first.status shouldBe StatusCodes.OK
-        first.attribute(requestId) shouldBe Some(RequestId(1))
+        network.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+        network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "204")))
+        val bootstrap = output.expectNext()
+        bootstrap.status shouldBe StatusCodes.NoContent
+        bootstrap.attribute(requestId) shouldBe Some(RequestId(1))
+
+        input.sendNext(HttpRequest(uri = "http://example.com/completed").addAttribute(requestId, RequestId(2))
+          .addAttribute(EarlyHintsObserver.attributeKey, siblingObserver))
+        network.expectDecodedResponseHEADERSPairs(3) should contain(":path" -> "/completed")
+        input.sendNext(HttpRequest(uri = "http://example.com/awaiting").addAttribute(requestId, RequestId(3))
+          .addAttribute(EarlyHintsObserver.attributeKey, observer))
+        network.expectDecodedResponseHEADERSPairs(5) should contain(":path" -> "/awaiting")
+
+        // The parser finishes the sibling while its final model waits in the filter's one-element slot.
+        network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "204")))
+        siblingHints.request(1).expectComplete()
+        network.sendHEADERS(5, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", firstLink)))
+        network.sendHEADERS(5, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", secondLink)))
+        network.fromNet.sendComplete()
+        peerInputCompleted = true
+
+        // Observe retirement of the real writer before letting the filter drain the buffered hints.
+        network.expectComplete()
+        output.request(2)
+        val retained = output.expectNext()
+        retained.status shouldBe StatusCodes.NoContent
+        retained.attribute(requestId) shouldBe Some(RequestId(2))
+        val lost = output.expectNext()
+        lost.status shouldBe StatusCodes.BadGateway
+        lost.attribute(requestId) shouldBe Some(RequestId(3))
+        lost.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+
+        hints.request(3)
+        hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe Seq("link" -> firstLink)
+        hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe
+        Seq("link" -> secondLink)
+        hints.expectComplete()
         input.sendComplete()
         output.expectComplete()
       } finally {
         output.cancel()
-        network.fromNet.sendComplete()
-        network.frameProbeDelegate.plainDataProbe.cancel()
+        siblingHints.cancel()
+        hints.cancel()
+        if (network ne null) {
+          if (!peerInputCompleted) network.fromNet.sendComplete()
+          network.frameProbeDelegate.plainDataProbe.cancel()
+        }
       }
+    }
+
+    "drain offered Early Hints when the managed response subscriber cancels" in StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system)
+      val connections = TestProbe()
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[HttpResponse]()
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      val firstLink = "</cancel-first.css>; rel=preload"
+      val secondLink = "</cancel-second.css>; rel=preload"
+      Source.fromPublisher(input)
+        .via(PersistentConnection.managedConnection(connectToProbe(settings, connections), settings.http2Settings))
+        .runWith(Sink.fromSubscriber(output))
+
+      var network: Network = null
+      try {
+        output.request(1)
+        input.sendNext(HttpRequest(uri = "http://example.com/cancelled").addAttribute(requestId, RequestId(1))
+          .addAttribute(EarlyHintsObserver.attributeKey, observer))
+        network = connections.expectMsgType[Network]
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network.expectDecodedResponseHEADERSPairs(1) should contain(":path" -> "/cancelled")
+        network.sendFrame(FrameEvent.SettingsFrame(Nil))
+        network.expectSettingsAck()
+        network.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+        input.sendNext(HttpRequest(uri = "http://example.com/sibling").addAttribute(requestId, RequestId(2)))
+        network.expectDecodedResponseHEADERSPairs(3) should contain(":path" -> "/sibling")
+
+        hints.request(1)
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", firstLink)))
+        hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe Seq("link" -> firstLink)
+
+        // The later sibling response proves that the same parser has already offered the preceding second hint.
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", secondLink)))
+        network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "204")))
+        val sibling = output.expectNext()
+        sibling.status shouldBe StatusCodes.NoContent
+        sibling.attribute(requestId) shouldBe Some(RequestId(2))
+
+        output.cancel()
+        input.expectCancellation()
+        hints.request(2)
+        hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe
+        Seq("link" -> secondLink)
+        hints.expectComplete()
+      } finally {
+        output.cancel()
+        hints.cancel()
+        if (network ne null) {
+          network.fromNet.sendComplete()
+          network.frameProbeDelegate.plainDataProbe.cancel()
+        }
+      }
+    }
+
+    "drain offered Early Hints when the managed request source fails" in StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system)
+      val connections = TestProbe()
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[HttpResponse]()
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(1).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      val link = "</failed-source.css>; rel=preload"
+      val sourceFailure = new IllegalStateException("application request source failed")
+      Source.fromPublisher(input)
+        .via(PersistentConnection.managedConnection(connectToProbe(settings, connections), settings.http2Settings))
+        .runWith(Sink.fromSubscriber(output))
+
+      var network: Network = null
+      try {
+        output.request(1)
+        input.sendNext(HttpRequest(uri = "http://example.com/awaiting")
+          .addAttribute(EarlyHintsObserver.attributeKey, observer))
+        network = connections.expectMsgType[Network]
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network.expectDecodedResponseHEADERSPairs(1) should contain(":path" -> "/awaiting")
+        network.sendFrame(FrameEvent.SettingsFrame(Nil))
+        network.expectSettingsAck()
+        network.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+        input.sendNext(HttpRequest(uri = "http://example.com/sibling").addAttribute(requestId, RequestId(2)))
+        network.expectDecodedResponseHEADERSPairs(3) should contain(":path" -> "/sibling")
+
+        // The later sibling response proves that the same parser has offered the preceding hint.
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", link)))
+        network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "204")))
+        val sibling = output.expectNext()
+        sibling.status shouldBe StatusCodes.NoContent
+        sibling.attribute(requestId) shouldBe Some(RequestId(2))
+
+        input.sendError(sourceFailure)
+        (output.expectError() eq sourceFailure) shouldBe true
+        hints.request(2)
+        hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe Seq("link" -> link)
+        hints.expectComplete()
+      } finally {
+        output.cancel()
+        hints.cancel()
+        if (network ne null) {
+          network.fromNet.sendComplete()
+          network.frameProbeDelegate.plainDataProbe.cancel()
+        }
+      }
+    }
+  }
+
+  private class Network extends Http2FrameHpackSupport {
+    val fromNet = TestPublisher.probe[ByteString]()
+    val frameProbeDelegate = Http2FrameProbe()
+    def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+  }
+
+  private def connectToProbe(settings: ClientConnectionSettings, connections: TestProbe)
+      : Flow[HttpRequest, HttpResponse, Future[Http.OutgoingConnection]] = {
+    val address = new InetSocketAddress("localhost", 12345)
+    Flow.fromMaterializer { (_, _) =>
+      val network = new Network
+      connections.ref ! network
+      val transport = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+      Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry).join(transport)
+        .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+    }.mapMaterializedValue(_.flatten)
+  }
+
+  private def checkInterimResponses(observeHints: Boolean): Unit = StreamTestKit.assertAllStagesStopped {
+    val settings = ClientConnectionSettings(system)
+    val connections = TestProbe()
+    val input = TestPublisher.probe[HttpRequest]()
+    val output = TestSubscriber.probe[HttpResponse]()
+    val hints = TestSubscriber.probe[EarlyHints]()
+    val observer = if (observeHints)
+      Some(EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run())
+    else None
+    Source.fromPublisher(input)
+      .via(PersistentConnection.managedConnection(connectToProbe(settings, connections), settings.http2Settings))
+      .runWith(Sink.fromSubscriber(output))
+    output.request(3)
+    val request = HttpRequest(uri = "https://example.com/one").addAttribute(requestId, RequestId(1))
+    input.sendNext(observer.fold(request)(request.addAttribute(EarlyHintsObserver.attributeKey, _)))
+    val network = connections.expectMsgType[Network]
+    try {
+      network.expectBytes(Http2Protocol.ClientConnectionPreface)
+      network.expectSETTINGS()
+      network.expectDecodedResponseHEADERSPairs(1)
+      network.sendFrame(FrameEvent.SettingsFrame(Nil))
+      network.expectSettingsAck()
+      input.sendNext(HttpRequest(uri = "https://example.com/two").addAttribute(requestId, RequestId(2)))
+      network.expectDecodedResponseHEADERSPairs(3)
+      network.sendHEADERS(1, endStream = false,
+        Seq(RawHeader(":status", "103"), RawHeader("link", "</first.css>; rel=preload")))
+      network.sendHEADERS(3, endStream = false, Seq(RawHeader(":status", "102")))
+      network.sendHEADERS(1, endStream = false,
+        Seq(RawHeader(":status", "103"), RawHeader("link", "</second.css>; rel=preload")))
+      if (observeHints) {
+        hints.request(2)
+        hints.expectNext().headers.map(_.value) shouldBe Seq("</first.css>; rel=preload")
+        hints.expectNext().headers.map(_.value) shouldBe Seq("</second.css>; rel=preload")
+      }
+      network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "201")))
+      network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+      val second = output.expectNext()
+      second.status shouldBe StatusCodes.Created
+      second.attribute(requestId) shouldBe Some(RequestId(2))
+      val first = output.expectNext()
+      first.status shouldBe StatusCodes.OK
+      first.attribute(requestId) shouldBe Some(RequestId(1))
+      first.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+      input.sendComplete()
+      output.expectComplete()
+    } finally {
+      if (observeHints) hints.cancel()
+      output.cancel()
+      network.fromNet.sendComplete()
+      network.frameProbeDelegate.plainDataProbe.cancel()
     }
   }
 }
