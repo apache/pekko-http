@@ -112,8 +112,10 @@ trait CacheConditionDirectives {
         def step1(): Route =
           header[`If-Match`] match {
             // A wildcard asks whether a representation exists, not about the strength of its tag.
-            case Some(`If-Match`(EntityTagRange.`*`)) if isQuery && hasSelectedRepresentation => step3()
-            case Some(`If-Match`(im)) if eTag.isDefined                                       =>
+            // Keep existing tagged-route matching for non-QUERY methods.
+            case Some(`If-Match`(EntityTagRange.`*`)) if hasSelectedRepresentation && (isQuery || eTag.isEmpty) =>
+              step3()
+            case Some(`If-Match`(im)) if eTag.isDefined =>
               if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
             case Some(_) if isQuery && lastModified.isDefined => complete412()
             case _                                            => step2()
