@@ -372,6 +372,26 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           pushInput(header1 ++ data1)
           sub.expectNext("äbcdef€")
         }
+        for (server <- Seq(false, true)) {
+          val side = if (server) "server side, masked" else "client side, unmasked"
+          s"preserve a UTF-8 code point across two continuation frames ($side)" in new TestSetup {
+            protected def serverSide: Boolean = server
+
+            val codePoint = ByteString("🚀", UTF_8)
+            val input =
+              frame(Opcode.Text, ByteString("launch "), fin = false, mask = server) ++
+              frame(Opcode.Continuation, codePoint.take(2), fin = false, mask = server) ++
+              frame(Opcode.Continuation, codePoint.drop(2), fin = true, mask = server)
+            try {
+              pushInput(input)
+              Await.result(expectTextMessage().toStrict(3.seconds), 3.seconds) shouldBe TextMessage.Strict("launch 🚀")
+            } finally {
+              try messageIn.cancel()
+              finally netOut.cancel()
+            }
+          }
+        }
+
         for {
           server <- Seq(false, true)
           control <- Seq(Opcode.Ping, Opcode.Pong)
