@@ -210,12 +210,10 @@ private[http] object Http2Blueprint {
       : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] = {
     val exposeTrailers = settings.http2Settings.exposeZeroLengthResponseTrailers
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (exposeTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
+      (renderer, request) => {
+        val stream = renderer(request)
+        (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
+      }
 
     BidiFlow.fromFlows(
       Flow[HttpRequest].statefulMap(() =>

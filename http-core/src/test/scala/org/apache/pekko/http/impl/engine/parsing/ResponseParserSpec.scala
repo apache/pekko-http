@@ -264,7 +264,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
 
       "a response with no reason phrase and no trailing space" in new Test {
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD,
-          HttpResponse(NotFound))
+          HttpResponse(NotFound).addAttribute(AttributeKeys.representationContentLength, 0L))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
