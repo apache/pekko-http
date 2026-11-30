@@ -1383,6 +1383,38 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    "reuse a connection after a HEAD response with chunked transfer metadata" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD, uri = "/report"))
+      expectWireData(
+        """HEAD /report HTTP/1.1
+          |Host: example.com
+          |User-Agent: pekko-http/test
+          |
+          |""")
+      sendWireData("HTTP/1.1 200 OK\nTransfer-Encoding: chunked\n\n")
+
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      val headBody = headResponse.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      headBody shouldEqual ByteString.empty
+
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 200 OK\nContent-Length: 5\n\nready")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      val getBody = getResponse.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      getBody shouldEqual ByteString("ready")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
     List(
       ("without Content-Length", Option.empty[Long]),
       ("with zero Content-Length", Some(0L)),
