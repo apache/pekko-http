@@ -694,6 +694,49 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         expectClientResponse().status should be(StatusCodes.InternalServerError)
       }
     }
+
+    "preserve a modeled Cache-Control field and the 404 body over HTTP/1.1 and HTTP/2" in new TestSetup {
+      import system.dispatcher
+
+      override def serverSettings: ServerSettings = super.serverSettings.withEnableHttp2(true)
+
+      override def handler: HttpRequest => Future[HttpResponse] = {
+        import Directives._
+        Route.toFunction {
+          path("missing-report") {
+            get {
+              respondWithHeader(headers.`Cache-Control`(headers.CacheDirectives.`max-age`(60))) {
+                complete(StatusCodes.NotFound, "Report not found")
+              }
+            }
+          }
+        }
+      }
+
+      def verifiedBody(protocol: HttpProtocol)(response: HttpResponse): Future[String] = {
+        response.protocol shouldBe protocol
+        response.status shouldBe StatusCodes.NotFound
+        response.headers.count(_.is("cache-control")) shouldBe 1
+        response.header[headers.`Cache-Control`].map(_.value) shouldBe Some("max-age=60")
+        Unmarshal(response.entity).to[String]
+      }
+
+      try {
+        val request = HttpRequest(uri = "/missing-report")
+        sendClientRequest(request)
+        verifiedBody(HttpProtocols.`HTTP/2.0`)(expectClientResponse()).futureValue shouldBe "Report not found"
+
+        val body = Source.single(request)
+          .via(clientConnectionBuilder.https())
+          .mapAsync(1)(verifiedBody(HttpProtocols.`HTTP/1.1`))
+          .runWith(Sink.head)
+          .futureValue
+        body shouldBe "Report not found"
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
   }
 
   case class ServerRequest(request: HttpRequest, promise: Promise[HttpResponse]) {
@@ -729,12 +772,12 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         .enableHttps(ExampleHttpContexts.exampleServerContext)
         .withSettings(serverSettings)
         .bind(handler).futureValue
-    lazy val clientFlow =
+    lazy val clientConnectionBuilder =
       Http().connectionTo("pekko.example.org")
         .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
         .withClientConnectionSettings(
           clientSettings.withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress)))
-        .http2()
+    lazy val clientFlow = clientConnectionBuilder.http2()
     lazy val clientRequestsOut = TestPublisher.probe[HttpRequest]()
     lazy val clientResponsesIn = TestSubscriber.probe[HttpResponse]()
     Source.fromPublisher(clientRequestsOut)
