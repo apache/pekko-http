@@ -1276,6 +1276,31 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    "keep the final Link after multiple HTTP/1.1 Early Hints" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.css>; rel=preload\n\n")
+      sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.js>; rel=preload\n\n")
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Length: 7
+          |Link: </theme.css>; rel=preload
+          |
+          |welcome""")
+
+      val response = expectResponse()
+      response.status shouldEqual StatusCodes.OK
+      response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      response.headers.filter(_.is("link")).map(_.value) shouldEqual List("</theme.css>; rel=preload")
+      val body = response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      body shouldEqual ByteString("welcome")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
     "keep final HTTP/1.1 responses associated after 103 Early Hints" in new TestSetup {
       sendStandardRequest()
       sendWireData(
