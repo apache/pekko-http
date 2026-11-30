@@ -213,7 +213,7 @@ private[http] object WebSocketClientBlueprint {
           setHandlers(in, out, this)
 
           override def onDownstreamFinish(cause: Throwable): Unit = {
-            if (openingDeadline.isDefined && !result.isCompleted)
+            if (!result.isCompleted)
               result.tryFailure(new RuntimeException("WebSocket opening handshake was cancelled before completion.",
                 cause))
             super.onDownstreamFinish(cause)
@@ -221,8 +221,8 @@ private[http] object WebSocketClientBlueprint {
 
           override def postStop(): Unit = {
             managedCompression.foreach(_.selected.trySuccess(None))
-            // TimerGraphStageLogic cancels the deadline on stop, so an unexpected terminal path must settle the result.
-            if (openingDeadline.isDefined && !result.isCompleted)
+            // No timer or further stream signal can settle a pending result once the stage has stopped.
+            if (!result.isCompleted)
               result.tryFailure(new RuntimeException("WebSocket opening handshake stopped before completion."))
             super.postStop()
           }
