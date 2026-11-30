@@ -951,6 +951,34 @@ class UriSpec extends AnyWordSpec with Matchers {
       uri.withFragment("otherFragment") shouldEqual Uri("http://host/path?query#otherFragment")
     }
 
+    "replace a raw query without changing its spelling or the other components" in {
+      val uri = Uri("https://example.org:8443/a%20b?previous=1#fragment")
+      val raw = "flag&empty=&path=%2f%2F&name=caf%C3%A9&text=one+two&text=one%2Btwo"
+
+      for (mode <- Seq(Uri.ParsingMode.Strict, Uri.ParsingMode.Relaxed)) {
+        val updated = uri.withRawQueryString(raw, mode)
+        updated.toString shouldBe
+        "https://example.org:8443/a%20b?flag&empty=&path=%2f%2F&name=caf%C3%A9&text=one+two&text=one%2Btwo#fragment"
+        updated.rawQueryString shouldBe Some(raw)
+        updated.query().getAll("text").reverse shouldBe List("one two", "one+two")
+        uri.withRawQueryString("", mode).toString shouldBe "https://example.org:8443/a%20b?#fragment"
+      }
+
+      val relaxedOnly = "name=" + '"' + "tea" + '"'
+      uri.withRawQueryString(relaxedOnly, Uri.ParsingMode.Relaxed).rawQueryString shouldBe Some("name=%22tea%22")
+      intercept[IllegalUriException] {
+        uri.withRawQueryString(relaxedOnly, Uri.ParsingMode.Strict)
+      }
+    }
+
+    "keep URI component verification when replacing a raw query" in {
+      val originForm = Uri("https://example.org//catalog?old=1").toHttpRequestTargetOriginForm
+      originForm.toString shouldBe "//catalog?old=1"
+      intercept[IllegalUriException] {
+        originForm.withRawQueryString("new=2")
+      }
+    }
+
     "return the correct effective port" in {
       Uri("http://host/").effectivePort shouldEqual 80
       Uri("ftp://host/").effectivePort shouldEqual 21

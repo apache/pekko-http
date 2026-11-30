@@ -38,3 +38,28 @@ class UriParserBenchmark {
   }
 
 }
+
+@State(Scope.Thread)
+@OutputTimeUnit(TimeUnit.NANOSECONDS)
+@BenchmarkMode(Array(Mode.AverageTime))
+class UriRawQueryUpdateBenchmark {
+  @Param(Array("empty", "short", "long", "escaped"))
+  var scenario = ""
+
+  private val uri = Uri("https://example.org/api/items?previous=value#fragment")
+  private var rawQuery = ""
+
+  @Setup
+  def setup(): Unit = {
+    rawQuery = scenario match {
+      case "empty"   => ""
+      case "short"   => "page=1&sort=name"
+      case "long"    => (1 to 32).map(i => s"key$i=value$i").mkString("&")
+      case "escaped" => "name=caf%C3%A9&path=%2fitems%2Factive&symbol=%F0%9F%8C%8D&text=two+words"
+      case other     => throw new IllegalArgumentException(other)
+    }
+  }
+
+  @Benchmark
+  def replaceRawQuery(): Uri = uri.withRawQueryString(rawQuery)
+}

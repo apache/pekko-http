@@ -100,6 +100,19 @@ public class UriTest {
   }
 
   @Test
+  public void testRawQueryReplacementPreservesSpellingAndParsingMode() {
+    Uri uri = Uri.create("https://example.com/catalog?old=1#section");
+    assertEquals(
+        "https://example.com/catalog?item=%2f&q=tea+cake#section",
+        uri.rawQueryString("item=%2f&q=tea+cake", true).toString());
+    assertEquals("https://example.com/catalog?#section", uri.rawQueryString("").toString());
+
+    String relaxedOnly = "item=" + '"' + "tea" + '"';
+    assertEquals(Optional.of("item=%22tea%22"), uri.rawQueryString(relaxedOnly).rawQueryString());
+    assertThrows(IllegalUriException.class, () -> uri.rawQueryString(relaxedOnly, true));
+  }
+
+  @Test
   public void testAddingQueryParams() {
     // #create-uri-with-query
     Uri uri = Uri.create("http://foo.com").query(Query.create(Pair.create("foo", "bar")));

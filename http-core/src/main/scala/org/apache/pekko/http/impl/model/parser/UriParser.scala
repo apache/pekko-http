@@ -83,7 +83,8 @@ private[http] final class UriParser(
    */
   def parseRawQueryString(): String = {
     rule(rawQueryString ~ EOI).run() match {
-      case Right(())   => parseSafeRawQueryString(sb.toString)
+      // The rule already set and normalized the raw query, including the explicitly empty case.
+      case Right(())   => _rawQueryString.get
       case Left(error) => fail(error, "rawQueryString")
     }
   }
