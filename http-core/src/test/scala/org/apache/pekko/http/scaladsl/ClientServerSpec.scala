@@ -794,13 +794,13 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
           toStrict(response.entity) shouldEqual HttpEntity("yeah")
 
           val request2 = HttpRequest(uri = s"http://$hostname:$port/abc")
-          Http().singleRequest(request2, settings = settings)
+          val response2Fut = Http().singleRequest(request2, settings = settings)
           serverInSub.request(1)
           serverIn.expectNext().uri shouldEqual Uri(s"http://$hostname:$port/abc")
 
-          serverOutSub.sendNext(HttpResponse(entity = "yeah"))
-          val response2 = responseFut.awaitResult(1.second.dilated)
-          toStrict(response2.entity) shouldEqual HttpEntity("yeah")
+          serverOutSub.sendNext(HttpResponse(entity = "second response"))
+          val response2 = response2Fut.awaitResult(1.second.dilated)
+          toStrict(response2.entity).data shouldEqual ByteString("second response")
 
           serverIn.expectComplete()
           serverOutSub.expectCancellation()
