@@ -64,6 +64,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   rather than as raw headers. Scala and Java constructors also accept empty lists. Response selection is
   unchanged: an empty field continues to use the same negotiation defaults as an absent field.
 
+* Built-in marshalling of open-charset media types now respects explicit `Accept-Charset` exclusions.
+  A higher-quality wildcard can select an unmentioned standard charset, while a named charset wins a tie.
+  If an open-charset representation has no acceptable charset, marshalling tries the other acceptable
+  representations and can return `406 Not Acceptable` if none is available. See
+  @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection.
+
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
