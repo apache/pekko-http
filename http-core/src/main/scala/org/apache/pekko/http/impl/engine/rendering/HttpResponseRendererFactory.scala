@@ -165,6 +165,13 @@ private[http] class HttpResponseRendererFactory(
 
           def render(h: HttpHeader) = r ~~ h
 
+          def isNonEmptyUpgradeAdvertisement(header: HttpHeader): Boolean =
+            header match {
+              case x: Upgrade   => x.protocols.nonEmpty
+              case x: RawHeader => x.is("upgrade") && x.value.nonEmpty
+              case _            => false
+            }
+
           def mustRenderTransferEncodingChunkedHeader =
             !omitTransferEncoding && entity.isChunked &&
             (!entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD) &&
@@ -176,6 +183,7 @@ private[http] class HttpResponseRendererFactory(
             var transferEncodingSeen: Boolean = false
             var dateSeen: Boolean = false
             var lastModified: DateTime = null
+            var upgradeAdvertisementRendered: Boolean = false
 
             val it = headers.iterator
             while (it.hasNext)
@@ -224,6 +232,12 @@ private[http] class HttpResponseRendererFactory(
                     (x.is("date")) || (x.is("server")) || (x.is("connection")) =>
                   suppressionWarning(log, x, "illegal RawHeader")
 
+                case x
+                    if !upgradeAdvertisementRendered && isNonEmptyUpgradeAdvertisement(x) &&
+                    protocol == `HTTP/1.1` && ctx.requestProtocol == `HTTP/1.1` &&
+                    status.intValue != StatusCodes.SwitchingProtocols.intValue =>
+                  upgradeAdvertisementRendered = r.renderHeaderAndCheckWritten(x)
+
                 case x =>
                   if (x.renderInResponses) render(x)
                   else log.warning("HTTP header '{}' is not allowed in responses", x)
@@ -258,9 +272,13 @@ private[http] class HttpResponseRendererFactory(
               close != ctx.closeRequested.shouldClose || // if we override an implicit HTTP/1.0 close
               protocol != ctx.requestProtocol // if we reply with a mismatching protocol (let's be very explicit in this case)
 
-            if (renderConnectionHeader)
-              r ~~ Connection ~~ (if (close) CloseBytes else KeepAliveBytes) ~~ CrLf
-            else if (connHeader != null && connHeader.hasUpgrade) {
+            if (renderConnectionHeader) {
+              r ~~ Connection ~~ (if (close) CloseBytes else KeepAliveBytes)
+              // RFC 9110 section 7.8 requires the upgrade option alongside a sent Upgrade field.
+              if (close && upgradeAdvertisementRendered && (connHeader ne null) && connHeader.hasUpgrade)
+                r ~~ ", upgrade"
+              r ~~ CrLf
+            } else if (connHeader != null && connHeader.hasUpgrade) {
               r ~~ connHeader
               HttpHeader.fastFind(classOf[ProtocolSwitchResponseHeader], headers) match {
                 case OptionVal.Some(header) => closeMode = SwitchToOtherProtocol(header.handlerFor(ctx.response))
