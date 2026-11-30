@@ -136,6 +136,37 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "compare weak and strong validators differently in lists over HTTP/1.1" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(tag) { inner }
+      val weakList = "\"old\", W/\"fresh\""
+
+      Get("/revision").addHeader(RawHeader("If-None-Match", weakList)) ~!> route ~> check {
+        status shouldBe NotModified
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        header[ETag] shouldBe Some(ETag("fresh"))
+        responseEntity.isKnownEmpty shouldBe true
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", weakList)) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "\"old\", \"fresh\"")) ~!> route ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
