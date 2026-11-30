@@ -433,6 +433,13 @@ final case class Authorization(credentials: HttpCredentials) extends jm.headers.
 // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2
 object `Cache-Control` extends ModeledCompanion[`Cache-Control`] {
   def apply(first: CacheDirective, more: CacheDirective*): `Cache-Control` = apply(Seq(first +: more: _*))
+  override def parseFromValueString(value: String): Either[List[ErrorInfo], `Cache-Control`] =
+    super.parseFromValueString(value) match {
+      // A legal field with no directives is accepted as raw, not as a modeled Cache-Control value.
+      case Left(Nil) => Left(ErrorInfo("Cache-Control requires at least one directive") :: Nil)
+      case result    => result
+    }
+
   implicit val directivesRenderer: Renderer[immutable.Iterable[CacheDirective]] =
     Renderer.defaultSeqRenderer[CacheDirective] // cache
 }

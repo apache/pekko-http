@@ -27,7 +27,7 @@ import pekko.http.impl.engine.http2.RequestParsing.ParseRequestResult
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ Accept, Cookie, Host, `Raw-Request-URI` }
+import pekko.http.scaladsl.model.headers.{ Accept, `Cache-Control`, CacheDirectives, Cookie, Host, `Raw-Request-URI`, RawHeader }
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
@@ -45,12 +45,15 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         data: Source[ByteString, Any],
         attributes: Attributes,
         uriParsingMode: Uri.ParsingMode,
-        settings: ServerSettings): RequestParsing.ParseRequestResult = {
+        settings: ServerSettings,
+        onIllegalHeader: Option[ErrorInfo => Unit] = None): RequestParsing.ParseRequestResult = {
       val (serverSettings, parserSettings) = {
         val ps = settings.parserSettings.withUriParsingMode(uriParsingMode)
         (settings.withParserSettings(ps), ps)
       }
-      val headerParser = HttpHeaderParser(parserSettings, log)
+      val headerParser = onIllegalHeader.fold(HttpHeaderParser(parserSettings, log)) { handler =>
+        HttpHeaderParser.prime(HttpHeaderParser.unprimed(parserSettings, log, handler))
+      }
 
       val encoder = new HPackEncodingSupport {}
       val frame =
@@ -79,8 +82,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         data: Source[ByteString, Any] = Source.empty,
         attributes: Attributes = Attributes(),
         uriParsingMode: Uri.ParsingMode = Uri.ParsingMode.Relaxed,
-        settings: ServerSettings = ServerSettings(system)): HttpRequest =
-      parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
+        settings: ServerSettings = ServerSettings(system),
+        onIllegalHeader: Option[ErrorInfo => Unit] = None): HttpRequest =
+      parse(keyValuePairs, data, attributes, uriParsingMode, settings, onIllegalHeader) match {
         case RequestParsing.OkRequest(req)      => req
         case RequestParsing.BadRequest(info, _) => fail(s"Failed parsing request: $info")
       }
@@ -147,6 +151,21 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       val javaRequest: pekko.http.javadsl.model.HttpRequest = request
       val javaHeaders = javaRequest.getHeaders().iterator().asScala
       javaHeaders.filter(_.is("accept-language")).map(_.value()).toVector shouldBe expected
+    }
+
+    "retain zero-directive Cache-Control before the modeled field without warning" in {
+      for (value <- Seq("", ",", ", ,")) {
+        val warnings = Vector.newBuilder[ErrorInfo]
+        val request = parseExpectOk(
+          Vector(
+            ":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/",
+            "cache-control" -> value, "cache-control" -> "max-age=60"),
+          onIllegalHeader = Some(warning => { warnings += warning; () }))
+        val populated = `Cache-Control`(CacheDirectives.`max-age`(60))
+        request.headers.filter(_.is("cache-control")) shouldBe Seq(RawHeader("cache-control", value), populated)
+        request.header[`Cache-Control`] shouldBe Some(populated)
+        warnings.result() shouldBe empty
+      }
     }
 
     "decode non-ASCII octets in a header value as the HTTP/1.1 parser does" should {
