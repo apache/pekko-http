@@ -183,6 +183,16 @@ class RouteDirectivesSpec extends AnyWordSpec with GenericRoutingSpec {
       }
     }
 
+    "return a relative Location and matching fallback link for See Other after POST" in {
+      Post("/purchase", "order") ~!> {
+        post { redirect(Uri("receipt"), SeeOther) }
+      } ~> check {
+        status.intValue shouldEqual 303
+        header[Location].map(_.uri.toString) shouldEqual Some("receipt")
+        responseAs[String] should include("<a href=\"receipt\">")
+      }
+    }
+
     "produce proper 'NotModified' redirections" in {
       Get() ~> {
         redirect("/foo", NotModified)
