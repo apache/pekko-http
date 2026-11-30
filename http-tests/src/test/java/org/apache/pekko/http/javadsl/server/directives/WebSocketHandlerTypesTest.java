@@ -156,15 +156,19 @@ public class WebSocketHandlerTypesTest extends JUnitJupiterRouteTest {
     ServerBinding binding =
         http.newServerAt("127.0.0.1", 0).bind(route).toCompletableFuture().get(3, TimeUnit.SECONDS);
     try {
-      // reads the whole reply, which may arrive streamed over a real connection
-      Sink<Message, CompletionStage<String>> firstText =
+      // Read each complete reply, which may arrive streamed over a real connection.
+      Sink<Message, CompletionStage<List<String>>> replies =
           Flow.of(Message.class)
               .flatMapConcat(WebSocketHandlerTypesTest::fullText)
-              .toMat(Sink.head(), Keep.right());
-      Flow<Message, TextMessage, CompletionStage<String>> client =
-          Flow.fromSinkAndSourceMat(firstText, clientSource("hi"), Keep.left());
+              .take(2)
+              .toMat(Sink.seq(), Keep.right());
+      // Send one text message with no chunks, not an empty stream of messages.
+      Source<TextMessage, NotUsed> messages =
+          Source.single(TextMessage.create(Source.<String>empty())).concat(clientSource("hi"));
+      Flow<Message, TextMessage, CompletionStage<List<String>>> client =
+          Flow.fromSinkAndSourceMat(replies, messages, Keep.left());
 
-      Pair<CompletionStage<WebSocketUpgradeResponse>, CompletionStage<String>> result =
+      Pair<CompletionStage<WebSocketUpgradeResponse>, CompletionStage<List<String>>> result =
           http.singleWebSocketRequest(
               WebSocketRequest.create(
                       "ws://127.0.0.1:" + binding.localAddress().getPort() + "/protocol")
@@ -177,7 +181,8 @@ public class WebSocketHandlerTypesTest extends JUnitJupiterRouteTest {
       assertTrue(upgrade.isValid());
       assertEquals(StatusCodes.SWITCHING_PROTOCOLS, upgrade.response().status());
       assertEquals(Optional.of("echo"), upgrade.chosenSubprotocol());
-      assertEquals("HI", result.second().toCompletableFuture().get(3, TimeUnit.SECONDS));
+      List<String> received = result.second().toCompletableFuture().get(3, TimeUnit.SECONDS);
+      assertEquals(List.of("", "HI"), received);
     } finally {
       binding.unbind().toCompletableFuture().get(3, TimeUnit.SECONDS);
     }
