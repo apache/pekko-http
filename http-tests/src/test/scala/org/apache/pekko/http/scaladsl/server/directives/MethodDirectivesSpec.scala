@@ -41,6 +41,26 @@ class MethodDirectivesSpec extends RoutingSpec {
     }
   }
 
+  "a 405 response" should {
+    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols }
+
+    "preserve an explicitly empty Allow on an HTTP/1.1 405 response" in {
+      val disabledResource = path("disabled") {
+        respondWithHeader(Allow()) {
+          complete(StatusCodes.MethodNotAllowed, "Resource temporarily disabled")
+        }
+      }
+
+      Get("/disabled") ~!> disabledResource ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.MethodNotAllowed
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods) shouldEqual Some(Seq.empty[HttpMethod])
+        responseAs[String] shouldEqual "Resource temporarily disabled"
+      }
+    }
+  }
+
   "head" should {
     val headRoute = head {
       complete(HttpEntity.Default(
