@@ -1553,6 +1553,40 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       })
     }
 
+    "render the client User-Agent" should {
+      import pekko.http.scaladsl.model.headers.`User-Agent`
+
+      val configured = `User-Agent`("configured-client/1.0")
+      val explicit = `User-Agent`("explicit-client/2.0")
+      val cases: Seq[(String, Option[`User-Agent`], Option[`User-Agent`], List[String])] = Seq(
+        ("omit an explicitly disabled default", None, None, List.empty[String]),
+        ("use the configured value without a request header", Some(configured), None, List("configured-client/1.0")),
+        ("keep an explicit request value with no default", None, Some(explicit), List("explicit-client/2.0")),
+        ("send exactly one explicit value instead of a configured default", Some(configured), Some(explicit),
+          List("explicit-client/2.0")))
+
+      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
+        name in StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup with NetProbes {
+            override def settings = super.settings.withUserAgentHeader(defaultAgent)
+          }
+
+          try {
+            setup.user.emitRequest(HttpRequest(
+              uri = "https://www.example.com/client-info", headers = requestAgent.toList))
+            val headers = setup.network.expectDecodedResponseHEADERSPairs(1)
+            headers.filter(_._1.equalsIgnoreCase("user-agent")) shouldBe
+            expected.map(value => "user-agent" -> value)
+            setup.network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+            setup.user.expectResponse().status shouldBe StatusCodes.OK
+          } finally {
+            setup.network.fromNet.sendComplete()
+            setup.network.toNet.cancel()
+          }
+        }
+      }
+    }
+
     "support for configurable ping" should {
       "send pings when there is an active but slow stream from client".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
