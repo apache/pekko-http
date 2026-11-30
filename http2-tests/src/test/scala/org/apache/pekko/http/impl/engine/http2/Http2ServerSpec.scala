@@ -960,6 +960,34 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         }
       })
 
+    "send a single-range 206 with distinct representation and content lengths".inAssertAllStagesStopped(
+      new TestSetup with HandlerFunctionSupport {
+        import scala.concurrent.Future
+
+        import pekko.http.scaladsl.server.Directives.{ complete, withRangeSupport }
+        import pekko.http.scaladsl.server.Route
+
+        override def handler: HttpRequest => Future[HttpResponse] =
+          Route.toFunction(withRangeSupport {
+            complete(HttpEntity(ContentTypes.`application/octet-stream`, ByteString("abcdefghij")))
+          })(system)
+
+        val streamId = 1
+        val request = Get("https://www.example.com/document").addHeader(RawHeader("range", "bytes=3-5"))
+        network.sendRequestHEADERS(streamId, request, endStream = true)
+
+        val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false)
+        val expectedFields = Seq(
+          ":status" -> "206",
+          "content-range" -> "bytes 3-5/10",
+          "content-length" -> "3",
+          "content-type" -> "application/octet-stream")
+        expectedFields.foreach { case (name, value) =>
+          responseHeaders.filter(_._1 == name) shouldEqual Seq(name -> value)
+        }
+        network.expectDATA(streamId, endStream = true, ByteString("def"))
+      })
+
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         val streamId = 1
