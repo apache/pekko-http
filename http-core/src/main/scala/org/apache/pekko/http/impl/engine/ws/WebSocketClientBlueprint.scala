@@ -109,6 +109,9 @@ private[http] object WebSocketClientBlueprint {
     val hostHeader = Host(uri.authority.normalizedFor(uri.scheme))
     val renderedInitialRequest =
       HttpRequestRendererFactory.renderStrict(RequestRenderingContext(initialRequest, hostHeader), settings, log)
+    val allowedSubprotocols =
+      if (subprotocol.isDefined || extraHeaders.isEmpty) subprotocols
+      else Handshake.Client.subprotocolOffers(initialRequest.headers)
 
     class UpgradeStage extends SimpleLinearGraphStage[ByteString] {
 
@@ -167,7 +170,9 @@ private[http] object WebSocketClientBlueprint {
               case ResponseStart(status, protocol, attributes, headers, entity, close) =>
                 val response = new HttpResponse(status, headers, attributes, HttpEntity.Empty, protocol)
                 val validated =
-                  Handshake.Client.validateResponse(response, subprotocols, key, offeredExtensions).flatMap {
+                  Handshake.Client.validateResponse(
+                    response, allowedSubprotocols, key, offeredExtensions,
+                    requireSubprotocol = subprotocols.nonEmpty).flatMap {
                     negotiated =>
                       managedCompression match {
                         case Some(managed) =>

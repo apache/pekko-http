@@ -68,6 +68,17 @@ Use @scala[`WebSocketRequest.extraHeaders`]@java[`WebSocketRequest.addHeader`] t
 `Authorization` or `Origin`. Pekko HTTP generates `Sec-WebSocket-Key` and `Sec-WebSocket-Version` for the opening
 handshake; caller-supplied headers with either of these names are not sent, regardless of name casing.
 
+Use @scala[`WebSocketRequest.subprotocol`]@java[`WebSocketRequest.requestSubprotocol`] to require the server to
+select one of the explicitly requested subprotocols. Additional `Sec-WebSocket-Protocol` fields that can be
+rendered in requests are still sent, but a choice offered only in those fields does not satisfy the requirement.
+
+To offer optional alternatives, leave the explicit requirement unset and put all choices in additional
+`Sec-WebSocket-Protocol` request fields. Use valid comma-separated lists of subprotocol names for raw header
+values (see [RFC 6455 section 4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1)). Pekko HTTP counts
+only offers from fields that are sent and parse as valid lists. The server can select one of those case-sensitive
+offers or select none. If the client rejects the server's subprotocol choice, the error lists the recognized
+offers, not the raw request header values.
+
 ## Opening handshake timeout
 
 Set `pekko.http.client.websocket.opening-timeout` to bound how long the client waits for a complete upgrade
