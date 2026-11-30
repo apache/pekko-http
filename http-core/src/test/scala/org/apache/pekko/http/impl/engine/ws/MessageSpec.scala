@@ -104,6 +104,34 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           pushInput(input)
           expectMessage(BinaryMessage.Strict(ByteString.empty))
         }
+        for (server <- Seq(false, true)) {
+          val side = if (server) "server side, masked" else "client side, unmasked"
+          s"deliver a complete empty binary message before the next binary message ($side)" in new TestSetup {
+            protected def serverSide: Boolean = server
+
+            val next = ByteString("next")
+            val input =
+              if (server) {
+                val emptyFrame = ByteString(0x82, 0x80, 0x10, 0x20, 0x30, 0x40)
+                // The second payload is "next" XORed with 0x50607080.
+                val nextFrame = ByteString(0x82, 0x84, 0x50, 0x60, 0x70, 0x80, 0x3E, 0x05, 0x08, 0xF4)
+                emptyFrame ++ nextFrame
+              } else
+                frame(Opcode.Binary, ByteString.empty, fin = true, mask = false) ++
+                frame(Opcode.Binary, next, fin = true, mask = false)
+
+            try {
+              // Both complete frames arrive in a single read.
+              pushInput(input)
+
+              expectBinaryMessage(BinaryMessage.Strict(ByteString.empty))
+              expectBinaryMessage(BinaryMessage.Strict(next))
+            } finally {
+              try messageIn.cancel()
+              finally netOut.cancel()
+            }
+          }
+        }
         for {
           server <- Seq(false, true)
           payload <- Seq(ByteString.empty, ByteString("payload"))
