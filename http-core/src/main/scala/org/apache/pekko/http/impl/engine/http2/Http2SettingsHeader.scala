@@ -38,8 +38,11 @@ private[pekko] object Http2SettingsHeader {
   /** as described in RFC4648 5. - https://tools.ietf.org/html/rfc4648#section-5 */
   private val base64UrlStringDecoder: Base64Parsing.Decoder = Base64Parsing.decodeString(base64url)
 
-  def headerValueToBinary(value: String): ByteString =
-    ByteString(base64UrlStringDecoder(value.toCharArray))
+  def headerValueToBinary(value: String): ByteString = {
+    val bytes = base64UrlStringDecoder(value.toCharArray)
+    // The decoder returns a fresh array for nonempty output, so ownership can pass to the ByteString.
+    if (bytes.isEmpty) ByteString.empty else ByteString.fromArrayUnsafe(bytes)
+  }
 
   def parse(value: String, log: LoggingAdapter): Try[Seq[Setting]] = Try {
     // Historical h2c Upgrade: HTTP2-Settings carries a base64url-encoded SETTINGS frame payload.
