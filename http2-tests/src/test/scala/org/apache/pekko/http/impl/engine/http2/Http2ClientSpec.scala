@@ -1417,6 +1417,21 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
       })
 
+      "expose trailers without DATA or Content-Length".inAssertAllStagesStopped(new WaitingForResponseSetup {
+        network.sendHEADERS(streamId, endStream = false,
+          Seq(RawHeader(":status", "200"), RawHeader("trailer", "etag")))
+
+        val response = user.expectResponse()
+        response.status shouldBe StatusCodes.OK
+        response.headers.exists(_.is("etag")) shouldBe false
+        response.entity shouldBe a[Chunked]
+        val chunks = response.entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq)
+
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader("etag", "\"response-v1\"")))
+
+        chunks.futureValue shouldBe Seq(LastChunk(trailer = Seq(headers.ETag("response-v1"))))
+      })
+
     }
 
     "transport failure diagnostics" should {
