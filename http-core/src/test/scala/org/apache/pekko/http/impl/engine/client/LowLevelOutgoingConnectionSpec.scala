@@ -256,6 +256,30 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves both Content-Language tags from separate response fields" in new TestSetup {
+        sendStandardRequest()
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Content-Language: en
+            |Content-Language: en
+            |Content-Type: text/plain
+            |Content-Length: 7
+            |
+            |Receipt""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.OK
+        val tags = response.headers[`Content-Language`].flatMap(_.languages)
+        tags.map(tag => (tag.primaryTag, tag.subTags)) shouldBe Seq(("en", Nil), ("en", Nil))
+        val entity = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        entity.data shouldBe ByteString("Receipt")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
       "has a response with a chunked entity" in new TestSetup {
         sendStandardRequest()
         sendWireData(
