@@ -27,6 +27,7 @@ import pekko.event.NoLogging
 import pekko.stream.ClosedShape
 import pekko.stream.TLSProtocol._
 import pekko.stream.testkit._
+import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.stream.scaladsl._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.HttpMethods._
@@ -422,6 +423,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
     }
+
+    "complete an HTTP/1.1 fixed-length body when the peer closes after its final segment" in
+    StreamTestKit.assertAllStagesStopped(new TestSetup {
+      val first = ByteString("first body segment")
+      val last = ByteString("last body segment")
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Type: application/octet-stream
+          |Content-Length: 35
+          |
+          |""")
+      val received = expectResponse()
+      received.status shouldBe StatusCodes.OK
+      received.protocol shouldBe HttpProtocols.`HTTP/1.1`
+      received.entity shouldBe a[HttpEntity.Default]
+      received.entity.contentLengthOption shouldBe Some(35L)
+
+      val body = TestSubscriber.probe[ByteString]()
+      received.entity.dataBytes.runWith(Sink.fromSubscriber(body))
+      body.request(3)
+      sendWireData(first)
+      body.expectNext(first)
+
+      // The peer completes its transport input only after sending all the declared bytes.
+      sendWireData(last)
+      closeNetworkInput()
+
+      body.expectNext(last).expectComplete()
+      responses.expectComplete()
+      netOut.expectComplete()
+      requestsSub.expectCancellation()
+    })
 
     "close the connection if response entity stream has been cancelled" in new TestSetup {
       // two requests are sent in order to make sure that connection
