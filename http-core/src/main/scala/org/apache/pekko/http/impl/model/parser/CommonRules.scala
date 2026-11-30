@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.impl.model.parser
 
-import java.time.{ Instant, LocalDateTime, ZoneOffset }
+import java.time.{ Instant, LocalDateTime, YearMonth, ZoneOffset }
 
 import scala.collection.immutable.TreeMap
 
@@ -109,19 +109,28 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // but more lenient where we have already seen differing implementations in the field
   // ******************************************************************************************
 
-  def `HTTP-date`: Rule1[DateTime] = rule {
-    (`rfc850-date` | `legacy-HTTP-date`(allowNormalizedAsctimeDay = true)) ~ OWS
+  def `HTTP-date`: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = false) }
+
+  // Only Date opts in. The other date-valued headers and cookie expiry keep their existing behavior.
+  def dateHeaderValue: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = true) }
+
+  private def parseHttpDate(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
+    (`rfc850-date`(normalizeLeapSecond) |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = true, normalizeLeapSecond = normalizeLeapSecond)) ~ OWS
   }
 
-  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean): Rule1[DateTime] = rule {
-    `IMF-fixdate` | parseAsctimeDate(allowNormalizedAsctimeDay) | '0' ~ push(DateTime.MinValue)
-  }
+  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] =
+    rule {
+      `IMF-fixdate`(normalizeLeapSecond) | parseAsctimeDate(allowNormalizedAsctimeDay, normalizeLeapSecond) |
+      '0' ~ push(DateTime.MinValue)
+    }
 
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
   // the date shape changes.
-  def `IMF-fixdate` = rule { // mixture of the spec-ed `IMF-fixdate` and `rfc850-date`
+  private def `IMF-fixdate`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
     (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ ("GMT" | "UTC") ~> {
-      (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
+      (wkday, day, month, year, hour, min, sec) =>
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
@@ -149,9 +158,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def minute = rule { digit2 }
   def second = rule { digit2 }
 
-  private def `rfc850-date` = rule {
+  private def `rfc850-date`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
     `day-name-l` ~ ", " ~ digit2 ~ '-' ~ month ~ '-' ~ digit2 ~ ' ' ~ `time-of-day` ~ " GMT" ~> {
-      (wkday, day, month, twoDigitYear, hour, min, sec) =>
+      (wkday: Int, day: Int, month: Int, twoDigitYear: Int, hour: Int, min: Int, sec: Int) =>
         markTimeDependentDate()
         val cutoff = LocalDateTime.ofInstant(rfc850Now, ZoneOffset.UTC).plusYears(50)
         val recentYear = cutoff.getYear - Math.floorMod(cutoff.getYear - twoDigitYear, 100)
@@ -161,7 +170,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
           withinYear(month, day, hour, min, sec) > withinYear(
             cutoff.getMonthValue, cutoff.getDayOfMonth, cutoff.getHour, cutoff.getMinute, cutoff.getSecond)
         val year = if (beyondCutoff) recentYear - 100 else recentYear
-        createDateTime(year, month, day, hour, min, sec, wkday)
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
@@ -172,12 +181,13 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     "Sunday" ~ push(0) | "Monday" ~ push(1) | "Tuesday" ~ push(2) | "Wednesday" ~ push(3) | "Thursday" ~ push(4) |
     "Friday" ~ push(5) | "Saturday" ~ push(6))
 
-  private def parseAsctimeDate(allowNormalizedDay: Boolean): Rule1[DateTime] = rule {
+  private def parseAsctimeDate(allowNormalizedDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
     // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
     // Only the HTTP-date rule accepts that normalized form, not the cookie expiry fallback.
     `day-name` ~ ' ' ~
     (date3 | test(allowNormalizedDay) ~ month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
-      (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
+      (wkday, month, day, hour, min, sec, year) =>
+        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
     }
   }
 
@@ -342,7 +352,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // Cookie receivers accept one or two digits per time component and interpret dates as UTC (RFC 6265, section 5.1.1).
   // Keep this separate from HTTP-date: this only extends the existing date shapes, not the full token algorithm.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
-    (`cookie-IMF-fixdate` | `cookie-asctime-date` | `legacy-HTTP-date`(allowNormalizedAsctimeDay = false) |
+    (`cookie-IMF-fixdate` | `cookie-asctime-date` |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, normalizeLeapSecond = false) |
     zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
@@ -586,8 +597,22 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   private def digitInt(c: Char): Int = c - '0'
 
-  private def createDateTime(year: Int, month: Int, day: Int, hour: Int, min: Int, sec: Int, wkday: Int) = {
-    val dt = DateTime(year, month, day, hour, min, sec)
+  private def createDateTime(
+      year: Int,
+      month: Int,
+      day: Int,
+      hour: Int,
+      min: Int,
+      sec: Int,
+      wkday: Int,
+      normalizeLeapSecond: Boolean = false): DateTime = {
+    // A positive UTC leap second belongs at the end of a month. DateTime represents ordinary epoch
+    // seconds, so retain the same calendar day and use its last representable second.
+    val normalizedSecond =
+      if (sec == 60 && normalizeLeapSecond && hour == 23 && min == 59 && year >= 1972 &&
+        day == YearMonth.of(year, month).lengthOfMonth) 59
+      else sec
+    val dt = DateTime(year, month, day, hour, min, normalizedSecond)
     if (dt.weekday != wkday)
       throw ParsingException(s"Illegal weekday in date $dt: is '${DateTime.weekday(wkday)}' but " +
         s"should be '${DateTime.weekday(dt.weekday)}'")

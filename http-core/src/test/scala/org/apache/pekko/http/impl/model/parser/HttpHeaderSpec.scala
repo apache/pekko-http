@@ -39,6 +39,40 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
   val `application/vnd.spray` = MediaType.applicationBinary("vnd.spray", MediaType.Compressible)
   val PROPFIND = HttpMethod.custom("PROPFIND")
 
+  "normalize a UTC leap second in Date across all three HTTP-date forms" in {
+    val canonical = "Sat, 31 Dec 2016 23:59:59 GMT"
+    val clicks = 1483228799000L
+
+    def assertDate(header: Date): Unit = {
+      header.value shouldBe canonical
+      header.date.second shouldBe 59
+      header.date.clicks shouldBe clicks
+    }
+
+    for (value <- Seq("Sat, 31 Dec 2016 23:59:60 GMT", "Sat Dec 31 23:59:60 2016")) {
+      HttpHeader.parse("Date", value) match {
+        case HttpHeader.ParsingResult.Ok(header: Date, Nil) => assertDate(header)
+        case other                                          => fail(s"Expected a modeled Date without warnings, got $other")
+      }
+    }
+
+    val rfc850 = new HeaderParser("Saturday, 31-Dec-16 23:59:60 GMT" + org.parboiled2.EOI) {
+      override protected def rfc850Now: Instant = Instant.parse("2026-01-01T00:00:00Z")
+    }
+    HeaderParser.dispatch(rfc850, "date") match {
+      case HeaderParser.Success(header: Date) => assertDate(header)
+      case other                              => fail(s"Expected a modeled Date, got $other")
+    }
+
+    pekko.http.javadsl.model.HttpHeader.parse("Date", "Tue, 30 Jun 2015 23:59:60 GMT") match {
+      case header: pekko.http.javadsl.model.headers.Date =>
+        header.date().second() shouldBe 59
+        header.date().clicks() shouldBe 1435708799000L
+        header.value() shouldBe "Tue, 30 Jun 2015 23:59:59 GMT"
+      case other => fail(s"Expected a Java Date, got $other")
+    }
+  }
+
   "RFC 850 uses a rolling UTC timestamp cutoff without changing cookie expiry" in {
     def parseAt(now: String, name: String, value: String): HeaderParser.Result =
       HeaderParser.dispatch(new HeaderParser(value + org.parboiled2.EOI) {
