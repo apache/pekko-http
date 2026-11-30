@@ -104,23 +104,36 @@ trait CacheConditionDirectives {
           addResponseHeaders)(route)
 
         def isGetOrHead = method == HEAD || method == GET
+        val isQuery = method == QUERY
+        def hasSelectedRepresentation = eTag.isDefined || lastModified.isDefined
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
         def step1(): Route =
           header[`If-Match`] match {
-            case Some(`If-Match`(im)) if eTag.isDefined =>
+            // A wildcard asks whether a representation exists, not about the strength of its tag.
+            case Some(`If-Match`(EntityTagRange.`*`)) if isQuery && hasSelectedRepresentation => step3()
+            case Some(`If-Match`(im)) if eTag.isDefined                                       =>
               if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
-            case _ => step2()
+            case Some(_) if isQuery && lastModified.isDefined => complete412()
+            case _                                            => step2()
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && !unmodified(ius) => complete412()
-            case _                                                                              => step3()
+            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined =>
+              val preconditionFailed =
+                if (isQuery)
+                  // Step 1 handles modeled If-Match. Raw fields can also reach this route, including
+                  // application-supplied fields; retain field-presence precedence without reparsing.
+                  lastModified.get > ius && !request.headers.exists(_.is("if-match"))
+                else !unmodified(ius)
+              if (preconditionFailed) complete412() else step3()
+            case _ => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {
-            case Some(`If-None-Match`(inm)) if eTag.isDefined =>
+            case Some(`If-None-Match`(EntityTagRange.`*`)) if isQuery && hasSelectedRepresentation => complete412()
+            case Some(`If-None-Match`(inm)) if eTag.isDefined                                      =>
               if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
               else if (isGetOrHead) complete304()
               else complete412()
@@ -134,10 +147,15 @@ trait CacheConditionDirectives {
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
+          if (isGetOrHead || isQuery) {
             header[`If-Modified-Since`] match {
-              case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
-              case _                                                                           => step5()
+              // RFC 10008 section 2.6 and appendix A.5 extend date revalidation to QUERY.
+              case Some(`If-Modified-Since`(ims))
+                  if lastModified.isDefined &&
+                  (if (isQuery) lastModified.get <= ims && !request.headers.exists(_.is("if-none-match"))
+                   else unmodified(ims)) =>
+                complete304()
+              case _ => step5()
             }
           } else step5()
         def step5(): Route =
@@ -152,7 +170,18 @@ trait CacheConditionDirectives {
               case _ => step6()
             }
           else step6()
-        def step6(): Route = addResponseHeaders(route)
+        def step6(): Route = {
+          val withValidators = addResponseHeaders(route)
+          if (isQuery && header[Range].isDefined)
+            header[`If-Range`] match {
+              case Some(`If-Range`(Left(_))) if eTag.isDefined =>
+                mapRequest(_.addAttribute(RangeDirectives.queryIfRangeEntityTag, eTag.get))(withValidators)
+              case Some(`If-Range`(Right(_))) if lastModified.isDefined =>
+                mapRequest(_.addAttribute(RangeDirectives.queryIfRangeLastModified, lastModified.get))(withValidators)
+              case _ => withValidators
+            }
+          else withValidators
+        }
 
         step1()
       }

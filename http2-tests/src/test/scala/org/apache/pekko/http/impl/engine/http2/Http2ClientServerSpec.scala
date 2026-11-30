@@ -300,6 +300,39 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+
+    "exchange a QUERY payload and advertised result metadata over HTTP/2" in new TestSetup {
+      try {
+        val contentType = ContentTypes.`text/plain(UTF-8)`
+        val queryBody = HttpEntity(contentType, "limit=2")
+        val plain = headers.`Accept-Query`(MediaTypes.`text/plain`)
+        val json = headers.`Accept-Query`(MediaTypes.`application/json`)
+        val combined = headers.`Accept-Query`(MediaTypes.`text/plain`, MediaTypes.`application/json`)
+        val resultUri = headers.`Content-Location`(Uri("/reports/results/latest"))
+        val equivalentUri = headers.Location(Uri("/reports/saved/blue"))
+        sendClientRequest(HttpRequest(HttpMethods.QUERY, "/reports?tenant=blue", entity = queryBody))
+
+        val incoming = expectServerRequest()
+        incoming.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        incoming.request.method shouldBe HttpMethods.QUERY
+        incoming.request.uri.path.toString shouldBe "/reports"
+        incoming.request.uri.rawQueryString shouldBe Some("tenant=blue")
+        incoming.request.entity.toStrict(3.seconds).futureValue shouldBe queryBody
+        incoming.sendResponse(HttpResponse(headers = List(plain, resultUri, json, equivalentUri), entity = "result"))
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        response.headers.filter(_.is("accept-query")) shouldBe Seq(combined)
+        response.header[headers.`Content-Location`] shouldBe Some(resultUri)
+        response.header[headers.Location] shouldBe Some(equivalentUri)
+        response.entity.toStrict(3.seconds).futureValue shouldBe HttpEntity(contentType, "result")
+      } finally {
+        clientRequestsOut.sendComplete()
+        binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "preserve repeated Set-Cookie field order across an HTTP/2 response" in new TestSetup {
       try {
         val theme = headers.`Set-Cookie`(headers.HttpCookie("theme", "dark"))
