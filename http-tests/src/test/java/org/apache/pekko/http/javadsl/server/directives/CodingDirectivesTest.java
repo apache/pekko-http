@@ -149,7 +149,10 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
             .withEntity(compressedDeflate);
     route
         .run(deflateRequest)
-        .assertStatusCode(400)
+        .assertStatusCode(415)
+        .assertHeaderExists(
+            AcceptEncoding.create(
+                HttpEncodings.GZIP.toRange(), HttpEncodings.IDENTITY.toRange().withQValue(0f)))
         .assertEntity("The request's Content-Encoding is not supported. Expected:\ngzip");
   }
 

@@ -16,6 +16,7 @@ package directives
 
 import scala.concurrent.Promise
 import scala.concurrent.duration._
+import scala.util.Success
 
 import org.apache.pekko
 import pekko.http.impl.util._
@@ -240,6 +241,97 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         rejections shouldEqual Seq(
           UnsupportedRequestEncodingRejection(gzip),
           UnsupportedRequestEncodingRejection(identity))
+      }
+    }
+  }
+
+  "the default rejection handler for request encodings" should {
+    "advertise when the route requires encoded request content" in {
+      val gzipOnly = Route.seal(decodeRequestWith(Gzip) { echoRequestContent })
+
+      Post("/", "ordinary upload") ~> gzipOnly ~> check {
+        status shouldBe UnsupportedMediaType
+        response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+        Some(Seq(HttpEncodingRange(gzip), identity.withQValue(0f)))
+      }
+      Post("/", helloGzipped) ~> `Content-Encoding`(gzip) ~> gzipOnly ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "Hello"
+        response.header[`Accept-Encoding`] shouldBe None
+      }
+    }
+
+    "advertise only the route's supported codings in their first spelling and drain the entity" in {
+      val custom = HttpEncoding.custom("Example-Codec")
+      val sameCoding = HttpEncoding.custom("example-codec")
+      val upload = path("upload") {
+        (requestEncodedWith(custom) | requestEncodedWith(sameCoding) | decodeRequestWith(NoCoding)) { yeah }
+      }
+      val other = path("other") {
+        decodeRequestWith(Gzip) { yeah }
+      }
+      val bodyChunks = Vector(ByteString("ordinary "), ByteString("upload"))
+      val drainedChunks = Promise[Vector[ByteString]]()
+      val terminated = Promise[pekko.Done]()
+      val data = Source.unfold(Vector.empty[ByteString]) { emitted =>
+        if (emitted.size < bodyChunks.size) {
+          val next = bodyChunks(emitted.size)
+          Some((emitted :+ next, next))
+        } else {
+          drainedChunks.success(emitted)
+          None
+        }
+      }.watchTermination((_, done) => terminated.completeWith(done))
+      val entity = HttpEntity(`application/octet-stream`, data)
+      val request = Post("/upload", entity).addHeader(`Content-Encoding`(HttpEncoding.custom("other-codec")))
+
+      request ~> Route.seal(upload ~ other) ~> check {
+        status shouldBe UnsupportedMediaType
+        response.headers.filter(_.is("accept-encoding")) shouldEqual Seq(
+          `Accept-Encoding`(Seq(HttpEncodingRange(custom), HttpEncodingRange(identity))))
+        responseAs[String] shouldEqual
+        "The request's Content-Encoding is not supported. Expected:\nExample-Codec or example-codec or identity"
+      }
+      terminated.future.awaitResult(3.seconds.dilated) shouldBe pekko.Done
+      // Normal cancellation can also complete watchTermination, but does not pull the source through EOF.
+      drainedChunks.future.value shouldBe Some(Success(bodyChunks))
+    }
+
+    "not advertise a literal wildcard declaration as a supported coding" in {
+      val literalWildcard = requestEncodedWith(HttpEncoding.custom("*")) { yeah }
+      val gzipOnly = requestEncodedWith(gzip) { yeah }
+
+      Post() ~> Route.seal(literalWildcard ~ gzipOnly) ~> check {
+        status shouldBe UnsupportedMediaType
+        response.headers.filter(_.is("accept-encoding")) shouldEqual Seq(
+          `Accept-Encoding`(Seq(HttpEncodingRange(gzip), identity.withQValue(0f))))
+      }
+      Post() ~> Route.seal(literalWildcard) ~> check {
+        status shouldBe UnsupportedMediaType
+        response.headers.exists(_.is("accept-encoding")) shouldBe false
+        responseAs[String] shouldEqual "The request's Content-Encoding is not supported. Expected:\n*"
+      }
+    }
+
+    "keep a content-type rejection ahead of a coding rejection without advertising codings" in {
+      val route = requestEncodedWith(gzip) { yeah } ~
+        reject(UnsupportedRequestContentTypeRejection(Set.empty, Some(`application/octet-stream`)))
+
+      Post("/", HttpEntity(`application/octet-stream`, ByteString("ordinary upload"))) ~> Route.seal(route) ~> check {
+        status shouldBe UnsupportedMediaType
+        response.headers.exists(_.is("accept-encoding")) shouldBe false
+        responseAs[String] shouldEqual "The request's Content-Type [application/octet-stream] is not supported."
+      }
+    }
+
+    "keep a later rejection after an alternative accepts the request coding" in {
+      val route = decodeRequestWith(Gzip) { yeah } ~
+        decodeRequestWith(NoCoding) { reject(ValidationRejection("A description is required.")) }
+
+      Post("/", "ordinary upload") ~> Route.seal(route) ~> check {
+        status shouldBe BadRequest
+        response.headers.exists(_.is("accept-encoding")) shouldBe false
+        responseAs[String] shouldEqual "A description is required."
       }
     }
   }
