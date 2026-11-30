@@ -25,6 +25,7 @@ import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
 import pekko.http.scaladsl.HttpConnectionContext
 import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.stream.scaladsl.{ Source, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.util.ByteString
@@ -52,12 +53,17 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
     }
 
     "respond with HTTP 101 and some initial settings" in {
-      // real-world settings example as used by curl
+      // Real-world settings example as used by curl.
       val settings = encode(Seq(
         (SETTINGS_MAX_CONCURRENT_STREAMS, 100),
         (SETTINGS_INITIAL_WINDOW_SIZE, 33554432),
         (SETTINGS_ENABLE_PUSH, 0)))
       settings shouldBe "AAMAAABkAAQCAAAAAAIAAAAA"
+      // Settings payload without the HTTP/2 frame header.
+      Http2SettingsHeader.headerValueToBinary("AAMAAABkAAQCAAAAAAIAAAAA") shouldBe ByteString.fromInts(
+        0, 3, 0, 0, 0, 100, // SETTINGS_MAX_CONCURRENT_STREAMS = 100
+        0, 4, 2, 0, 0, 0, // SETTINGS_INITIAL_WINDOW_SIZE = 33554432
+        0, 2, 0, 0, 0, 0) // SETTINGS_ENABLE_PUSH = 0
       testWith(settings)
     }
 
