@@ -116,13 +116,12 @@ private[coding] class DeflateDecompressor(
 
   override def createLogic(attr: Attributes) = new ParsingLogic {
     private var currentInflater: Inflater = null
-    private var inflaterEnded = false
 
-    private def cleanupInflater(): Unit =
-      if (!inflaterEnded && currentInflater != null) {
-        inflaterEnded = true
-        currentInflater.end()
-      }
+    private def cleanupInflater(): Unit = {
+      val inflater = currentInflater
+      currentInflater = null
+      if (inflater != null) inflater.end()
+    }
 
     override def postStop(): Unit = cleanupInflater()
 
@@ -131,8 +130,8 @@ private[coding] class DeflateDecompressor(
       override def onTruncation(): Unit = completeStage()
 
       override def parse(reader: ByteStringParser.ByteReader): ParseResult[ByteString] = {
-        val inflater = examineAndBuildInflater(reader.remainingData)
         cleanupInflater()
+        val inflater = examineAndBuildInflater(reader.remainingData)
         currentInflater = inflater
         ParseResult(None, new Inflate(inflater, noPostProcessing = true, ProbeWrapping))
       }
