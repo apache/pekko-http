@@ -748,6 +748,26 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         pushInput(input)
         expectMaskedFrameOnNetwork(Opcode.Pong, ByteString("abcdef"), fin = true)
       }
+      for (server <- Seq(false, true)) {
+        val role = if (server) "server" else "client"
+        s"respond to an empty ping with an empty pong ($role)" in new TestSetup {
+          protected def serverSide: Boolean = server
+
+          try {
+            val ping =
+              if (server) ByteString(0x89, 0x80, 0x01, 0x23, 0x45, 0x67)
+              else ByteString(0x89, 0x00)
+            pushInput(ping)
+
+            // An empty client Pong still carries a four-byte masking key.
+            if (server) expectNetworkData(2) shouldBe ByteString(0x8A, 0x00)
+            else expectNetworkData(6).take(2) shouldBe ByteString(0x8A, 0x80)
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
       "respond to a ping with a 125-byte payload on the server side" in new ServerTestSetup {
         val data = ByteString("a" * 125)
 
