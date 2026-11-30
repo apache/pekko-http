@@ -16,6 +16,7 @@ package org.apache.pekko.http.impl.model.parser
 import org.parboiled2.{ Rule0, Rule1 }
 
 import org.apache.pekko
+import pekko.http.scaladsl.model.HttpHeader
 import pekko.http.scaladsl.model.headers.CacheDirectives._
 import pekko.http.scaladsl.model.headers._
 
@@ -23,9 +24,10 @@ private[parser] trait CacheControlHeader { this: HeaderParser =>
   import CharacterClasses.{ DIGIT, DQUOTE, tchar }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2
-  def `cache-control` = rule {
+  def `cache-control`: Rule1[HttpHeader] = rule(
     listStart ~ oneOrMore(`cache-directive`).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Cache-Control`(_))
-  }
+    // An empty field has no directives. Keep it raw so it cannot shadow a later modeled field.
+    | capture(listEnd) ~ EOI ~> ((value: String) => RawHeader("cache-control", value)))
 
   def `cache-directive` = rule(
     directiveName("no-store") ~ push(`no-store`)

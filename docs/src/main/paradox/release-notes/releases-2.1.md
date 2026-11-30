@@ -78,3 +78,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * `HttpHeader.parse` now accepts standard `asctime` dates with a space-padded single-digit day.
   For example, a valid `Expires` date no longer falls back to an already-expired value.
   Cookie expiry parsing and canonical date rendering are unchanged.
+
+* A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
+  This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
+  and [RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2). The typed model still
+  requires a directive, so a raw field does not hide a later modeled field in typed lookup.

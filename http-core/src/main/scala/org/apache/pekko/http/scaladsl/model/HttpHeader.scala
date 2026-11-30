@@ -82,6 +82,8 @@ object HttpHeader {
    *
    * 3. The header name or value fails the generic syntax checks. In this case the method returns a
    *    `ParsingResult.Error`.
+   *
+   * A `Cache-Control` field with no directives is retained as a raw header with no errors.
    */
   def parse(
       name: String, value: String, settings: HeaderParser.Settings = HeaderParser.DefaultSettings): ParsingResult =
@@ -91,6 +93,8 @@ object HttpHeader {
       parser.`header-field-value`.run() match {
         case Success(preProcessedValue) =>
           HeaderParser.parseFull(toRootLowerCase(name), preProcessedValue, settings) match {
+            case HeaderParser.Success(raw: RawHeader) if raw.name != name =>
+              ParsingResult.Ok(raw.copy(name = name), Nil)
             case HeaderParser.Success(header) => ParsingResult.Ok(header, Nil)
             case HeaderParser.Failure(info)   =>
               val errors = info.withSummaryPrepended(s"Illegal HTTP header '$name'") :: Nil

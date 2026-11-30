@@ -554,6 +554,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Connection: pipapo, close" =!= Connection("pipapo", "close")
     }
 
+    "zero-directive Cache-Control is preserved without errors by generic parsing" in {
+      val name = "cAcHe-CoNtRoL"
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val raw = RawHeader(name, rawValue)
+        HttpHeader.parse(name, received) shouldBe HttpHeader.ParsingResult.Ok(raw, Nil)
+        org.apache.pekko.http.javadsl.model.HttpHeader.parse(name, received) shouldBe raw
+      }
+      HttpHeader.parse("X-Example", "") shouldBe HttpHeader.ParsingResult.Ok(RawHeader("X-Example", ""), Nil)
+    }
+
+    "zero-directive Cache-Control explicitly fails modeled parsing" in {
+      for (value <- Seq("", " \t", ",", ", ,"))
+        `Cache-Control`.parseFromValueString(value) shouldBe Left(
+          List(ErrorInfo("Cache-Control requires at least one directive")))
+      `Cache-Control`.parseFromValueString("max-age=60") shouldBe Right(`Cache-Control`(`max-age`(60)))
+    }
+
     "list headers with empty list elements (RFC 9110 section 5.6.1)" in {
       "Cache-Control: no-store,, public" =!= `Cache-Control`(`no-store`, `public`).renderedTo("no-store, public")
       "Cache-Control: , no-store, public" =!= `Cache-Control`(`no-store`, `public`).renderedTo("no-store, public")
@@ -583,7 +600,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
 
     "a list header that requires an element but contains only empty list elements is not parsed" in {
-      for ((name, value) <- List("Cache-Control" -> ",", "Connection" -> ", ,", "If-None-Match" -> ",")) {
+      for ((name, value) <- List("Connection" -> ", ,", "If-None-Match" -> ",")) {
         val HttpHeader.ParsingResult.Ok(header, errors) = HttpHeader.parse(name, value)
         withClue(s"$name: $value parsed to $header: ") {
           header shouldBe a[RawHeader]
