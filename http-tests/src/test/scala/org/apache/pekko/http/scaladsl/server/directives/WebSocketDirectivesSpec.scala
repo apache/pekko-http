@@ -179,6 +179,14 @@ class WebSocketDirectivesSpec extends RoutingSpec {
         header[`Sec-WebSocket-Version`].map(_.versions) shouldEqual Some(Seq(13))
       }
     }
+    "advertise the supported version when websocket is in a later Upgrade field" in {
+      val request = unsupportedVersionRequest
+      val firstUpgrade = Upgrade(UpgradeProtocol("IRC") :: Nil)
+      request.withHeaders(firstUpgrade +: request.headers) ~> Route.seal(websocketRoute) ~> check {
+        status shouldEqual StatusCodes.BadRequest
+        header[`Sec-WebSocket-Version`].map(_.versions) shouldEqual Some(Seq(13))
+      }
+    }
     "let a sibling HTTP route handle an unsupported WebSocket version offer" in {
       val route = websocketRoute ~ complete("ordinary HTTP response")
       unsupportedVersionRequest ~> Route.seal(route) ~> check {

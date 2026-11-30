@@ -174,7 +174,10 @@ object RejectionHandler {
     request.method == HttpMethods.GET &&
     request.protocol == HttpProtocols.`HTTP/1.1` &&
     request.entity.isKnownEmpty &&
-    request.header[Upgrade].exists(_.hasWebSocket) &&
+    request.headers.exists {
+      case upgrade: Upgrade => upgrade.hasWebSocket
+      case _                => false
+    } &&
     request.header[Connection].exists(_.hasUpgrade) &&
     request.header[Host].exists(!_.isEmpty) &&
     (request.headers.filter(_.is(`Sec-WebSocket-Version`.lowercaseName)) match {
