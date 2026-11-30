@@ -1049,9 +1049,9 @@ class HttpServerSpec extends PekkoSpec(
               |Yeah""")
         }
 
-        // client then closes the connection
-        netIn.sendComplete()
+        // Verify the server completes its output before the peer signals end of input.
         netOut.expectComplete()
+        netIn.sendComplete()
         requests.expectError()
       })
 
