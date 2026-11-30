@@ -103,6 +103,41 @@ class MethodDirectivesSpec extends RoutingSpec {
     }
   }
 
+  "resource-local Allow" should {
+    "advertise only the target resource's methods on HTTP/1.1 OPTIONS and a default 405" in {
+      import pekko.http.scaladsl.model.HttpProtocols
+
+      val route =
+        path("report") {
+          get { complete("report") } ~
+          put { complete("updated report") } ~
+          options {
+            respondWithHeader(Allow(HttpMethods.GET, HttpMethods.PUT, HttpMethods.OPTIONS)) {
+              complete("report capabilities")
+            }
+          }
+        } ~ path("archive") {
+          post { complete("archived report") }
+        }
+      val expectedMethods = Some(Set("GET", "PUT", "OPTIONS"))
+
+      Options("/report") ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.OK
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods.map(_.value).toSet) shouldEqual expectedMethods
+        responseAs[String] shouldEqual "report capabilities"
+      }
+      Post("/report") ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.MethodNotAllowed
+        headers.count(_.is("allow")) shouldEqual 1
+        header[Allow].map(_.methods.map(_.value).toSet) shouldEqual expectedMethods
+        responseAs[String] should startWith("HTTP method not allowed")
+      }
+    }
+  }
+
   "MethodRejections under a successful match" should {
     "be cancelled if the match happens after the rejection" in {
       Put() ~> {
