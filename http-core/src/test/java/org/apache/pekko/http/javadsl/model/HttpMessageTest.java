@@ -15,6 +15,7 @@ package org.apache.pekko.http.javadsl.model;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,10 +26,12 @@ import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
 import org.apache.pekko.http.javadsl.model.headers.ContentLanguage;
+import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Language;
 import org.apache.pekko.http.javadsl.model.headers.Location;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
@@ -204,6 +207,19 @@ public class HttpMessageTest {
 
     assertEquals(List.of(location, raw), response.getHeaders());
     assertEquals(location, response.getHeader(Location.class).get());
+  }
+
+  @Test
+  public void testParsedContentRangeDistinguishesKnownZeroFromUnknownLength() {
+    ContentRange knownZero =
+        assertInstanceOf(ContentRange.class, HttpHeader.parse("Content-Range", "bytes */0"));
+    ContentRange unknown =
+        assertInstanceOf(ContentRange.class, HttpHeader.parse("Content-Range", "bytes 3-5/*"));
+
+    assertFalse(knownZero.contentRange().isSatisfiable());
+    assertEquals(OptionalLong.of(0L), knownZero.contentRange().getInstanceLength());
+    assertTrue(unknown.contentRange().isSatisfiable());
+    assertEquals(OptionalLong.empty(), unknown.contentRange().getInstanceLength());
   }
 
   /** The same elements as different kinds of {@link Iterable}, keyed by a description. */
