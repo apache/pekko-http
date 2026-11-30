@@ -471,6 +471,78 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "The optional HTTP/2 server push owner" should {
+    val settings = ServerSettings(ConfigFactory.load("reference.conf"))
+    val enabled = settings.http2Settings.withServerPushEnabled(true)
+    val renderer = new ResponseRendering(settings, NoLogging, DateHeaderRendering.Unavailable)
+    val origin = Uri("https://example.org/home")
+    val target = Uri("/asset.css")
+    val companion = HttpResponse(headers = List(Date(DateTime(2026, 1, 1, 0, 0, 0))), entity = "asset")
+
+    def peerRequest(streamId: Int, method: HttpMethod = HttpMethods.GET): FrameEvent.ParsedHeadersFrame =
+      FrameEvent.ParsedHeadersFrame(streamId, endStream = true,
+        Vector(
+          ":method" -> method,
+          ":scheme" -> "https",
+          ":authority" -> origin.authority,
+          ":path" -> (origin.path -> origin.rawQueryString)),
+        None, None)
+
+    "reserve nothing outside an opted-in native binding" in {
+      Http2ServerPush.forBinding(settings.http2Settings, upgraded = false, renderer) shouldBe empty
+      Http2ServerPush.forBinding(enabled, upgraded = true, renderer) shouldBe empty
+    }
+
+    "reserve one child only for a live parent after the accepted peer settings allow it" in {
+      val owner = Http2ServerPush.forBinding(enabled, upgraded = false, renderer).get
+      val other = Http2ServerPush.forBinding(enabled, upgraded = false, renderer).get
+      owner.admittedParent(peerRequest(1, HttpMethods.HEAD)) shouldBe empty
+      val parent = owner.admittedParent(peerRequest(3)).get
+      val foreign = other.admittedParent(peerRequest(3)).get
+      val next = owner.admittedParent(peerRequest(5)).get
+      def reserve(parent: Http2ServerPush.AdmittedParent, awaitingFinal: Boolean = true)
+          : Option[Http2ServerPush.Reservation] =
+        owner.tryReserve(parent, origin, target, companion)(awaitingFinal)
+
+      reserve(parent) shouldBe empty
+      owner.peerSettingsApplied(enablePush = Some(false), maxConcurrentStreams = None)
+      reserve(parent) shouldBe empty
+      owner.peerSettingsApplied(enablePush = Some(true), maxConcurrentStreams = Some(0))
+      reserve(parent) shouldBe empty
+      owner.peerSettingsApplied(enablePush = None, maxConcurrentStreams = Some(1))
+      reserve(foreign) shouldBe empty
+      reserve(parent, awaitingFinal = false) shouldBe empty
+
+      val first = reserve(parent).get
+      first.prepared.start.parentStreamId shouldBe 3
+      first.prepared.response.streamId shouldBe 2
+      owner.hasLiveOrReserved shouldBe true
+      reserve(next) shouldBe empty
+      owner.activate(first)
+      reserve(next) shouldBe empty
+      owner.retire(2) shouldBe true
+      owner.owns(2) shouldBe true
+
+      val second = reserve(next).get
+      second.prepared.start.parentStreamId shouldBe 5
+      second.prepared.response.streamId shouldBe 4
+      owner.activate(second)
+      owner.stopOpening()
+      owner.hasLiveOrReserved shouldBe true
+      owner.retire(4) shouldBe true
+      owner.hasLiveOrReserved shouldBe false
+      val last = owner.admittedParent(peerRequest(7)).get
+      reserve(last) shouldBe empty
+    }
+
+    "retain the protocol's push default when a peer omits the setting" in {
+      val owner = Http2ServerPush.forBinding(enabled, upgraded = false, renderer).get
+      owner.peerSettingsApplied(enablePush = None, maxConcurrentStreams = None)
+      val parent = owner.admittedParent(peerRequest(1)).get
+      owner.tryReserve(parent, origin, target, companion)(parentAwaitsFinal = true).map(_.streamId) shouldBe Some(2)
+    }
+  }
+
   private def pseudoHeaders(
       request: HttpRequest,
       connectionScheme: String,

@@ -35,6 +35,12 @@ private[http2] trait Http2Multiplexer {
   def pushControlFrame(frame: FrameEvent): Unit
 
   /**
+   * Hand off one optional control item on already available demand. If there is no slot, do not evaluate the producer.
+   * The producer prepares the item synchronously and must not call back into the multiplexer.
+   */
+  def tryPushOptionalControlFrame(frame: => Option[FrameEvent]): Boolean = false
+
+  /**
    * Applies received SETTINGS in order, acknowledging only a successful application before sending pending DATA.
    * Returns true if the settings were acknowledged.
    */
@@ -122,6 +128,16 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
       override def pushControlFrame(frame: FrameEvent): Unit = updateState(_.pushControlFrame(frame))
 
       private var applyingPeerSettings = false
+
+      override def tryPushOptionalControlFrame(frame: => Option[FrameEvent]): Boolean =
+        if (!applyingPeerSettings && transitionDepth == 0 && (_state eq WaitingForData)) {
+          frame match {
+            case Some(event) =>
+              pushControlFrame(event)
+              true
+            case None => false
+          }
+        } else false
 
       override def applyAndAcknowledgeSettings(settings: Seq[Setting])(applySettings: => Boolean): Boolean = {
         applyingPeerSettings = true

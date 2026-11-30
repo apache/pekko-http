@@ -20,16 +20,21 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
+import pekko.event.Logging
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, Flags, FrameType, SettingIdentifier }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
+import pekko.http.impl.util.JavaMapping.Implicits._
+import pekko.http.javadsl.{ model => jm, settings => js }
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.OverflowStrategy
+import pekko.stream.TLSProtocol.{ SendBytes, SessionBytes, SslTlsInbound, SslTlsOutbound }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
@@ -54,6 +59,42 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
   """)
     with Eventually {
   override def failOnSevereMessages: Boolean = true
+
+  private def awaitServerPushDemand(outgoing: ByteStringSinkProbe): Unit = {
+    // The fixture has consumed the initial server ACK and admitted the request before observing future demand.
+    // Wait for the actual state transition rather than racing a downstream request with the app response.
+    val demand = TestProbe()
+    system.eventStream.subscribe(demand.ref, classOf[Logging.Debug])
+    try {
+      outgoing.request(1)
+      demand.fishForMessage(3.seconds.dilated) {
+        case event: Logging.Debug =>
+          event.logClass == classOf[Http2ServerDemux] && event.message == "Changing state from Idle to WaitingForData"
+        case _ => false
+      }
+      ()
+    } finally system.eventStream.unsubscribe(demand.ref)
+  }
+
+  private def expectServerPush(
+      network: Http2FrameHpackSupport, parentId: Int, childId: Int): Unit = {
+    val promise = network.expect[PushPromiseFrame]()
+    promise.streamId shouldBe parentId
+    promise.promisedStreamId shouldBe childId
+    promise.endHeaders shouldBe true
+    network.decodeHeaders(promise.headerBlockFragment) should contain theSameElementsAs Seq(
+      ":method" -> "GET",
+      ":scheme" -> "https",
+      ":authority" -> "example.org",
+      ":path" -> "/assets/site.css")
+
+    network.expectDecodedResponseHEADERSPairs(childId, endStream = false) should contain(":status" -> "200")
+    network.expectDecodedResponseHEADERSPairs(parentId, endStream = false) should contain(":status" -> "200")
+    val bodies = List(network.expect[DataFrame](), network.expect[DataFrame]())
+    bodies.map(frame => frame.streamId -> (frame.payload, frame.endStream)).toMap shouldBe Map(
+      parentId -> ((ByteString("document"), true)),
+      childId -> ((ByteString("stylesheet"), true)))
+  }
 
   "The Http/2 server implementation" should {
     "answer a malformed header field with a 400 on its stream and keep the connection" should {
@@ -216,6 +257,85 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         exchange(1, "*", "server-wide")
         exchange(3, "/", "root-resource")
       })
+
+    "admit public push plans on the native server stack" should {
+      val cases = List(
+        ("leave public push plans off on the native server by default", false, true, false),
+        ("deliver public Scala push plans on the opted-in native server", true, true, false),
+        ("deliver public Java push plans on the opted-in native server", true, true, true),
+        ("respect peer push opt-out on the opted-in native server", true, false, false))
+
+      for ((name, enabled, peerAllowsPush, javaApi) <- cases) {
+        val peerPermission = Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, if (peerAllowsPush) 1 else 0)
+        name.inAssertAllStagesStopped(
+          new TestSetup(peerPermission) with RequestResponseProbes {
+            override def settings: ServerSettings = {
+              val defaults = super.settings
+              if (!enabled) defaults
+              else if (javaApi) {
+                val javaSettings: js.ServerSettings = defaults
+                val javaHttp2 = javaSettings.getHttp2Settings.withServerPushEnabled(true)
+                javaSettings.withHttp2Settings(javaHttp2).asScala
+              } else defaults.mapHttp2Settings(_.withServerPushEnabled(true))
+            }
+
+            override def modifyServer(
+                server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator])
+                : BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] = {
+              // Use only the typed native TLS boundary; an SSLSession is local metadata here, not a connected engine.
+              val session = SSLContext.getDefault.createSSLEngine.getSession
+              val inMemoryTransport = BidiFlow.fromFlows(
+                Flow[SslTlsOutbound].collect { case SendBytes(bytes) => bytes },
+                Flow[ByteString].map[SslTlsInbound](bytes => SessionBytes(session, bytes)))
+              Http2Blueprint.serverStackTls(settings, system.log, NoOpTelemetry, Http().dateHeaderRendering)
+                .atop(inMemoryTransport)
+            }
+
+            val parentId = 1
+            val target = Uri("/assets/site.css")
+            network.sendFrame(SettingsAckFrame(Nil))
+            val requestFields = Seq(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":authority" -> "example.org",
+              ":path" -> "/home")
+            network.sendHEADERS(parentId, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestFields))
+            val request = user.expectRequestRaw()
+            request.uri shouldBe Uri("https://example.org/home")
+            request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+            val primary = HttpResponse(entity = "document")
+            val offered =
+              if (javaApi) {
+                val javaPrimary: jm.HttpResponse = primary
+                val plan = jm.HttpResponse.Http2ServerPushPlan.create(
+                  jm.Uri.create("/assets/site.css"), jm.HttpResponse.create().withEntity("stylesheet"))
+                javaPrimary.withHttp2ServerPush(request, plan).asScala
+              } else {
+                val plan = Http2ServerPushPlan(target, HttpResponse(entity = "stylesheet"))
+                primary.withHttp2ServerPush(request, plan)
+              }
+            if (!enabled) (offered eq primary) shouldBe true
+
+            awaitServerPushDemand(network.toNet)
+            user.emitResponse(parentId, offered)
+            if (enabled && peerAllowsPush) expectServerPush(network, parentId, 2)
+            else {
+              network.expectDecodedResponseHEADERSPairs(parentId, endStream = false) should contain(":status" -> "200")
+              network.expectDATA(parentId, endStream = true, ByteString("document"))
+
+              val nextId = 3
+              val nextRequestFields = requestFields.init :+ (":path" -> "/next")
+              network.sendHEADERS(nextId, endStream = true, endHeaders = true,
+                network.encodeHeaderPairs(nextRequestFields))
+              user.expectRequestRaw().uri shouldBe Uri("https://example.org/next")
+              user.emitResponse(nextId, HttpResponse(entity = "next document"))
+              network.expectDecodedResponseHEADERSPairs(nextId, endStream = false) should contain(":status" -> "200")
+              network.expectDATA(nextId, endStream = true, ByteString("next document"))
+            }
+          })
+      }
+    }
 
     "support simple round-trips" should {
       abstract class SimpleRequestResponseRoundtripSetup extends TestSetup with RequestResponseProbes {
@@ -644,6 +764,32 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           network.expectDecodedResponseHEADERSPairs(streamId, endStream = false) should contain(":status" -> "200")
           network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) shouldEqual Seq("etag" -> etag.value)
+        })
+
+      "send trailers for an empty streamed response and free its stream slot".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1))
+
+          network.sendRequest(1, Get("/"))
+          user.expectRequest()
+
+          val publisher = TestPublisher.probe[ByteString]()
+          val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(publisher))
+          val response = HttpResponse(entity = entity)
+            .addAttribute(AttributeKeys.trailer, Trailer(RawHeader("x-result", "complete")))
+          user.emitResponse(1, response)
+
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "200")
+          publisher.expectRequest()
+          publisher.sendComplete()
+          network.expectDecodedResponseHEADERSPairs(1, endStream = true) shouldBe Seq("x-result" -> "complete")
+
+          network.sendRequest(3, Get("/next"))
+          user.expectRequest().uri.path.toString shouldBe "/next"
+          user.emitResponse(3, HttpResponse(entity = "next"))
+          network.expectDecodedResponseHEADERSPairs(3, endStream = false) should contain(":status" -> "200")
+          network.expectDATA(3, endStream = true, ByteString("next"))
         })
 
       "ignore the reserved bit of a stream identifier".inAssertAllStagesStopped(

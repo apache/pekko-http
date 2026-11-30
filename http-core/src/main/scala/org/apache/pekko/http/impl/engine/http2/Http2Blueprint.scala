@@ -42,7 +42,7 @@ import pekko.http.scaladsl.settings.{
 }
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source }
-import pekko.stream.{ BidiShape, Graph, RateExceededException, StreamTcpException, ThrottleMode }
+import pekko.stream.{ Attributes, BidiShape, Graph, RateExceededException, StreamTcpException, ThrottleMode }
 import pekko.util.Helpers.toRootLowerCase
 import pekko.util.{ ByteString, OptionVal }
 
@@ -125,10 +125,15 @@ private[http2] object Http2SubStream {
 @InternalApi
 private[http] object Http2Blueprint {
 
+  private[http] def offerServerPush(parent: HttpRequest, plan: Http2ServerPushPlan, primary: HttpResponse)
+      : HttpResponse =
+    Http2ServerPush.offer(parent, plan, primary)
+
   def serverStackTls(settings: ServerSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       dateHeaderRendering: DateHeaderRendering)
       : BidiFlow[HttpResponse, SslTlsOutbound, SslTlsInbound, HttpRequest, ServerTerminator] =
-    serverStack(settings, log, telemetry = telemetry, dateHeaderRendering = dateHeaderRendering).atop(
+    serverStackImpl(settings, log, initialDemuxerSettings = Nil, upgraded = false, telemetry = telemetry,
+      dateHeaderRendering = dateHeaderRendering, nativePushEnabled = settings.http2Settings.serverPushEnabled).atop(
       unwrapTls).atop(
       logTLSBidiBySetting("server-plain-text", settings.logUnencryptedNetworkBytes))
 
@@ -139,13 +144,35 @@ private[http] object Http2Blueprint {
       initialDemuxerSettings: Seq[Setting] = Nil,
       upgraded: Boolean = false,
       telemetry: TelemetrySpi,
-    dateHeaderRendering: DateHeaderRendering): BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] = {
+      dateHeaderRendering: DateHeaderRendering)
+      : BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] =
+    serverStackImpl(settings, log, initialDemuxerSettings, upgraded, telemetry, dateHeaderRendering,
+      nativePushEnabled = false)
+
+  private def serverStackImpl(
+      settings: ServerSettings,
+      log: LoggingAdapter,
+      initialDemuxerSettings: Seq[Setting],
+      upgraded: Boolean,
+      telemetry: TelemetrySpi,
+      dateHeaderRendering: DateHeaderRendering,
+      nativePushEnabled: Boolean)
+      : BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] = {
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log) // FIXME: reuse for framing
-    
-    val initialFlow = (telemetry.serverConnection atop
-      httpLayer(settings, log, dateHeaderRendering))
-      .atopKeepRight(serverDemux(settings.http2Settings, initialDemuxerSettings, upgraded,
-        Some((settings, masterHttpHeaderParser)))) atop
+    val demux = serverDemux(settings.http2Settings, initialDemuxerSettings, upgraded,
+      Some((settings, masterHttpHeaderParser)))
+    val layeredDemux =
+      if (nativePushEnabled && !upgraded) {
+        val renderer = new ResponseRendering(settings, log, dateHeaderRendering)
+        val pushDemux = demux.addAttributes(Attributes(new Http2ServerPush.Metadata(renderer, deliver = true)))
+        (telemetry.serverConnection atop
+          httpLayerWithPushMetadata(settings, log, renderer)).atopKeepRight(pushDemux)
+      } else {
+        (telemetry.serverConnection atop
+          httpLayer(settings, log, dateHeaderRendering)).atopKeepRight(demux)
+      }
+
+    val initialFlow = layeredDemux atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings.maxHeaderListSize,
         settings.http2Settings.hpackPolicyOptions)
@@ -385,18 +412,34 @@ private[http] object Http2Blueprint {
    * `bindFlow` the user needs to take of this manually.
    */
   def httpLayer(settings: ServerSettings, log: LoggingAdapter, dateHeaderRendering: DateHeaderRendering)
+      : BidiFlow[HttpResponse, Http2SubStream, Http2SubStream, HttpRequest, NotUsed] =
+    httpLayerImpl(settings, log, new ResponseRendering(settings, log, dateHeaderRendering), pushMetadata = false)
+
+  // The opt-in message layer shares its renderer with the native connection's push owner.
+  private[http2] def httpLayerWithPushMetadata(
+      settings: ServerSettings, log: LoggingAdapter, renderer: ResponseRendering)
+      : BidiFlow[HttpResponse, Http2SubStream, Http2SubStream, HttpRequest, NotUsed] =
+    httpLayerImpl(settings, log, renderer, pushMetadata = settings.http2Settings.serverPushEnabled)
+
+  private def httpLayerImpl(
+      settings: ServerSettings, log: LoggingAdapter, renderer: ResponseRendering, pushMetadata: Boolean)
       : BidiFlow[HttpResponse, Http2SubStream, Http2SubStream, HttpRequest, NotUsed] = {
     val parserSettings = settings.parserSettings
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(parserSettings, log)
+    val outgoing =
+      if (pushMetadata) Flow[HttpResponse].map(response => Http2ServerPush.renderPrimary(renderer, response))
+      else Flow[HttpResponse].map(renderer)
     RequestErrorFlow().atop(
       BidiFlow.fromFlows(
-        Flow[HttpResponse].map(new ResponseRendering(settings, log, dateHeaderRendering)),
+        outgoing,
         Flow[Http2SubStream].via(StreamUtils.statefulAttrsMap { attrs =>
           val headerParser = masterHttpHeaderParser.createShallowCopy()
-          RequestParsing.parseRequest(headerParser, settings, attrs)
+          val parse = RequestParsing.parseRequest(headerParser, settings, attrs)
+          if (pushMetadata) (substream: Http2SubStream) => Http2ServerPush.markParsed(substream, parse(substream))
+          else parse
         }))
     )
   }
