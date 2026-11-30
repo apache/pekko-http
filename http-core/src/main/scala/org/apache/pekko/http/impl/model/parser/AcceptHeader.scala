@@ -15,7 +15,7 @@ package org.apache.pekko.http.impl.model.parser
 
 import scala.collection.immutable.TreeMap
 
-import org.parboiled2.{ CharPredicate, Parser, Rule1 }
+import org.parboiled2.{ CharPredicate, Parser, Rule0, Rule1 }
 
 import org.apache.pekko
 import pekko.http.impl.util._
@@ -81,9 +81,16 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
   }
 
   def `sf-string`: Rule1[String] = rule {
-    DQUOTE ~ clearSB() ~ zeroOrMore(`sf-string-char` ~ appendSB() | '\\' ~ `sf-string-escaped-char` ~ appendSB()) ~
-    push(sb.toString) ~ DQUOTE ~ OWS
+    DQUOTE ~ clearSB() ~ `sf-string-content` ~ push(sb.toString) ~ DQUOTE ~ OWS
   }
+
+  private def `sf-string-content`: Rule0 =
+    if (hasCapturedFieldWhitespace) {
+      rule {
+        zeroOrMore(
+          `sf-string-char` ~ appendQuotedFieldChar(false) | '\\' ~ `sf-string-escaped-char` ~ appendSB())
+      }
+    } else rule { zeroOrMore(`sf-string-char` ~ appendSB() | '\\' ~ `sf-string-escaped-char` ~ appendSB()) }
 
   def `sf-string-char` = rule { sfStringChar }
 

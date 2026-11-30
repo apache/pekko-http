@@ -92,7 +92,7 @@ object HttpHeader {
       val parser = new HeaderParser(value, settings)
       parser.`header-field-value`.run() match {
         case Success(preProcessedValue) =>
-          HeaderParser.parseFull(toRootLowerCase(name), preProcessedValue, settings) match {
+          parser.parsePreparedField(toRootLowerCase(name), preProcessedValue) match {
             case HeaderParser.Success(raw: RawHeader) if raw.name != name =>
               ParsingResult.Ok(raw.copy(name = name), Nil)
             case HeaderParser.Success(header) => ParsingResult.Ok(header, Nil)
