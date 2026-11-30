@@ -635,6 +635,23 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   def withFrameTypeThrottleInterval(interval: FiniteDuration): Http2ClientSettings =
     copy(frameTypeThrottleInterval = interval)
 
+  /**
+   * Whether this client sends a server-wide OPTIONS request for an absolute HTTP(S) URI without a path or query.
+   * Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  def sendAsteriskOptions: Boolean = self.sendAsteriskOptionsEnabled
+
+  /**
+   * Enable server-wide OPTIONS for peers that support asterisk-form requests.
+   *
+   * @since 2.1.0
+   */
+  override def withSendAsteriskOptions(enabled: Boolean): Http2ClientSettings =
+    if (enabled == sendAsteriskOptions) this
+    else copy(sendAsteriskOptionsEnabled = enabled)
+
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalClientSettings]
 
@@ -683,7 +700,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalClientSettings],
       outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
-      override val exposeZeroLengthResponseTrailers: Boolean)
+      override val exposeZeroLengthResponseTrailers: Boolean,
+      sendAsteriskOptionsEnabled: Boolean)
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -708,7 +726,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
     Http2CommonSettings.validate(this)
 
     // Public setters can infer this implementation as their return type. Retain the released JVM
-    // constructor and copy descriptors, and keep the new policy when an existing caller copies settings.
+    // constructor and copy descriptors, preserving all current options when an existing caller copies settings.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -736,7 +754,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, None, false)
+        internalSettings, None, false, false)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -766,7 +784,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
         internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers)
+        exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers,
+        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -792,18 +811,50 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         internalSettings: Option[Http2InternalClientSettings] = this.internalSettings,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
           this.outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers): Http2ClientSettingsImpl =
+        exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers,
+        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled): Http2ClientSettingsImpl =
       new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
         requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
         persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
         baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers)
+        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled)
   }
 
   private[http] object Http2ClientSettingsImpl
       extends pekko.http.impl.util.SettingsCompanionImpl[Http2ClientSettingsImpl]("pekko.http.client.http2") {
+    // Preserve the released factory signatures; the legacy factory leaves the option disabled.
+    def apply(
+        maxConcurrentStreams: Int,
+        maxHeaderListSize: Int,
+        maxFrameSize: Int,
+        requestEntityChunkSize: Int,
+        incomingConnectionLevelBufferSize: Int,
+        incomingStreamLevelBufferSize: Int,
+        outgoingControlFrameBufferSize: Int,
+        logFrames: Boolean,
+        pingInterval: FiniteDuration,
+        pingTimeout: FiniteDuration,
+        maxPersistentAttempts: Int,
+        persistentConnectionMaxAge: Duration,
+        persistentConnectionMaxAgeJitter: Double,
+        completionTimeout: FiniteDuration,
+        baseConnectionBackoff: FiniteDuration,
+        maxConnectionBackoff: FiniteDuration,
+        frameTypeThrottleFrameTypes: Set[String],
+        frameTypeThrottleCost: Int,
+        frameTypeThrottleBurst: Int,
+        frameTypeThrottleInterval: FiniteDuration,
+        internalSettings: Option[Http2InternalClientSettings]): Http2ClientSettingsImpl =
+      new Http2ClientSettingsImpl(
+        maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
+        incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, outgoingControlFrameBufferSize,
+        logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
+        persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
+        frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
+        internalSettings)
+
     def fromSubConfig(root: Config, c: Config): Http2ClientSettingsImpl = Http2ClientSettingsImpl(
       maxConcurrentStreams = c.getInt("max-concurrent-streams"),
       maxHeaderListSize = c.getIntBytes("max-header-list-size"),
@@ -829,7 +880,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleBurst = c.getInt("frame-type-throttle.burst"),
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None, // no possibility to configure internal settings with config
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options")
     )
   }
 }

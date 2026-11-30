@@ -206,3 +206,49 @@ Connection-specific headers set on the model are dropped with a warning when sen
 The `:authority` pseudo-header carries only the selected host and optional port. [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)
 requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
 requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
+
+## Server-wide OPTIONS requests
+
+By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI
+with no path or query, such as `https://example.com`. Enable server-wide OPTIONS only on connections to peers that
+accept the asterisk-form target ([RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)).
+
+With this option enabled, the authority-only `OPTIONS` request uses `*`. An explicit trailing slash still targets
+the root resource, and a query component, including an explicitly empty query, is preserved. Other request methods
+are unchanged. An explicit `Raw-Request-URI` still takes precedence.
+
+To opt in for one connection, start with an existing `ActorSystem` named `system` (implicit in the Scala example)
+and pass the updated client settings to the outgoing connection builder:
+
+**Scala**
+
+```scala
+import org.apache.pekko.http.scaladsl.Http
+import org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings
+
+val defaults = ClientConnectionSettings(system)
+val settings = defaults.withHttp2Settings(defaults.http2Settings.withSendAsteriskOptions(true))
+val connection = Http().connectionTo("example.com").withClientConnectionSettings(settings).http2()
+```
+
+**Java**
+
+```java
+import org.apache.pekko.http.javadsl.Http;
+import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
+
+ClientConnectionSettings defaults = ClientConnectionSettings.create(system);
+ClientConnectionSettings settings =
+    defaults.withHttp2Settings(defaults.getHttp2Settings().withSendAsteriskOptions(true));
+var connection = Http.get(system).connectionTo("example.com")
+    .withClientConnectionSettings(settings)
+    .http2();
+```
+
+The programmatic option affects only the builder it configures. Alternatively, set
+`pekko.http.client.http2.send-asterisk-options = on` in the client actor system's configuration to enable it by
+default for direct and managed HTTP/2 connections using settings created from that configuration. A framework
+that supplies its own client settings must pass the opt-in setting itself.
+
+Neither approach changes HTTP/1.1 or enables server-side handling; the receiving peer must already support
+server-wide OPTIONS.
