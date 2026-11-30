@@ -563,7 +563,11 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
 
       }
 
-      case class InboundCase(description: String, payload: () => ByteString, text: String)
+      case class InboundCase(
+          description: String,
+          payload: () => ByteString,
+          text: String,
+          alsoSplitTransport: Boolean = true)
       val inboundCases = List(
         InboundCase("single flush", () => deflatePerMessage(ByteString("compressed client message")),
           "compressed client message"),
@@ -572,10 +576,21 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           () => ByteString(0xF2, 0x48, 0x05, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xCA, 0xC9, 0xC9, 0x07, 0x00), "Hello"),
         // RFC 7692 section 7.2.3.3: a nonempty DEFLATE stored block, with RSV1 still set on the frame.
         InboundCase("nonempty stored block",
-          () => ByteString(0x00, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00), "Hello"))
+          () => ByteString(0x00, 0x05, 0x00, 0xFA, 0xFF, 0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x00), "Hello"),
+        // An independently encoded dynamic Huffman block (RFC 1951 section 3.2.7).
+        InboundCase("dynamic Huffman block",
+          () =>
+            ByteString.fromArray(java.util.Base64.getDecoder.decode(
+              "HMnRCcAwCAXAVd4EmSYLSLGNEJ8hSudv6OdxfSj0VRof1BYjrnBNGCtQJ7OkLNjQD6b4SuQwKoL/ryl1x/b2AQ==")),
+          "The evening train comes into the station. The lamps shine on the platform.",
+          alsoSplitTransport = false),
+        // RFC 7692 section 7.2.3.4: a final DEFLATE block followed by the trailing empty-block header.
+        InboundCase("final DEFLATE block",
+          () => ByteString(0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00, 0x00), "Hello", alsoSplitTransport = false))
       for {
         inbound <- inboundCases
         twoNetworkChunks <- Seq(false, true)
+        if !twoNetworkChunks || inbound.alsoSplitTransport
       } {
         // keep the original name for the original case
         val suffix =
