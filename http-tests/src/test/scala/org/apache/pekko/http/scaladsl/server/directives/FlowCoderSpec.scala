@@ -194,7 +194,8 @@ class FlowCoderSpec extends PekkoSpecWithMaterializer("") with Directives {
         val response = route(stacked).awaitResult(3.seconds.dilated)
         // The coding stack is unsupported, not malformed, so the sealed route returns 415.
         response.status shouldBe StatusCodes.UnsupportedMediaType
-        response.header[`Accept-Encoding`].map(_.value) shouldBe Some(token.value)
+        response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+        Some(Seq(token.withQValue(1f), HttpEncodings.identity.withQValue(0f)))
       }
       allocations.get() shouldBe 0
 

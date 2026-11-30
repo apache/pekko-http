@@ -246,6 +246,21 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "the default rejection handler for request encodings" should {
+    "advertise when the route requires encoded request content" in {
+      val gzipOnly = Route.seal(decodeRequestWith(Gzip) { echoRequestContent })
+
+      Post("/", "ordinary upload") ~> gzipOnly ~> check {
+        status shouldBe UnsupportedMediaType
+        response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+        Some(Seq(HttpEncodingRange(gzip), identity.withQValue(0f)))
+      }
+      Post("/", helloGzipped) ~> `Content-Encoding`(gzip) ~> gzipOnly ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "Hello"
+        response.header[`Accept-Encoding`] shouldBe None
+      }
+    }
+
     "advertise only the route's supported codings in their first spelling and drain the entity" in {
       val custom = HttpEncoding.custom("Example-Codec")
       val sameCoding = HttpEncoding.custom("example-codec")
@@ -289,7 +304,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
       Post() ~> Route.seal(literalWildcard ~ gzipOnly) ~> check {
         status shouldBe UnsupportedMediaType
         response.headers.filter(_.is("accept-encoding")) shouldEqual Seq(
-          `Accept-Encoding`(Seq(HttpEncodingRange(gzip))))
+          `Accept-Encoding`(Seq(HttpEncodingRange(gzip), identity.withQValue(0f))))
       }
       Post() ~> Route.seal(literalWildcard) ~> check {
         status shouldBe UnsupportedMediaType

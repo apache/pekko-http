@@ -106,7 +106,7 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   requires a directive, so a raw field does not hide a later modeled field in typed lookup.
 
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
-  for an unsupported request content coding. When the route reports supported concrete codings, they
-  are listed in the `Accept-Encoding` response field. A `415` for an unsupported content type does
-  not add this field. Update clients or tests that expect `400` for an unsupported request content
-  coding. Custom rejection handlers still control their own responses.
+  for an unsupported request content coding. When the route reports supported concrete codings, the
+  `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
+  A `415` for an unsupported content type does not add this field. Update clients or tests that expect
+  `400` for an unsupported request content coding. Custom rejection handlers still control their own responses.

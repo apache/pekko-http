@@ -326,7 +326,15 @@ object RejectionHandler {
         val advertised = supported.filterNot(_.value == "*").distinctBy(_.value.map { c =>
           if (c >= 'A' && c <= 'Z') (c + ('a' - 'A')).toChar else c
         }).map(encoding => HttpEncodingRange(encoding))
-        val headers = if (advertised.nonEmpty) List(`Accept-Encoding`(advertised)) else Nil
+        val headers =
+          if (advertised.isEmpty) Nil
+          else {
+            // Unencoded request content would otherwise be implicitly accepted.
+            val ranges =
+              if (advertised.exists(_.matches(HttpEncodings.identity))) advertised
+              else advertised :+ HttpEncodings.identity.withQValue(0f)
+            List(`Accept-Encoding`(ranges))
+          }
         rejectRequestEntityAndComplete((UnsupportedMediaType, headers,
           "The request's Content-Encoding is not supported. Expected:\n" + supported.map(_.value).mkString(" or ")))
       }
