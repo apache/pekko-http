@@ -104,6 +104,15 @@ being established or waiting to reconnect leaves a final buffered, not-yet-dispa
 The client can send that request if a connection is established within the configured retry policy.
 This does not replay requests already dispatched to a connection.
 
+## Peer stream concurrency
+
+An HTTP/2 connection stops pulling requests for new streams while it is at the peer's stream limit. If the
+connection already pulled a request when capacity became unavailable, it can hold that one request without
+opening a stream. No additional requests are pulled while waiting for capacity.
+
+The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
+or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
+
 ## Consuming responses after the peer closes
 
 When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still
