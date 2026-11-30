@@ -233,6 +233,28 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
         }
       }
 
+      "POST request with data chunk extensions" in
+      new TestSetup(serverAddress = InetSocketAddress.createUnresolved("test.com", 8080)) {
+        val chunks: List[ChunkStreamPart] =
+          List(Chunk(ByteString("first"), "label=sample;part=first"), Chunk("second"), LastChunk)
+        HttpRequest(POST, "/chunk-extensions",
+          entity = Chunked(ContentTypes.`application/octet-stream`, Source(chunks))) should renderTo {
+          """POST /chunk-extensions HTTP/1.1
+            |Host: test.com:8080
+            |User-Agent: pekko-http/1.0.0
+            |Transfer-Encoding: chunked
+            |Content-Type: application/octet-stream
+            |
+            |5;label=sample;part=first
+            |first
+            |6
+            |second
+            |0
+            |
+            |"""
+        }
+      }
+
       "POST request with chunked body and explicit LastChunk" in new TestSetup() {
         val chunks =
           List(
