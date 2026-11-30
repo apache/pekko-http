@@ -930,6 +930,46 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       }
     }
 
+    "an ordinary closing 426 response with its Upgrade connection option" in new TestSetup() {
+      val advertised = Upgrade(Seq(UpgradeProtocol("example", Some("2")), UpgradeProtocol("example", Some("1"))))
+      ResponseRenderingContext(
+        response = HttpResponse(StatusCodes.UpgradeRequired,
+          headers = List(advertised, Connection("UpGrAdE")),
+          entity = HttpEntity("Upgrade needed")),
+        closeRequested = CloseRequested.RequestExplicitlyAskedForClosing) should renderTo(
+        """HTTP/1.1 426 Upgrade Required
+          |Upgrade: example/2, example/1
+          |Server: pekko-http/1.0.0
+          |Date: Thu, 25 Aug 2011 09:10:29 GMT
+          |Connection: close, upgrade
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 14
+          |
+          |Upgrade needed""", close = true)
+    }
+
+    Seq[(String, HttpHeader)](
+      "typed" -> Upgrade(Seq(UpgradeProtocol("example", Some("2")))),
+      "raw" -> RawHeader("Upgrade", "example/2")).foreach {
+      case (kind, advertised) =>
+        s"an ordinary closing 200 response with its $kind Upgrade connection option" in new TestSetup() {
+          ResponseRenderingContext(
+            response = HttpResponse(StatusCodes.OK,
+              headers = List(advertised, Connection("upgrade")),
+              entity = HttpEntity("Available")),
+            closeRequested = CloseRequested.RequestExplicitlyAskedForClosing) should renderTo(
+            """HTTP/1.1 200 OK
+              |Upgrade: example/2
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Connection: close, upgrade
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 9
+              |
+              |Available""", close = true)
+        }
+    }
+
     "The 'Connection' header should be rendered correctly" in new TestSetup() {
       import org.scalatest.prop.TableDrivenPropertyChecks._
       import HttpProtocols._

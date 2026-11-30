@@ -87,6 +87,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
   still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
 
+* When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
+  the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
+  does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
+
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
   response. Prefer a strong entity tag for range revalidation.

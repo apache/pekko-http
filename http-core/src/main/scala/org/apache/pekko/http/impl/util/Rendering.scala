@@ -370,6 +370,13 @@ private[http] class ByteArrayRendering(sizeHint: Int, logDiscardedHeader: String
   def remainingCapacity: Int = array.length - size
   def asByteString: ByteString = ByteString.ByteString1(array, 0, size)
 
+  // Observe safe header rendering without materializing the output.
+  final def renderHeaderAndCheckWritten(header: HttpHeader): Boolean = {
+    val before = size
+    this ~~ header
+    size > before
+  }
+
   override protected def mark: Int = size
   override protected def check(mark: Int): Boolean = {
     val origMark = mark
