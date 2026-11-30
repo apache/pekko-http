@@ -230,6 +230,32 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
+    "preserve pre-encoded GET metadata on HEAD without sending a body" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      // A fixed gzip member containing "hello"; the test treats its bytes as opaque.
+      val encoded = ByteString(java.util.Base64.getDecoder.decode("H4sIAAAAAAAA/wEFAPr/aGVsbG+GphA2BQAAAA=="))
+      val representation = HttpResponse(
+        headers = List(headers.RawHeader("Content-Encoding", "gzip")),
+        entity = Default(ContentTypes.`text/plain(UTF-8)`, encoded.length.toLong, Source.single(encoded)))
+      val binding = Http().newServerAt(host, 0).bindSync(_ => representation).awaitResult(timeout)
+      try {
+        val requests = List(HttpRequest(HEAD, "/encoded"), HttpRequest(GET, "/encoded"))
+        val received = Source(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.status shouldBe StatusCodes.OK
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.header[headers.`Content-Encoding`].map(_.value) shouldBe Some("gzip")
+            response.entity.contentLengthOption shouldBe Some(28L)
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+          }
+          .runWith(Sink.seq)
+
+        received.awaitResult(timeout) shouldEqual Seq(ByteString.empty, encoded)
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
     "receive a declared ETag only after the streamed HTTP/1.1 response body" in Utils.assertAllStagesStopped {
       val body = ByteString("report")
       val etag = headers.ETag(headers.EntityTag("report-v1"))
