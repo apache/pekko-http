@@ -646,6 +646,24 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "with a fragmented ByteString in one data chunk" in new TestSetup() {
+        val payload = ByteString("first-part") ++ ByteString("+second-part")
+        HttpResponse(entity = Chunked(ContentTypes.`application/octet-stream`, source(Chunk(payload)))) should
+        renderTo {
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Transfer-Encoding: chunked
+            |Content-Type: application/octet-stream
+            |
+            |16
+            |first-part+second-part
+            |0
+            |
+            |"""
+        }
+      }
+
       "with one chunk and an explicit LastChunk" in new TestSetup() {
         HttpResponse(entity = Chunked(
           ContentTypes.`text/plain(UTF-8)`,
