@@ -180,6 +180,14 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       `Content-Type`(mediaType.toContentType)
     }
 
+    "parse the normalized Date from a UTC leap second" in new TestSetup() {
+      val line = s"Date: Sat, 31 Dec 2016 23:59:60 GMT$newLine"
+      val (next, header) = parseLine(line + "x")
+      next shouldBe line.length
+      header shouldBe a[Date]
+      header.value shouldBe "Sat, 31 Dec 2016 23:59:59 GMT"
+    }
+
     "parse and cache a Set-Cookie header with a value in double quotes" in new TestSetup() {
       parseAndCache(s"""Set-Cookie: tralala="cookie-value-here"${newLine}x""")() shouldEqual `Set-Cookie`(
         HttpCookie("tralala", "cookie-value-here"))
