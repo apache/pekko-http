@@ -109,9 +109,9 @@ private[http2] class RequestRendering(
   private def rawRequestTarget(request: HttpRequest): Option[String] =
     request.headers.collectFirst { case `Raw-Request-URI`(rawUri) => rawUri }
 
-  // RFC 9110 section 8.6: omit the synthesized length for a GET without content.
+  // RFC 9110 section 8.6: match HTTP/1.1 by synthesizing zero only when the method anticipates content.
   protected override def contentLengthAllowed(request: HttpRequest): Boolean =
-    (request.method ne HttpMethods.GET) || !request.entity.isKnownEmpty
+    request.method.requestEntityAcceptance == RequestEntityAcceptance.Expected || !request.entity.isKnownEmpty
 
   override lazy val peerIdHeader: Option[(String, String)] =
     settings.userAgentHeader.map(h => h.lowercaseName -> h.value)
