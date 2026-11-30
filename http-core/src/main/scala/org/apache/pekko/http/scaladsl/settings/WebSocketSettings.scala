@@ -19,6 +19,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.annotation.DoNotInherit
+import pekko.http.impl.engine.ws.ClientCompletionClose
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.util.ByteString
 
@@ -73,6 +74,39 @@ abstract class WebSocketSettings extends pekko.http.javadsl.settings.WebSocketSe
 
   def logFrames: Boolean
   override def withLogFrames(shouldLog: Boolean): WebSocketSettings = copy(logFrames = shouldLog)
+
+  /**
+   * Explicit client completion status, or `None` to keep the default normal closure.
+   *
+   * @since 2.1.0
+   */
+  def clientCompletionCloseCode: Option[Int] = self.clientCompletionClose.map(_.code)
+
+  /**
+   * Explicit client completion reason; `Some("")` is distinct from no override.
+   *
+   * @since 2.1.0
+   */
+  def clientCompletionCloseReason: Option[String] = self.clientCompletionClose.map(_.reason)
+
+  /**
+   * Use this Close when the client initiates closing after normal outgoing completion.
+   *
+   * @since 2.1.0
+   */
+  override def withClientCompletionClose(code: Int, reason: String): WebSocketSettings =
+    self.withConfiguredClientCompletionClose(code, reason)
+
+  /**
+   * Return to the default client completion Close.
+   *
+   * @since 2.1.0
+   */
+  override def withoutClientCompletionClose(): WebSocketSettings =
+    self.withoutConfiguredClientCompletionClose()
+
+  private[http] final def configuredClientCompletionClose: Option[ClientCompletionClose] =
+    self.clientCompletionClose
 
   /**
    * Whether managed client-side permessage-deflate is enabled.

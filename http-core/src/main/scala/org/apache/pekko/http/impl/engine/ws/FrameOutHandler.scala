@@ -28,6 +28,7 @@ import pekko.http.scaladsl.model.AttributeKey
 import pekko.stream.scaladsl.Flow
 import pekko.stream.stage._
 import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
+import pekko.util.ByteString
 
 /**
  * Implements the transport connection close handling at the end of the pipeline.
@@ -91,7 +92,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
             push(out, closeFrame)
           case UserHandlerCompleted =>
             setHandler(in, new WaitingForPeerCloseFrame)
-            val frame = if (serverSide) inheritedAttributes.get[FrameOutHandler.CompletionClose].map(_.frame) else None
+            val frame =
+              if (serverSide) inheritedAttributes.get[FrameOutHandler.CompletionClose].map(_.frame)
+              else inheritedAttributes.get[ClientCompletionClose].map(_.frame)
             push(out, frame.getOrElse(FrameEvent.closeFrame(Protocol.CloseCodes.Regular)))
           case UserHandlerErredOut(e) =>
             log.error(e, "Websocket handler failed with {}", e.getMessage)
@@ -209,25 +212,46 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
   }
 }
 
+/** A validated, immutable client Close attribute. Its frame remains internal to the WebSocket implementation. */
+@InternalApi
+private[pekko] final class ClientCompletionClose private[ws] (
+    val code: Int,
+    val reason: String,
+    private[ws] val frame: FrameStart)
+    extends Attributes.Attribute {
+  override def equals(other: Any): Boolean = other match {
+    case that: ClientCompletionClose => frame == that.frame
+    case _                           => false
+  }
+  override def hashCode(): Int = frame.hashCode()
+}
+
 private[http] object FrameOutHandler {
   type Input = AnyRef
 
   final class CompletionClose(val frame: FrameStart) extends Attributes.Attribute
   val completionCloseKey = AttributeKey[CompletionClose]("pekko.http.websocket.completion-close")
 
-  def completionClose(code: Int, reason: String): CompletionClose = {
+  def completionClose(code: Int, reason: String): CompletionClose =
+    new CompletionClose(completionFrame(code, reason, serverSide = true))
+
+  /** INTERNAL API: validate the frame used by the native client stack. */
+  def clientCompletionClose(code: Int, reason: String): ClientCompletionClose =
+    new ClientCompletionClose(code, reason, completionFrame(code, reason, serverSide = false))
+
+  private[ws] def completionFrame(code: Int, reason: String, serverSide: Boolean): FrameStart = {
     import Protocol.CloseCodes
-    require(CloseCodes.isValid(code) && code != CloseCodes.ClientRejectsExtension,
-      s"Invalid server WebSocket close status: $code")
+    require(CloseCodes.isValid(code) && (!serverSide || code != CloseCodes.ClientRejectsExtension),
+      s"Invalid ${if (serverSide) "server" else "client"} WebSocket close status: $code")
     require(reason != null && reason.length <= 123, "WebSocket Close reason must be at most 123 UTF-8 bytes")
-    val encodedLength =
-      try StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(reason)).remaining()
+    val encoded =
+      try StandardCharsets.UTF_8.newEncoder().encode(CharBuffer.wrap(reason))
       catch {
         case _: CharacterCodingException =>
           throw new IllegalArgumentException("WebSocket Close reason must be valid UTF-8")
       }
-    require(encodedLength <= 123, "WebSocket Close reason must be at most 123 UTF-8 bytes")
-    new CompletionClose(FrameEvent.closeFrame(code, reason))
+    require(encoded.remaining() <= 123, "WebSocket Close reason must be at most 123 UTF-8 bytes")
+    FrameEvent.closeFrameWithEncodedReason(code, ByteString.fromByteBuffer(encoded), None)
   }
 
   def create(serverSide: Boolean, closeTimeout: FiniteDuration, log: LoggingAdapter): Flow[Input, FrameStart, NotUsed] =
