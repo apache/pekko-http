@@ -13,7 +13,8 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
-import java.util.Random
+import java.net.InetSocketAddress
+import java.util.{ Optional, Random }
 import java.util.concurrent.TimeoutException
 import java.util.zip.{ Deflater, Inflater }
 
@@ -22,13 +23,16 @@ import com.typesafe.config.ConfigFactory
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ActorSystem
+import pekko.http.javadsl.model.ws.{ Message => JavaMessage, WebSocketRequest => JavaWebSocketRequest }
+import pekko.http.javadsl.{ Http => JavaHttp }
+import pekko.http.scaladsl.ClientTransport
 import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
 import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
 import pekko.http.scaladsl.model.ws.{ InvalidUpgradeResponse, WebSocketUpgradeResponse }
 import pekko.stream.{ ClosedShape, Materializer, SystemMaterializer }
 import pekko.stream.TLSProtocol._
 
-import scala.concurrent.Promise
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.Http
@@ -465,6 +469,114 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
           }
         }
       }
+    }
+
+    Seq[(String, CompletionCloseConnection => (() => Boolean))](
+      "a composed Scala client flow" -> (_.startScalaFlow()),
+      "a Scala single request" -> (_.startScalaRequest(optIn = true)),
+      "the low-level Scala client layer" -> (_.startScalaLayer()),
+      "a Java client flow" -> (_.startJavaFlow()),
+      "a Java single request" -> (_.startJavaRequest())).foreach { case (api, startClient) =>
+      s"send the configured client completion Close after the last message using $api" in {
+        withCompletionCloseConnection { client =>
+          client.open(startClient(client))
+          client.messagesOut.sendNext(TextMessage("last"))
+          client.completeMessagesOut()
+          client.expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("last"), fin = true)
+          // The separate seeded masking RNG uses its second key after sending the text frame.
+          client.expectBytes(ByteString(0x88, 0x89, 0xD4, 0xD9, 0x51, 0x38))
+          // Masked payload for status 1001 followed by the UTF-8 close reason.
+          client.expectBytes(ByteString(0xD7, 0x30, 0x35, 0xFB, 0x7D, 0xA9, 0x30, 0x4A, 0xA0))
+          client.sendWSCloseFrame(Protocol.CloseCodes.Regular)
+          client.messagesIn.expectComplete()
+          client.finishTransport()
+        }
+      }
+    }
+
+    "send a masked client completion Close with a 123-byte UTF-8 reason" in {
+      withCompletionCloseReason("\u00e9" * 61 + "x") { client =>
+        client.open(client.startScalaFlow())
+        client.completeMessagesOut()
+
+        // FIN and Close, a masked 125-byte payload, and the fixture's first mask key.
+        client.expectBytes(ByteString(0x88, 0xFD, 0xBB, 0x20, 0xB4, 0x60))
+        // Literal wire oracle: status 1001, 61 two-byte characters, and one ASCII byte.
+        val maskedTwoAccents = ByteString(0x77, 0xC9, 0x78, 0x89)
+        val payload = List.fill(30)(maskedTwoAccents).foldLeft(ByteString(0xB8, 0xC9))(_ ++ _) ++
+          ByteString(0x77, 0xC9, 0xC3)
+        client.expectBytes(payload)
+
+        client.sendWSCloseFrame(Protocol.CloseCodes.Regular)
+        client.messagesIn.expectComplete()
+        client.finishTransport()
+      }
+    }
+
+    "retain the default client completion Close without opting in" in {
+      withCompletionCloseConnection { client =>
+        client.open(client.startScalaRequest(optIn = false))
+        client.completeMessagesOut()
+        client.expectMaskedCloseFrame(Protocol.CloseCodes.Regular)
+        client.sendWSCloseFrame(Protocol.CloseCodes.Regular)
+        client.messagesIn.expectComplete()
+        client.finishTransport()
+      }
+    }
+
+    "retain the peer's Close reply when the client has opted into a custom completion Close" in {
+      withCompletionCloseConnection { client =>
+        client.open(client.startScalaRequest(optIn = true))
+        val peerPayload = WSTestUtils.closeFrameData(Protocol.CloseCodes.Regular, ByteString("peer finished"))
+        client.sendWSFrame(Protocol.Opcode.Close, peerPayload, fin = true)
+        client.messagesIn.expectComplete()
+        client.completeMessagesOut()
+        client.expectMaskedFrameOnNetwork(Protocol.Opcode.Close, peerPayload, fin = true)
+        client.finishTransport()
+      }
+    }
+
+    Seq(1005, 1006, 1015).foreach { code =>
+      s"reject reserved client status $code in completion Close settings" in {
+        intercept[IllegalArgumentException] {
+          ClientConnectionSettings(system).websocketSettings.withClientCompletionClose(code, "")
+        }
+      }
+    }
+
+    "reject a reason longer than 123 UTF-8 bytes in client completion Close settings" in {
+      // Each accented character is two bytes in UTF-8; 62 characters take 124 bytes.
+      val reason = "\u00e9" * 62
+      intercept[IllegalArgumentException] {
+        ClientConnectionSettings(system).websocketSettings.withClientCompletionClose(1000, reason)
+      }
+    }
+
+    "accept client status 1010 in completion Close settings" in {
+      val configured = ClientConnectionSettings(system).websocketSettings
+        .withClientCompletionClose(Protocol.CloseCodes.ClientRejectsExtension, "required extension not negotiated")
+      configured.clientCompletionCloseCode shouldBe Some(Protocol.CloseCodes.ClientRejectsExtension)
+    }
+
+    "expose and clear the configured client completion Close on WebSocket settings" in {
+      val defaults = ClientConnectionSettings(system).websocketSettings
+      defaults.clientCompletionCloseCode shouldBe None
+      defaults.clientCompletionCloseReason shouldBe None
+
+      val configured = defaults.withClientCompletionClose(1001, "")
+        .withClientCompressionEnabled(true)
+      configured.clientCompletionCloseCode shouldBe Some(1001)
+      configured.clientCompletionCloseReason shouldBe Some("")
+      configured.clientCompressionEnabled shouldBe true
+      configured.withoutClientCompletionClose().clientCompletionCloseCode shouldBe None
+      configured.withoutClientCompletionClose().clientCompletionCloseReason shouldBe None
+
+      val javaSettings: pekko.http.javadsl.settings.WebSocketSettings = defaults
+      val javaConfigured = javaSettings.withClientCompletionClose(1001, "leaving")
+      javaConfigured.getClientCompletionCloseCode.getAsInt shouldBe 1001
+      javaConfigured.getClientCompletionCloseReason.get shouldBe "leaving"
+      javaConfigured.withoutClientCompletionClose().getClientCompletionCloseCode.isPresent shouldBe false
+      javaConfigured.withoutClientCompletionClose().getClientCompletionCloseReason.isPresent shouldBe false
     }
 
     "use the configured close wait when the peer delays its close response" in {
@@ -1553,6 +1665,154 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       |Connection: upgrade
       |
       |""".stripMarginWithNewline("\r\n")
+  }
+
+  private def withCompletionCloseConnection(run: CompletionCloseConnection => Unit): Unit =
+    withCompletionCloseReason("d\u00e9part")(run)
+
+  private def withCompletionCloseReason(closeReason: String)(run: CompletionCloseConnection => Unit): Unit =
+    Utils.assertAllStagesStopped {
+      val client = new CompletionCloseConnection(closeReason)
+      try run(client)
+      finally client.cleanUp()
+    }
+
+  private class CompletionCloseConnection(closeReason: String) extends WSTestSetupBase {
+    private val closeCode = Protocol.CloseCodes.GoingAway
+    private val target = "ws://example.org/ws"
+    private val netOut = ByteStringSinkProbe()
+    private val netIn = TestPublisher.probe[ByteString]()
+    val messagesIn = TestSubscriber.probe[Message]()
+    val messagesOut = TestPublisher.probe[Message]()
+
+    // Both the scenario and its cleanup may finish these publishers.
+    private var messagesOutCompleted = false
+    private var networkInCompleted = false
+
+    private val settings = ClientConnectionSettings(system)
+      .withUserAgentHeader(Some(`User-Agent`(List(ProductVersion("pekko-http", "test")))))
+      .withWebsocketRandomFactory(() => new Random(0))
+      .withTransport(new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+          Flow.fromSinkAndSourceMat(netOut.sink, Source.fromPublisher(netIn))(Keep.none)
+            .mapMaterializedValue { _ =>
+              Future.successful(Http.OutgoingConnection(
+                InetSocketAddress.createUnresolved("localhost", 12345),
+                InetSocketAddress.createUnresolved(host, port)))
+            }
+      })
+
+    private def configuredSettings =
+      // Existing WebSocket settings builders must retain the selected completion Close.
+      settings.withWebsocketSettings(settings.websocketSettings.withClientCompletionClose(closeCode, closeReason)
+        .withCloseTimeout(settings.websocketSettings.closeTimeout))
+
+    private def scalaHandler =
+      Flow.fromSinkAndSourceMat(Sink.fromSubscriber(messagesIn), Source.fromPublisher(messagesOut))(Keep.none)
+
+    private def javaHandler =
+      Flow.fromSinkAndSourceMat[JavaMessage, JavaMessage, NotUsed, NotUsed, NotUsed](
+        Sink.fromSubscriber(messagesIn).contramap[JavaMessage](_.asScala),
+        Source.fromPublisher(messagesOut).map[JavaMessage](message => message))(Keep.none).asJava[JavaMessage]
+
+    def startScalaFlow(): () => Boolean = {
+      val connection = Http(system).webSocketClientFlow(WebSocketRequest(target), settings = configuredSettings)
+      // A framework can compose and name the native connection without setting attributes on its application handler.
+      val wrapped = Flow[Message].map(message => message)
+        .viaMat(connection)(Keep.right)
+        .withAttributes(pekko.stream.Attributes.name("wrapper"))
+      val (upgrade, _) = wrapped.joinMat(scalaHandler)(Keep.both).run()
+      () => upgrade.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade]
+    }
+
+    def startScalaRequest(optIn: Boolean): () => Boolean = {
+      val http = Http(system)
+      val request = WebSocketRequest(target)
+      val (upgrade, _) =
+        http.singleWebSocketRequest(request, scalaHandler, settings = if (optIn) configuredSettings else settings)
+      () => upgrade.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade]
+    }
+
+    def startScalaLayer(): () => Boolean = {
+      val layer = Http(system).webSocketClientLayer(WebSocketRequest(target), settings = configuredSettings)
+      val callerReceivedCloseAttribute = Promise[Boolean]()
+      val caller = Flow.fromMaterializer[Message, Message, NotUsed] { (_, attributes) =>
+        val _ = callerReceivedCloseAttribute.trySuccess(attributes.get[ClientCompletionClose].isDefined)
+        Flow[Message]
+      }
+      val upgrade = RunnableGraph.fromGraph(GraphDSL.createGraph(layer) { implicit b => client =>
+        import GraphDSL.Implicits._
+        Source.fromPublisher(netIn) ~> Flow[ByteString].map(SessionBytes(null, _))             ~> client.in2
+        client.out1                 ~> Flow[SslTlsOutbound].collect { case SendBytes(x) => x } ~> netOut.sink
+        client.out2                 ~> caller                                                  ~> scalaHandler ~> client.in1
+        ClosedShape
+      }).run()
+      () => {
+        val validUpgrade = upgrade.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade]
+        callerReceivedCloseAttribute.future.awaitResult(1.second.dilated) shouldBe false
+        validUpgrade
+      }
+    }
+
+    def startJavaFlow(): () => Boolean = {
+      val session = JavaHttp.get(system).webSocketClientFlow(
+        JavaWebSocketRequest.create(target),
+        pekko.http.javadsl.ConnectionContext.noEncryption(),
+        Optional.empty[InetSocketAddress](),
+        configuredSettings,
+        system.log)
+      val (upgrade, _) = session.asScala.joinMat(javaHandler.asScala)(Keep.both).run()
+      () => scala.jdk.javaapi.FutureConverters.asScala(upgrade).awaitResult(1.second.dilated).isValid
+    }
+
+    def startJavaRequest(): () => Boolean = {
+      val result = WebSocketClientCompletionCloseJavaApi.request(
+        JavaHttp.get(system), JavaWebSocketRequest.create(target), javaHandler, settings, closeCode, closeReason,
+        system.log, materializer)
+      () => scala.jdk.javaapi.FutureConverters.asScala(result.first).awaitResult(1.second.dilated).isValid
+    }
+
+    def open(upgraded: () => Boolean): Unit = {
+      expectBytes(UpgradeRequestBytes)
+      messagesIn.request(1)
+      send(UpgradeResponseBytes)
+      upgraded() shouldBe true
+    }
+
+    def expectBytes(length: Int): ByteString = netOut.expectBytes(length)
+    def expectBytes(bytes: ByteString): Unit = netOut.expectBytes(bytes)
+    def send(bytes: ByteString): Unit = netIn.sendNext(bytes)
+
+    def completeMessagesOut(): Unit =
+      if (!messagesOutCompleted) {
+        messagesOutCompleted = true
+        val _ = messagesOut.sendComplete()
+      }
+
+    def completeNetworkIn(): Unit =
+      if (!networkInCompleted) {
+        networkInCompleted = true
+        val _ = netIn.sendComplete()
+      }
+
+    def finishTransport(): Unit = {
+      completeNetworkIn()
+      netOut.request(1)
+      netOut.expectComplete()
+    }
+
+    def cleanUp(): Unit =
+      try {
+        completeMessagesOut()
+      } finally {
+        try {
+          messagesIn.cancel()
+        } finally {
+          try completeNetworkIn()
+          finally netOut.cancel()
+        }
+      }
   }
 
   abstract class EstablishedConnectionSetup extends TestSetup {

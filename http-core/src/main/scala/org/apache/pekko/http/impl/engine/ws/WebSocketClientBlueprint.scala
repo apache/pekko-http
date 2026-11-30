@@ -69,9 +69,19 @@ private[http] object WebSocketClientBlueprint {
       .atop(simpleTls)
       .atopMat(handshake(request, settings, log, managedCompression))(Keep.right)
       .atop(WebSocket.framing)
-      .atop(stack)
+      .atop(withCompletionClose(stack, settings))
       .reversed
   }
+
+  private def withCompletionClose[Outbound, Mat](
+      stack: BidiFlow[FrameEvent, Message, Outbound, FrameEvent, Mat],
+      settings: ClientConnectionSettings): BidiFlow[FrameEvent, Message, Outbound, FrameEvent, Mat] =
+    settings.websocketSettings.configuredClientCompletionClose match {
+      case Some(close) =>
+        // Only the native message stack inherits this attribute, not the caller's handler or transport.
+        BidiFlow.fromGraph(GraphDSL.createGraph(stack.addAttributes(Attributes(close))) { _ => shape => shape })
+      case None => stack
+    }
 
   /**
    * A bidi flow that injects and inspects the WS handshake and then goes out of the way. This BidiFlow

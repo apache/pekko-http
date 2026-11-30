@@ -153,6 +153,35 @@ Scala
 Java
 :   @@snip [WebSocketClientExampleTest.java](/docs/src/test/java/docs/http/javadsl/WebSocketClientExampleTest.java) { #WebSocket-client-flow }
 
+## Choosing a client completion Close
+
+By default a client that initiates a Close after its outgoing message stream completes normally sends
+status 1000 (normal closure) with no reason. To choose a different status and optional reason, use
+`withClientCompletionClose` on that connection's `WebSocketSettings`.
+
+Scala
+:   ```scala
+    val connection = ClientConnectionSettings(system)
+    val websocket = connection.websocketSettings.withClientCompletionClose(1001, "leaving")
+    val settings = connection.withWebsocketSettings(websocket)
+    Http().webSocketClientFlow(request, settings = settings)
+    ```
+
+Java
+:   ```java
+    ClientConnectionSettings connection = ClientConnectionSettings.create(system);
+    ClientConnectionSettings settings = connection.withWebsocketSettings(
+        connection.getWebsocketSettings().withClientCompletionClose(1001, "leaving"));
+    Http.get(system).webSocketClientLayer(request, settings);
+    ```
+
+Pass the settings to the existing `webSocketClientFlow`, `singleWebSocketRequest`, or
+`webSocketClientLayer` methods. The option applies to the native connection, not the application handler.
+Use an empty string for no reason. The reason must fit in 123 UTF-8 bytes. Use
+`withoutClientCompletionClose()` to restore the default. Peer-initiated Close replies, failures
+and the close-handshake timeout are unchanged.
+See [RFC 6455 §5.5.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.1).
+
 ## webSocketClientLayer
 
 Just like the @ref[Stand-Alone HTTP Layer Usage](connection-level.md#http-client-layer) for regular HTTP requests, the WebSocket layer can be used fully detached from the

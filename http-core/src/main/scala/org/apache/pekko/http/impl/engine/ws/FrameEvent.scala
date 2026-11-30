@@ -81,9 +81,17 @@ private[http] object FrameEvent {
 
   def closeFrame(closeCode: Int, reason: String = "", mask: Option[Int] = None): FrameStart = {
     require(closeCode >= 1000, s"Invalid close code: $closeCode")
+    closeFrameWithEncodedReason(closeCode, ByteString(reason, "UTF8"), mask)
+  }
+
+  // The caller has checked the status code and encoded the reason.
+  private[ws] def closeFrameWithEncodedReason(
+      closeCode: Int,
+      utf8Reason: ByteString,
+      mask: Option[Int]): FrameStart = {
     val body = ByteString(
       ((closeCode & 0xFF00) >> 8).toByte,
-      (closeCode & 0xFF).toByte) ++ ByteString(reason, "UTF8")
+      (closeCode & 0xFF).toByte) ++ utf8Reason
 
     fullFrame(Opcode.Close, mask, FrameEventParser.mask(body, mask), fin = true)
   }

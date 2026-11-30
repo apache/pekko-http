@@ -14,7 +14,7 @@
 package org.apache.pekko.http.javadsl.settings
 
 import java.time.{ Duration => JDuration }
-import java.util.Random
+import java.util.{ Optional, OptionalInt, Random }
 import java.util.function.Supplier
 
 import scala.concurrent.duration.{ Duration, FiniteDuration }
@@ -147,6 +147,39 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
 
   /** Client-only opening upgrade response timeout. */
   def getOpeningTimeout: JDuration = JavaDurationConverter.toJava(self.openingTimeout)
+
+  /**
+   * Explicit client completion status, or empty to keep the default normal closure.
+   *
+   * @since 2.1.0
+   */
+  def getClientCompletionCloseCode: OptionalInt =
+    self.clientCompletionClose.fold(OptionalInt.empty())(close => OptionalInt.of(close.code))
+
+  /**
+   * Explicit client completion reason; an empty string is distinct from no override.
+   *
+   * @since 2.1.0
+   */
+  def getClientCompletionCloseReason: Optional[String] =
+    self.clientCompletionClose.fold(Optional.empty[String]())(close => Optional.of(close.reason))
+
+  /**
+   * Use this status code and reason when the client initiates the closing handshake after its outgoing stream completes
+   * normally. The reason may be empty and must fit into 123 UTF-8 bytes. Does not change replies to peer Close frames.
+   *
+   * @since 2.1.0
+   */
+  def withClientCompletionClose(code: Int, reason: String): WebSocketSettings =
+    self.withConfiguredClientCompletionClose(code, reason)
+
+  /**
+   * Return to the default client completion Close.
+   *
+   * @since 2.1.0
+   */
+  def withoutClientCompletionClose(): WebSocketSettings =
+    self.withoutConfiguredClientCompletionClose()
 
   /**
    * Whether managed client-side permessage-deflate is enabled.
