@@ -174,6 +174,28 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       }
     }
 
+    "retain zero-coding Content-Encoding without warning alongside an ordinary coding" in {
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val warnings = Vector.newBuilder[ErrorInfo]
+        val parser = HttpHeaderParser.prime(HttpHeaderParser.unprimed(createParserSettings(system), system.log,
+          warning => { warnings += warning; () }))
+        val emptyLine = s"Content-Encoding:${received}$newLine"
+        val valueLine = s"Content-Encoding: gzip$newLine"
+        val input = ByteString(emptyLine + valueLine + newLine)
+
+        val next = parser.parseHeaderLine(input)()
+        next shouldBe emptyLine.length
+        parser.resultHeader shouldBe RawHeader("content-encoding", rawValue)
+
+        val terminator = parser.parseHeaderLine(input, next)()
+        terminator shouldBe emptyLine.length + valueLine.length
+        parser.resultHeader shouldBe `Content-Encoding`(HttpEncodings.gzip)
+        parser.parseHeaderLine(input, terminator)()
+        parser.resultHeader shouldBe EmptyHeader
+        warnings.result() shouldBe empty
+      }
+    }
+
     "parse and cache a Content-Type with empty parameter slots" in new TestSetup() {
       val mediaType = pekko.http.scaladsl.model.MediaTypes.`multipart/form-data`.withBoundary("x")
       parseAndCache(s"Content-Type: multipart/form-data;;boundary=x;${newLine}x")() shouldEqual

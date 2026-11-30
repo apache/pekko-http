@@ -19,7 +19,7 @@ import org.parboiled2.{ Parser, Rule1 }
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.model.parser.CharacterClasses.{ ALPHA, ALPHANUM }
-import pekko.http.scaladsl.model.{ ParsingException, RemoteAddress, TransferEncoding, TransferEncodings }
+import pekko.http.scaladsl.model.{ HttpHeader, ParsingException, RemoteAddress, TransferEncoding, TransferEncodings }
 import pekko.http.scaladsl.model.headers._
 
 /**
@@ -96,10 +96,11 @@ private[parser] trait SimpleHeaders {
   }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4
-  def `content-encoding` = rule {
+  def `content-encoding`: Rule1[HttpHeader] = rule(
     listStart ~ oneOrMore(token ~> (x => HttpEncodings.getForKeyCaseInsensitive(x).getOrElse(HttpEncoding.custom(x))))
       .separatedBy(listSep) ~ listEnd ~ EOI ~> (`Content-Encoding`(_))
-  }
+    // A received list can contain no codings, but the typed header represents at least one coding.
+    | capture(listEnd) ~ EOI ~> ((value: String) => RawHeader("content-encoding", value)))
 
   // RFC 9110 sections 8.5 and 8.5.1: list of language tags, not language ranges.
   def `content-language` = rule {

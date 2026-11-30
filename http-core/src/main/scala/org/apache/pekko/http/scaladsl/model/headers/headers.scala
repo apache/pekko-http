@@ -554,6 +554,14 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
 // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.4
 object `Content-Encoding` extends ModeledCompanion[`Content-Encoding`] {
   def apply(first: HttpEncoding, more: HttpEncoding*): `Content-Encoding` = apply(Seq(first +: more: _*))
+
+  override def parseFromValueString(value: String): Either[List[ErrorInfo], `Content-Encoding`] =
+    super.parseFromValueString(value) match {
+      // The generic parser accepts a zero-coding field as raw, not as a modeled Content-Encoding.
+      case Left(Nil) => Left(ErrorInfo("Content-Encoding requires at least one coding") :: Nil)
+      case result    => result
+    }
+
   implicit val encodingsRenderer: Renderer[immutable.Iterable[HttpEncoding]] = Renderer.defaultSeqRenderer[HttpEncoding] // cache
 }
 final case class `Content-Encoding`(encodings: Seq[HttpEncoding]) extends jm.headers.ContentEncoding

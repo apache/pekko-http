@@ -685,6 +685,19 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Content-Encoding: compress, pipapo" =!= `Content-Encoding`(compress, HttpEncoding.custom("pipapo"))
     }
 
+    "Content-Encoding retains zero codings without generic diagnostics" in {
+      val name = "cOnTeNt-EnCoDiNg"
+      for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
+        val expected = RawHeader(name, rawValue)
+        HttpHeader.parse(name, received) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+        pekko.http.javadsl.model.HttpHeader.parse(name, received) shouldBe expected
+        `Content-Encoding`.parseFromValueString(received) match {
+          case Left(errors)  => errors.map(_.summary) shouldBe List("Content-Encoding requires at least one coding")
+          case Right(header) => fail(s"Expected a zero-coding field to remain raw, got $header")
+        }
+      }
+    }
+
     "Content-Encoding resolves a mixed-case registered coding" in {
       val value = "GZip, pipapo"
       val canonical = "gzip, pipapo"
