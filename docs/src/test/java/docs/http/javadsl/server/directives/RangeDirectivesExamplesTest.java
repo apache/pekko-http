@@ -125,12 +125,12 @@ public class RangeDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void testUnsatisfiableRangeOverHttp11() {
     final Route route = withRangeSupport(() -> complete("ABCDEFGH"));
-    final HttpRequest request =
-        HttpRequest.GET("/").addHeader(RawHeader.create("Range", "bytes=8-"));
-
-    testRoute(route)
-        .runClientServer(request)
-        .assertStatusCode(416)
-        .assertHeaderExists("Content-Range", "bytes */8");
+    for (String range : List.of("bytes=8-", "bytes=9-")) {
+      final HttpRequest request = HttpRequest.GET("/").addHeader(RawHeader.create("Range", range));
+      testRoute(route)
+          .runClientServer(request)
+          .assertStatusCode(416)
+          .assertHeaderExists("Content-Range", "bytes */8");
+    }
   }
 }
