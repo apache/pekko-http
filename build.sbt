@@ -352,7 +352,7 @@ lazy val httpScalafixTestInput =
     .dependsOn(http)
     .addPekkoModuleDependency("pekko-stream", "", PekkoCoreDependency.default)
     .enablePlugins(NoPublish, NoScala3)
-    .disablePlugins(MimaPlugin, HeaderPlugin /* because it gets confused about metaheader required for tests */ )
+    .disablePlugins(MimaPlugin)
     .settings(
       addCompilerPlugin(scalafixSemanticdb),
       scalacOptions ++= List(
@@ -368,7 +368,7 @@ lazy val httpScalafixTestOutput =
     .dependsOn(http)
     .addPekkoModuleDependency("pekko-stream", "", PekkoCoreDependency.default)
     .enablePlugins(NoPublish, NoScala3)
-    .disablePlugins(MimaPlugin, HeaderPlugin /* because it gets confused about metaheader required for tests */ )
+    .disablePlugins(MimaPlugin)
 
 lazy val httpScalafixTests =
   Project(id = "http-scalafix-tests", base = file("http-scalafix/scalafix-tests"))

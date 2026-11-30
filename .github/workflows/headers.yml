@@ -46,4 +46,10 @@ jobs:
         run: cp .jvmopts-ci .jvmopts
 
       - name: Check headers
-        run: sbt +headerCheckAll
+        # Scalafix's test projects are deliberately not in the root build aggregation.
+        run: >-
+          sbt
+          'http-scalafix-test-input / headerCheckAll'
+          'http-scalafix-test-output / headerCheckAll'
+          'http-scalafix-tests / headerCheckAll'
+          +headerCheckAll
