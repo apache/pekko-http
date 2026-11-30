@@ -201,6 +201,11 @@ Complete the request source normally when it has no more requests, for example b
 that is waiting for peer stream capacity. The existing `completion-timeout` starts when the request source
 completes; waiting for capacity does not extend it. Continue consuming the response stream and entities
 until requests already in flight finish.
+
+The GOAWAY `Last-Stream-ID` is `0`: it refers to streams opened by the server, not to this client's requests.
+The client disables server push, so it has no server-initiated streams to report. A later error GOAWAY does
+not increase this boundary ([RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)).
+
 Cancelling the response stream or failing the request source does not trigger a graceful `GOAWAY(NO_ERROR)`.
 Existing failure handling, which can send an error GOAWAY, is unchanged. This setting does not apply to
 the managed persistent connection builders or configure how the client handles a peer's GOAWAY.
