@@ -322,7 +322,6 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           ":scheme" -> "https",
           ":authority" -> "www.example.com",
           ":path" -> "/",
-          "content-length" -> "0",
           "user-agent" -> ClientConnectionSettings(system).userAgentHeader.get.value)
 
         def requestResponseRoundtrip(
@@ -357,6 +356,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               HPackSpecExamples.C61FirstResponseWithHuffman, None)),
           expectedResponse = HPackSpecExamples.FirstResponse)
       })
+
+      List(
+        (HttpMethods.HEAD, "HEAD", "omits Content-Length", Seq.empty[String]),
+        (HttpMethods.DELETE, "DELETE", "omits Content-Length", Seq.empty[String]),
+        (HttpMethods.POST, "POST", "retains zero Content-Length", Seq("0"))).foreach {
+        case (method, methodName, expectedBehavior, expectedLengths) =>
+          s"$methodName without a body $expectedBehavior in one HEADERS frame".inAssertAllStagesStopped(
+            new TestSetup {
+              user.emitRequest(HttpRequest(method = method, uri = "https://www.example.com/"))
+              val pairs = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true)
+              pairs should contain(":method" -> methodName)
+              pairs.collect { case ("content-length", value) => value } shouldBe expectedLengths
+
+              network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+              user.expectResponse().status shouldBe StatusCodes.OK
+            })
+      }
 
       "send the Raw-Request-URI header verbatim as :path".inAssertAllStagesStopped(
         new SimpleRequestResponseRoundtripSetup {

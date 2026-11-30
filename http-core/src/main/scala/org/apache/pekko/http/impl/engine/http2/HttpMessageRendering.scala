@@ -116,6 +116,10 @@ private[http2] class RequestRendering(
   private def rawRequestTarget(request: HttpRequest): Option[String] =
     request.headers.collectFirst { case `Raw-Request-URI`(rawUri) => rawUri }
 
+  // RFC 9110 section 8.6: match HTTP/1.1 by synthesizing zero only when the method anticipates content.
+  protected override def contentLengthAllowed(request: HttpRequest): Boolean =
+    request.method.requestEntityAcceptance == RequestEntityAcceptance.Expected || !request.entity.isKnownEmpty
+
   override lazy val peerIdHeader: Option[(String, String)] =
     settings.userAgentHeader.map(h => h.lowercaseName -> h.value)
 
@@ -133,8 +137,7 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
   protected def dateHeaderRendering: DateHeaderRendering
 
   /**
-   * Whether a `content-length` may be rendered for this message. Always true for requests, where the length simply
-   * describes the request body.
+   * Whether to add an entity-derived `content-length` to this message.
    */
   protected def contentLengthAllowed(r: R): Boolean = true
 
