@@ -274,12 +274,17 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       "status 304 and a few headers (does not add content-length)" in new TestSetup() {
         val cacheControl = `Cache-Control`(CacheDirectives.`max-age`(120))
         val expires = Expires(DateTime(2011, 8, 25, 9, 12, 29))
-        val headers = List(RawHeader("X-Fancy", "of course"), Age(0), ETag("document"), cacheControl, expires)
+        val vary = RawHeader("Vary", "Accept-Encoding")
+        val location = `Content-Location`(Uri("variants/document"))
+        val headers =
+          List(RawHeader("X-Fancy", "of course"), Age(0), ETag("document"), vary, location, cacheControl, expires)
         HttpResponse(304, headers) should renderTo {
           """HTTP/1.1 304 Not Modified
             |X-Fancy: of course
             |Age: 0
             |ETag: "document"
+            |Vary: Accept-Encoding
+            |Content-Location: variants/document
             |Cache-Control: max-age=120
             |Expires: Thu, 25 Aug 2011 09:12:29 GMT
             |Server: pekko-http/1.0.0
