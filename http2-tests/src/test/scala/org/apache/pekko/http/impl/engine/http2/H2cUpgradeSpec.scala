@@ -13,9 +13,11 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import java.util.concurrent.Executors
+
 import scala.annotation.tailrec
 import scala.concurrent.duration._
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 
 import org.apache.pekko
 import pekko.http.impl.engine.http2.FrameEvent.{ Setting, SettingsAckFrame, SettingsFrame }
@@ -23,7 +25,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
-import pekko.http.scaladsl.HttpConnectionContext
+import pekko.http.scaladsl.{ Http, HttpConnectionContext }
 import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
 import pekko.stream.scaladsl.{ Source, Tcp }
 import pekko.stream.testkit.TestPublisher
@@ -110,23 +112,44 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
-    def testWith(settings: String) = {
-      val upgradeRequest =
-        s"""GET / HTTP/1.1
-Host: localhost
-Upgrade: h2c
-HTTP2-Settings: $settings
+    "evaluate the injected h2c request on the binding request executor" in {
+      val threadName = "h2c-binding-request-executor"
+      val threads = Executors.newSingleThreadExecutor((task: Runnable) => new Thread(task, threadName))
+      val invokedOn = Promise[String]()
+      try {
+        val selected = Http().newServerAt("127.0.0.1", 0, ExecutionContext.fromExecutor(threads))
+          .adaptSettings(_.withEnableHttp2(true))
+          .bind { _ =>
+            invokedOn.success(Thread.currentThread().getName)
+            Future.successful(HttpResponse(status = StatusCodes.ImATeapot))
+          }.awaitResult(5.seconds)
+        try {
+          testWith(encode(Seq(SETTINGS_ENABLE_PUSH -> 0)), selected)
+          invokedOn.future.awaitResult(5.seconds) shouldBe threadName
+        } finally selected.terminate(1.second).awaitResult(5.seconds)
+      } finally threads.shutdownNow()
+    }
 
-"""
+    def testWith(settings: String, serverBinding: Http.ServerBinding = binding): Unit = {
+      val upgradeRequest = Seq(
+        "GET / HTTP/1.1",
+        "Host: localhost",
+        "Upgrade: h2c",
+        "Connection: Upgrade, HTTP2-Settings",
+        s"HTTP2-Settings: $settings",
+        "",
+        "").mkString("\r\n")
       val frameProbe = Http2FrameProbe()
 
       Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
-        .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+        .via(Tcp(system).outgoingConnection(serverBinding.localAddress.getHostName, serverBinding.localAddress.getPort))
         .runWith(frameProbe.sink)
 
-      expectSwitchingProtocols(frameProbe)
-      frameProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
-      frameProbe.expectHeaderBlock(1, true)
+      try {
+        expectSwitchingProtocols(frameProbe)
+        frameProbe.expectFrameFlagsStreamIdAndPayload(Http2Protocol.FrameType.SETTINGS)
+        frameProbe.expectHeaderBlock(1, true)
+      } finally frameProbe.plainDataProbe.cancel()
     }
 
     def expectSwitchingProtocols(frameProbe: Http2FrameProbe): Unit = {

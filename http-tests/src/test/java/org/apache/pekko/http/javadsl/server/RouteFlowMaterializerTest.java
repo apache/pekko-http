@@ -135,6 +135,32 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
         SystemMaterializer.get(system()).materializer());
   }
 
+  @Test
+  public void boundRouteUsesTheGivenExecutorForTheHandlerAndRouteContext() throws Exception {
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "java-binding-request-executor"));
+    try {
+      Route inspect =
+          extractExecutionContext(
+              ec -> {
+                String entry = Thread.currentThread().getName();
+                return onSuccess(
+                    CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), ec),
+                    worker -> complete(entry + "/" + worker));
+              });
+      ServerBuilder builder =
+          Http.get(system())
+              .newServerAt("127.0.0.1", 0, executor)
+              .adaptSettings(settings -> settings.withEnableHttp2(false));
+      assertEquals(
+          "java-binding-request-executor/java-binding-request-executor",
+          readBoundResponseBody(builder, inspect));
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
   private void assertBoundRouteMaterializer(ServerBuilder builder, Materializer expected)
       throws Exception {
     AtomicReference<Materializer> observed = new AtomicReference<>();
@@ -144,7 +170,12 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               observed.set(materializer);
               return complete("ok");
             });
-    ServerBinding binding = builder.bind(inspect).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    assertEquals("ok", readBoundResponseBody(builder, inspect));
+    assertSame(expected, observed.get());
+  }
+
+  private String readBoundResponseBody(ServerBuilder builder, Route route) throws Exception {
+    ServerBinding binding = builder.bind(route).toCompletableFuture().get(5, TimeUnit.SECONDS);
     try {
       HttpResponse response =
           Http.get(system())
@@ -152,16 +183,13 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
                   HttpRequest.GET("http://127.0.0.1:" + binding.localAddress().getPort()))
               .toCompletableFuture()
               .get(5, TimeUnit.SECONDS);
-      assertEquals(
-          "ok",
-          response
-              .entity()
-              .toStrict(5000, materializer())
-              .toCompletableFuture()
-              .get(5, TimeUnit.SECONDS)
-              .getData()
-              .utf8String());
-      assertSame(expected, observed.get());
+      return response
+          .entity()
+          .toStrict(5000, materializer())
+          .toCompletableFuture()
+          .get(5, TimeUnit.SECONDS)
+          .getData()
+          .utf8String();
     } finally {
       binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
     }

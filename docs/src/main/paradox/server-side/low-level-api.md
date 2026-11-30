@@ -67,6 +67,20 @@ connection source has cancelled its subscription. Alternatively one can use the 
 The `Http.ServerBinding` also provides a way to get a hold of the actual local address of the bound socket, which is
 useful for example when binding to port zero (and thus letting the OS pick an available port).
 
+## Selecting a request executor
+
+To select where a binding invokes application code, use
+`newServerAt(interface, port, requestExecutor)` with a Scala `ExecutionContextExecutor` or a Java
+`java.util.concurrent.Executor`, then call `bind` or `bindSync`. A directly bound Java route or an
+implicitly converted Scala route also sees this executor through `extractExecutionContext`. This
+works for HTTP/1.1 and for HTTP/2 when enabled. The two-argument builder uses the existing defaults.
+
+The executor is application-owned and must stay available for the life of the binding. This does
+not change the executor for transport I/O or futures that explicitly choose their own context.
+The option does not change `bindFlow` or `connectionSource`: a supplied graph or connection handler
+retains its own scheduling. Choose either binding-level scheduling for a direct route or an
+explicitly scheduled route function when composing the two would introduce an unnecessary hop.
+
 <a id="http-low-level-server-side-example"></a>
 ## Request-Response Cycle
 

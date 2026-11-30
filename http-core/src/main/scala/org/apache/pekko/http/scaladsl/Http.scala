@@ -157,6 +157,17 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   def newServerAt(interface: String, port: Int): ServerBuilder = ServerBuilder(interface, port, system)
 
   /**
+   * Creates a binding builder that evaluates handlers supplied to `bind` or `bindSync` on the given executor.
+   * An implicitly converted direct route also receives it as its request execution context.
+   * This does not change transport I/O, `bindFlow`, `connectionSource`, or an executor chosen by application code.
+   * The caller owns the executor and must keep it running until the binding finishes.
+   *
+   * @since 2.1.0
+   */
+  def newServerAt(interface: String, port: Int, requestExecutor: ExecutionContextExecutor): ServerBuilder =
+    ServerBuilder(interface, port, system, requestExecutor)
+
+  /**
    * Creates a [[pekko.stream.scaladsl.Source]] of [[pekko.http.scaladsl.Http.IncomingConnection]] instances which represents a prospective HTTP server binding
    * on the given `endpoint`.
    *
@@ -282,7 +293,17 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       connectionContext: ConnectionContext,
       settings: ServerSettings,
       parallelism: Int,
-      log: LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
+      log: LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] =
+    bindAndHandleAsyncImpl(handler, interface, port, connectionContext, settings, parallelism, log, None)
+
+  private[http] def bindAndHandleAsyncImpl(
+      handler: HttpRequest => Future[HttpResponse],
+      interface: String, port: Int,
+      connectionContext: ConnectionContext,
+      settings: ServerSettings,
+      parallelism: Int,
+      log: LoggingAdapter,
+      requestExecutor: Option[ExecutionContextExecutor])(implicit fm: Materializer): Future[ServerBinding] = {
     if (settings.enableHttp2) {
       log.debug("Binding server using HTTP/2")
 
@@ -290,14 +311,20 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
         if (parallelism > 0) settings.mapHttp2Settings(_.withMaxConcurrentStreams(parallelism))
         else if (parallelism < 0) throw new IllegalArgumentException("Only positive values allowed for `parallelism`.")
         else settings
-      Http2().bindAndHandleAsync(handler, interface, port, connectionContext, definitiveSettings, log)(fm)
+      requestExecutor match {
+        case Some(executor) =>
+          Http2().bindAndHandleAsync(handler, interface, port, connectionContext, definitiveSettings, log, executor)(fm)
+        case None =>
+          Http2().bindAndHandleAsync(handler, interface, port, connectionContext, definitiveSettings, log)(fm)
+      }
     } else {
       val definitiveParallelism =
         if (parallelism > 0) parallelism
         else if (parallelism < 0) throw new IllegalArgumentException("Only positive values allowed for `parallelism`.")
         else settings.pipeliningLimit
-      bindAndHandleImpl(Flow[HttpRequest].mapAsync(definitiveParallelism)(handler), interface, port, connectionContext,
-        settings, log)
+      val scheduledHandler = ServerBuilder.scheduleHandler(handler, requestExecutor, log)
+      bindAndHandleImpl(Flow[HttpRequest].mapAsync(definitiveParallelism)(scheduledHandler), interface, port,
+        connectionContext, settings, log)
     }
   }
 

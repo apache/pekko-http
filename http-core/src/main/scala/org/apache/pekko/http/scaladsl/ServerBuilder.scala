@@ -13,7 +13,10 @@
 
 package org.apache.pekko.http.scaladsl
 
-import scala.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
+
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor, Future }
+import scala.util.{ Failure, Success }
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -22,7 +25,7 @@ import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.scaladsl
 import pekko.http.scaladsl.Http.ServerBinding
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.util.FastFuture
 import pekko.stream.scaladsl.{ Flow, Source }
@@ -127,10 +130,52 @@ trait ServerBuilder {
 private[http] object ServerBuilder {
   type RequestHandler = HttpRequest => Future[HttpResponse]
 
-  final class MaterializerAwareHandler(val original: RequestHandler, createHandler: Materializer => RequestHandler)
+  final class MaterializerAwareHandler(
+      val original: RequestHandler,
+      defaultMaterializer: Materializer,
+      defaultExecutor: ExecutionContextExecutor,
+      createHandler: (Materializer, ExecutionContextExecutor) => RequestHandler)
       extends (HttpRequest => Future[HttpResponse]) {
     override def apply(request: HttpRequest): Future[HttpResponse] = original(request)
-    def withMaterializer(materializer: Materializer): RequestHandler = createHandler(materializer)
+    def withMaterializer(materializer: Materializer): RequestHandler = createHandler(materializer, defaultExecutor)
+    def withRequestExecutor(executor: ExecutionContextExecutor): RequestHandler =
+      createHandler(defaultMaterializer, executor)
+    def withMaterializerAndRequestExecutor(
+        materializer: Materializer, executor: ExecutionContextExecutor): RequestHandler =
+      createHandler(materializer, executor)
+  }
+
+  def scheduleHandler(
+      handler: RequestHandler, requestExecutor: Option[ExecutionContextExecutor],
+      log: LoggingAdapter): RequestHandler =
+    requestExecutor match {
+      case Some(executor) =>
+        request => {
+          // Inspect the outer future before forwarding the handler's result, so rejection from the
+          // executor is separate from the same exception thrown or returned by application code.
+          val submitted =
+            try Future.unit.map { _ =>
+                try handler(request)
+                catch {
+                  case rejected: RejectedExecutionException => Future.failed(rejected)
+                }
+              }(executor)
+            catch {
+              case rejected: RejectedExecutionException => Future.failed(rejected)
+            }
+          submitted.transformWith {
+            case Success(response)                             => response
+            case Failure(rejected: RejectedExecutionException) =>
+              Future.successful(handlerErrorResponse(log, rejected))
+            case Failure(error) => Future.failed(error)
+          }(ExecutionContext.parasitic)
+        }
+      case None => handler
+    }
+
+  def handlerErrorResponse(log: LoggingAdapter, error: Throwable): HttpResponse = {
+    log.error(error, "Internal server error, sending 500 response")
+    HttpResponse(StatusCodes.InternalServerError)
   }
 
   final class MaterializerAwareFlow(handler: MaterializerAwareHandler) extends Attributes.Attribute {
@@ -145,6 +190,18 @@ private[http] object ServerBuilder {
   }
 
   def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
+    create(interface, port, system, None)
+
+  def apply(
+      interface: String, port: Int, system: ClassicActorSystemProvider,
+      requestExecutor: ExecutionContextExecutor): ServerBuilder = {
+    require(requestExecutor ne null, "request executor must not be null")
+    create(interface, port, system, Some(requestExecutor))
+  }
+
+  private def create(
+      interface: String, port: Int, system: ClassicActorSystemProvider,
+      requestExecutor: Option[ExecutionContextExecutor]): ServerBuilder =
     Impl(
       interface,
       port,
@@ -153,7 +210,8 @@ private[http] object ServerBuilder {
       ServerSettings(system.classicSystem),
       system,
       SystemMaterializer(system).materializer,
-      hasMaterializerOverride = false)
+      hasMaterializerOverride = false,
+      requestExecutor)
 
   private case class Impl(
       interface: String,
@@ -163,7 +221,8 @@ private[http] object ServerBuilder {
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
       materializer: Materializer,
-      hasMaterializerOverride: Boolean) extends ServerBuilder {
+      hasMaterializerOverride: Boolean,
+      requestExecutor: Option[ExecutionContextExecutor]) extends ServerBuilder {
     private val http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
     def onInterface(newInterface: String): ServerBuilder = copy(interface = newInterface)
@@ -192,11 +251,18 @@ private[http] object ServerBuilder {
     def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
       val resolved = handler match {
         case routeHandler: MaterializerAwareHandler =>
-          if (hasMaterializerOverride) routeHandler.withMaterializer(materializer)
-          else routeHandler.original
+          requestExecutor match {
+            case Some(executor) =>
+              if (hasMaterializerOverride) routeHandler.withMaterializerAndRequestExecutor(materializer, executor)
+              else routeHandler.withRequestExecutor(executor)
+            case None =>
+              if (hasMaterializerOverride) routeHandler.withMaterializer(materializer)
+              else routeHandler.original
+          }
         case _ => handler
       }
-      http.bindAndHandleAsyncImpl(resolved, interface, port, context, settings, parallelism = 0, log)(materializer)
+      http.bindAndHandleAsyncImpl(
+        resolved, interface, port, context, settings, parallelism = 0, log, requestExecutor)(materializer)
     }
 
     def bindSync(handler: HttpRequest => HttpResponse): Future[ServerBinding] =

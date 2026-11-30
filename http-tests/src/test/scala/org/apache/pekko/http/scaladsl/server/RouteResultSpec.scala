@@ -119,6 +119,44 @@ class RouteResultSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "Binding a server with a request executor" should {
+    for (directRoute <- List(false, true)) {
+      val handlerKind = if (directRoute) "direct route" else "raw request function"
+      s"evaluate a $handlerKind on the selected HTTP/1.1 request executor" in {
+        implicit val system: ActorSystem = ActorSystem("BoundRouteRequestExecutor")
+        val threadName = "scala-binding-request-executor"
+        val threads = Executors.newSingleThreadExecutor((task: Runnable) => new Thread(task, threadName))
+        val requestExecutor = ExecutionContext.fromExecutor(threads)
+        implicit val materializer: Materializer = SystemMaterializer(system).materializer
+        val timeout = 5.seconds
+        try {
+          val http = Http()
+          val builder = http.newServerAt("127.0.0.1", 0, requestExecutor).adaptSettings(_.withEnableHttp2(false))
+          val binding = Await.result(
+            if (directRoute) {
+              val route: Route = extractExecutionContext { observed =>
+                (observed should be).theSameInstanceAs(requestExecutor)
+                complete(Thread.currentThread().getName)
+              }
+              builder.bind(route)
+            } else
+              builder.bind(_ => Future.successful(HttpResponse(entity = Thread.currentThread().getName))),
+            timeout)
+          try {
+            val response = Await.result(
+              http.singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")),
+              timeout)
+            response.status shouldBe StatusCodes.OK
+            Await.result(response.entity.toStrict(timeout), timeout).data.utf8String shouldBe threadName
+          } finally Await.result(binding.terminate(timeout), timeout)
+        } finally {
+          threads.shutdownNow()
+          TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
+        }
+      }
+    }
+  }
+
   private def assertRouteMaterializer(
       configured: Boolean,
       expectConfigured: Boolean,
