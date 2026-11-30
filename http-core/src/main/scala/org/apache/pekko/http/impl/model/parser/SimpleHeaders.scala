@@ -19,7 +19,7 @@ import org.parboiled2.{ Parser, Rule1 }
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.model.parser.CharacterClasses.{ ALPHA, ALPHANUM }
-import pekko.http.scaladsl.model.{ RemoteAddress, TransferEncoding, TransferEncodings }
+import pekko.http.scaladsl.model.{ ParsingException, RemoteAddress, TransferEncoding, TransferEncodings }
 import pekko.http.scaladsl.model.headers._
 
 /**
@@ -113,7 +113,11 @@ private[parser] trait SimpleHeaders {
 
   // Content-Length: https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
   def `content-length` = rule {
-    longNumberCapped ~> (`Content-Length`(_)) ~ EOI
+    capture(oneOrMore(Digit)) ~ OWS ~ EOI ~> { (digits: String) =>
+      val length = digits.toLongOption.getOrElse(
+        throw ParsingException("`Content-Length` header value must not exceed 63-bit integer range"))
+      `Content-Length`(length)
+    }
   }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.7
