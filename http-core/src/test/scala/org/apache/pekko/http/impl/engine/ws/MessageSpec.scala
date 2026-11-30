@@ -595,6 +595,27 @@ class MessageSpec extends PekkoSpecWithMaterializer(
 
           expectFrameOnNetwork(Opcode.Text, ByteString(text, UTF_8), fin = true)
         }
+        "size a strict Text frame by its 126 UTF-8 bytes, not its character count" in {
+          val server = new ServerTestSetup
+          val client = new ClientTestSetup
+          try {
+            val text = "\u20ac" * 42
+            val payload = List.fill(42)(ByteString(0xE2, 0x82, 0xAC)).reduce(_ ++ _)
+            val expectedWire = ByteString(0x81, 0x7E, 0x00, 0x7E) ++ payload
+
+            server.pushMessage(TextMessage(text))
+            val wire = server.expectNetworkData(expectedWire.size)
+            wire shouldBe expectedWire
+
+            client.pushInput(wire)
+            client.expectMessage(TextMessage.Strict(text))
+          } finally {
+            server.messageIn.cancel()
+            server.netOut.cancel()
+            client.messageIn.cancel()
+            client.netOut.cancel()
+          }
+        }
         "for a strict message larger than configured maximum frame size" in pending
         "for a streamed message" in new ServerTestSetup {
           val text = "äbcd€fg"
