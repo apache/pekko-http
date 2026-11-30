@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.scaladsl.marshallers.xml
 
-import java.io.{ ByteArrayInputStream, InputStreamReader }
+import java.io.InputStreamReader
 import javax.xml.parsers.{ SAXParser, SAXParserFactory }
 
 import scala.xml.{ NodeSeq, XML }
@@ -35,9 +35,9 @@ trait ScalaXmlSupport {
     nodeSeqUnmarshaller(ScalaXmlSupport.nodeSeqContentTypeRanges: _*)
 
   def nodeSeqUnmarshaller(ranges: ContentTypeRange*): FromEntityUnmarshaller[NodeSeq] =
-    Unmarshaller.byteArrayUnmarshaller.forContentTypes(ranges: _*).mapWithCharset { (bytes, charset) =>
-      if (bytes.length > 0) {
-        val reader = new InputStreamReader(new ByteArrayInputStream(bytes), charset.nioCharset)
+    Unmarshaller.byteStringUnmarshaller.forContentTypes(ranges: _*).mapWithCharset { (bytes, charset) =>
+      if (bytes.nonEmpty) {
+        val reader = new InputStreamReader(bytes.asInputStream, charset.nioCharset)
         XML.withSAXParser(createSAXParser()).load(reader): NodeSeq // blocking call! Ideally we'd have a `loadToFuture`
       } else NodeSeq.Empty
     }
