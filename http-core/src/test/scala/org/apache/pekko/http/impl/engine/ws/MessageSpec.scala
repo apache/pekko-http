@@ -22,7 +22,7 @@ import pekko.NotUsed
 import pekko.http.scaladsl.model.ws._
 import Protocol.Opcode
 import pekko.http.impl.settings.WebSocketSettingsImpl
-import pekko.http.impl.util.{ LogByteStringTools, PekkoSpecWithMaterializer }
+import pekko.http.impl.util.{ AddFutureAwaitResult, LogByteStringTools, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.settings.WebSocketSettings
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl._
@@ -796,6 +796,24 @@ class MessageSpec extends PekkoSpecWithMaterializer(
       }
     }
     "provide close behavior" should {
+      "preserve a normal Close reason split inside a UTF-8 character by transport reads" in {
+        val reason = "À bientôt"
+        val reasonSize = ByteString(reason, "UTF-8").size
+        ByteString(reason.take(1), "UTF-8").size shouldBe 2
+
+        val result = Source.single(FrameEvent.closeFrame(1000, reason))
+          .via(new FrameEventRenderer)
+          .mapConcat { wire =>
+            // The server sent one complete Close frame. Split its bytes, not the WebSocket frame.
+            val splitAt = wire.size - reasonSize + 1
+            List(wire.take(splitAt), wire.drop(splitAt))
+          }
+          .via(FrameEventParser)
+          .via(FrameHandler.create(server = false))
+          .runWith(Sink.seq)
+
+        result.awaitResult(3.seconds.dilated) shouldBe Seq(FrameHandler.PeerClosed(Some(1000), reason))
+      }
       "after receiving regular close frame when idle (user closes immediately)" in new ServerTestSetup {
         pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = true))
         expectComplete(messageIn)
