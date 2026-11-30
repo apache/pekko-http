@@ -21,6 +21,7 @@
 
 @@@ index
 
+* [migration-guide-2.0.x-2.1.x](migration-guide-2.0.x-2.1.x.md)
 * [migration-guide-1.x-2.x](migration-guide-1.x-2.x.md)
 
 @@@
