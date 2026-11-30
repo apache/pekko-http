@@ -54,6 +54,10 @@ object Decoder {
         .withHeaders(message.headers.filterNot(Encoder.isContentEncodingHeader))
     else message.self
 
+  // RFC 9110 §8.4.1.3: the legacy name identifies the same coding as gzip.
+  private[coding] def isGzipAlias(encoding: HttpEncoding): Boolean =
+    encoding.value.equalsIgnoreCase("x-gzip")
+
   private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self =
     message match {
       case _: HttpResponse =>
@@ -69,7 +73,7 @@ object Decoder {
           val expected = decoder.encoding
           if (encodings.lastOption.exists { last =>
               last.value.equalsIgnoreCase(expected.value) ||
-              (expected == HttpEncodings.gzip && last.value.equalsIgnoreCase("x-gzip"))
+              (expected == HttpEncodings.gzip && isGzipAlias(last))
             }) {
             val remaining = encodings.dropRight(1)
             val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
