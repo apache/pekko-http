@@ -430,6 +430,17 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "response encoding negotiation across repeated Accept-Encoding header fields" should {
+    def checkWireResponse(headers: Seq[HttpHeader], route: Route)(
+        assertions: (HttpResponse, ByteString) => Unit): Unit = {
+      val binding = Http().newServerAt("127.0.0.1", 0).bind(route).awaitResult(3.seconds.dilated)
+      try {
+        val uri = s"http://127.0.0.1:${binding.localAddress.getPort}/"
+        val response = Http().singleRequest(HttpRequest(uri = uri, headers = headers)).awaitResult(3.seconds.dilated)
+        val data = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data
+        assertions(response, data)
+      } finally binding.terminate(1.second.dilated).awaitResult(3.seconds.dilated)
+    }
+
     // Each scenario lists Accept-Encoding field values, sent over the network either as separate header lines or
     // combined into one line, so that the server's parsing of repeated header lines is covered too.
     val scenarios = Seq(
@@ -449,13 +460,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         val headers =
           if (split) fieldValues.map(RawHeader("Accept-Encoding", _))
           else Seq(RawHeader("Accept-Encoding", fieldValues.mkString(", ")))
-        val binding =
-          Http().newServerAt("127.0.0.1", 0).bind(encodeResponseWith(Gzip, Deflate) { yeah })
-            .awaitResult(3.seconds.dilated)
-        try {
-          val uri = s"http://127.0.0.1:${binding.localAddress.getPort}/"
-          val response = Http().singleRequest(HttpRequest(uri = uri, headers = headers)).awaitResult(3.seconds.dilated)
-          val data = response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data
+        checkWireResponse(headers, encodeResponseWith(Gzip, Deflate) { yeah }) { (response, data) =>
           expected match {
             case Some(coder) =>
               response.status shouldEqual OK
@@ -465,7 +470,24 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
               response.status shouldEqual NotAcceptable
               response.header[`Content-Encoding`] shouldEqual None
           }
-        } finally binding.terminate(1.second.dilated).awaitResult(3.seconds.dilated)
+        }
+      }
+    }
+
+    "ignore an empty list element without losing the weights" in {
+      val received = Promise[Option[`Accept-Encoding`]]()
+      val route = extractRequest { request =>
+        received.trySuccess(request.header[`Accept-Encoding`])
+        encodeResponseWith(Gzip, Deflate) { yeah }
+      }
+
+      checkWireResponse(Seq(RawHeader("Accept-Encoding", "gzip;q=0.5,, deflate;q=0.9")), route) { (response, data) =>
+        received.future.awaitResult(3.seconds.dilated) shouldEqual
+        Some(`Accept-Encoding`(gzip.withQValue(0.5f), deflate.withQValue(0.9f)))
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        response.status shouldEqual OK
+        response should haveContentEncoding(deflate)
+        Deflate.decode(data).awaitResult(1.second.dilated) should readAs("Yeah!")
       }
     }
   }
