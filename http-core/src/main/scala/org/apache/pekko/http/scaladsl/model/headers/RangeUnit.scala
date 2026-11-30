@@ -23,7 +23,7 @@ sealed abstract class RangeUnit extends jm.headers.RangeUnit with ValueRenderabl
 
 object RangeUnits {
   case object Bytes extends RangeUnit {
-    def name = "Bytes"
+    def name = "bytes"
 
     def render[R <: Rendering](r: R): r.type = r ~~ "bytes"
   }
