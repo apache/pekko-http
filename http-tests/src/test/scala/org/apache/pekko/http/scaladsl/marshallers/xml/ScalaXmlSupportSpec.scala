@@ -29,8 +29,9 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.testkit.ScalatestRouteTest
 import pekko.http.scaladsl.unmarshalling.Unmarshal
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.UnsupportedContentTypeException
+import pekko.stream.scaladsl.Source
 import pekko.testkit._
-import pekko.util.ByteString
+import pekko.util.{ ByteString, CompactByteString }
 
 import org.scalatest.Inside
 import org.scalatest.freespec.AnyFreeSpec
@@ -47,6 +48,33 @@ class ScalaXmlSupportSpec extends AnyFreeSpec with Matchers with ScalatestRouteT
     "unmarshal `text/xml` content in UTF-8 to NodeSeqs" in {
       Unmarshal(HttpEntity(ContentTypes.`text/xml(UTF-8)`, "<int>Hällö</int>")).to[NodeSeq].map(
         _.text) should evaluateTo("Hällö")
+    }
+    "unmarshal the same XML from compact, sliced, and fragmented bytes" in {
+      val contentType = ContentTypes.`text/xml(UTF-8)`
+      val xml = "<message>Hällö</message>"
+      val encoded = xml.getBytes(StandardCharsets.UTF_8)
+      val compact = ByteString.fromArray(encoded)
+      val prefix = "prefix"
+      val sliced = ByteString(prefix + xml + "suffix").slice(prefix.length, prefix.length + compact.length)
+      // Split the UTF-8 encoding of ä across two independently backed chunks.
+      val split = "<message>H".length + 1
+      val first = ByteString.fromArray(encoded, 0, split)
+      val rest = ByteString.fromArray(encoded, split, encoded.length - split)
+      val fragmented = first ++ rest
+
+      compact.isInstanceOf[CompactByteString] shouldBe true
+      sliced.isInstanceOf[CompactByteString] shouldBe false
+      fragmented.isInstanceOf[CompactByteString] shouldBe false
+
+      val entities = Seq(
+        HttpEntity(contentType, compact),
+        HttpEntity(contentType, sliced),
+        HttpEntity(contentType, fragmented),
+        HttpEntity(contentType, Source(List(first, rest))))
+      entities.foreach { entity =>
+        val parsed = Unmarshal(entity).to[NodeSeq].map(nodes => nodes.head.label -> nodes.text)
+        parsed should evaluateTo("message" -> "Hällö")
+      }
     }
     "reject `application/octet-stream`" in {
       Unmarshal(HttpEntity(`application/octet-stream`, ByteString("<int>Hällö</int>"))).to[NodeSeq].map(_.text) should
