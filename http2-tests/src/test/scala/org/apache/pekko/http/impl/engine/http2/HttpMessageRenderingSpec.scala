@@ -317,6 +317,13 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
     val marker = RawHeader("x-end-to-end", "kept")
     val upgrade = Upgrade(immutable.Seq(UpgradeProtocol("websocket")))
 
+    "render a typed Accept-Encoding header in a response" in {
+      val encodings = `Accept-Encoding`(HttpEncodingRange(HttpEncodings.gzip), HttpEncodingRange(HttpEncodings.deflate))
+      val pairs = responsePairs(encodings)
+      pairs should contain(":status" -> "200")
+      pairs.collect { case ("accept-encoding", value) => value } shouldBe Seq("gzip, deflate")
+    }
+
     "preserve Content-Location metadata in requests and responses" in {
       val header = `Content-Location`(Uri("previous"))
       val request = HttpRequest(HttpMethods.PUT, "/draft", headers = List(header), entity = HttpEntity("draft"))
