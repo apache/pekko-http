@@ -482,6 +482,31 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         pushMessage(BinaryMessage(Source.empty[ByteString]))
         expectMaskedFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = true)
       }
+      "draw a separate mask for each outbound client frame" in new ClientTestSetup {
+        private lazy val maskDraws = new AtomicInteger(0)
+
+        override protected def websocketSettings: WebSocketSettings =
+          super.websocketSettings.withRandomFactoryFactory(() =>
+            new java.util.Random(0L) {
+              override def nextInt(): Int =
+                if (maskDraws.getAndIncrement() == 0) 0x10203040 else 0x50607080
+            })
+
+        val message = BinaryMessage(ByteString("test"))
+        try {
+          // Each literal frame includes the masked bit, the selected key and the masked payload.
+          pushMessage(message)
+          netOut.expectBytes(ByteString(0x82, 0x84, 0x10, 0x20, 0x30, 0x40, 0x64, 0x45, 0x43, 0x34))
+          maskDraws.get() shouldBe 1
+
+          pushMessage(message)
+          netOut.expectBytes(ByteString(0x82, 0x84, 0x50, 0x60, 0x70, 0x80, 0x24, 0x05, 0x03, 0xF4))
+          maskDraws.get() shouldBe 2
+        } finally {
+          try messageIn.cancel()
+          finally netOut.cancel()
+        }
+      }
       "retain a single zero-byte binary chunk" in new ServerTestSetup {
         pushMessage(BinaryMessage(Source.single(ByteString.empty)))
         expectFrameOnNetwork(Opcode.Binary, ByteString.empty, fin = false)
