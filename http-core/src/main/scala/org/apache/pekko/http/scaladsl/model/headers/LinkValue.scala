@@ -104,14 +104,12 @@ object LinkParams {
 
   /**
    * The intended medium or media for the link target. See https://www.rfc-editor.org/rfc/rfc8288.html#section-3.4.1.
+   * Values that are not HTTP tokens are rendered as quoted strings.
    */
   final case class media(desc: String) extends LinkParam {
     def value: AnyRef = desc
 
-    def render[R <: Rendering](r: R): r.type = {
-      r ~~ "media="
-      if (reserved.matchesAny(desc)) r ~~ '"' ~~ desc ~~ '"' else r ~~ desc
-    }
+    def render[R <: Rendering](r: R): r.type = r ~~ "media=" ~~# desc
   }
 
   /**

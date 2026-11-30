@@ -286,6 +286,18 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     """</guide>; rel=next; title="Guide Notes""""
   }
 
+  "Link should quote media queries that are not HTTP tokens" in {
+    val uri = Uri("/guide.css")
+    val stylesheet = LinkParams.rel("stylesheet")
+
+    Link(uri, stylesheet, LinkParams.media("screen")).value shouldEqual
+    "</guide.css>; rel=stylesheet; media=screen"
+    Link(uri, stylesheet, LinkParams.media("(color)")).value shouldEqual
+    """</guide.css>; rel=stylesheet; media="(color)""""
+    Link(uri, stylesheet, LinkParams.media("screen, print")).value shouldEqual
+    """</guide.css>; rel=stylesheet; media="screen, print""""
+  }
+
   "All request headers should" - {
 
     "render in request" in {
