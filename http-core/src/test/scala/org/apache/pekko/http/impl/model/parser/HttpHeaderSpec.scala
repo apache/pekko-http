@@ -878,6 +878,16 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Expect: 100-continue" =!= Expect.`100-continue`
     }
 
+    "retain an unsupported Expect extension as a raw header with a diagnostic" in {
+      val value = "example-extension=ready"
+      HttpHeader.parse("Expect", value) match {
+        case HttpHeader.ParsingResult.Ok(header: RawHeader, error :: Nil) =>
+          header shouldBe RawHeader("Expect", value)
+          error.summary should startWith("Illegal HTTP header 'Expect'")
+        case other => fail(s"Expected a raw Expect field with one diagnostic, got $other")
+      }
+    }
+
     "Expires" in {
       "Expires: Wed, 13 Jul 2011 08:12:31 GMT" =!= Expires(DateTime(2011, 7, 13, 8, 12, 31))
       "Expires: 0" =!= Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
