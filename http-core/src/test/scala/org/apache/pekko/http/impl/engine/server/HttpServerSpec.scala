@@ -83,6 +83,28 @@ class HttpServerSpec extends PekkoSpec(
       shutdownBlueprint()
     })
 
+    "deliver a PUT with its request target and relative Content-Location intact" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        send("""PUT /documents/current HTTP/1.1
+               |Host: example.test
+               |Content-Location: previous
+               |Content-Type: text/plain; charset=UTF-8
+               |Content-Length: 11
+               |
+               |replacement""")
+
+        val request = expectRequest()
+        request.method shouldBe PUT
+        request.uri.toString shouldBe "http://example.test/documents/current"
+        request.header[`Content-Location`].map(_.uri.toString) shouldBe Some("previous")
+        val body = request.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        body.data shouldBe ByteString("replacement")
+
+        simpleResponse()
+      } finally shutdownBlueprint()
+    })
+
     for {
       captureRaw <- Seq(false, true)
       (target, path) <- Seq("*" -> Uri.Path.Empty, "/" -> Uri.Path./)
