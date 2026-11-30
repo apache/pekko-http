@@ -142,6 +142,28 @@ class HttpsProxyGraphStageSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    "wait for proxy acceptance before forwarding application data" in new Context {
+      testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+        val payload = ByteString("application data")
+        source.sendNext(payload)
+        sink.request(1)
+
+        // Leave demand for application data outstanding after the CONNECT request.
+        flowInProbe.request(2)
+        val authority = s"$targetHostName:$targetPort"
+        flowInProbe.expectNext(ByteString(s"CONNECT $authority HTTP/1.1\r\nHost: $authority\r\n\r\n"))
+        flowInProbe.expectNoMessage()
+
+        flowOutProbe.sendNext(ByteString("HTTP/1.1 200 OK\r\n\r\n"))
+        flowInProbe.expectNext(payload)
+
+        source.sendComplete()
+        flowOutProbe.sendComplete()
+        flowInProbe.expectComplete()
+        sink.expectComplete()
+      }
+    }
+
     "treat any 2xx response for CONNECT message as successful" in new Context {
       testCase() { (source, flowInProbe, flowOutProbe, sink) =>
         source.sendNext(ByteString("anything"))
