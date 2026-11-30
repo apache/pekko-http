@@ -392,6 +392,8 @@ Content-Length
 be part of a message's `header` sequence.
 Similarly, a `Content-Length` header instance that is explicitly added to the `headers` of a request or
 response will not be rendered onto the wire and trigger a warning being logged instead!
+For an empty HTTP/1.x `204 No Content` response, the renderer does not generate `Content-Length`, even if the
+request uses a custom method that normally permits it ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
 
 Server
 : A `Server` header is usually added automatically to any response and its value can be configured via the
