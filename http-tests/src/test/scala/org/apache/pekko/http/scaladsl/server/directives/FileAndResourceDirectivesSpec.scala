@@ -17,6 +17,7 @@ package directives
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.attribute.FileTime
 
 import scala.concurrent.duration._
 import scala.util.Properties
@@ -27,7 +28,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.Uri.Path
 import pekko.http.scaladsl.model.headers._
-import pekko.http.scaladsl.settings.RoutingSettings
+import pekko.http.scaladsl.settings.{ RoutingSettings, ServerSettings }
 import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.testkit._
 
@@ -178,6 +179,36 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         }
       } finally file.delete
     }
+
+    "preserve the file validators from GET on a transparent HEAD response" in {
+      implicit val serverSettings: ServerSettings =
+        ServerSettings(system).withEnableHttp2(false).withTransparentHeadRequests(true)
+      val file = Files.createTempFile("pekko-head-validators", ".txt")
+      val body = "quarterly report"
+      val modified = DateTime(2020, 1, 2, 3, 4, 5)
+      try {
+        Files.write(file, body.getBytes(StandardCharsets.UTF_8))
+        Files.setLastModifiedTime(file, FileTime.fromMillis(modified.clicks))
+        val route = getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
+
+        val tag = Get() ~!> route ~> check {
+          status shouldBe StatusCodes.OK
+          responseAs[String] shouldBe body
+          header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
+          header[ETag].getOrElse(fail("Expected an ETag for the file"))
+        }
+
+        Head() ~!> route ~> check {
+          status shouldBe StatusCodes.OK
+          // The modeled entity can retain the representation length without sending any body bytes.
+          val timeout = 1.second.dilated
+          responseEntity.toStrict(timeout).awaitResult(timeout).data.isEmpty shouldBe true
+          header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
+          header[ETag] shouldBe Some(tag)
+        }
+      } finally Files.deleteIfExists(file)
+    }
+
     "return the file content with MediaType 'application/octet-stream' on unknown file extensions" in {
       val file = Files.createTempFile("pekkoHttpTest", null).toFile
       try {
