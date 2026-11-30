@@ -161,8 +161,10 @@ sealed abstract case class Uri(scheme: String, authority: Authority, path: Path,
    *             either cause an `IllegalUriException` or be automatically percent-encoded. Be aware that relying
    *             on automatic percent-encoding is usually a programming error.
    */
-  def withRawQueryString(rawQueryString: String, mode: Uri.ParsingMode): Uri =
-    copy(rawQueryString = Some(new UriParser(rawQueryString, uriParsingMode = mode).parseRawQueryString()))
+  def withRawQueryString(rawQueryString: String, mode: Uri.ParsingMode): Uri = {
+    val parsed = new UriParser(rawQueryString, uriParsingMode = mode).parseRawQueryString()
+    createWithNormalizedComponents(scheme, authority, path, Some(parsed), fragment, alreadyValidatedQuery = true)
+  }
 
   /**
    * Returns a copy of this Uri with the given fragment.
@@ -276,14 +278,16 @@ object Uri {
    *                    are automatically percent-encoded
    */
   def apply(scheme: String = "", authority: Authority = Authority.Empty, path: Path = Path.Empty,
-      queryString: Option[String] = None, fragment: Option[String] = None): Uri = {
-    val p = verifyPath(path, scheme, authority.host)
-    create(
-      scheme = normalizeScheme(scheme),
-      authority = authority,
-      path = if (scheme.isEmpty) p else collapseDotSegments(p),
-      queryString = queryString,
-      fragment = fragment)
+      queryString: Option[String] = None, fragment: Option[String] = None): Uri =
+    createWithNormalizedComponents(scheme, authority, path, queryString, fragment, alreadyValidatedQuery = false)
+
+  private def createWithNormalizedComponents(scheme: String, authority: Authority, path: Path,
+      queryString: Option[String], fragment: Option[String], alreadyValidatedQuery: Boolean): Uri = {
+    val verifiedPath = verifyPath(path, scheme, authority.host)
+    val normalizedScheme = normalizeScheme(scheme)
+    val normalizedPath = if (scheme.isEmpty) verifiedPath else collapseDotSegments(verifiedPath)
+    if (alreadyValidatedQuery) createUnsafe(normalizedScheme, authority, normalizedPath, queryString, fragment)
+    else create(normalizedScheme, authority, normalizedPath, queryString, fragment)
   }
 
   /**
