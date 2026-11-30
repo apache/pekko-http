@@ -90,6 +90,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "distinguish an empty query from an absent query in origin-form" in new Test {
+        val input = Seq("/search?", "/search").map { target =>
+          prep(s"""GET $target HTTP/1.1
+                  |Host: example.com
+                  |
+                  |""")
+        }
+        val targets = multiParse(newParser)(input).map(_.map { parsed =>
+          val uri = parsed.req.uri
+          (uri.path.toString, uri.rawQueryString)
+        })
+        targets shouldBe Seq(Right(("/search", Some(""))), Right(("/search", None)))
+      }
+
       "with absolute uri in request-target" in new Test {
         """GET http://127.0.0.1:8080/hello HTTP/1.1
           |Host: 127.0.0.1:8080
