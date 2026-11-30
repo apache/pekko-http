@@ -202,8 +202,8 @@ final class EventStreamParserCrlfSpec extends AsyncWordSpec with Matchers with B
       "parse events correctly when CRLF is split across chunk boundaries" in {
         // The \r and \n of the CRLF pair for event1 arrive in separate ByteString chunks
         val chunks = Vector(
-          ByteString("data: event1\r"),     // ends with \r
-          ByteString("\n\r\n"),             // \n completes the CRLF; \r\n is the event separator
+          ByteString("data: event1\r"), // ends with \r
+          ByteString("\n\r\n"), // \n completes the CRLF; \r\n is the event separator
           ByteString("data: event2\r\n\r\n"))
         Source(chunks)
           .via(EventStreamParser(maxLineSize, maxEventSize))
@@ -219,6 +219,14 @@ final class EventStreamParserCrlfSpec extends AsyncWordSpec with Matchers with B
           .via(EventStreamParser(maxLineSize, maxEventSize))
           .runWith(Sink.seq)
           .map(_ shouldBe Vector(ServerSentEvent("hello")))
+      }
+
+      "preserve Unicode line separators as content across UTF-8 chunk boundaries" in {
+        val bytes = ByteString("data: before\u0085after\r\nevent: type\u2028value\r\nid: id\u2029value\r\n\r\n")
+        Source(bytes.map(ByteString(_)))
+          .via(EventStreamParser(maxLineSize, maxEventSize))
+          .runWith(Sink.seq)
+          .map(_ shouldBe Vector(ServerSentEvent("before\u0085after", Some("type\u2028value"), Some("id\u2029value"))))
       }
 
       "reassemble a multi-event CRLF stream delivered in arbitrary chunks" in {
