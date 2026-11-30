@@ -145,8 +145,10 @@ trait CacheConditionDirectives {
             header[`If-Range`] match {
               case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
                 innerRouteWithRangeHeaderFilteredOut
-              case Some(`If-Range`(Right(ims))) if lastModified.isDefined && !unmodified(ims) =>
-                innerRouteWithRangeHeaderFilteredOut
+              case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
+                // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.
+                if (lastModified.contains(date) && date.clicks < System.currentTimeMillis()) step6()
+                else innerRouteWithRangeHeaderFilteredOut
               case _ => step6()
             }
           else step6()

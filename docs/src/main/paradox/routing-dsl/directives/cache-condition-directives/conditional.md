@@ -25,6 +25,12 @@ Depending on the given `eTag` and `lastModified` values this directive immediate
 `304 Not Modified` or `412 Precondition Failed` (without calling its inner route) if the request comes with the
 respective conditional headers. Otherwise the request is simply passed on to its inner route.
 
+When using @ref[withRangeSupport](../range-directives/withRangeSupport.md), put `conditional` on the outside.
+For a GET with a date-form `If-Range` and a known `lastModified`, the date must match exactly to permit a
+partial response. A different date leaves the full response intact; previously a later date could permit a
+partial response. This change does not establish that a date is a strong validator. Use a strong entity tag
+when possible. See [RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
+
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
 Preconditions that need an unavailable validator are skipped.
 

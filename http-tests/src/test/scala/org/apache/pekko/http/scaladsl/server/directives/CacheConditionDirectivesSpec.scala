@@ -189,6 +189,30 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "serve a partial GET response only for an exactly matching If-Range date" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val route = conditional(lastModified) {
+        withRangeSupport {
+          complete("ABCDEFGHIJ")
+        }
+      }
+      val range = Range(ByteRange(2, 4))
+
+      Get().withHeaders(range, `If-Range`(lastModified)) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 2-4/10")
+        responseAs[String] shouldBe "CDE"
+      }
+
+      Get().withHeaders(range, `If-Range`(lastModified + 1000)) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        header[`Content-Range`] shouldBe None
+        responseAs[String] shouldBe "ABCDEFGHIJ"
+      }
+    }
+
     "not filter out a `Range` header if `If-Range` does match the ETag" in {
       Get() ~> `If-Range`(tag) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }

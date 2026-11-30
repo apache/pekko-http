@@ -77,6 +77,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
   still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
 
+* For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
+  with a different date now leaves the full response intact. Previously a later date could select a partial
+  response. Prefer a strong entity tag for range revalidation.
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
+
 * The default HTTP/1 response reason-phrase limit (`pekko.http.parsing.max-response-reason-length`) increased
   from 64 to 512 bytes. Explicit overrides still take precedence
   ([PR1647](https://github.com/apache/pekko-http/pull/1647)).
