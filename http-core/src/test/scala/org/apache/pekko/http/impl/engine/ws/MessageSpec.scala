@@ -797,6 +797,25 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         expectNetworkData(2) shouldBe ByteString(0x8A, 0x7D)
         expectNetworkData(data.length) shouldBe data
       }
+      "respond to a ping with a 125-byte payload on the client side" in new ClientTestSetup {
+        override def websocketSettings: WebSocketSettings =
+          super.websocketSettings.withRandomFactoryFactory(() =>
+            new java.util.Random {
+              override def nextInt(): Int = 0x01020304
+            })
+
+        try {
+          val payload = ByteString("ping" * 31 + "!")
+          pushInput(ByteString(0x89, 0x7D) ++ payload)
+
+          // The fixed key masks "ping" to "qkmc" and the final '!' to a space.
+          val pong = ByteString(0x8A, 0xFD, 0x01, 0x02, 0x03, 0x04) ++ ByteString("qkmc" * 31 + " ")
+          expectNetworkData(pong.length) shouldBe pong
+        } finally {
+          messageIn.cancel()
+          netOut.cancel()
+        }
+      }
       "respond to ping frames interleaved with data frames (without mixing frame data)" in new ServerTestSetup {
         // receive multi-frame message
         // receive and handle interleaved ping frame
