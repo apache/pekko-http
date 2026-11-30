@@ -134,10 +134,14 @@ private[http2] object PersistentConnection {
           }(ExecutionContext.parasitic)
 
           var requestOutPulled = false
+          private var attemptFinished = false
+
           requestOut.setHandler(new OutHandler {
             override def onPull(): Unit =
               requestOutPulled = true
-            override def onDownstreamFinish(cause: Throwable): Unit = ()
+            override def onDownstreamFinish(cause: Throwable): Unit =
+              if (cause eq Http2Demux.RequestAdmissionClosed)
+                attemptFailed(new StreamTcpException("HTTP/2 connection retired before request dispatch"))
           })
           responseIn.setHandler(new InHandler {
             override def onPush(): Unit = throw new IllegalStateException("no response push expected while connecting")
@@ -153,19 +157,29 @@ private[http2] object PersistentConnection {
           }
 
           val onConnected = getAsyncCallback[Unit] { _ =>
-            val newState = new Connected(requestOut, responseIn)
-            currentConnection = Some(newState)
-            become(newState)
-            if (requestOutPulled) {
-              if (isAvailable(requestIn)) newState.dispatchBufferedRequest()
-              else if (!hasBeenPulled(requestIn)) pull(requestIn)
+            if (!attemptFinished) {
+              if (requestOut.isClosed || responseIn.isClosed)
+                attemptFailed(new StreamTcpException("HTTP/2 connection closed before request dispatch"))
+              else {
+                attemptFinished = true
+                val newState = new Connected(requestOut, responseIn)
+                currentConnection = Some(newState)
+                become(newState)
+                if (requestOutPulled) {
+                  if (isAvailable(requestIn)) newState.dispatchBufferedRequest()
+                  else if (!hasBeenPulled(requestIn)) pull(requestIn)
+                }
+              }
             }
           }
-          val onFailed = getAsyncCallback[Throwable] { cause =>
-            // If the materialized value is failed, then the stream should be broken by design.
-            // Nevertheless also kick our ends of the stream.
-            responseIn.cancel()
-            requestOut.fail(new StreamTcpException("connection broken"))
+          val onFailed = getAsyncCallback[Throwable](attemptFailed)
+
+          private def attemptFailed(cause: Throwable): Unit = if (!attemptFinished) {
+            // The stream can retire before its materialized connection completes. Ignore the later
+            // connection callback so it cannot replace the new attempt or consume the buffered request.
+            attemptFinished = true
+            if (!responseIn.isClosed) responseIn.cancel()
+            if (!requestOut.isClosed) requestOut.fail(new StreamTcpException("connection broken"))
 
             if (connectsLeft.contains(0)) {
               if (isAvailable(requestIn)) {
@@ -241,7 +255,7 @@ private[http2] object PersistentConnection {
               else if (!hasBeenPulled(requestIn)) pull(requestIn)
 
             override def onDownstreamFinish(cause: Throwable): Unit =
-              if (cause eq Http2Demux.IncomingReadComplete) {
+              if (cause eq Http2Demux.RequestAdmissionClosed) {
                 if (!disconnected) stopAcceptingRequests()
               } else onDisconnected()
           })
