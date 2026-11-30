@@ -625,6 +625,48 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       }
     }
 
+    "reuse a connection after a chunked response with a declared trailer" in new TestSetup {
+      val timeout = 3.seconds.dilated
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Transfer-Encoding: chunked
+          |Trailer: X-Report-State
+          |
+          |6
+          |report
+          |0
+          |X-Report-State: complete
+          |
+          |""")
+
+      val first = expectResponse()
+      first.status shouldEqual StatusCodes.OK
+      first.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+      first.header[headers.Trailer] shouldEqual Some(headers.Trailer(Seq("X-Report-State")))
+      first.headers.exists(_.is("x-report-state")) shouldBe false
+      inside(first.entity) {
+        case Chunked(_, chunks) =>
+          chunks.runWith(Sink.seq).awaitResult(timeout) shouldEqual Seq(
+            Chunk("report"),
+            LastChunk(trailer = List(RawHeader("X-Report-State", "complete"))))
+      }
+
+      // The first response stream, including its trailer, has completed before this GET is sent.
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 200 OK\nContent-Length: 4\n\nnext")
+
+      val second = expectResponse()
+      second.status shouldEqual StatusCodes.OK
+      val body = second.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(timeout)
+      body shouldEqual ByteString("next")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
     "process the illegal response header value properly".which {
 
       val illegalChar = '\u0001'
