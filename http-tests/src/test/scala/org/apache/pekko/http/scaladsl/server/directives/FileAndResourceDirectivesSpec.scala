@@ -854,6 +854,28 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       shouldReject("..%c1%9c", warnings = 0)
     }
 
+    "escape HTML in directory listing text and quoted link attributes" in {
+      // Supply a file name without opening a path: not every filesystem allows all five characters.
+      val listingFile = new File("directory-listing-test.txt") {
+        override def getName: String = "<b>&\"'.txt"
+        override def isDirectory: Boolean = false
+        override def lastModified(): Long = 0L
+        override def length(): Long = 0L
+      }
+      val listing = DirectoryListing("/base<&\"'>/nested/", isRoot = false, files = List(listingFile))
+      implicit val marshaller = DirectoryListing.directoryMarshaller(renderVanityFooter = false)
+
+      Get() ~> complete(listing) ~> check {
+        val body = responseAs[String]
+        body should include("<title>Index of /base&lt;&amp;&quot;&#39;&gt;/nested/</title>")
+        body should include("<h1>Index of /base&lt;&amp;&quot;&#39;&gt;/nested/</h1>")
+        body should include("""<a href="/base&lt;&amp;&quot;&#39;&gt;/">../</a>""")
+        body should include(
+          """<a href="/base&lt;&amp;&quot;&#39;&gt;/nested/&lt;b&gt;&amp;&quot;&#39;.txt">&lt;b&gt;&amp;&quot;&#39;.txt</a>""")
+        (body should not).include("<b>")
+      }
+    }
+
     "escape HTML special characters in file names to prevent XSS" in {
       // Only test characters that are valid in filenames on all platforms (Windows, macOS, Linux).
       // Windows forbids " < > | : * ? \ / in filenames.
