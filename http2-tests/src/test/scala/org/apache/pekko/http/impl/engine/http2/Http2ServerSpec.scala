@@ -2240,19 +2240,23 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.sendWINDOW_UPDATE(1, maxSize * 5) // make sure we can receive such large response, on this stream
 
-          val theTooLargeByteString = ByteString("x" * (maxSize * 2))
-          val tooLargeEntity = Source.single(theTooLargeByteString)
-          val tooLargeResponse =
-            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, tooLargeEntity))
-          user.emitResponse(1, tooLargeResponse)
+          val responseBody = bytes(maxSize, 'x'.toByte) ++ bytes(maxSize, 'y'.toByte)
+          val response =
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.single(responseBody)))
+          user.emitResponse(1, response)
 
           network.expectHeaderBlock(1, endStream = false)
-          // we receive the DATA in 2 parts, since the ByteString does not fit in a single frame
-          val d1 = network.expectDATA(1, endStream = false, numBytes = maxSize)
-          val d2 = network.expectDATA(1, endStream = true, numBytes = maxSize)
-          (d1.toList should have).length(maxSize)
-          (d2.toList should have).length(maxSize)
-          (d1 ++ d2) should ===(theTooLargeByteString) // makes sure we received the parts in the right order
+          // Read individual frames: expectDATA can collect the requested size across several smaller frames.
+          val (firstEndStream, first) = network.expectDATAFrame(1)
+          firstEndStream shouldBe false
+          first.size shouldBe maxSize
+          val (secondEndStream, second) = network.expectDATAFrame(1)
+          second.size shouldBe maxSize
+          (first ++ second) shouldBe responseBody
+
+          // Source completion may arrive after the last non-empty DATA frame.
+          if (!secondEndStream)
+            network.expectFramePayload(FrameType.DATA, Flags.END_STREAM, 1) shouldBe ByteString.empty
         })
 
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of streams".inAssertAllStagesStopped(
