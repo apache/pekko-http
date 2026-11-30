@@ -109,6 +109,9 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   and [RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2). The typed model still
   requires a directive, so a raw field does not hide a later modeled field in typed lookup.
 
+* A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
+  The typed `Content-Encoding` header still requires at least one coding.
+
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.

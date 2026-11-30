@@ -83,7 +83,8 @@ object HttpHeader {
    * 3. The header name or value fails the generic syntax checks. In this case the method returns a
    *    `ParsingResult.Error`.
    *
-   * A `Cache-Control` field with no directives is retained as a raw header with no errors.
+   * A `Cache-Control` field with no directives or a `Content-Encoding` field with no codings is retained
+   * as a raw header with no errors.
    */
   def parse(
       name: String, value: String, settings: HeaderParser.Settings = HeaderParser.DefaultSettings): ParsingResult =
