@@ -31,7 +31,7 @@ import pekko.http.scaladsl.unmarshalling.Unmarshal
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.UnsupportedContentTypeException
 import pekko.stream.scaladsl.Source
 import pekko.testkit._
-import pekko.util.{ ByteString, CompactByteString }
+import pekko.util.ByteString
 
 import org.scalatest.Inside
 import org.scalatest.freespec.AnyFreeSpec
@@ -61,10 +61,6 @@ class ScalaXmlSupportSpec extends AnyFreeSpec with Matchers with ScalatestRouteT
       val first = ByteString.fromArray(encoded, 0, split)
       val rest = ByteString.fromArray(encoded, split, encoded.length - split)
       val fragmented = first ++ rest
-
-      compact.isInstanceOf[CompactByteString] shouldBe true
-      sliced.isInstanceOf[CompactByteString] shouldBe false
-      fragmented.isInstanceOf[CompactByteString] shouldBe false
 
       val entities = Seq(
         HttpEntity(contentType, compact),

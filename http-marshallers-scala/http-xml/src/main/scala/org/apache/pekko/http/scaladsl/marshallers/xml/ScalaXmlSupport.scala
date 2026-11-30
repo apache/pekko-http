@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.scaladsl.marshallers.xml
 
-import java.io.{ ByteArrayInputStream, InputStreamReader }
+import java.io.InputStreamReader
 import javax.xml.parsers.{ SAXParser, SAXParserFactory }
 
 import scala.xml.{ NodeSeq, XML }
@@ -23,7 +23,6 @@ import pekko.http.scaladsl.marshalling._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.unmarshalling._
-import pekko.util.CompactByteString
 
 trait ScalaXmlSupport {
   implicit def defaultNodeSeqMarshaller: ToEntityMarshaller[NodeSeq] =
@@ -38,12 +37,7 @@ trait ScalaXmlSupport {
   def nodeSeqUnmarshaller(ranges: ContentTypeRange*): FromEntityUnmarshaller[NodeSeq] =
     Unmarshaller.byteStringUnmarshaller.forContentTypes(ranges: _*).mapWithCharset { (bytes, charset) =>
       if (bytes.nonEmpty) {
-        // A compact value owns exactly these bytes; keep the snapshot for slices and fragmented values.
-        val input = bytes match {
-          case compact: CompactByteString => compact.asInputStream
-          case _                          => new ByteArrayInputStream(bytes.toArray[Byte])
-        }
-        val reader = new InputStreamReader(input, charset.nioCharset)
+        val reader = new InputStreamReader(bytes.asInputStream, charset.nioCharset)
         XML.withSAXParser(createSAXParser()).load(reader): NodeSeq // blocking call! Ideally we'd have a `loadToFuture`
       } else NodeSeq.Empty
     }
