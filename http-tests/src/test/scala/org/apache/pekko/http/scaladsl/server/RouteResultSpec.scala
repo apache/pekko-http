@@ -13,15 +13,17 @@
 
 package org.apache.pekko.http.scaladsl.server
 
+import java.util.concurrent.Executors
+
 import scala.annotation.nowarn
 import scala.concurrent.duration.DurationInt
-import scala.concurrent.{ Await, ExecutionContextExecutor, Future, Promise }
+import scala.concurrent.{ Await, ExecutionContext, ExecutionContextExecutor, Future, Promise }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.scaladsl.{ Http, ServerBuilder }
 import pekko.http.scaladsl.model.{ HttpEntity, HttpRequest, HttpResponse, StatusCodes }
-import pekko.http.scaladsl.server.Directives.{ complete, extractExecutionContext, extractMaterializer }
+import pekko.http.scaladsl.server.Directives.{ complete, extractExecutionContext, extractMaterializer, onSuccess }
 import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Flow
 import pekko.testkit.TestKit
@@ -59,6 +61,31 @@ class RouteResultSpec extends AnyWordSpec with Matchers {
       val flow: Flow[HttpRequest, HttpResponse, Any] = route
 
       TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
+    }
+  }
+
+  "Route.toFunction with an execution context" should {
+    "schedule route evaluation and asynchronous work on that context" in {
+      implicit val system = ActorSystem("RouteFunctionExecutionContextSpec")
+      val executor = Executors.newSingleThreadExecutor((task: Runnable) => new Thread(task, "scala-route-executor"))
+      val ec = ExecutionContext.fromExecutor(executor)
+      implicit val mat = SystemMaterializer(system).materializer
+      try {
+        val route = extractExecutionContext { observed =>
+          (observed should be).theSameInstanceAs(ec)
+          val entryThread = Thread.currentThread().getName
+          onSuccess(Future(Thread.currentThread().getName)(observed)) { workThread =>
+            complete(s"$entryThread/$workThread")
+          }
+        }
+        val response = Await.result(Route.toFunction(route, ec)(system)(HttpRequest()), 5.seconds)
+        response.status shouldBe StatusCodes.OK
+        Await.result(response.entity.toStrict(5.seconds), 5.seconds).data.utf8String shouldBe
+        "scala-route-executor/scala-route-executor"
+      } finally {
+        executor.shutdownNow()
+        TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
+      }
     }
   }
 

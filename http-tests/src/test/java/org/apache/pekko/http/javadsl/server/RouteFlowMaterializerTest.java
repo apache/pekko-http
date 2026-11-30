@@ -18,11 +18,16 @@
 package org.apache.pekko.http.javadsl.server;
 
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
+import static org.apache.pekko.http.javadsl.server.Directives.extractExecutionContext;
 import static org.apache.pekko.http.javadsl.server.Directives.extractMaterializer;
+import static org.apache.pekko.http.javadsl.server.Directives.onSuccess;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.NotUsed;
@@ -77,6 +82,39 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
     assertEquals(
         String.valueOf(System.identityHashCode(systemMaterializer)),
         runFlow(route.flow(system()), systemMaterializer));
+  }
+
+  @Test
+  public void functionUsesTheGivenExecutorForRouteAndAsyncWork() throws Exception {
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(task -> new Thread(task, "java-route-executor"));
+    try {
+      Route inspect =
+          extractExecutionContext(
+              ec -> {
+                String entry = Thread.currentThread().getName();
+                return onSuccess(
+                    CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), ec),
+                    worker -> complete(entry + "/" + worker));
+              });
+      HttpResponse response =
+          inspect
+              .function(system(), executor)
+              .apply(HttpRequest.GET("/"))
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
+      assertEquals(
+          "java-route-executor/java-route-executor",
+          response
+              .entity()
+              .toStrict(5000, materializer())
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS)
+              .getData()
+              .utf8String());
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test
