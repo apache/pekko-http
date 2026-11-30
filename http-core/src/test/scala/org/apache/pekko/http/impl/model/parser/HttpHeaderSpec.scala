@@ -376,6 +376,12 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Accept-Language: es-419, es" =!= `Accept-Language`(Language("es", "419"), Language("es"))
     }
 
+    "Accept-Language preserves three-decimal weights for specific and wildcard ranges" in {
+      val expected = `Accept-Language`(LanguageRange.One(Language("en", "US"), 0.874f), LanguageRange.`*`(0.873f))
+      val parsed = HttpHeader.parse("Accept-Language", "en-US;q=0.874, *;q=0.873")
+      parsed shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+    }
+
     "case-insensitive content negotiation weights" in {
       for (key <- Seq("q", "Q")) {
         s"Accept: text/plain;Format=flowed;$key=0.5, text/*;$key=0.4" =!=
