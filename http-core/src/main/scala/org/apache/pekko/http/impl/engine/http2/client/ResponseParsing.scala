@@ -36,8 +36,21 @@ import pekko.util.OptionVal
 
 @InternalApi
 private[http2] object ResponseParsing {
+  private object HeadRequest
+  private val headRequestKey = AttributeKey[HeadRequest.type]("pekko.http.internal.http2.head-request")
+
+  def expectHeadResponse(stream: Http2SubStream): Http2SubStream =
+    stream.withCorrelationAttributes(stream.correlationAttributes.updated(headRequestKey, HeadRequest))
+
   def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ParserSettings, attributes: Attributes)
-      : Http2SubStream => HttpResponse = { subStream =>
+      : Http2SubStream => HttpResponse =
+    parseResponse(httpHeaderParser, settings, attributes, exposeZeroLengthResponseTrailers = false)
+
+  def parseResponse(
+      httpHeaderParser: HttpHeaderParser,
+      settings: ParserSettings,
+      attributes: Attributes,
+      exposeZeroLengthResponseTrailers: Boolean): Http2SubStream => HttpResponse = { subStream =>
     val tlsSessionInfoHeader: Option[`Tls-Session-Info`] =
       if (settings.includeTlsSessionInfoHeader) {
         attributes.get[HttpAttributes.TLSSessionInfo].map(sslSessionInfo =>
@@ -67,7 +80,13 @@ private[http2] object ResponseParsing {
         if (Http2ResponseStatus.isInformational(status.intValue) && subStream.initialHeaders.endStream)
           malformedResponse("Informational responses must not end the stream")
 
-        val entity = subStream.createEntity(contentLength, contentType)
+        val correlationAttributes = subStream.correlationAttributes
+        val isHeadResponse = exposeZeroLengthResponseTrailers && correlationAttributes.contains(headRequestKey)
+        val entity =
+          if (exposeZeroLengthResponseTrailers && contentLength == 0 && subStream.hasEntity &&
+            status.allowsEntity && !isHeadResponse)
+            subStream.createResponseEntityWithTrailers(contentType)
+          else subStream.createEntity(contentLength, contentType)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
@@ -76,7 +95,8 @@ private[http2] object ResponseParsing {
           status = status,
           headers = headers.result(),
           entity = entity,
-          HttpProtocols.`HTTP/2.0`).withAttributes(subStream.correlationAttributes)
+          HttpProtocols.`HTTP/2.0`).withAttributes(
+          if (isHeadResponse) correlationAttributes - headRequestKey else correlationAttributes)
         sslSessionAttribute match {
           case Some(sslSession) => response.addAttribute(AttributeKeys.sslSession, SslSessionInfo(sslSession))
           case None             => response

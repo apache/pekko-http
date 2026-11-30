@@ -27,6 +27,37 @@ import scala.concurrent.duration._
 
 class Http2ClientSettingsSpec extends PekkoSpec {
 
+  "Http2ClientSettings expose-zero-length-response-trailers" should {
+    val path = "pekko.http.client.http2.expose-zero-length-response-trailers"
+
+    "stay off when a direct Config omits the option" in {
+      val config = system.settings.config.withoutPath(path)
+      config.hasPathOrNull(path) should ===(false)
+
+      val settings = Http2ClientSettings(config)
+      settings.exposeZeroLengthResponseTrailers should ===(false)
+      settings.getExposeZeroLengthResponseTrailers should ===(false)
+    }
+
+    "stay off when null masks an opt-in in a direct Config" in {
+      val enabled = com.typesafe.config.ConfigFactory.parseString(s"$path = on").withFallback(system.settings.config)
+      val config = com.typesafe.config.ConfigFactory.parseString(s"$path = null").withFallback(enabled)
+      config.hasPathOrNull(path) should ===(true)
+      config.hasPath(path) should ===(false)
+
+      val settings = Http2ClientSettings(config)
+      settings.exposeZeroLengthResponseTrailers should ===(false)
+      settings.getExposeZeroLengthResponseTrailers should ===(false)
+    }
+
+    "honour an explicit opt-in in a direct Config" in {
+      val config = com.typesafe.config.ConfigFactory.parseString(s"$path = on").withFallback(system.settings.config)
+      val settings = Http2ClientSettings(config)
+      settings.exposeZeroLengthResponseTrailers should ===(true)
+      settings.getExposeZeroLengthResponseTrailers should ===(true)
+    }
+  }
+
   "Http2ClientSettings persistent-connection-max-age" should {
 
     "be disabled by default" in {

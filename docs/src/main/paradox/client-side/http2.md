@@ -130,6 +130,25 @@ entities, not server request entities. If dispatched requests never received a f
 after delivering already-received responses; a managed client uses its normal disconnect handling and does not
 replay dispatched requests.
 
+## Receiving trailers on a zero-length response
+
+An HTTP/2 response that permits content can carry a trailer section even when it declares zero content bytes.
+By default, such a response with `Content-Length: 0` is delivered with a known-empty entity and its trailers
+are not exposed. Enable the following client setting to receive the trailing fields when the initial headers
+leave the response stream open:
+
+```
+pekko.http.client.http2.expose-zero-length-response-trailers = on
+```
+
+The setting is also available as `Http2ClientSettings.withExposeZeroLengthResponseTrailers` in Scala and Java.
+When enabled, consume the chunked entity's chunks and read the trailing fields from the final chunk. Reading
+only the data bytes does not expose trailers. An open response uses a chunked entity even when the peer ends
+the response without trailing fields. A response ended by its initial headers, a HEAD response, and a response
+with a status that disallows content keep their existing entity behavior. The chunked model is not a transfer
+coding on HTTP/2. If an application forwards the entity over HTTP/1.1, it can be rendered with chunked transfer
+coding instead of `Content-Length: 0`.
+
 ## HPACK dynamic table insertion
 
 If an outgoing field usually carries a new value, adding it to the HPACK dynamic table can push out entries
