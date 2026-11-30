@@ -615,6 +615,34 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
     }
 
+    "establish connection with mixed-case response field names" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            sendWireData("""HTTP/1.1 101 Switching Protocols
+                           |uPgRaDe: websocket
+                           |sEc-WeBsOcKeT-aCcEpT: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=
+                           |Server: pekko-http/test
+                           |Sec-WebSocket-Version: 13
+                           |cOnNeCtIoN: upgrade
+                           |
+                           |""")
+            response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+            messagesIn.request(1)
+            sendWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            messagesIn.expectNext(TextMessage("hello"))
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+            netIn.sendComplete()
+          }
+        }
+      }
+    }
+
     Seq(
       "keep-alive, UpGrAdE",
       "upgrade, keep-alive",
