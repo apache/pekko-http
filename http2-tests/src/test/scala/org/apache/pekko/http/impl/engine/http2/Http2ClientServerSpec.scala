@@ -179,6 +179,88 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       } finally binding.terminate(1.second).futureValue
     }
 
+    "deliver Java Early Hints only on the opted-in HTTP/2 binding" in {
+      import java.util.concurrent.{ CompletableFuture, CompletionStage }
+
+      import scala.jdk.FutureConverters._
+
+      import pekko.http.javadsl
+      import pekko.http.scaladsl.model.EarlyHintsSender
+      import pekko.japi.function.Function
+      import pekko.stream.scaladsl.Tcp
+
+      def withPeer(port: Int)(observe: Http2FrameHpackSupport => Unit): Unit = {
+        val fromPeer = TestPublisher.probe[ByteString]()
+        val wire = Http2FrameProbe()
+        val peer = new Http2FrameHpackSupport {
+          override def frameProbeDelegate: Http2FrameProbe = wire
+          override def sendBytes(bytes: ByteString): Unit = fromPeer.sendNext(bytes)
+        }
+        val _ = Source.fromPublisher(fromPeer)
+          .via(Tcp().outgoingConnection("127.0.0.1", port))
+          .runWith(wire.sink)
+
+        try {
+          peer.sendBytes(Http2Protocol.ClientConnectionPreface)
+          peer.sendFrame(FrameEvent.SettingsFrame(Nil))
+          peer.expectSETTINGS()
+          peer.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+          peer.sendRequest(1, HttpRequest(uri = s"http://127.0.0.1:$port/index"))
+          observe(peer)
+        } finally {
+          try fromPeer.sendComplete()
+          finally wire.plainDataProbe.cancel()
+        }
+      }
+
+      val releaseJavaFinal = new CompletableFuture[Done]()
+      val javaHandler: Function[javadsl.model.HttpRequest, CompletionStage[javadsl.model.HttpResponse]] =
+        request => {
+          val finalResponse = javadsl.model.HttpResponse.create().withEntity("java response")
+          val link = javadsl.model.headers.RawHeader.create("Link", "</app.css>; rel=preload; as=style")
+          val _ = javadsl.model.EarlyHintsSender.get(request).orElseThrow().send(java.util.List.of(link))
+          // The test controls when the prepared response is released; its creation does not await send.
+          releaseJavaFinal.thenApply(_ => finalResponse)
+        }
+
+      val enabled = javadsl.Http.get(system).newServerAt("127.0.0.1", 0)
+        .adaptSettings { settings =>
+          settings.withEnableHttp2(true)
+            .withHttp2Settings(settings.getHttp2Settings.withEarlyHintsEnabled(true))
+        }
+        .bind(javaHandler).asScala.futureValue
+
+      try {
+        val hasSenderOnDisabled = Promise[Boolean]()
+        val disabled = Http().newServerAt("127.0.0.1", 0)
+          .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(_.withEarlyHintsEnabled(false)))
+          .bindSync { request =>
+            val _ = hasSenderOnDisabled.trySuccess(EarlyHintsSender.from(request).isDefined)
+            HttpResponse(entity = "scala response")
+          }
+          .futureValue
+        try {
+          withPeer(enabled.localAddress.getPort) { peer =>
+            peer.decodeHeaders(peer.expectHeaderBlock(1, endStream = false)) shouldBe
+            Seq(":status" -> "103", "link" -> "</app.css>; rel=preload; as=style")
+            val _ = releaseJavaFinal.complete(Done)
+            peer.expectDecodedResponseHEADERSPairs(1, endStream = false).head shouldBe (":status" -> "200")
+            peer.expectDATA(1, endStream = true, ByteString("java response"))
+          }
+
+          withPeer(disabled.localAddress.getPort) { peer =>
+            peer.expectDecodedResponseHEADERSPairs(1, endStream = false).head shouldBe (":status" -> "200")
+            hasSenderOnDisabled.future.futureValue shouldBe false
+            peer.expectDATA(1, endStream = true, ByteString("scala response"))
+          }
+        } finally disabled.terminate(1.second).futureValue
+      } finally {
+        val _ = releaseJavaFinal.complete(Done)
+        enabled.terminate(java.time.Duration.ofSeconds(1)).asScala.futureValue
+      }
+    }
+
     "support simple round-trips" in new TestSetup {
       sendClientRequest(
         HttpRequest(

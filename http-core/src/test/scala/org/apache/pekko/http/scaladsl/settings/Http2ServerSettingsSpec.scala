@@ -138,6 +138,43 @@ class Http2ServerSettingsSpec extends PekkoSpec {
     }
   }
 
+  "The HTTP/2 Early Hints opt-in" should {
+    "read the server setting and default to off when absent" in {
+      val config = ConfigFactory.load()
+      Http2ServerSettings(config).earlyHintsEnabled shouldBe false
+      val legacyConfig = config.withoutPath("pekko.http.server.http2.early-hints-enabled")
+      Http2ServerSettings(legacyConfig).earlyHintsEnabled shouldBe false
+
+      val enabled =
+        javadsl.settings.Http2ServerSettings.create("pekko.http.server.http2.early-hints-enabled = on")
+      enabled.getEarlyHintsEnabled shouldBe true
+    }
+
+    "compose with OPTIONS and HPACK settings through the Scala and Java APIs" in {
+      val base = Http2ServerSettings(system)
+      val policy: javadsl.settings.HpackIndexingPolicy = (_, _) => true
+      val scalaEnabled = base.withEarlyHintsEnabled(true)
+        .withAcceptAsteriskOptions(true)
+        .withHpackIndexingPolicy(policy)
+      val javaBase: javadsl.settings.Http2ServerSettings =
+        base.withAcceptAsteriskOptions(true).withHpackIndexingPolicy(policy)
+      val javaEnabled = javaBase.withEarlyHintsEnabled(true)
+      val javaDisabled = javaEnabled.withEarlyHintsEnabled(false)
+      val scalaDisabled = scalaEnabled.withEarlyHintsEnabled(false)
+
+      base.earlyHintsEnabled shouldBe false
+      javaBase.getEarlyHintsEnabled shouldBe false
+      scalaEnabled.earlyHintsEnabled shouldBe true
+      scalaEnabled.acceptAsteriskOptions shouldBe true
+      scalaEnabled.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+      scalaDisabled.earlyHintsEnabled shouldBe false
+      javaEnabled.getEarlyHintsEnabled shouldBe true
+      javaDisabled.getEarlyHintsEnabled shouldBe false
+      javaDisabled.getAcceptAsteriskOptions shouldBe true
+      javaDisabled.getHpackIndexingPolicy.get() shouldBe theSameInstanceAs(policy)
+    }
+  }
+
   "Http2ServerSettings max-connection-age" should {
 
     "be disabled by default" in {

@@ -60,6 +60,29 @@ object Http2Spec {
     // #bindAndHandleSecure
   }
 
+  // #sendEarlyHints
+  def bindWithEarlyHints(httpsServerContext: HttpsConnectionContext): Future[Http.ServerBinding] = {
+    import pekko.http.scaladsl.model.EarlyHintsSender
+    import pekko.http.scaladsl.model.headers.RawHeader
+    import system.dispatcher
+
+    def renderPage(request: HttpRequest): Future[HttpResponse] =
+      Future(HttpResponse(entity = s"Page for ${request.uri.path}"))
+
+    val hintFields = List(RawHeader("Link", "</main.css>; rel=preload; as=style"))
+    Http().newServerAt("localhost", 8443)
+      .enableHttps(httpsServerContext)
+      .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(_.withEarlyHintsEnabled(true)))
+      .bind { request =>
+        val finalResponse = renderPage(request)
+        EarlyHintsSender.from(request).foreach { sender =>
+          sender.send(hintFields).failed.foreach(_ => system.log.debug("Early Hints were not sent"))
+        }
+        finalResponse
+      }
+  }
+  // #sendEarlyHints
+
   {
     import pekko.http.scaladsl.server.Route
     import pekko.http.scaladsl.server.directives.RouteDirectives.complete
