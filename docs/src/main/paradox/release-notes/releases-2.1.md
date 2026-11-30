@@ -249,7 +249,7 @@ are listed below.
 
 ### Bug Fixes
 
-HTTP/1.1:
+#### HTTP/1.1
 
 * Read a folded header line the same way whether or not its first line is cached. A folded header whose first
   line had been sent earlier on the connection, or matched a predefined value such as `Accept: */*`, was
@@ -265,7 +265,7 @@ HTTP/1.1:
 * Parse a modeled `Content-Length` exactly instead of silently replacing a 19-digit value with a smaller one
   ([PR1913](https://github.com/apache/pekko-http/pull/1913)).
 
-HTTP/2:
+#### HTTP/2
 
 * Do not add a header field with a character above `U+00FF` in its name or value to the HPACK encoder's
   dynamic table, which keeps the encoder's table the same as the peer's ([PR1552](https://github.com/apache/pekko-http/pull/1552)).
@@ -287,7 +287,7 @@ HTTP/2:
   and write the final response bytes before the connection completes ([PR1423](https://github.com/apache/pekko-http/pull/1423), [PR1540](https://github.com/apache/pekko-http/pull/1540), [PR1455](https://github.com/apache/pekko-http/pull/1455)).
 * Measure the ping timeout with elapsed time rather than by counting timer callbacks ([PR1462](https://github.com/apache/pekko-http/pull/1462)).
 
-WebSocket:
+#### WebSocket
 
 * Complete or fail the upgrade result when the opening handshake stops or the peer closes early, instead of
   leaving it pending ([PR1461](https://github.com/apache/pekko-http/pull/1461), [PR1672](https://github.com/apache/pekko-http/pull/1672)).
@@ -301,7 +301,7 @@ WebSocket:
   a `permessage-deflate` offer with a non-canonical window size ([PR1609](https://github.com/apache/pekko-http/pull/1609), [PR1686](https://github.com/apache/pekko-http/pull/1686)).
 * Render empty streamed messages ([PR1484](https://github.com/apache/pekko-http/pull/1484)).
 
-Headers and model:
+#### Headers and model
 
 * Keep whitespace inside quoted strings when parsing modeled headers, for instance in a `filename` or a
   multipart `boundary` ([PR1753](https://github.com/apache/pekko-http/pull/1753)).
@@ -322,7 +322,7 @@ Headers and model:
 * Multipart: generate the default boundary with a `SecureRandom`, and render the boundaries of a strict
   entity by position ([PR1689](https://github.com/apache/pekko-http/pull/1689), [PR1482](https://github.com/apache/pekko-http/pull/1482)).
 
-Routing and coding:
+#### Routing and coding
 
 * `conditional` with only a `Last-Modified`: an `If-None-Match` header now takes precedence over
   `If-Modified-Since`, as specified by RFC 9110 §13.2.2 ([PR1868](https://github.com/apache/pekko-http/pull/1868), [PR1881](https://github.com/apache/pekko-http/pull/1881)).
