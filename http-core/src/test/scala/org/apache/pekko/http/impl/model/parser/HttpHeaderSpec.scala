@@ -73,6 +73,37 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "limit leap second normalization to the end of a UTC month in Date" in {
+    def assertRejected(name: String, value: String): Unit =
+      withClue(s"$name: $value: ") {
+        HttpHeader.parse(name, value) match {
+          case HttpHeader.ParsingResult.Ok(header, errors) =>
+            header shouldBe RawHeader(name, value)
+            errors should not be empty
+          case other => fail(s"Expected an unmodeled header with a parse error, got $other")
+        }
+      }
+
+    // February ends on the 28th in 2015 but on the 29th in 2016.
+    HttpHeader.parse("Date", "Sat, 28 Feb 2015 23:59:60 GMT") shouldBe
+    HttpHeader.ParsingResult.Ok(Date(DateTime(2015, 2, 28, 23, 59, 59)), Nil)
+
+    for (value <- Seq(
+        "Sun, 28 Feb 2016 23:59:60 GMT", // not the last day of the month
+        "Fri, 30 Dec 2016 23:59:60 GMT",
+        "Fri Dec 30 23:59:60 2016",
+        "Sat, 31 Dec 2016 12:00:60 GMT", // not the last minute of the day
+        "Sat, 31 Dec 2016 23:58:60 GMT",
+        "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
+        "Sat, 31 Dec 2016 23:59:61 GMT")) assertRejected("Date", value)
+
+    // Only Date opts in: a leap second that Date accepts is still rejected everywhere else.
+    val leapSecond = "Sat, 31 Dec 2016 23:59:60 GMT"
+    for (name <- Seq("Last-Modified", "Expires", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Retry-After"))
+      assertRejected(name, leapSecond)
+    assertRejected("Set-Cookie", s"a=b; Expires=$leapSecond")
+  }
+
   "RFC 850 uses a rolling UTC timestamp cutoff without changing cookie expiry" in {
     def parseAt(now: String, name: String, value: String): HeaderParser.Result =
       HeaderParser.dispatch(new HeaderParser(value + org.parboiled2.EOI) {
