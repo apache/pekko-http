@@ -14,17 +14,20 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.util.Base64
+import java.util.concurrent.{ Executors, RejectedExecutionException }
+import java.util.concurrent.atomic.{ AtomicBoolean, AtomicInteger }
 
-import scala.concurrent.Future
+import scala.concurrent.{ ExecutionContext, Future }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
-import pekko.stream.OverflowStrategy
+import pekko.stream.{ OverflowStrategy, QueueOfferResult }
 import pekko.stream.scaladsl.{ Keep, Source, Tcp }
 import pekko.stream.scaladsl.Sink
+import pekko.testkit.EventFilter
 import pekko.util.ByteString
 
 class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
@@ -87,6 +90,84 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
       response.entity.discardBytes()
       response.status should ===(StatusCodes.ImATeapot)
       queue.complete()
+    }
+
+    "use the binding request executor for HTTP/1.1 fallback and native HTTP/2" in {
+      val threadName = "dual-protocol-request-executor"
+      val threads = Executors.newSingleThreadExecutor((task: Runnable) => new Thread(task, threadName))
+      try {
+        val http = Http()
+        val selected = http.newServerAt("127.0.0.1", 0, ExecutionContext.fromExecutor(threads))
+          .adaptSettings(_.withEnableHttp2(true))
+          .bind(request =>
+            Future.successful(HttpResponse(entity = s"${request.uri.path}/${Thread.currentThread().getName}")))
+          .futureValue
+        try {
+          val host = selected.localAddress.getHostString
+          val port = selected.localAddress.getPort
+
+          val http1 = http.singleRequest(HttpRequest(uri = s"http://$host:$port/http1")).futureValue
+          http1.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          http1.status shouldBe StatusCodes.OK
+          http1.entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe s"/http1/$threadName"
+
+          val connection = http.connectionTo(host).toPort(port).http2WithPriorKnowledge()
+          val http2 = Source.single(HttpRequest(uri = "/http2")).via(connection).runWith(Sink.head).futureValue
+          http2.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          http2.status shouldBe StatusCodes.OK
+          http2.entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe s"/http2/$threadName"
+        } finally selected.terminate(3.seconds).futureValue
+      } finally threads.shutdownNow()
+    }
+
+    for (nativeHttp2 <- List(false, true)) {
+      val protocol = if (nativeHttp2) HttpProtocols.`HTTP/2.0` else HttpProtocols.`HTTP/1.1`
+      s"return one error and keep the same $protocol connection usable when the request executor rejects a task" in {
+        val threadName = "bounded-binding-request-executor"
+        val threads = Executors.newSingleThreadExecutor((task: Runnable) => new Thread(task, threadName))
+        val rejectFirst = new AtomicBoolean(true)
+        val submissions = new AtomicInteger()
+        val invocations = new AtomicInteger()
+        val requestExecutor = ExecutionContext.fromExecutor { (task: Runnable) =>
+          submissions.incrementAndGet()
+          if (rejectFirst.getAndSet(false)) throw new RejectedExecutionException("test executor rejected one task")
+          threads.execute(task)
+        }
+        try {
+          val http = Http()
+          val selected = http.newServerAt("127.0.0.1", 0, requestExecutor)
+            .adaptSettings(_.withEnableHttp2(nativeHttp2))
+            .bind { _ =>
+              invocations.incrementAndGet()
+              Future.successful(HttpResponse(entity = Thread.currentThread().getName))
+            }.futureValue
+          try {
+            val outgoing = http.connectionTo(selected.localAddress.getHostString).toPort(selected.localAddress.getPort)
+            val connection = if (nativeHttp2) outgoing.http2WithPriorKnowledge() else outgoing.http()
+            val (requests, responses) = Source.queue[HttpRequest](1, OverflowStrategy.fail).via(connection)
+              .toMat(Sink.queue[HttpResponse]())(Keep.both).run()
+            try {
+              EventFilter[RejectedExecutionException](occurrences = 1).intercept {
+                requests.offer(HttpRequest(uri = "/first")).futureValue shouldBe QueueOfferResult.Enqueued
+                val first = responses.pull().futureValue.get
+                first.protocol shouldBe protocol
+                first.status shouldBe StatusCodes.InternalServerError
+                first.entity.toStrict(3.seconds).futureValue
+              }
+              requests.offer(HttpRequest(uri = "/second")).futureValue shouldBe QueueOfferResult.Enqueued
+              val second = responses.pull().futureValue.get
+              second.protocol shouldBe protocol
+              second.status shouldBe StatusCodes.OK
+              second.entity.toStrict(3.seconds).futureValue.data.utf8String shouldBe threadName
+              invocations.get() shouldBe 1
+              submissions.get() shouldBe 2 // one submission per request; protocol work is not submitted here
+            } finally {
+              requests.complete()
+              responses.cancel()
+            }
+          } finally selected.terminate(3.seconds).futureValue
+        } finally threads.shutdownNow()
+      }
     }
 
     "send ':scheme' and ':authority' for a relative URI from the connection (connection level client API)" in {

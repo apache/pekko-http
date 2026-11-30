@@ -13,13 +13,15 @@
 
 package org.apache.pekko.http.javadsl
 
-import java.util.concurrent.CompletionStage
+import java.util.Objects.requireNonNull
+import java.util.concurrent.{ CompletionStage, Executor }
 
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor }
 import scala.jdk.FutureConverters._
 
 import org.apache.pekko
 import pekko.actor.ClassicActorSystemProvider
+import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ HttpRequest, HttpResponse }
@@ -142,15 +144,40 @@ trait HandlerProvider {
   def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]]
 }
 
+@InternalApi
+private[http] trait MaterializerAwareHandlerProvider extends HandlerProvider {
+  def handlerWithMaterializer(
+      system: ClassicActorSystemProvider,
+      materializer: Materializer): Function[HttpRequest, CompletionStage[HttpResponse]]
+}
+
+@InternalApi
+private[http] trait ExecutorAwareHandlerProvider extends MaterializerAwareHandlerProvider {
+  def handlerWithRequestExecutor(
+      system: ClassicActorSystemProvider, materializer: Materializer,
+      executor: ExecutionContextExecutor): Function[HttpRequest, CompletionStage[HttpResponse]]
+}
+
 object ServerBuilder {
   private[http] def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
+    create(interface, port, system, None)
+
+  private[http] def apply(
+      interface: String, port: Int, system: ClassicActorSystemProvider, requestExecutor: Executor): ServerBuilder =
+    create(interface, port, system,
+      Some(ExecutionContext.fromExecutor(requireNonNull(requestExecutor, "requestExecutor"))))
+
+  private def create(
+      interface: String, port: Int, system: ClassicActorSystemProvider,
+      requestExecutor: Option[ExecutionContextExecutor]): ServerBuilder =
     Impl(
       interface, port,
       scaladsl.HttpConnectionContext,
       system.classicSystem.log,
       ServerSettings.create(system.classicSystem),
       system,
-      SystemMaterializer(system).materializer)
+      SystemMaterializer(system).materializer,
+      requestExecutor)
 
   private case class Impl(
       interface: String,
@@ -159,7 +186,8 @@ object ServerBuilder {
       log: LoggingAdapter,
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
-      materializer: Materializer) extends ServerBuilder {
+      materializer: Materializer,
+      requestExecutor: Option[ExecutionContextExecutor]) extends ServerBuilder {
     private implicit def executionContext: ExecutionContext = system.classicSystem.dispatcher
     private def http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
@@ -171,19 +199,30 @@ object ServerBuilder {
     def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
     def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
 
-    def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] =
+    private def bindHandler(handler: scaladsl.ServerBuilder.RequestHandler): CompletionStage[ServerBinding] =
       http.bindAndHandleAsyncImpl(
-        handler.apply(_).asScala.map(_.asScala),
-        interface, port, context.asScala, settings.asScala, parallelism = 0, log = log)(materializer)
+        handler, interface, port, context.asScala, settings.asScala, parallelism = 0, log, requestExecutor)(
+        materializer)
         .map(new ServerBinding(_)).asJava
 
-    def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = bind(handlerProvider.handler(system))
+    def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] =
+      bindHandler(handler.apply(_).asScala.map(_.asScala))
+
+    def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = {
+      val handler = handlerProvider match {
+        case provider: ExecutorAwareHandlerProvider =>
+          requestExecutor match {
+            case Some(executor) => provider.handlerWithRequestExecutor(system, materializer, executor)
+            case None           => provider.handlerWithMaterializer(system, materializer)
+          }
+        case provider: MaterializerAwareHandlerProvider => provider.handlerWithMaterializer(system, materializer)
+        case _                                          => handlerProvider.handler(system)
+      }
+      bind(handler)
+    }
 
     def bindSync(handler: Function[HttpRequest, HttpResponse]): CompletionStage[ServerBinding] =
-      http.bindAndHandleAsyncImpl(
-        req => FastFuture.successful(handler(req).asScala),
-        interface, port, context.asScala, settings.asScala, parallelism = 0, log)(materializer)
-        .map(new ServerBinding(_)).asJava
+      bindHandler(req => FastFuture.successful(handler(req).asScala))
 
     def bindFlow(handlerFlow: Flow[HttpRequest, HttpResponse, ?]): CompletionStage[ServerBinding] =
       http.bindAndHandleImpl(

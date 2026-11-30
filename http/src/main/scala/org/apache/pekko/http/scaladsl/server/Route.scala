@@ -19,6 +19,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.InternalApi
+import pekko.http.scaladsl.ServerBuilder.MaterializerAwareHandler
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.server.directives.BasicDirectives
 import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings }
@@ -74,13 +75,47 @@ object Route {
     toFunction(route, SystemMaterializer(system).materializer)
 
   /**
+   * Turns a route into a handler that schedules route evaluation and supplies the given execution context to
+   * the route. This does not change transport I/O, stream materialization, or application futures that use
+   * their own execution context.
+   *
+   * @since 2.1.0
+   */
+  def toFunction(route: Route, executionContext: ExecutionContextExecutor)(
+      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
+    require(executionContext ne null, "execution context must not be null")
+    val handler = toFunctionWithRequestExecutor(route, SystemMaterializer(system).materializer, executionContext)
+    request => Future.unit.flatMap(_ => handler(request))(executionContext)
+  }
+
+  /**
    * INTERNAL API
    *
    * Same as `toFunction` but runs the route with the given [[Materializer]] instead of the system materializer.
    */
   @InternalApi
   private[pekko] def toFunction(route: Route, materializer: Materializer)(
-      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
+      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] =
+    toFunctionWithRequestExecutor(route, materializer, system.classicSystem.dispatcher)
+
+  // This handler does not schedule itself: a binding can use its existing protocol-specific scheduling boundary.
+  @InternalApi
+  private[http] def toFunctionWithRequestExecutor(
+      route: Route, materializer: Materializer, requestExecutor: ExecutionContextExecutor)(
+      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] =
+    prepareHandler(route).apply(materializer, requestExecutor)
+
+  private[server] def materializerAwareHandler(route: Route)(
+      implicit system: ClassicActorSystemProvider): MaterializerAwareHandler = {
+    val materializer = SystemMaterializer(system).materializer
+    val executor = system.classicSystem.dispatcher
+    val handler = prepareHandler(route)
+    new MaterializerAwareHandler(handler(materializer, executor), materializer, executor, handler)
+  }
+
+  private def prepareHandler(route: Route)(
+      implicit system: ClassicActorSystemProvider)
+      : (Materializer, ExecutionContextExecutor) => (HttpRequest => Future[HttpResponse]) = {
     val routingLog = RoutingLog(system.classicSystem.log)
     val routingSettings = RoutingSettings(system)
     val parserSettings = ParserSettings.forServer
@@ -92,8 +127,8 @@ object Route {
         .tapply(_ => route)
     }
 
-    createAsyncHandler(sealedRoute, routingLog, routingSettings, parserSettings)(system.classicSystem.dispatcher,
-      materializer)
+    (materializer, executor) =>
+      createAsyncHandler(sealedRoute, routingLog, routingSettings, parserSettings)(executor, materializer)
   }
 
   private[pekko] def createAsyncHandler(sealedRoute: Route, routingLog: RoutingLog, routingSettings: RoutingSettings,

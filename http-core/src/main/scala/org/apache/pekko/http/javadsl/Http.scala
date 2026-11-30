@@ -15,7 +15,7 @@ package org.apache.pekko.http.javadsl
 
 import java.net.InetSocketAddress
 import java.util.Optional
-import java.util.concurrent.CompletionStage
+import java.util.concurrent.{ CompletionStage, Executor }
 
 import scala.concurrent.Future
 import scala.jdk.FutureConverters._
@@ -96,6 +96,17 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * @param port The port to bind to or `0` if the port should be automatically assigned.
    */
   def newServerAt(interface: String, port: Int): ServerBuilder = ServerBuilder(interface, port, system)
+
+  /**
+   * Creates a binding builder that evaluates handlers supplied to `bind` or `bindSync` on the given executor.
+   * A directly bound route also receives it as its request execution context.
+   * This does not change transport I/O, `bindFlow`, `connectionSource`, or an executor chosen by application code.
+   * The caller owns the executor and must keep it running until the binding finishes.
+   *
+   * @since 2.1.0
+   */
+  def newServerAt(interface: String, port: Int, requestExecutor: Executor): ServerBuilder =
+    ServerBuilder(interface, port, system, requestExecutor)
 
   /**
    * Constructs a client layer stage using the configured default [[pekko.http.javadsl.settings.ClientConnectionSettings]].

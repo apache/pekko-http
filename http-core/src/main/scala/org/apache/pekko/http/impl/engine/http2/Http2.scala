@@ -16,7 +16,7 @@ package org.apache.pekko.http.impl.engine.http2
 import javax.net.ssl.SSLEngine
 
 import scala.concurrent.duration.Duration
-import scala.concurrent.{ ExecutionContext, Future }
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor, Future }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success }
 
@@ -47,7 +47,7 @@ import pekko.http.scaladsl.model.headers.{ Connection, RawHeader, Upgrade, Upgra
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
+import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext, ServerBuilder }
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
@@ -93,7 +93,28 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       interface: String, port: Int = DefaultPortForProtocol,
       connectionContext: ConnectionContext,
       settings: ServerSettings = ServerSettings(system),
-      log: LoggingAdapter = system.log)(implicit fm: Materializer): Future[ServerBinding] = {
+      log: LoggingAdapter = system.log)(implicit fm: Materializer): Future[ServerBinding] =
+    bindAsync(handler, interface, port, connectionContext, settings, log, None)
+
+  // The Java agent wraps argument 0 of bindAndHandleAsync. Have each overload delegate directly to the
+  // implementation with the original handler type so the agent can instrument one call without hiding the executor.
+  @noinline
+  private[http] def bindAndHandleAsync(
+      handler: HttpRequest => Future[HttpResponse],
+      interface: String, port: Int,
+      connectionContext: ConnectionContext,
+      settings: ServerSettings,
+      log: LoggingAdapter,
+      requestExecutor: ExecutionContextExecutor)(implicit fm: Materializer): Future[ServerBinding] =
+    bindAsync(handler, interface, port, connectionContext, settings, log, Some(requestExecutor))
+
+  private def bindAsync(
+      handler: HttpRequest => Future[HttpResponse],
+      interface: String, port: Int,
+      connectionContext: ConnectionContext,
+      settings: ServerSettings,
+      log: LoggingAdapter,
+      requestExecutor: Option[ExecutionContextExecutor])(implicit fm: Materializer): Future[ServerBinding] = {
 
     val httpPlusSwitching: HttpPlusSwitching =
       if (connectionContext.isSecure) httpsWithAlpn(connectionContext.asInstanceOf[HttpsConnectionContext])
@@ -105,14 +126,14 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       else settings.defaultHttpPort
 
     val handlerWithErrorHandling = withErrorHandling(log, handler)
+    val http1Handler = ServerBuilder.scheduleHandler(handler, requestExecutor, log)
 
     val http1: HttpImplementation =
-      Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handler, handlerWithErrorHandling,
-        settings, log))
+      Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(http1Handler, handlerWithErrorHandling,
+        settings, log, requestExecutor))
         .joinMat(GracefulTerminatorStage(system, settings).atop(http.serverLayer(settings, log = log)))(Keep.right)
     val http2: HttpImplementation =
-      Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handlerWithErrorHandling)(
-        system.dispatcher)
+      http2ApplicationFlow(handlerWithErrorHandling, settings, log, requestExecutor)
         .joinMat(Http2Blueprint.serverStackTls(settings, log, telemetry, Http().dateHeaderRendering))(Keep.right)
 
     val masterTerminator = new MasterServerTerminator(log)
@@ -161,16 +182,21 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       handler: HttpRequest => Future[HttpResponse]): HttpRequest => Future[HttpResponse] = { request =>
     try {
       handler(request).recover {
-        case NonFatal(ex) => handleHandlerError(log, ex)
+        case NonFatal(ex) => ServerBuilder.handlerErrorResponse(log, ex)
       }(ExecutionContext.parasitic)
     } catch {
-      case NonFatal(ex) => Future.successful(handleHandlerError(log, ex))
+      case NonFatal(ex) => Future.successful(ServerBuilder.handlerErrorResponse(log, ex))
     }
   }
 
-  private def handleHandlerError(log: LoggingAdapter, ex: Throwable): HttpResponse = {
-    log.error(ex, "Internal server error, sending 500 response")
-    HttpResponse(StatusCodes.InternalServerError)
+  private def http2ApplicationFlow(
+      handlerWithErrorHandling: HttpRequest => Future[HttpResponse], settings: ServerSettings, log: LoggingAdapter,
+      requestExecutor: Option[ExecutionContextExecutor]) = {
+    val parallelism = settings.http2Settings.maxConcurrentStreams
+    if (requestExecutor.isDefined)
+      Http2Blueprint.handleWithScheduledHandler(parallelism)(
+        ServerBuilder.scheduleHandler(handlerWithErrorHandling, requestExecutor, log))
+    else Http2Blueprint.handleWithStreamIdHeader(parallelism)(handlerWithErrorHandling)(system.dispatcher)
   }
 
   private def prepareServerAttributes(settings: ServerSettings, incoming: Tcp.IncomingConnection) = {
@@ -186,7 +212,8 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       handler: HttpRequest => Future[HttpResponse],
       handlerWithErrorHandling: HttpRequest => Future[HttpResponse],
       settings: ServerSettings,
-      log: LoggingAdapter): HttpRequest => Future[HttpResponse] = { req =>
+      log: LoggingAdapter,
+      requestExecutor: Option[ExecutionContextExecutor]): HttpRequest => Future[HttpResponse] = { req =>
     req.header[Upgrade] match {
       case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) =>
         log.debug("Got h2c upgrade request from HTTP/1.1 to HTTP2")
@@ -208,8 +235,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
               Flow[HttpRequest]
                 .watchTermination(Keep.right)
                 .prepend(injectedRequest)
-                .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(
-                  handlerWithErrorHandling)(system.dispatcher))
+                .via(http2ApplicationFlow(handlerWithErrorHandling, settings, log, requestExecutor))
                 // the settings from the header are injected into the blueprint as initial demuxer settings
                 .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry,
                   Http().dateHeaderRendering))(Keep.left))

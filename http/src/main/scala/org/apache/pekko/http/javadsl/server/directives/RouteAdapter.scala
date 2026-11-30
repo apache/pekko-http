@@ -15,12 +15,14 @@ package org.apache.pekko.http.javadsl.server.directives
 
 import java.util.concurrent.CompletionStage
 
-import scala.concurrent.Future
+import scala.concurrent.{ ExecutionContextExecutor, Future }
+import scala.jdk.FutureConverters._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.{ ActorSystem, ClassicActorSystemProvider }
 import pekko.annotation.InternalApi
+import pekko.http.javadsl.ExecutorAwareHandlerProvider
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.HttpRequest
 import pekko.http.javadsl.model.HttpResponse
@@ -28,21 +30,33 @@ import pekko.http.javadsl.server.{ ExceptionHandler, RejectionHandler, Route }
 import pekko.http.scaladsl
 import pekko.http.scaladsl.server.RouteConcatenation._
 import pekko.japi.function.Function
-import pekko.stream.{ javadsl, Materializer }
+import pekko.stream.{ javadsl, Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Flow
 
 /** INTERNAL API */
 @InternalApi
-final class RouteAdapter(val delegate: pekko.http.scaladsl.server.Route) extends Route {
+final class RouteAdapter(val delegate: pekko.http.scaladsl.server.Route)
+    extends Route with ExecutorAwareHandlerProvider {
 
   override def flow(system: ActorSystem, materializer: Materializer): javadsl.Flow[HttpRequest, HttpResponse, NotUsed] =
     scalaFlow(system, materializer).asJava
 
-  override def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]] = {
-    import scala.jdk.FutureConverters._
-    val scalaFunction = scaladsl.server.Route.toFunction(delegate)(system)
+  override def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]] =
+    handlerWithMaterializer(system, SystemMaterializer(system).materializer)
+
+  override def handlerWithMaterializer(
+      system: ClassicActorSystemProvider,
+      materializer: Materializer): Function[HttpRequest, CompletionStage[HttpResponse]] =
+    adaptHandler(scaladsl.server.Route.toFunction(delegate, materializer)(system))
+
+  override def handlerWithRequestExecutor(
+      system: ClassicActorSystemProvider, materializer: Materializer,
+      executor: ExecutionContextExecutor): Function[HttpRequest, CompletionStage[HttpResponse]] =
+    adaptHandler(scaladsl.server.Route.toFunctionWithRequestExecutor(delegate, materializer, executor)(system))
+
+  private def adaptHandler(scalaFunction: scaladsl.model.HttpRequest => Future[scaladsl.model.HttpResponse])
+      : Function[HttpRequest, CompletionStage[HttpResponse]] =
     request => (scalaFunction(request.asScala): Future[HttpResponse]).asJava
-  }
 
   private def scalaFlow(system: ActorSystem, materializer: Materializer): Flow[HttpRequest, HttpResponse, NotUsed] = {
     val scalaFunction = scaladsl.server.Route.toFunction(delegate, materializer)(system)

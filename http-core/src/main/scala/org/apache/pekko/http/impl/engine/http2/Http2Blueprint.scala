@@ -413,15 +413,22 @@ private[http] object Http2Blueprint {
         // The handler itself may do significant work so make sure to schedule it separately. This is especially important for HTTP/2 where it is expected that
         // multiple requests are handled concurrently on the same connection. The complete stream including `mapAsyncUnordered` shares one GraphInterpreter, so
         // that this extra indirection will guard the GraphInterpreter from being starved by user code.
-        Future {
-          val response = handler(req)
-
-          req.attribute(Http2.streamId) match {
-            case Some(streamIdHeader) => response.map(_.addAttribute(Http2.streamId, streamIdHeader)) // add stream id attribute when request had it
-            case None                 => response
-          }
-        }.flatten
+        Future(associateStreamId(req, handler(req))).flatten
       }
+
+  private[http2] def handleWithScheduledHandler(
+      parallelism: Int)(handler: HttpRequest => Future[HttpResponse]): Flow[HttpRequest, HttpResponse, NotUsed] =
+    Flow[HttpRequest].mapAsyncUnordered(parallelism) { req =>
+      // The handler already schedules application work. Protocol response association never uses that executor.
+      associateStreamId(req, handler(req))(ExecutionContext.parasitic)
+    }
+
+  private def associateStreamId(req: HttpRequest, response: Future[HttpResponse])(
+      implicit ec: ExecutionContext): Future[HttpResponse] =
+    req.attribute(Http2.streamId) match {
+      case Some(streamIdHeader) => response.map(_.addAttribute(Http2.streamId, streamIdHeader))
+      case None                 => response
+    }
 
   private[http2] def logParsingError(info: ErrorInfo, log: LoggingAdapter,
       setting: ParserSettings.ErrorLoggingVerbosity): Unit =
