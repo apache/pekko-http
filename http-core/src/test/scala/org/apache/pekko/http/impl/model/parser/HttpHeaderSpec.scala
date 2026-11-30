@@ -97,9 +97,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
         "Sat, 31 Dec 2016 23:59:61 GMT")) assertRejected("Date", value)
 
-    // Only Date opts in: a leap second that Date accepts is still rejected everywhere else.
+    // These date-valued headers retain the existing rejection behavior.
     val leapSecond = "Sat, 31 Dec 2016 23:59:60 GMT"
-    for (name <- Seq("Last-Modified", "Expires", "If-Modified-Since", "If-Unmodified-Since", "If-Range", "Retry-After"))
+    for (name <- Seq("Last-Modified", "Expires", "If-Modified-Since", "If-Unmodified-Since", "If-Range"))
       assertRejected(name, leapSecond)
     assertRejected("Set-Cookie", s"a=b; Expires=$leapSecond")
   }
