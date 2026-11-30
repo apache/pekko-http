@@ -21,6 +21,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.{ ActorSystem, ClassicActorSystemProvider }
 import pekko.annotation.InternalApi
+import pekko.http.javadsl.MaterializerAwareHandlerProvider
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.HttpRequest
 import pekko.http.javadsl.model.HttpResponse
@@ -28,19 +29,25 @@ import pekko.http.javadsl.server.{ ExceptionHandler, RejectionHandler, Route }
 import pekko.http.scaladsl
 import pekko.http.scaladsl.server.RouteConcatenation._
 import pekko.japi.function.Function
-import pekko.stream.{ javadsl, Materializer }
+import pekko.stream.{ javadsl, Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Flow
 
 /** INTERNAL API */
 @InternalApi
-final class RouteAdapter(val delegate: pekko.http.scaladsl.server.Route) extends Route {
+final class RouteAdapter(val delegate: pekko.http.scaladsl.server.Route)
+    extends Route with MaterializerAwareHandlerProvider {
 
   override def flow(system: ActorSystem, materializer: Materializer): javadsl.Flow[HttpRequest, HttpResponse, NotUsed] =
     scalaFlow(system, materializer).asJava
 
-  override def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]] = {
+  override def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]] =
+    handlerWithMaterializer(system, SystemMaterializer(system).materializer)
+
+  override def handlerWithMaterializer(
+      system: ClassicActorSystemProvider,
+      materializer: Materializer): Function[HttpRequest, CompletionStage[HttpResponse]] = {
     import scala.jdk.FutureConverters._
-    val scalaFunction = scaladsl.server.Route.toFunction(delegate)(system)
+    val scalaFunction = scaladsl.server.Route.toFunction(delegate, materializer)(system)
     request => (scalaFunction(request.asScala): Future[HttpResponse]).asJava
   }
 

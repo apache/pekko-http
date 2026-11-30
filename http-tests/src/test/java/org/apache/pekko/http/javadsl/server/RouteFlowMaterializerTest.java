@@ -20,10 +20,15 @@ package org.apache.pekko.http.javadsl.server;
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
 import static org.apache.pekko.http.javadsl.server.Directives.extractMaterializer;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.http.javadsl.Http;
+import org.apache.pekko.http.javadsl.ServerBinding;
+import org.apache.pekko.http.javadsl.ServerBuilder;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
@@ -72,5 +77,55 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
     assertEquals(
         String.valueOf(System.identityHashCode(systemMaterializer)),
         runFlow(route.flow(system()), systemMaterializer));
+  }
+
+  @Test
+  public void boundRouteUsesTheGivenMaterializer() throws Exception {
+    Materializer custom = Materializer.createMaterializer(system());
+    try {
+      assertBoundRouteMaterializer(
+          Http.get(system()).newServerAt("127.0.0.1", 0).withMaterializer(custom), custom);
+    } finally {
+      custom.shutdown();
+    }
+  }
+
+  @Test
+  public void boundRouteWithoutMaterializerUsesTheSystemMaterializer() throws Exception {
+    assertBoundRouteMaterializer(
+        Http.get(system()).newServerAt("127.0.0.1", 0),
+        SystemMaterializer.get(system()).materializer());
+  }
+
+  private void assertBoundRouteMaterializer(ServerBuilder builder, Materializer expected)
+      throws Exception {
+    AtomicReference<Materializer> observed = new AtomicReference<>();
+    Route inspect =
+        extractMaterializer(
+            materializer -> {
+              observed.set(materializer);
+              return complete("ok");
+            });
+    ServerBinding binding = builder.bind(inspect).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    try {
+      HttpResponse response =
+          Http.get(system())
+              .singleRequest(
+                  HttpRequest.GET("http://127.0.0.1:" + binding.localAddress().getPort()))
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
+      assertEquals(
+          "ok",
+          response
+              .entity()
+              .toStrict(5000, materializer())
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS)
+              .getData()
+              .utf8String());
+      assertSame(expected, observed.get());
+    } finally {
+      binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
+    }
   }
 }
