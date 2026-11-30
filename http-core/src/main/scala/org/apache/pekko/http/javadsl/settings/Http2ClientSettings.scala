@@ -103,6 +103,22 @@ trait Http2ClientSettings { self: scaladsl.settings.Http2ClientSettings.Http2Cli
   def withMaxPersistentAttempts(max: Int): Http2ClientSettings = copy(maxPersistentAttempts = max)
 
   /**
+   * Whether an open response declaring zero content bytes can expose trailing fields through its chunked entity.
+   * Off by default to retain the known-empty response entity.
+   *
+   * @since 2.1.0
+   */
+  def getExposeZeroLengthResponseTrailers: Boolean = self.exposeZeroLengthResponseTrailers
+
+  /**
+   * Controls whether open, content-eligible zero-length responses expose trailers through a chunked entity.
+   *
+   * @since 2.1.0
+   */
+  def withExposeZeroLengthResponseTrailers(enabled: Boolean): Http2ClientSettings =
+    copy(exposeZeroLengthResponseTrailers = enabled)
+
+  /**
    * The maximum age of a connection created by `managedPersistentHttp2` or
    * `managedPersistentHttp2WithPriorKnowledge`. When the age of a connection exceeds this value, the connection
    * stops accepting new requests, lets requests that are already in flight complete within

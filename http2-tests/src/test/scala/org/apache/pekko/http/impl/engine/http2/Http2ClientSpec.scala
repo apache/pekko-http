@@ -1289,6 +1289,117 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         user.emitRequest(Get("/"))
         network.expectDecodedHEADERS(streamId, endStream = true)
       }
+      for (contentType <- Seq[Option[ContentType]](None, Some(ContentTypes.`text/plain(UTF-8)`))) {
+        val description = if (contentType.isDefined) "with a Content-Type" else "without a Content-Type"
+        s"preserve a known-empty zero-length response $description by default" in
+        StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup with NetProbes
+          try {
+            val streamId = 1
+            setup.user.emitRequest(Get("https://www.example.com/"))
+            setup.network.expectDecodedHEADERS(streamId, endStream = true)
+            val initial = Seq(RawHeader(":status", "200"), `Content-Length`(0)) ++
+              contentType.map(`Content-Type`(_))
+            setup.network.sendHEADERS(streamId, endStream = false, initial)
+            val response = setup.user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            val expected = contentType.fold(HttpEntity.Empty)(HttpEntity.Strict(_, ByteString.empty))
+            response.entity shouldBe expected
+            response.entity.isKnownEmpty shouldBe true
+            response.entity.contentLengthOption shouldBe Some(0L)
+            setup.network.sendDATA(streamId, endStream = true, ByteString.empty)
+          } finally {
+            setup.network.fromNet.sendError(new RuntimeException("test cleanup"))
+            setup.network.toNet.cancel()
+          }
+        }
+      }
+
+      abstract class WithZeroLengthResponseTrailers extends TestSetup {
+        override def settings: ClientConnectionSettings =
+          super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+
+        val streamId = 1
+        user.emitRequest(Get("https://www.example.com/"))
+        network.expectDecodedHEADERS(streamId, endStream = true)
+      }
+
+      "expose zero-length response trailers when explicitly enabled".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          val javaSettings: pekko.http.javadsl.settings.Http2ClientSettings = settings.http2Settings
+          javaSettings.getExposeZeroLengthResponseTrailers shouldBe true
+          javaSettings.withExposeZeroLengthResponseTrailers(false).getExposeZeroLengthResponseTrailers shouldBe false
+          // The application defines this field for use in trailers.
+          val result = RawHeader("x-processing-result", "saved")
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.header("x-processing-result") shouldBe None
+          response.entity shouldBe a[Chunked]
+          response.entity.contentLengthOption shouldBe None
+          val chunks = response.entity.asInstanceOf[Chunked]
+            .chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+          chunks.request(1)
+          network.sendHEADERS(streamId, endStream = true, Seq(result))
+
+          chunks.expectNext() shouldBe LastChunk(trailer = Seq(result))
+          chunks.expectComplete()
+        })
+
+      val cachedTag = headers.ETag("cached")
+      val ifNoneMatch = headers.`If-None-Match`(headers.EntityTagRange(cachedTag.etag))
+      val get = Get("https://www.example.com/")
+      for ((name, request, status, responseHeaders) <- Seq(
+          ("HEAD 200", get.withMethod(HttpMethods.HEAD), StatusCodes.OK, Seq.empty[HttpHeader]),
+          ("conditional GET 304", get.addHeader(ifNoneMatch), StatusCodes.NotModified, Seq(cachedTag)))) {
+        s"remain known-empty and keep only caller attributes for an opted-in $name".inAssertAllStagesStopped(
+          new TestSetup {
+            override def settings: ClientConnectionSettings =
+              super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+
+            val streamId = 1
+            val key = AttributeKey[SimpleRequestResponseAttribute[String]]("zero-length-response-caller")
+            val association = SimpleRequestResponseAttribute(name)
+            user.emitRequest(request.addAttribute(key, association))
+            val sent = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+            sent.filter(_._1 == ":method") shouldBe Seq(":method" -> request.method.value)
+            val expectedCondition = request.header[headers.`If-None-Match`].toList.map(h => "if-none-match" -> h.value)
+            sent.filter(_._1 == "if-none-match") shouldBe expectedCondition
+
+            val initial = Seq(RawHeader(":status", status.intValue.toString)) ++ responseHeaders
+            network.sendHEADERS(streamId, endStream = true, initial)
+            val response = user.expectResponse()
+            response.status shouldBe status
+            response.entity.isKnownEmpty shouldBe true
+            response.entity.contentLengthOption shouldBe Some(0L)
+            response.attributes shouldBe Map(key -> association)
+          })
+      }
+
+      "complete an opted-in zero-length entity when there are no trailers".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+          val response = user.expectResponse()
+          response.entity shouldBe a[Chunked]
+          val chunks = response.entity.asInstanceOf[Chunked]
+            .chunks.runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+          chunks.request(1)
+          network.sendDATA(streamId, endStream = true, ByteString.empty)
+          chunks.expectComplete()
+        })
+
+      "remain known-empty when the initial headers end an opted-in zero-length response".inAssertAllStagesStopped(
+        new WithZeroLengthResponseTrailers {
+          network.sendHEADERS(streamId, endStream = true,
+            Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+          val response = user.expectResponse()
+          response.entity shouldBe HttpEntity.Empty
+          response.entity.contentLengthOption shouldBe Some(0L)
+        })
+
       "support trailing headers for responses".inAssertAllStagesStopped(new WaitingForResponseSetup {
         network.sendHEADERS(streamId, endStream = false,
           Seq(

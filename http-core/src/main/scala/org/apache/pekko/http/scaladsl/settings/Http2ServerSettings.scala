@@ -534,6 +534,22 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   override def withMaxPersistentAttempts(max: Int): Http2ClientSettings = copy(maxPersistentAttempts = max)
 
   /**
+   * Whether to expose trailers through a chunked entity for an open, content-eligible response declaring zero
+   * content bytes. Off by default to retain the known-empty response entity.
+   *
+   * @since 2.1.0
+   */
+  def exposeZeroLengthResponseTrailers: Boolean = false
+
+  /**
+   * Controls whether open, content-eligible zero-length responses expose trailers through a chunked entity.
+   *
+   * @since 2.1.0
+   */
+  override def withExposeZeroLengthResponseTrailers(enabled: Boolean): Http2ClientSettings =
+    copy(exposeZeroLengthResponseTrailers = enabled)
+
+  /**
    * The maximum age of a connection created by `managedPersistentHttp2` or
    * `managedPersistentHttp2WithPriorKnowledge`. When the age of a connection exceeds this value, the connection
    * stops accepting new requests, lets requests that are already in flight complete within [[completionTimeout]],
@@ -666,7 +682,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleBurst: Int,
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalClientSettings],
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      override val exposeZeroLengthResponseTrailers: Boolean)
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -719,7 +736,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, None)
+        internalSettings, None, false)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -748,7 +765,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, outboundHpackPolicy = this.outboundHpackPolicy)
+        internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -773,13 +791,15 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         frameTypeThrottleInterval: FiniteDuration = this.frameTypeThrottleInterval,
         internalSettings: Option[Http2InternalClientSettings] = this.internalSettings,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ClientSettingsImpl =
+          this.outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers): Http2ClientSettingsImpl =
       new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
         requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
         persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
         baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
+        exposeZeroLengthResponseTrailers)
   }
 
   private[http] object Http2ClientSettingsImpl
@@ -796,6 +816,9 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       pingInterval = c.getFiniteDuration("ping-interval"),
       pingTimeout = c.getFiniteDuration("ping-timeout"),
       maxPersistentAttempts = c.getInt("max-persistent-attempts"),
+      // A directly supplied Config may omit this setting or mask it with null.
+      exposeZeroLengthResponseTrailers = c.hasPath("expose-zero-length-response-trailers") &&
+        c.getBoolean("expose-zero-length-response-trailers"),
       persistentConnectionMaxAge = c.getPotentiallyInfiniteDuration("persistent-connection-max-age"),
       persistentConnectionMaxAgeJitter = c.getDouble("persistent-connection-max-age-jitter"),
       completionTimeout = c.getFiniteDuration("completion-timeout"),
