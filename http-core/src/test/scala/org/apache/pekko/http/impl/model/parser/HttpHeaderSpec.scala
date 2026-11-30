@@ -947,6 +947,22 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "preserve commas inside opaque entity tags" in {
+      val strong = EntityTag("rev,blue")
+      val weak = EntityTag("rev,green", weak = true)
+      val cases = Seq[(String, String, HttpHeader)](
+        ("ETag", "\"rev,blue\"", ETag(strong)),
+        ("ETag", "W/\"rev,green\"", ETag(weak)),
+        ("If-Match", "\"rev,blue\", W/\"rev,green\"", `If-Match`(strong, weak)),
+        ("If-None-Match", "W/\"rev,green\", \"rev,blue\"", `If-None-Match`(weak, strong)))
+
+      cases.foreach { case (name, value, expected) =>
+        withClue(s"$name: $value: ") {
+          HttpHeader.parse(name, value) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+        }
+      }
+    }
+
     "ETag" in {
       """ETag: "938fz3f83z3z38z"""" =!= ETag("938fz3f83z3z38z", weak = false)
       """ETag: W/"938fz3f83z3z38z"""" =!= ETag("938fz3f83z3z38z", weak = true)
