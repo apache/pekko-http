@@ -20,6 +20,7 @@ import scala.jdk.FutureConverters._
 
 import org.apache.pekko
 import pekko.actor.ClassicActorSystemProvider
+import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ HttpRequest, HttpResponse }
@@ -142,6 +143,13 @@ trait HandlerProvider {
   def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]]
 }
 
+@InternalApi
+private[http] trait MaterializerAwareHandlerProvider extends HandlerProvider {
+  def handlerWithMaterializer(
+      system: ClassicActorSystemProvider,
+      materializer: Materializer): Function[HttpRequest, CompletionStage[HttpResponse]]
+}
+
 object ServerBuilder {
   private[http] def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
     Impl(
@@ -177,7 +185,13 @@ object ServerBuilder {
         interface, port, context.asScala, settings.asScala, parallelism = 0, log = log)(materializer)
         .map(new ServerBinding(_)).asJava
 
-    def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = bind(handlerProvider.handler(system))
+    def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = {
+      val handler = handlerProvider match {
+        case provider: MaterializerAwareHandlerProvider => provider.handlerWithMaterializer(system, materializer)
+        case _                                          => handlerProvider.handler(system)
+      }
+      bind(handler)
+    }
 
     def bindSync(handler: Function[HttpRequest, HttpResponse]): CompletionStage[ServerBinding] =
       http.bindAndHandleAsyncImpl(
