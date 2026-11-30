@@ -182,6 +182,47 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate If-Match before If-None-Match for an HTTP/1.1 range request" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val read = complete("twelve months")
+      val inner: Route = context => {
+        invoked.set(true)
+        read(context)
+      }
+      val route = conditional(tag) {
+        withRangeSupport { inner }
+      }
+      val range = Range(ByteRange(7, 12))
+      val stale = EntityTag("stale")
+
+      def request(ifMatch: EntityTag, ifNoneMatch: EntityTag): HttpRequest =
+        Get("/revision").withHeaders(range, `If-Match`(ifMatch), `If-None-Match`(ifNoneMatch))
+
+      request(stale, tag) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      request(tag, tag) ~!> route ~> check {
+        status shouldBe NotModified
+        header[ETag] shouldBe Some(ETag(tag))
+        header[`Content-Range`] shouldBe None
+        responseEntity.isKnownEmpty shouldBe true
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      // When both preconditions pass, the same route still serves the requested bytes.
+      request(tag, stale) ~!> route ~> check {
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 7-12/13")
+        responseAs[String] shouldBe "months"
+        invoked.get() shouldBe true
+      }
+    }
+
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
