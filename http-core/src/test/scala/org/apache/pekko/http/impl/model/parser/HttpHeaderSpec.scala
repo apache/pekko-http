@@ -132,6 +132,14 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     HeaderParser.Success(`Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime(1976, 11, 23, 12)))))
   }
 
+  "round a UTC leap-second Retry-After deadline up with the RFC 850 date form" in {
+    val rfc850 = new HeaderParser("Saturday, 31-Dec-16 23:59:60 GMT" + org.parboiled2.EOI) {
+      override protected def rfc850Now: Instant = Instant.parse("2026-01-01T00:00:00Z")
+    }
+    HeaderParser.dispatch(rfc850, "retry-after") shouldEqual
+    HeaderParser.Success(`Retry-After`(DateTime(2017, 1, 1)))
+  }
+
   "parse a standard space-padded asctime day in date response headers" in {
     val instant = DateTime(2026, 1, 5, 12, 34, 56)
     val value = "Mon Jan  5 12:34:56 2026"
