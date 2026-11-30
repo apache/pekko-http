@@ -775,6 +775,28 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           sub.sendNext(half2)
           expectFrameOnNetwork(Opcode.Text, ByteString(gclef, UTF_8), fin = false)
         }
+        "render a split supplementary character in a continuation after a text prefix" in new ServerTestSetup {
+          val gclef = "𝄞" // U+1D11E
+          val chunks = TestPublisher.probe[String]()
+          try {
+            pushMessage(TextMessage(Source.fromPublisher(chunks)))
+            chunks.sendNext("A" + gclef.take(1))
+            // The prefix is already on the wire while the encoder is waiting for the low surrogate.
+            netOut.expectBytes(ByteString(0x01, 0x01, 0x41))
+
+            chunks.sendNext(gclef.drop(1))
+            // An unmasked, non-final continuation carrying the four UTF-8 bytes of U+1D11E.
+            netOut.expectBytes(ByteString(0x00, 0x04, 0xF0, 0x9D, 0x84, 0x9E))
+
+            chunks.sendComplete()
+            netOut.expectBytes(ByteString(0x80, 0x00)) // final continuation
+            pushMessage(TextMessage("B"))
+            netOut.expectBytes(ByteString(0x81, 0x01, 0x42)) // a separate final text frame
+          } finally {
+            try messageIn.cancel()
+            finally netOut.cancel()
+          }
+        }
         "for a streamed message with a chunk being larger than configured maximum frame size" in pending
         "and mask input on the client side" in new ClientTestSetup {
           val text = "abcdefg"
