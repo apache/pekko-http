@@ -20,6 +20,7 @@ import org.apache.pekko.http.javadsl.model.headers.ByteRange;
 import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Range;
 import org.apache.pekko.http.javadsl.model.headers.RangeUnits;
+import org.apache.pekko.http.javadsl.model.headers.RawHeader;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.unmarshalling.Unmarshaller;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
@@ -119,5 +120,17 @@ public class RangeDirectivesExamplesTest extends JUnitJupiterRouteTest {
       // please handle this in production code
     }
     // #withRangeSupport
+  }
+
+  @Test
+  public void testUnsatisfiableRangeOverHttp11() {
+    final Route route = withRangeSupport(() -> complete("ABCDEFGH"));
+    for (String range : List.of("bytes=8-", "bytes=9-")) {
+      final HttpRequest request = HttpRequest.GET("/").addHeader(RawHeader.create("Range", range));
+      testRoute(route)
+          .runClientServer(request)
+          .assertStatusCode(416)
+          .assertHeaderExists("Content-Range", "bytes */8");
+    }
   }
 }
