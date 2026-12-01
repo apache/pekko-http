@@ -58,7 +58,12 @@ last-modified date. QUERY compares valid date preconditions directly with the re
 last-modified time, including when the supplied date is in the future. The existing
 GET/HEAD wall-clock check is unchanged for compatibility.
 
-On QUERY, a matching `If-None-Match`, or `*` when the selected result exists, returns `412 Precondition Failed`.
+For wildcard preconditions, `conditional` infers that the selected representation exists
+from either a supplied ETag or a supplied last-modified time. If you supply neither, handle
+wildcard `If-Match` and `If-None-Match` in the application according to whether that
+representation actually exists.
+
+On QUERY, a matching `If-None-Match` returns `412 Precondition Failed`.
 [RFC 10008 §2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6) identifies the selected representation
 but does not change the rule in [RFC 9110 §13.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.2):
 for `If-None-Match`, `304 Not Modified` applies only to GET and HEAD. The QUERY date example above uses
