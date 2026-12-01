@@ -318,9 +318,10 @@ The untyped @scala[`value`]@java[`value()`] accessor returns an empty string for
 Use the typed optional accessor to distinguish a bare extension from an explicit empty string.
 
 Ordinary extension values must be representable in an HTTP quoted string, including opaque octets
-`0x80` through `0xFF`. The factory rejects values outside that repertoire; a parsed header with such
-a value retains the existing `RawHeader` fallback. The generic model keeps a `name*` extension opaque:
-it does not encode or decode RFC 8187 values or choose between the plain and extended forms.
+`0x80` through `0xFF`. The factory rejects values outside that repertoire. An incoming field accepted by
+the generic header scanner, but with a value the `Link` model cannot represent, can fall back to `RawHeader`.
+The generic model keeps a `name*` extension opaque: it does not encode or decode RFC 8187 values or
+choose between the plain and extended forms.
 
 ### Multipart form-data filenames
 
