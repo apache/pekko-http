@@ -24,6 +24,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 
 import java.util.Optional;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
+import org.apache.pekko.http.javadsl.model.MediaType;
+import org.apache.pekko.http.javadsl.model.MediaTypes;
 import org.apache.pekko.http.javadsl.model.Uri;
 import org.junit.jupiter.api.Test;
 
@@ -75,6 +77,32 @@ public class LinkTest {
     assertExtension(params.next(), "x-enabled", Optional.empty());
     assertExtension(params.next(), "x-empty", Optional.of(""));
     assertFalse(params.hasNext());
+  }
+
+  @Test
+  public void linkRoundTripKeepsValuedExtensionAfterMediaType() {
+    var link =
+        Link.create(
+            LinkValue.create(
+                Uri.create("/site.css"),
+                LinkParams.rel("preload"),
+                LinkParams.type(MediaTypes.TEXT_CSS),
+                LinkParams.extension("as", "style")));
+
+    var parsed = assertInstanceOf(Link.class, HttpHeader.parse("Link", link.value()));
+    var values = parsed.getValues().iterator();
+    var params = values.next().getParams().iterator();
+    assertFalse(values.hasNext());
+    var relation = params.next();
+    assertEquals("rel", relation.key());
+    assertEquals("preload", relation.value());
+    var type = params.next();
+    assertEquals("type", type.key());
+    assertEquals("text/css", assertInstanceOf(MediaType.class, type.value()).value());
+    assertExtension(params.next(), "as", Optional.of("style"));
+    assertFalse(params.hasNext());
+
+    assertEquals("</site.css>; rel=preload; type=\"text/css\"; as=style", link.value());
   }
 
   private static void assertExtension(LinkParam param, String key, Optional<String> value) {

@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.model.headers
 
 import java.util.{ Locale, Optional }
 
+import scala.annotation.tailrec
 import scala.jdk.OptionConverters._
 
 import org.parboiled2.CharPredicate
@@ -32,8 +33,41 @@ final case class LinkValue(uri: Uri, params: Seq[LinkParam]) extends jm.headers.
     with ValueRenderable {
   def render[R <: Rendering](r: R): r.type = {
     r ~~ '<' ~~ uri ~~ '>'
-    if (params.nonEmpty) r ~~ "; " ~~ params
-    r
+    renderParams(r, params)
+  }
+
+  @tailrec
+  private def renderParams[R <: Rendering](r: R, values: Seq[LinkParam]): r.type = values match {
+    case head :: tail =>
+      renderParam(r, head, tail.nonEmpty)
+      renderParams(r, tail)
+    case Nil                            => r
+    case indexed: IndexedSeq[LinkParam] =>
+      val last = indexed.length - 1
+      var i = 0
+      while (i <= last) {
+        renderParam(r, indexed(i), i < last)
+        i += 1
+      }
+      r
+    case _ =>
+      val remaining = values.iterator
+      while (remaining.hasNext) {
+        val param = remaining.next()
+        renderParam(r, param, param.isInstanceOf[LinkParams.`type`] && remaining.hasNext)
+      }
+      r
+  }
+
+  private def renderParam[R <: Rendering](r: R, param: LinkParam, hasFollowingParam: Boolean): r.type = {
+    r ~~ "; "
+    if (hasFollowingParam) {
+      // The legacy unquoted media-type grammar can consume the next parameter's semicolon.
+      param match {
+        case p: LinkParams.`type` => r ~~ "type=\"" ~~ p.mediaType.value ~~ '"'
+        case _                    => param.render(r)
+      }
+    } else param.render(r)
   }
 
   def getUri: jm.Uri = uri.asJava
