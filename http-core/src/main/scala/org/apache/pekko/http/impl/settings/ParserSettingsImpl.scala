@@ -268,6 +268,7 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
   def fromSubConfig(root: Config, inner: Config): ParserSettingsImpl = {
     val c = inner.withFallback(root.getConfig(prefix))
     val cacheConfig = c.getConfig("header-cache")
+    val fieldSectionSizeKey = "max-http1-field-section-size"
 
     new ParserSettingsImpl(
       c.getIntBytes("max-uri-length"),
@@ -298,7 +299,7 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       noCustomMethods,
       noCustomStatusCodes,
       noCustomMediaTypes,
-      c.getPossiblyInfiniteBytes("max-http1-field-section-size"))
+      if (c.hasPathOrNull(fieldSectionSizeKey)) c.getPossiblyInfiniteBytes(fieldSectionSizeKey) else Long.MaxValue)
   }
 
 }
