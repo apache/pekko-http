@@ -139,6 +139,47 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate standalone modeled QUERY If-Match tag lists with strong comparison" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { conditional(tag, timestamp) { complete("query-result") } }
+      val first = `If-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
+      val later = `If-Match`(EntityTagRange(EntityTag("another"), tag))
+      val weakLater = `If-Match`(EntityTagRange(EntityTag("another"), tag.copy(weak = true)))
+
+      request.withHeaders(first, later) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
+      }
+      request.withHeaders(first, weakLater) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      // A date condition keeps the request on the existing evaluator.
+      request.withHeaders(first, later, `If-Unmodified-Since`(timestamp - 1000)) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
+    "evaluate standalone modeled QUERY If-None-Match tag lists with weak comparison" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { conditional(tag, timestamp) { complete("query-result") } }
+      val first = `If-None-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
+      val later = `If-None-Match`(EntityTagRange(EntityTag("another"), tag.copy(weak = true)))
+      val nonMatchingLater = `If-None-Match`(EntityTagRange(EntityTag("another"), EntityTag("different")))
+
+      request.withHeaders(first, later) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      request.withHeaders(first, nonMatchingLater) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
+      }
+      // A date condition keeps the request on the existing evaluator.
+      request.withHeaders(first, later, ifModifiedSince) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
+      }
+    }
+
     "return NotModified for matching weak resources" in {
       val weakTag = tag.copy(weak = true)
       Get() ~> `If-None-Match`(tag) ~> weak ~> check {
