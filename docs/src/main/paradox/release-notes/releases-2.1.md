@@ -111,11 +111,15 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
   second on the same day (for example, `23:59:60` becomes `23:59:59`).
 
-* An incoming absolute `Retry-After` with a positive UTC leap second is modeled as the next
-  representable second, if one exists, to avoid shortening the requested wait (for example,
-  `23:59:60` becomes `00:00:00` on the following day). If the next second is outside the supported
-  calendar range, the absolute date cannot be modeled. Numeric delays, other date-valued fields
-  such as cookie expiry, and the public `DateTime` type are unchanged.
+* For an absolute `Retry-After`, the parser accepts `23:59:60` on the last day of any calendar
+  month from 1972 onward, without checking whether a leap second occurred. It validates the
+  original date and weekday, then uses midnight on the following day to avoid shortening the
+  requested wait. If rounding would move the deadline into year 10000, the absolute date cannot
+  be modeled. As with ordinary HTTP dates, the calendar result can exceed `DateTime.MaxValue`
+  (`2199-12-31T23:59:59Z`). `DateTime.plus` and `DateTime.minus` throw `IllegalArgumentException`
+  if their calculated epoch millisecond value falls outside the narrower range from
+  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays, other date-valued fields such
+  as cookie expiry, and the public `DateTime` type are unchanged.
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
