@@ -127,7 +127,7 @@ private[engine] final class HttpHeaderParser private (
       modeled
     }
 
-  /** Models Accept-Query once, after all initial response field lines are available. */
+  /** Models Accept-Query once, after all lines of a response field section are available. */
   def parseResponseFields(headers: Seq[HttpHeader]): Seq[HttpHeader] =
     if (!deferAcceptQuery || !settings.modeledHeaderParsing) headers
     else {
@@ -148,12 +148,6 @@ private[engine] final class HttpHeaderParser private (
           }
       }
     }
-
-  /** Keep pre-existing per-field trailer modeling; never combine an initial field with its trailers. */
-  def parseResponseTrailer(header: HttpHeader): HttpHeader =
-    if (deferAcceptQuery && settings.modeledHeaderParsing && header.is("accept-query"))
-      modelSingleAcceptQuery(header.value).getOrElse(header)
-    else header
 
   def isEmpty = nodeCount == 0
 
@@ -564,12 +558,12 @@ private[http] object HttpHeaderParser {
 
   /**
    * Builds a header parser that models fields individually. Response parser entry points must use
-   * [[forResponse]] so that initial Accept-Query field lines can be combined before modeling.
+   * [[forResponse]] so that Accept-Query field lines in each section can be combined before modeling.
    */
   def apply(settings: HttpHeaderParser.Settings, log: LoggingAdapter) =
     prime(unprimed(settings, log, defaultIllegalHeaderHandler(settings, log)))
 
-  /** Defers modeling Accept-Query until RFC 9651 list parsing at the initial response header boundary. */
+  /** Defers modeling Accept-Query until RFC 9651 list parsing at the response field section boundary. */
   def forResponse(settings: HttpHeaderParser.Settings, log: LoggingAdapter): HttpHeaderParser =
     prime(new HttpHeaderParser(settings, log, defaultIllegalHeaderHandler(settings, log), deferAcceptQuery = true))
 

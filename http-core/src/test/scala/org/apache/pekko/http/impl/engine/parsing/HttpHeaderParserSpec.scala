@@ -59,13 +59,33 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
           modeled.mediaRanges.head.params shouldBe Map("charset" -> "UTF-8")
         case result => fail(s"Expected one modeled Accept-Query in the first field position, got $result")
       }
-      headerParser.parseResponseTrailer(fields.head) match {
-        case modeled: `Accept-Query` => modeled.mediaRanges.map(_.mainType) shouldBe List("text")
-        case result                  => fail(s"Expected the trailer to be modeled separately, got $result")
+      headerParser.parseResponseFields(List(fields.head)) match {
+        case Seq(modeled: `Accept-Query`) => modeled.mediaRanges.map(_.mainType) shouldBe List("text")
+        case result                       => fail(s"Expected a separately modeled field section, got $result")
       }
       val unmodeled = HttpHeaderParser.forResponse(ParserSettings(system).withModeledHeaderParsing(false), system.log)
       unmodeled.parseResponseFields(headers) shouldBe headers
-      unmodeled.parseResponseTrailer(fields.head) shouldBe fields.head
+      unmodeled.parseResponseFields(List(fields.head)) shouldBe List(fields.head)
+    }
+
+    "model Accept-Query separately in complete modeled response field sections" in {
+      val headerParser = HttpHeaderParser.forResponse(ParserSettings(system), system.log)
+      val initial = headerParser.parseResponseFields(List(RawHeader("Accept-Query", "application/sql")))
+      val tag = ETag(EntityTag("report-v1"))
+      val terminal = headerParser.parseResponseFields(List(
+        RawHeader("Accept-Query", "application/json"),
+        tag,
+        RawHeader("Accept-Query", "application/xml")))
+
+      initial match {
+        case Seq(modeled: `Accept-Query`) => modeled.mediaRanges.map(_.value) shouldBe List("application/sql")
+        case result                       => fail(s"Expected one modeled initial field, got $result")
+      }
+      terminal match {
+        case Seq(modeled: `Accept-Query`, `tag`) =>
+          modeled.mediaRanges.map(_.value) shouldBe List("application/json", "application/xml")
+        case result => fail(s"Expected one modeled trailer field followed by ETag, got $result")
+      }
     }
 
     "insert the 1st value" in new TestSetup(testSetupMode = TestSetupMode.Unprimed) {
