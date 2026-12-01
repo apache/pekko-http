@@ -22,7 +22,7 @@ addSbtPlugin("com.github.sbt" % "sbt-boilerplate" % "0.8.1")
 addSbtPlugin("com.lightbend.sbt" % "sbt-bill-of-materials" % "1.1.1")
 addSbtPlugin("com.github.sbt" % "sbt-license-report" % "1.10.0")
 
-addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "1.0.1")
+addSbtPlugin("org.apache.pekko" % "pekko-sbt-paradox" % "2.0.0")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox-theme" % "0.11.1")
 addSbtPlugin("com.lightbend.paradox" % "sbt-paradox" % "0.11.1")
 
