@@ -57,6 +57,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   private var lastSession: SSLSession = null // used to prevent having to recreate header on each message
   private var tlsSessionInfoHeader: `Tls-Session-Info` = null
   // Set only for repeated typed HTTP/1.1 field lines, so the common path needs no header-list scan.
+  // Keep the HTTP/1.0 header view unchanged here because upgrade handling also consumes these headers.
+  // Connection management already uses the combined options independently of this field.
   private var mergedConnectionHeader: Connection = null
 
   protected def settings: ParserSettings
