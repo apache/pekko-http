@@ -19,13 +19,16 @@ import pekko.event.LoggingAdapter
 import pekko.http.{ IllegalRequestContext, ParsingErrorHandler }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.ServerLayer
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.model.ws.{ Message, TextMessage, WebSocketRequest }
 import pekko.http.scaladsl.settings.ServerSettings
+import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
 import pekko.stream.scaladsl._
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.testkit._
@@ -36,11 +39,16 @@ import pekko.testkit._
 import pekko.util.ByteString
 import org.scalatest.Inside
 
-import java.net.{ InetAddress, InetSocketAddress }
+import java.io.{ BufferedReader, InputStreamReader }
+import java.net.{ InetAddress, InetSocketAddress, Socket }
+import java.nio.charset.StandardCharsets.UTF_8
+import java.util.concurrent.atomic.AtomicInteger
 import scala.annotation.tailrec
+import scala.collection.mutable.ListBuffer
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
-import scala.util.Random
+import scala.util.{ Random, Using }
 
 object TestParsingErrorHandler extends ParsingErrorHandler {
   override def handle(
@@ -69,6 +77,8 @@ class HttpServerSpec extends PekkoSpec(
      pekko.http.server.request-timeout = infinite
   """) with Inside with WithLogCapturing { spec =>
   implicit val materializer: Materializer = Materializer(system)
+
+  private val exampleProtocol = Http1UpgradeProtocol("example-probe")
 
   "The server implementation" should {
     "deliver an empty request as soon as all headers are received" in assertAllStagesStopped(new TestSetup {
@@ -187,6 +197,343 @@ class HttpServerSpec extends PekkoSpec(
 
         shutdownBlueprint()
       })
+
+    "accept a registered HTTP/1.1 OPTIONS upgrade at the request boundary" in
+    assertAllStagesStopped(new CustomUpgradeTestSetup {
+      val materializations = new AtomicInteger
+      try {
+        val offer = optionsOffer
+        val split = offer.indexOfSlice(ByteString("Connection:"))
+        send(offer.take(split))
+        send(offer.drop(split))
+        val request = expectRequest()
+        val response = Http1Upgrade.accept(request) { original =>
+          original.method shouldBe OPTIONS
+          original.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          original.uri shouldBe Uri("http://example.com/capabilities")
+          original.header[Connection].exists(_.hasUpgrade) shouldBe true
+          original.header[Upgrade].map(_.protocols) shouldBe Some(Seq(UpgradeProtocol("EXAMPLE-PROBE")))
+          original.entity.isKnownEmpty shouldBe true
+
+          // Answer the original OPTIONS before waiting for any new protocol message.
+          Flow[ByteString]
+            .take(1)
+            .map(bytes => ByteString("echo: ") ++ bytes)
+            .prepend(Source.single(ByteString(s"features for ${original.uri.path}: echo")))
+            .mapMaterializedValue { value =>
+              materializations.incrementAndGet()
+              value
+            }
+        }
+        response should not be empty
+        responses.sendNext(response.get.addHeader(RawHeader("X-Upgrade-Feature", "echo")))
+        expectResponseWithWipedDate(
+          """HTTP/1.1 101 Switching Protocols
+            |Upgrade: example-probe
+            |X-Upgrade-Feature: echo
+            |Server: pekko-http/test
+            |Date: XXXX
+            |Connection: Upgrade
+            |
+            |""")
+        requests.expectComplete()
+        netOut.expectUtf8EncodedString("features for /capabilities: echo")
+        send(ByteString("status"))
+        netOut.expectUtf8EncodedString("echo: status")
+        netOut.expectComplete()
+        materializations.get() shouldBe 1
+      } finally {
+        try closeNetworkInput()
+        finally {
+          try netOut.cancel()
+          finally requests.cancel()
+        }
+      }
+    })
+
+    "resume ordinary HTTP on the same connection after declining a registered OPTIONS upgrade" in
+    assertAllStagesStopped(new CustomUpgradeTestSetup {
+      offerProtocol()
+      val request = expectRequest()
+      request.method shouldBe OPTIONS
+      val proposed = Http1Upgrade.accept(request)(_ => fail("a declined handler must not be created")).get
+      responses.sendNext(proposed.withStatus(StatusCodes.OK))
+      expectResponseWithWipedDate(
+        """HTTP/1.1 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Content-Length: 0
+          |
+          |""")
+
+      send("""GET /next HTTP/1.1
+             |Host: example.com
+             |
+             |""")
+      val next = expectRequest()
+      next.uri shouldBe Uri("http://example.com/next")
+      Http1Upgrade.accept(next)(_ => Flow[ByteString]) shouldBe None
+      simpleResponse()
+      shutdownBlueprint()
+    })
+
+    "resume buffered ordinary HTTP after declining an OPTIONS * offer" in
+    assertAllStagesStopped(new CustomUpgradeTestSetup {
+      val nextRequest = ByteString("""GET /next HTTP/1.1
+                                   |Host: example.com
+                                   |
+                                   |""".stripMarginWithNewline("\r\n"))
+      send(optionsOfferFor("*") ++ nextRequest)
+      val request = expectRequest()
+      request.method shouldBe OPTIONS
+      request.uri.path shouldBe Uri.Path.Empty
+      val upgrade = Http1ProtocolUpgrade.fromRequest(request).get
+      upgrade.protocol.name shouldBe "example-probe"
+      upgrade.protocol.version shouldBe None
+      val proposed = upgrade.accept(_ => fail("a declined handler must not be created"))
+      responses.sendNext(proposed.withStatus(StatusCodes.OK))
+      expectResponseWithWipedDate(
+        """HTTP/1.1 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Content-Length: 0
+          |
+          |""")
+
+      val next = expectRequest()
+      next.method shouldBe GET
+      next.uri shouldBe Uri("http://example.com/next")
+      Http1ProtocolUpgrade.fromRequest(next) shouldBe None
+      simpleResponse()
+      shutdownBlueprint()
+    })
+
+    "drain buffered HTTP after the peer closes its input during a declined custom offer" in {
+      val transportReadClosed = Promise[pekko.Done]()
+      assertAllStagesStopped(new CustomUpgradeTestSetup {
+        override def modifyServer(server: ServerLayer): ServerLayer = {
+          val read = Flow[SslTlsInbound].watchTermination(Keep.right)
+          val transport = BidiFlow.fromFlowsMat(Flow[SslTlsOutbound], read)(Keep.right)
+          super.modifyServer(server).atopMat(transport) { (materialized, readClosed) =>
+            transportReadClosed.completeWith(readClosed)
+            materialized
+          }
+        }
+
+        val nextRequest = ByteString("""GET /status HTTP/1.1
+                                     |Host: example.com
+                                     |
+                                     |""".stripMarginWithNewline("\r\n"))
+        try {
+          send(optionsOfferFor("*") ++ nextRequest)
+          val request = expectRequest()
+          request.method shouldBe OPTIONS
+          request.uri.path shouldBe Uri.Path.Empty
+          val offer = Http1ProtocolUpgrade.fromRequest(request).get
+          offer.protocol.name shouldBe "example-probe"
+          offer.protocol.version shouldBe None
+
+          closeNetworkInput()
+          // Observe transport EOF before declining, without assuming the parser callback ordering.
+          transportReadClosed.future.futureValue
+          val proposed = offer.accept(_ => fail("a declined handler must not be created"))
+          responses.sendNext(proposed.withStatus(StatusCodes.OK))
+          expectResponseWithWipedDate(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Content-Length: 0
+              |
+              |""")
+
+          val next = expectRequest()
+          next.method shouldBe GET
+          next.uri shouldBe Uri("http://example.com/status")
+          // As with an ordinary connection, answer its last request before asking for the next one.
+          responses.sendNext(HttpResponse(entity = "still HTTP"))
+          expectResponseWithWipedDate(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 10
+              |
+              |still HTTP""")
+          requests.request(1)
+          requests.expectComplete()
+          netOut.expectComplete()
+        } finally {
+          responses.sendComplete()
+          requests.cancel()
+          netOut.cancel()
+        }
+      })
+    }
+
+    "keep a custom HTTP/1.1 OPTIONS offer in HTTP when the connection has not opted in" in
+    assertAllStagesStopped(new TestSetup {
+      sendOptionsOffer(this)
+      val request = expectRequest()
+      request.method shouldBe OPTIONS
+      request.header[Upgrade].map(_.protocols) shouldBe Some(Seq(UpgradeProtocol("EXAMPLE-PROBE")))
+      Http1Upgrade.accept(request)(_ => Flow[ByteString]) shouldBe None
+      simpleResponse()
+      shutdownBlueprint()
+    })
+
+    "return retained input to the HTTP owner only once when declining an upgrade" in {
+      val originalInput = ByteString("uninterpreted retained data")
+      val decisions = ListBuffer.empty[Http1Upgrade.ParserDecision]
+      val boundary = new Http1Upgrade.Boundary(exampleProtocol, originalInput,
+        decision => {
+          decisions += decision
+          ()
+        })
+
+      val normalResponse = HttpResponse()
+      Http1Upgrade.decide(Some(boundary), normalResponse, canSwitch = true) shouldBe normalResponse
+      boundary.decline()
+      decisions.toList shouldBe List(Http1Upgrade.ContinueHttp(originalInput))
+    }
+
+    "deliver retained input before live input only to the committed protocol owner" in assertAllStagesStopped {
+      val first = ByteString("initial protocol capabilities")
+      val next = ByteString("subsequent protocol message")
+      val decision = Promise[Http1Upgrade.ParserDecision]()
+      val boundary = new Http1Upgrade.Boundary(exampleProtocol, first,
+        result => {
+          val _ = decision.trySuccess(result)
+        })
+      val request = Http1Upgrade.attachOffer(HttpRequest(OPTIONS, "/capabilities")
+        .addAttribute(Http1Upgrade.boundaryKey, boundary))
+      val intent = Http1Upgrade.accept(request)(_ => Flow[ByteString]).get
+      val accepted = Http1Upgrade.decide(Some(boundary), intent, canSwitch = true)
+      accepted.status shouldBe StatusCodes.SwitchingProtocols
+      decision.isCompleted shouldBe false
+      boundary.decline()
+      decision.isCompleted shouldBe false
+
+      val selected = accepted.header[UpgradeToOtherProtocolResponseHeader].get
+      Source.single(next).via(selected.handler).runWith(Sink.seq).futureValue shouldBe Seq(first, next)
+      decision.future.futureValue shouldBe Http1Upgrade.SwitchCommitted
+    }
+
+    "leave a custom HTTP/1.1 offer in ordinary HTTP on the default public binding" in {
+      val http = Http()
+      val binding = http.newServerAt("127.0.0.1", 0).bindSync { request =>
+        val ordinaryOffer = request.method == OPTIONS &&
+          request.header[Connection].exists(_.hasUpgrade) &&
+          request.header[Upgrade].map(_.protocols).contains(Seq(UpgradeProtocol("example-probe", Some("2")))) &&
+          Http1ProtocolUpgrade.fromRequest(request).isEmpty
+        HttpResponse(status = if (ordinaryOffer) StatusCodes.OK else StatusCodes.InternalServerError)
+      }.awaitResult(8.seconds)
+      try {
+        val offer = HttpRequest(OPTIONS, "/capabilities",
+          headers = List(
+            Connection("Upgrade"), Upgrade(Seq(UpgradeProtocol("example-probe", Some("2"))))))
+        val response = Source.single(offer)
+          .via(http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http())
+          .runWith(Sink.head)
+          .awaitResult(8.seconds)
+        response.status shouldBe StatusCodes.OK
+        response.discardEntityBytes()
+      } finally {
+        binding.terminate(1.second).awaitResult(8.seconds)
+      }
+    }
+
+    "enable a custom HTTP/1.1 protocol on a public server binding alongside WebSocket and HTTP/2" in {
+      // #typed-custom-http1-upgrade
+      val builder = Http().newServerAt(
+        "127.0.0.1", 0, Seq(Http1UpgradeProtocol("example-probe", "1"), Http1UpgradeProtocol("example-probe", "2")))
+      // #typed-custom-http1-upgrade
+
+      // #accept-custom-http1-upgrade
+      def acceptCustomProtocol(request: HttpRequest): HttpResponse = {
+        val accepted = for {
+          offer <- Http1ProtocolUpgrade.fromRequest(request)
+          selected = offer.protocol
+          if selected.name == "example-probe"
+          version <- selected.version if version == "1" || version == "2"
+        } yield offer.accept { original =>
+          val originalAnswer = ByteString(s"v$version features for ${original.uri.path}: echo\n")
+          Flow[ByteString]
+            .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = 64))
+            .take(1)
+            .map(line => ByteString("echo: ") ++ line ++ ByteString("\n"))
+            .prepend(Source.single(originalAnswer))
+        }.addHeader(RawHeader("X-Upgrade-Feature", "echo"))
+
+        accepted.getOrElse(HttpResponse().addHeader(RawHeader("X-Http-Fallback", "ordinary")))
+      }
+      // #accept-custom-http1-upgrade
+
+      val binding = builder
+        .withSettings(ServerSettings(system).withEnableHttp2(true))
+        .bindSync { request =>
+          request.uri.path.toString match {
+            case "/capabilities" => acceptCustomProtocol(request)
+            case "/websocket"    =>
+              request.attribute(AttributeKeys.webSocketUpgrade).get.handleMessages(Flow[Message].take(1))
+            case _ => HttpResponse()
+          }
+        }.awaitResult(8.seconds)
+      val versionedOffer = optionsOffer.utf8String.replace("EXAMPLE-PROBE", "EXAMPLE-PROBE/2, example-probe/1")
+      try {
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, 5000)
+          socket.setSoTimeout(5000)
+          val input = new BufferedReader(new InputStreamReader(socket.getInputStream, UTF_8))
+          def send(bytes: ByteString): Unit = {
+            socket.getOutputStream.write(bytes.toArray)
+            socket.getOutputStream.flush()
+          }
+          val host = s"127.0.0.1:${binding.localAddress.getPort}"
+          val offer = versionedOffer.replace("example.com", host)
+          send(ByteString(offer))
+          input.readLine() shouldBe "HTTP/1.1 101 Switching Protocols"
+          val headers = Iterator.continually(input.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+          headers should contain("Upgrade: example-probe/2")
+          headers should contain("Connection: Upgrade")
+          headers should contain("X-Upgrade-Feature: echo")
+          input.readLine() shouldBe "v2 features for /capabilities: echo"
+          send(ByteString("status\n"))
+          input.readLine() shouldBe "echo: status"
+        }
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, 5000)
+          socket.setSoTimeout(5000)
+          val input = new BufferedReader(new InputStreamReader(socket.getInputStream, UTF_8))
+          val host = s"127.0.0.1:${binding.localAddress.getPort}"
+          def request(message: String): List[String] = {
+            socket.getOutputStream.write(message.getBytes(UTF_8))
+            socket.getOutputStream.flush()
+            input.readLine() shouldBe "HTTP/1.1 200 OK"
+            Iterator.continually(input.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+          }
+          val ordinaryHeaders =
+            request(versionedOffer.replace("example.com", host).replace("/capabilities", "/ordinary"))
+          ordinaryHeaders should not contain "X-Http-Fallback: ordinary"
+          // An ordinary request to the upgrade endpoint still takes the handler's HTTP fallback.
+          val fallbackHeaders = request(s"GET /capabilities HTTP/1.1\r\nHost: $host\r\n\r\n")
+          fallbackHeaders should contain("X-Http-Fallback: ordinary")
+        }
+        val message = TextMessage.Strict("hello")
+        val wsUri = s"ws://127.0.0.1:${binding.localAddress.getPort}/websocket"
+        val (upgrade, received) = Http().singleWebSocketRequest(WebSocketRequest(wsUri),
+          Flow.fromSinkAndSourceMat(Sink.head[Message], Source.single(message))(Keep.left))
+        upgrade.awaitResult(8.seconds).response.status shouldBe StatusCodes.SwitchingProtocols
+        received.awaitResult(8.seconds) shouldBe message
+
+        val response = Source.single(HttpRequest(uri = "/http2"))
+          .via(Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledge())
+          .runWith(Sink.head)
+          .awaitResult(8.seconds)
+        response.status shouldBe StatusCodes.OK
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.discardEntityBytes()
+      } finally binding.terminate(1.second).awaitResult(8.seconds)
+    }
 
     "write the entire chunked response before closing when the application asks to close" in
     assertAllStagesStopped(new TestSetup {
@@ -1978,6 +2325,28 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
   }
+  private val optionsOffer: ByteString = optionsOfferFor("/capabilities")
+
+  private def optionsOfferFor(target: String): ByteString =
+    ByteString(
+      s"""OPTIONS $target HTTP/1.1
+        |Host: example.com
+        |Connection: Upgrade
+        |Upgrade: EXAMPLE-PROBE
+        |
+        |""".stripMarginWithNewline("\r\n"))
+
+  private def sendOptionsOffer(setup: TestSetup): Unit = setup.send(optionsOffer)
+
+  private class CustomUpgradeTestSetup extends TestSetup {
+    override def modifyServer(server: ServerLayer): ServerLayer = {
+      val registration = Http1Upgrade.Registration.from(Seq(Http1UpgradeProtocol("example-probe"))).get
+      server.addAttributes(Attributes(registration))
+    }
+
+    def offerProtocol(): Unit = sendOptionsOffer(this)
+  }
+
   class TestSetup(maxContentLength: Int = -1) extends HttpServerTestSetupBase {
     implicit def system: ActorSystem = spec.system
     implicit def materializer: Materializer = spec.materializer

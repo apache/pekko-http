@@ -16,10 +16,19 @@ package org.apache.pekko.http.impl.engine.server
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.ws.FrameOutHandler
-import pekko.http.scaladsl.model.{ HttpHeader, HttpResponse }
-import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Accept`, CustomHeader }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  Http1UpgradeProtocol,
+  HttpEntity,
+  HttpHeader,
+  HttpProtocols,
+  HttpRequest,
+  HttpResponse,
+  StatusCodes
+}
+import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Accept`, Connection, CustomHeader, Upgrade }
 import pekko.stream.Attributes
-import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.{ Flow, Source }
 import pekko.util.ByteString
 
 /**
@@ -71,4 +80,126 @@ private[http] abstract class InternalCustomHeader(val name: String) extends Cust
   final def renderInRequests = false
   final def renderInResponses = false
   def value: String = ""
+}
+
+/** INTERNAL API: an HTTP/1.1 request-boundary handshake for an explicitly registered custom protocol. */
+@InternalApi
+private[http] object Http1Upgrade {
+  final class Registration private (protocols: Vector[Http1UpgradeProtocol]) extends Attributes.Attribute {
+    def select(headers: List[HttpHeader]): Option[Http1UpgradeProtocol] =
+      if (headers.exists {
+          case connection: Connection => connection.hasUpgrade
+          case _                      => false
+        } && !headers.exists {
+          case upgrade: Upgrade => upgrade.protocols.exists(p => Http1UpgradeProtocol.isBuiltIn(p.name))
+          case _                => false
+        }) {
+        // Keep the preference order in which the client offered the protocols.
+        headers.iterator.flatMap {
+          case upgrade: Upgrade => upgrade.protocols.iterator
+          case _                => Iterator.empty
+        }.flatMap { offered =>
+          protocols.find(p => offered.name.equalsIgnoreCase(p.name) && offered.version == p.version)
+        }.nextOption()
+      } else None
+  }
+
+  object Registration {
+    def from(protocols: IterableOnce[Http1UpgradeProtocol]): Option[Registration] = {
+      val supported = protocols.iterator.toVector
+      if (supported.isEmpty) None else Some(new Registration(supported))
+    }
+  }
+
+  sealed trait ParserDecision
+  final case class ContinueHttp(unread: ByteString) extends ParserDecision
+  case object SwitchCommitted extends ParserDecision
+
+  // Created by the parser, consumed only by the controller. The app's capability can refer to this identity but
+  // cannot read the remainder or decide where it goes. No subsequent transport read is needed to claim these bytes.
+  final class Boundary(val protocol: Http1UpgradeProtocol, unread: ByteString, resolve: ParserDecision => Unit) {
+    private var pending: Option[ByteString] = Some(unread)
+
+    private def takeUnread(): Option[ByteString] = {
+      val result = pending
+      pending = None
+      result
+    }
+
+    def decline(): Unit =
+      takeUnread().foreach(bytes => resolve(ContinueHttp(bytes)))
+
+    private[Http1Upgrade] def switchResponse(
+        applicationHeaders: Seq[HttpHeader],
+        createHandler: => Flow[ByteString, ByteString, Any]): HttpResponse =
+      takeUnread() match {
+        case None        => HttpResponse(StatusCodes.ServiceUnavailable)
+        case Some(bytes) =>
+          val handler = createHandler
+          val withBoundary = Flow.fromMaterializer { (_, _) =>
+            // The switch stage only materializes this flow after it has emitted the 101 and closed the old HTTP side.
+            resolve(SwitchCommitted)
+            if (bytes.isEmpty) handler
+            else Flow[ByteString].prepend(Source.single(bytes)).via(handler)
+          }
+          HttpResponse(StatusCodes.SwitchingProtocols,
+            headers = Upgrade(Seq(protocol.headerValue)) +: Connection("Upgrade") +:
+              UpgradeToOtherProtocolResponseHeader(withBoundary) +: applicationHeaders)
+      }
+  }
+
+  val boundaryKey: AttributeKey[Boundary] = AttributeKey("pekko.http.internal.h1-upgrade-boundary")
+  private val offerKey: AttributeKey[Offer] = AttributeKey("pekko.http.internal.h1-upgrade-offer")
+  private val acceptanceKey: AttributeKey[Acceptance] = AttributeKey("pekko.http.internal.h1-upgrade-acceptance")
+
+  final class Offer private[Http1Upgrade] (
+      private[Http1Upgrade] val boundary: Boundary,
+      private[Http1Upgrade] val request: HttpRequest) {
+    def protocol: Http1UpgradeProtocol = boundary.protocol
+
+    // Only the controller can commit this response intent for its matching request.
+    def accept(createHandler: HttpRequest => Flow[ByteString, ByteString, Any]): HttpResponse =
+      HttpResponse(StatusCodes.SwitchingProtocols).addAttribute(acceptanceKey, new Acceptance(this, createHandler))
+  }
+
+  private final class Acceptance(val offer: Offer, createHandler: HttpRequest => Flow[ByteString, ByteString, Any]) {
+    def handler: Flow[ByteString, ByteString, Any] = createHandler(offer.request)
+  }
+
+  def attachOffer(request: HttpRequest): HttpRequest =
+    request.attribute(boundaryKey) match {
+      case Some(boundary) =>
+        val original = request.removeAttribute(boundaryKey)
+        original.addAttribute(offerKey, new Offer(boundary, original))
+      case None => request
+    }
+
+  def offerFor(request: HttpRequest): Option[Offer] = request.attribute(offerKey)
+
+  def accept(request: HttpRequest)(handler: HttpRequest => Flow[ByteString, ByteString, Any]): Option[HttpResponse] =
+    offerFor(request).map(_.accept(handler))
+
+  private val negotiationHeaders =
+    Set("connection", "upgrade", "content-length", "content-type", "transfer-encoding", "trailer",
+      "upgradetootherprotocolresponseheader")
+
+  def decide(boundary: Option[Boundary], response: HttpResponse, canSwitch: Boolean): HttpResponse = {
+    val acceptance = response.attribute(acceptanceKey)
+    val isSwitching = response.status == StatusCodes.SwitchingProtocols
+
+    if (canSwitch && isSwitching && response.protocol == HttpProtocols.`HTTP/1.1` &&
+      response.entity == HttpEntity.Empty && !response.headers.exists(h => negotiationHeaders(h.lowercaseName))) {
+      acceptance match {
+        case Some(accepted) if boundary.contains(accepted.offer.boundary) =>
+          return accepted.offer.boundary.switchResponse(response.headers, accepted.handler)
+        case _ =>
+      }
+    }
+
+    boundary.foreach(_.decline())
+    if (isSwitching && (boundary.isDefined || acceptance.isDefined))
+      HttpResponse(StatusCodes.ServiceUnavailable)
+    else if (acceptance.isDefined) response.removeAttribute(acceptanceKey)
+    else response
+  }
 }
