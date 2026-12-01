@@ -509,7 +509,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
               case GoAwayFrame(_, ErrorCode.NO_ERROR, _) if isServer =>
                 // The client's last stream ID covers server-initiated streams (push is not supported).
-                // Use our own last accepted client stream ID to drain requests and close the connection.
+                // Our own recorded incoming-stream boundary does not imply application acceptance.
                 if (!terminating) triggerTermination(maxConnectionAgeGrace)
 
               case GoAwayFrame(lastStreamId, errorCode, _) if !isServer =>
