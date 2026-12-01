@@ -194,6 +194,25 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "return the original empty QUERY result for a satisfiable suffix range" in {
+      val emptyResult = result.withEntity(HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString.empty))
+      val emptyRoute = Route.seal(withQueryRangeSupport() { complete(emptyResult) })
+
+      queryRequest.withHeaders(Range(ByteRange.suffix(1))) ~> emptyRoute ~> check {
+        status shouldEqual OK
+        (response.entity should be).theSameInstanceAs(emptyResult.entity)
+        response.attribute(selectedVariant) shouldEqual Some("blue")
+        header[ETag] shouldEqual Some(ETag(tag))
+        header[`Accept-Ranges`] shouldEqual Some(`Accept-Ranges`(RangeUnits.Bytes))
+        header[`Content-Range`] shouldBe empty
+      }
+
+      queryRequest.withHeaders(Range(ByteRange(0, 0))) ~> emptyRoute ~> check {
+        status shouldEqual RangeNotSatisfiable
+        header[`Content-Range`] shouldEqual Some(`Content-Range`(ContentRange.Unsatisfiable(0)))
+      }
+    }
+
     "return 416 for an unsatisfiable range using the selected response length" in {
       queryRequest.withHeaders(Range(ByteRange(8, 9))) ~> Route.seal(route) ~> check {
         status shouldEqual RangeNotSatisfiable

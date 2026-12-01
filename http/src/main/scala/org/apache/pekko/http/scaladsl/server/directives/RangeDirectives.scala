@@ -182,9 +182,12 @@ trait RangeDirectives {
               else universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
-                  val supportedRanges = if (forQuery && length == 0) Nil else ranges.filter(satisfiable(length))
+                  val supportedRanges = ranges.filter(satisfiable(length))
                   supportedRanges match {
-                    case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case Nil                          => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case _ if forQuery && length == 0 =>
+                      // A satisfiable suffix against an empty result cannot produce a byte interval.
+                      ctx.complete(response)
                     case Seq(satisfiableRange) =>
                       val partial = rangeResponse(satisfiableRange, entity, length, headers)
                       ctx.complete(
