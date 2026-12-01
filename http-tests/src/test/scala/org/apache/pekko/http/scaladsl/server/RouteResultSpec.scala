@@ -14,12 +14,15 @@
 package org.apache.pekko.http.scaladsl.server
 
 import scala.annotation.nowarn
+import scala.concurrent.duration.DurationInt
+import scala.concurrent.{ Await, ExecutionContextExecutor, Future, Promise }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
-import pekko.http.scaladsl.server.Directives.complete
-import pekko.stream.Materializer
+import pekko.http.scaladsl.{ Http, ServerBuilder }
+import pekko.http.scaladsl.model.{ HttpEntity, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.server.Directives.{ complete, extractExecutionContext, extractMaterializer }
+import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Flow
 import pekko.testkit.TestKit
 
@@ -55,6 +58,75 @@ class RouteResultSpec extends AnyWordSpec with Matchers {
 
       val flow: Flow[HttpRequest, HttpResponse, Any] = route
 
+      TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
+    }
+  }
+
+  "Binding a Scala route" should {
+    for ((method, viaFlow) <- List("bind" -> false, "bindFlow" -> true); configured <- List(false, true)) {
+      val source = if (configured) "configured" else "system"
+      s"use the $source materializer through $method" in {
+        assertRouteMaterializer(configured = configured, expectConfigured = configured) {
+          (builder, route, actorSystem) =>
+            implicit val system: ActorSystem = actorSystem
+            if (viaFlow) builder.bindFlow(route) else builder.bind(route)
+        }
+      }
+    }
+
+    "leave an explicitly converted Route.toFunction alone" in {
+      assertRouteMaterializer(configured = true, expectConfigured = false) { (builder, route, actorSystem) =>
+        builder.bind(Route.toFunction(route)(actorSystem))
+      }
+    }
+
+    "retain the original graph and route materializer of a composed flow" in {
+      assertRouteMaterializer(configured = true, expectConfigured = false, expectedBody = "decorated") {
+        (builder, route, actorSystem) =>
+          implicit val system: ActorSystem = actorSystem
+          val converted: Flow[HttpRequest, HttpResponse, Any] = route
+          // A composed graph can keep the attributes of the implicit conversion without being that conversion.
+          val decorated = converted.map(_.withEntity(HttpEntity("decorated"))).withAttributes(converted.getAttributes)
+          builder.bindFlow(decorated)
+      }
+    }
+  }
+
+  private def assertRouteMaterializer(
+      configured: Boolean,
+      expectConfigured: Boolean,
+      expectedBody: String = "route")(
+      bind: (ServerBuilder, Route, ActorSystem) => Future[Http.ServerBinding]): Unit = {
+    implicit val system: ActorSystem = ActorSystem("RouteMaterializerBinding")
+    val timeout = 10.seconds
+    val default = SystemMaterializer(system).materializer
+    val custom = Option.when(configured)(Materializer.createMaterializer(system))
+    try {
+      val observed = Promise[(Materializer, ExecutionContextExecutor)]()
+      val route: Route = extractMaterializer { materializer =>
+        extractExecutionContext { dispatcher =>
+          observed.trySuccess((materializer, dispatcher))
+          complete("route")
+        }
+      }
+      val http = Http()
+      val base = http.newServerAt("127.0.0.1", 0).adaptSettings(_.withEnableHttp2(false))
+      val builder = custom.fold(base)(base.withMaterializer)
+      val binding = Await.result(bind(builder, route, system), timeout)
+      try {
+        val response = Await.result(
+          http.singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")),
+          timeout)
+        val entity = Await.result(response.entity.toStrict(timeout)(default), timeout)
+        response.status shouldBe StatusCodes.OK
+        entity.data.utf8String shouldBe expectedBody
+        val (materializer, dispatcher) = Await.result(observed.future, timeout)
+        val expected = if (expectConfigured) custom.get else default
+        (materializer should be).theSameInstanceAs(expected)
+        (dispatcher should be).theSameInstanceAs(system.dispatcher)
+      } finally Await.result(binding.terminate(timeout), timeout)
+    } finally {
+      custom.foreach(_.shutdown())
       TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
     }
   }
