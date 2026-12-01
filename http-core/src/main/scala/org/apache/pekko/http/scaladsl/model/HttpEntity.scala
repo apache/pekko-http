@@ -643,6 +643,7 @@ object HttpEntity {
         private var bytesLeft = Long.MaxValue
 
         override def preStart(): Unit = {
+          // getFirst has been marked as an internal stable API since Pekko Core 2.0.0-M4
           // Later entity limits are attached to enclosing stream graphs. The innermost routing limit
           // is therefore the least specific stream attribute here.
           _attributes.getFirst[SizeLimit] match {

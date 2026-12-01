@@ -47,21 +47,7 @@ does not consume entity):
 @@@
 
 Directive `withSizeLimit` is implemented in terms of `HttpEntity.withSizeLimit` which means that in case of
-nested `withSizeLimit` directives the innermost is applied. For an entity whose size is checked by the
-stream, the two scopes nest in opposite orders:
-
-```text
-Route nesting                  Stream attribute scopes, from outside in
-withSizeLimit(500)             +-- limit 800 (least specific at the check)
-  withSizeLimit(800)              +-- limit 500
-    read the entity                  +-- original entity source
-```
-
-The outer route sets its limit first. The inner route then wraps the entity
-stream with its limit. Route nesting and stream attribute specificity therefore
-point in opposite directions in this example. The size check deliberately
-reads the least-specific size-limit attribute (Streams' internal `getFirst`),
-so the inner route's 800-byte limit wins.
+nested `withSizeLimit` directives the innermost is applied:
 
 Scala
 :   @@snip [MiscDirectivesExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/directives/MiscDirectivesExamplesSpec.scala) { #withSizeLimit-nested-example }
