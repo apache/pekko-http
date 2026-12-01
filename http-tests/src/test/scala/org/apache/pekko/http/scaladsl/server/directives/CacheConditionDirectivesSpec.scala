@@ -192,6 +192,38 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate all modeled QUERY If-Match tag lists with strong comparison" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { conditional(tag, timestamp) { complete("query-result") } }
+      val first = `If-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
+      val later = `If-Match`(EntityTagRange(EntityTag("another"), tag))
+      val weakLater = `If-Match`(EntityTagRange(EntityTag("another"), tag.copy(weak = true)))
+
+      request.withHeaders(first, later, `If-Unmodified-Since`(timestamp - 1000)) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
+      }
+      request.withHeaders(first, weakLater, `If-Unmodified-Since`(timestamp)) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
+    "evaluate all modeled QUERY If-None-Match tag lists before date conditions" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { conditional(tag, timestamp) { complete("query-result") } }
+      val first = `If-None-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
+      val later = `If-None-Match`(EntityTagRange(EntityTag("another"), tag.copy(weak = true)))
+      val nonMatchingLater = `If-None-Match`(EntityTagRange(EntityTag("another"), EntityTag("different")))
+
+      request.withHeaders(first, later, ifModifiedSince) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      request.withHeaders(first, nonMatchingLater, ifModifiedSince) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
+      }
+    }
+
     "distinguish QUERY wildcard and concrete conditions on a date-only selected result" in {
       val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
       val route = query { timestampedOnly }

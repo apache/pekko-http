@@ -109,6 +109,26 @@ trait CacheConditionDirectives {
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
+        // The first modeled field was already compared. Only combine additional concrete tag lists.
+        def matchesAdditionalQueryTags(name: String, tag: EntityTag, weakComparison: Boolean): Boolean = {
+          val fields = request.headers.iterator
+          var seenFirst = false
+          var matched = false
+          while (fields.hasNext) {
+            val field = fields.next()
+            if (field.is(name)) {
+              val range = field match {
+                case `If-Match`(range: EntityTagRange.Default)      => range
+                case `If-None-Match`(range: EntityTagRange.Default) => range
+                case _                                              => return false
+              }
+              if (!seenFirst) seenFirst = true
+              else if (!matched) matched = matchesRange(tag, range, weakComparison)
+            }
+          }
+          matched
+        }
+
         def step1(): Route =
           header[`If-Match`] match {
             // A wildcard asks whether a representation exists, not about the strength of its tag.
@@ -116,7 +136,10 @@ trait CacheConditionDirectives {
             case Some(`If-Match`(EntityTagRange.`*`)) if hasSelectedRepresentation && (isQuery || eTag.isEmpty) =>
               step3()
             case Some(`If-Match`(im)) if eTag.isDefined =>
-              if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
+              val tag = eTag.get
+              val matched = matchesRange(tag, im, weakComparison = false) ||
+                (isQuery && matchesAdditionalQueryTags("if-match", tag, weakComparison = false))
+              if (matched) step3() else complete412()
             case Some(_) if isQuery && lastModified.isDefined => complete412()
             case _                                            => step2()
           }
@@ -136,7 +159,10 @@ trait CacheConditionDirectives {
           header[`If-None-Match`] match {
             case Some(`If-None-Match`(EntityTagRange.`*`)) if isQuery && hasSelectedRepresentation => complete412()
             case Some(`If-None-Match`(inm)) if eTag.isDefined                                      =>
-              if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
+              val tag = eTag.get
+              val matched = matchesRange(tag, inm, weakComparison = true) ||
+                (isQuery && matchesAdditionalQueryTags("if-none-match", tag, weakComparison = true))
+              if (!matched) step5()
               else if (isGetOrHead) complete304()
               else complete412()
             case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
