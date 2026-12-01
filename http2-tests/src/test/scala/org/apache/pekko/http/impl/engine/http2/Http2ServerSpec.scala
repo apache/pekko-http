@@ -2636,7 +2636,9 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           user.requestIn.ensureSubscription()
 
           network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
-          network.expectGOAWAY(0)._2 shouldBe ErrorCode.NO_ERROR
+          val (lastStreamId, errorCode) = network.expectGOAWAY()
+          lastStreamId shouldBe 0
+          errorCode shouldBe ErrorCode.NO_ERROR
           expectGracefulCompletion()
         })
       "drain a client request after its GOAWAY and flush the response trailers".inAssertAllStagesStopped(
