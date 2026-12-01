@@ -129,7 +129,8 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           try {
             sendWebSocketRequest("Connection: Upgrade\r\n", connection = "keep-alive")
             val request = expectRequest()
-            request.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+            request.headers.collect { case connection: Connection => connection.tokens } shouldBe
+            Seq(Seq("keep-alive", "Upgrade"))
             val upgrade = request.attribute(webSocketUpgrade).get
             responses.sendNext(upgrade.handleMessages(Flow[Message]))
 

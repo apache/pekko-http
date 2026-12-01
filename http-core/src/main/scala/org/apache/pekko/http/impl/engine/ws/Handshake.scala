@@ -53,11 +53,7 @@ private[http] object Handshake {
      * (https://www.rfc-editor.org/rfc/rfc4648.html#section-4).
      */
     def websocketUpgrade(headers: List[HttpHeader], hostHeaderPresent: Boolean, settings: WebSocketSettings,
-        log: LoggingAdapter): OptionVal[UpgradeToWebSocketLowLevel] =
-      websocketUpgrade(headers, hostHeaderPresent, settings, log, combinedConnection = None)
-
-    def websocketUpgrade(headers: List[HttpHeader], hostHeaderPresent: Boolean, settings: WebSocketSettings,
-        log: LoggingAdapter, combinedConnection: Option[Connection]): OptionVal[UpgradeToWebSocketLowLevel] = {
+        log: LoggingAdapter): OptionVal[UpgradeToWebSocketLowLevel] = {
 
       // notes on Headers that re REQUIRE to be present here:
       // - Host header is validated in general HTTP logic
@@ -77,13 +73,8 @@ private[http] object Handshake {
         var requirementsMet = 0
         val targetRequirements = 3
         while (it.hasNext && (requirementsMet != targetRequirements)) it.next() match {
-          case c: Connection =>
-            val connection = combinedConnection match {
-              case Some(combined) => combined
-              case None           => c
-            }
-            if (connection.hasUpgrade) requirementsMet += 1
           case u: Upgrade                 => if (u.hasWebSocket) requirementsMet += 1
+          case c: Connection              => if (c.hasUpgrade) requirementsMet += 1
           case v: `Sec-WebSocket-Version` => if (v.hasVersion(CurrentWebSocketVersion)) requirementsMet += 1
           case _                          => // continue...
         }

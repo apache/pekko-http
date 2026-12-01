@@ -206,19 +206,11 @@ private[http] final class HttpRequestParser(
 
       override def onBadProtocol(input: ByteString): Nothing = throw new ParsingException(HttpVersionNotSupported, "")
 
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       override def parseEntity(headers: List[HttpHeader], protocol: HttpProtocol, input: ByteString, bodyStart: Int,
           clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
           expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
           sslSession: SSLSession): StateResult =
-        parseEntityWithCombinedConnection(headers, protocol, input, bodyStart, clh, cth, isChunked, expect100continue,
-          hostHeaderPresent, closeAfterResponseCompletion, sslSession, combinedConnection = None)
-
-      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
-      override protected def parseEntityWithCombinedConnection(headers: List[HttpHeader], protocol: HttpProtocol,
-          input: ByteString, bodyStart: Int, clh: Option[`Content-Length`], cth: Option[`Content-Type`],
-          isChunked: Boolean, expect100continue: Boolean, hostHeaderPresent: Boolean,
-          closeAfterResponseCompletion: Boolean, sslSession: SSLSession,
-          combinedConnection: Option[Connection]): StateResult =
         if (hostHeaderPresent || protocol == HttpProtocols.`HTTP/1.0`) {
           // RFC 9110 section 10.1.1: ignore the expectation on HTTP/1.0, without dropping the parsed header.
           val continueExpectationActive = expect100continue && protocol == HttpProtocols.`HTTP/1.1`
@@ -240,9 +232,8 @@ private[http] final class HttpRequestParser(
 
             val requestStart =
               if (method == HttpMethods.GET) {
-                val upgradeConnection = if (protocol == HttpProtocols.`HTTP/1.1`) combinedConnection else None
                 Handshake.Server.websocketUpgrade(headers, hostHeaderPresent, websocketSettings,
-                  headerParser.log, upgradeConnection) match {
+                  headerParser.log) match {
                   case OptionVal.Some(upgrade) =>
                     RequestStart(method, uri, protocol, attributes.updated(AttributeKeys.webSocketUpgrade, upgrade),
                       upgrade :: allHeaders0, createEntity, continueExpectationActive, closeAfterResponseCompletion)

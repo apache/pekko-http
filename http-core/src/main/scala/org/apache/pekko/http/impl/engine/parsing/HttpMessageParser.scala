@@ -56,11 +56,12 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
 
   private var lastSession: SSLSession = null // used to prevent having to recreate header on each message
   private var tlsSessionInfoHeader: `Tls-Session-Info` = null
+  // Set only for repeated typed HTTP/1.1 field lines, so the common path needs no header-list scan.
+  private var mergedConnectionHeader: Connection = null
 
   protected def settings: ParserSettings
   protected def headerParser: HttpHeaderParser
   protected def isResponseParser: Boolean
-  protected def publishMergedConnectionHeader: Boolean = false
 
   /** invoked if the specified protocol is unknown */
   protected def onBadProtocol(input: ByteString): Nothing
@@ -91,14 +92,6 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
       expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
       sslSession: SSLSession): HttpMessageParser.StateResult
-
-  // Pass the combined field value to internal consumers without changing the published headers.
-  protected def parseEntityWithCombinedConnection(headers: List[HttpHeader], protocol: HttpProtocol, input: ByteString,
-      bodyStart: Int, clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
-      expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
-      sslSession: SSLSession, combinedConnection: Option[Connection]): HttpMessageParser.StateResult =
-    parseEntity(headers, protocol, input, bodyStart, clh, cth, isChunked, expect100continue, hostHeaderPresent,
-      closeAfterResponseCompletion, sslSession)
 
   protected final def initialHeaderBuffer: ListBuffer[HttpHeader] =
     if (settings.includeTlsSessionInfoHeader && tlsSessionInfoHeader != null) new ListBuffer() += tlsSessionInfoHeader
@@ -194,17 +187,14 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
           val explicitHttp10Close = protocol == `HTTP/1.0` && !isResponseParser && ch.exists(_.hasClose)
           if (explicitHttp10Close) onExplicitHttp10Close()
           val close = explicitHttp10Close || HttpMessage.connectionCloseExpected(protocol, ch)
-          if (ch.isDefined && publishMergedConnectionHeader) {
-            val merged = ch.get
-            val index = headers.indexWhere {
-              case h: Connection => h ne merged
-              case _             => false
-            }
-            if (index >= 0) headers(index) = merged
+          if (mergedConnectionHeader ne null) {
+            // Reuse the combined value and keep the first field line's position (RFC 9110 §5.3).
+            val index = headers.indexWhere(_.isInstanceOf[Connection])
+            headers(index) = mergedConnectionHeader
+            mergedConnectionHeader = null
           }
           setCompletionHandling(CompletionIsEntityStreamError)
-          parseEntityWithCombinedConnection(headers.toList, protocol, input, lineEnd, clh, cth, isChunked, e100c, hh,
-            close, lastSession, ch)
+          parseEntity(headers.toList, protocol, input, lineEnd, clh, cth, isChunked, e100c, hh, close, lastSession)
 
         case h: `Content-Length` => clh match {
             case None =>
@@ -265,8 +255,10 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             // count each merged Connection header towards the limit: the tokens are accumulated into `x` (an O(n) copy
             // per header), so without incrementing headerCount the `headerCount < maxHeaderCount` guard never trips and
             // a flood of Connection headers drives unbounded quadratic work from a single message
-            case Some(x) => parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(x.append(h.tokens)), clh,
-                cth, isChunked, e100c, hh)
+            case Some(x) =>
+              val merged = x.append(h.tokens)
+              if (protocol == `HTTP/1.1`) mergedConnectionHeader = merged
+              parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(merged), clh, cth, isChunked, e100c, hh)
           }
         case h: Host =>
           if (!hh || isResponseParser)
