@@ -185,9 +185,17 @@ trait RangeDirectives {
                   val supportedRanges = if (forQuery && length == 0) Nil else ranges.filter(satisfiable(length))
                   supportedRanges match {
                     case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
-                    case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
-                    case satisfiableRanges     =>
-                      ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
+                    case Seq(satisfiableRange) =>
+                      val partial = rangeResponse(satisfiableRange, entity, length, headers)
+                      ctx.complete(
+                        if (forQuery && response.attributes.nonEmpty) partial.withAttributes(response.attributes)
+                        else partial)
+                    case satisfiableRanges =>
+                      val multipart = (PartialContent, headers, multipartRanges(satisfiableRanges, entity))
+                      if (forQuery && response.attributes.nonEmpty) {
+                        val attributes = response.attributes
+                        mapResponse(_.withAttributes(attributes)) { complete(multipart) }(ctx)
+                      } else ctx.complete(multipart)
                   }
                 case None if forQuery => ctx.complete(response)
                 case None             =>

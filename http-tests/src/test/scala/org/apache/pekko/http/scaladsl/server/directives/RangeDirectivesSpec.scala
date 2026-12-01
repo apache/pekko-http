@@ -41,15 +41,39 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     val queryRequest = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("team=blue"))
     val range = Range(ByteRange(1, 2))
     val tag = EntityTag("blue-v1")
-    val result = HttpResponse(entity = "abcdef", headers = List(ETag(tag)))
+    val selectedVariant = AttributeKey[String]("selected-query-variant")
+    val result = HttpResponse(entity = "abcdef", headers = List(ETag(tag))).addAttribute(selectedVariant, "blue")
     val route = withQueryRangeSupport() { complete(result) }
 
     "slice the selected QUERY response, not the request entity" in {
+      queryRequest ~> route ~> check {
+        status shouldEqual OK
+        response.attribute(selectedVariant) shouldEqual Some("blue")
+      }
       queryRequest.withHeaders(range) ~> route ~> check {
         status shouldEqual PartialContent
+        response.attribute(selectedVariant) shouldEqual Some("blue")
         header[`Content-Range`] shouldEqual Some(`Content-Range`(ContentRange(1, 2, 6)))
         header[`Accept-Ranges`] shouldEqual Some(`Accept-Ranges`(RangeUnits.Bytes))
-        responseAs[String] shouldEqual "bc"
+        responseAs[ByteString] shouldEqual ByteString("bc")
+      }
+    }
+
+    "preserve selected response attributes in multipart QUERY ranges" in {
+      val multipartRoute = mapSettings(_.withRangeCoalescingThreshold(1L)) { route }
+      val ranges = Range(ByteRange(0, 0), ByteRange(4, 5))
+
+      queryRequest.withHeaders(ranges) ~> multipartRoute ~> check {
+        status shouldEqual PartialContent
+        response.attribute(selectedVariant) shouldEqual Some("blue")
+        mediaType.withParams(Map.empty) shouldEqual MediaTypes.`multipart/byteranges`
+        header[`Content-Range`] shouldBe empty
+        val parts = responseAs[Multipart.ByteRanges].parts.limit(3).mapAsync(1) { part =>
+          part.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(part.contentRange -> _)
+        }
+        parts.runWith(Sink.seq).futureValue shouldEqual Seq(
+          ContentRange(0, 0, 6) -> ByteString("a"),
+          ContentRange(4, 5, 6) -> ByteString("ef"))
       }
     }
 
