@@ -35,56 +35,11 @@ for resources it has not yet handed over and for I/O outside the source.
 The examples use an immutable in-memory snapshot to demonstrate the reader contract. Replace the slice operation
 with your storage client's bounded read, using the supplied offset and length directly.
 
-@@@ div { .group-scala }
+Scala
+:  @@snip [RangeDirectivesExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/directives/RangeDirectivesExamplesSpec.scala) { #getFromRangeResource }
 
-```scala
-import scala.concurrent.Future
-
-import org.apache.pekko.http.scaladsl.model.ContentTypes
-import org.apache.pekko.http.scaladsl.server.Directives.getFromRangeResource
-import org.apache.pekko.http.scaladsl.server.{ RangeResource, Route }
-import org.apache.pekko.stream.scaladsl.Source
-import org.apache.pekko.util.ByteString
-
-def download(snapshot: ByteString): Route = {
-  val resource = RangeResource(ContentTypes.`text/plain(UTF-8)`, snapshot.size) { () =>
-    Future.successful(new RangeResource.Reader {
-      override def read(offset: Long, length: Long): Source[ByteString, Any] =
-        Source.single(snapshot.slice(offset.toInt, (offset + length).toInt))
-    })
-  }
-  getFromRangeResource(resource)
-}
-```
-
-@@@
-
-@@@ div { .group-java }
-
-```java
-import java.util.concurrent.CompletableFuture;
-
-import org.apache.pekko.http.javadsl.model.ContentTypes;
-import org.apache.pekko.http.javadsl.server.AllDirectives;
-import org.apache.pekko.http.javadsl.server.RangeResource;
-import org.apache.pekko.http.javadsl.server.Route;
-import org.apache.pekko.stream.javadsl.Source;
-import org.apache.pekko.util.ByteString;
-
-public class Downloads extends AllDirectives {
-  public Route download(ByteString snapshot) {
-    RangeResource resource =
-        RangeResource.create(ContentTypes.TEXT_PLAIN_UTF8, snapshot.size(), () -> {
-          RangeResource.Reader reader = (offset, length) -> Source.single(
-              snapshot.slice(Math.toIntExact(offset), Math.toIntExact(offset + length)));
-          return CompletableFuture.completedFuture(reader);
-        });
-    return getFromRangeResource(resource);
-  }
-}
-```
-
-@@@
+Java
+:  @@snip [RangeDirectivesExamplesTest.java](/docs/src/test/java/docs/http/javadsl/server/directives/RangeDirectivesExamplesTest.java) { #getFromRangeResource }
 
 The route uses `pekko.http.routing` range limits, coalescing, and the `preserve-range-request-order` option.
 By default, surviving multipart ranges are sent in ascending byte-offset order. The route accepts `GET` and `HEAD`
