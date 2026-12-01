@@ -53,6 +53,10 @@ object LinkParam {
 }
 
 object LinkParams {
+
+  /** The Scala type of an extension target attribute. */
+  type Extension = LinkExtensionParam
+
   // Include ':' so URI-valued relations are quoted (see https://www.rfc-editor.org/rfc/rfc8288.html#section-3.3).
   // The earlier RFC 5988 quoted-form guidance did not list ':'; see https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2 for tokens.
   private val reserved = CharPredicate(" ,;:")
@@ -71,7 +75,7 @@ object LinkParams {
    * Creates an extension attribute without a value.
    * @since 2.1.0
    */
-  def extension(name: String): Extension = ExtensionImpl(validateExtensionName(name), None)
+  def extension(name: String): Extension = LinkExtensionParamImpl(validateExtensionName(name), None)
 
   /**
    * Creates an extension attribute with the given unquoted value.
@@ -81,14 +85,14 @@ object LinkParams {
    */
   def extension(name: String, value: String): Extension = {
     require(isExtensionValue(value), "Link extension value must be representable in an HTTP quoted string")
-    ExtensionImpl(validateExtensionName(name), Some(value))
+    LinkExtensionParamImpl(validateExtensionName(name), Some(value))
   }
 
   /** INTERNAL API: the name has matched a token. Return None to retain the parser's raw-header fallback. */
   @InternalApi private[http] def parseExtension(name: String, value: Option[String]): Option[LinkParam] = {
     val normalized = name.toLowerCase(Locale.ROOT)
     if (!standardNames.contains(normalized) && value.forall(isExtensionValue))
-      Some(ExtensionImpl(normalized, value))
+      Some(LinkExtensionParamImpl(normalized, value))
     else None
   }
 
@@ -189,34 +193,34 @@ object LinkParams {
       if (reserved.matchesAny(mediaType.value)) r ~~ '"' ~~ mediaType.value ~~ '"' else r ~~ mediaType.value
     }
   }
+}
 
-  // Keep the new direct subtype last so it does not replace or reorder the existing cases.
-  /**
-   * An extension target attribute of a `Link` header.
-   *
-   * A parameter without a value has `valueOption == None`, while an explicitly empty value is `Some("")`.
-   * The `key` is normalized to lowercase; the value is not case-folded.
-   * The untyped `LinkParam.value` accessor returns an empty string for a valueless attribute.
-   *
-   * @since 2.1.0
-   */
-  sealed abstract class Extension extends LinkParam with jm.headers.LinkParam.Extension {
-    def valueOption: Option[String]
+// Keep these types at the same nesting level as their sealed parents for Scala 3 child discovery.
+/**
+ * An extension target attribute of a `Link` header.
+ *
+ * A parameter without a value has `valueOption == None`, while an explicitly empty value is `Some("")`.
+ * The `key` is normalized to lowercase; the value is not case-folded.
+ * The untyped `LinkParam.value` accessor returns an empty string for a valueless attribute.
+ *
+ * @since 2.1.0
+ */
+sealed abstract class LinkExtensionParam extends LinkParam with jm.headers.LinkParam.Extension {
+  def valueOption: Option[String]
 
-    final override def value: AnyRef = valueOption.getOrElse("")
+  final override def value: AnyRef = valueOption.getOrElse("")
 
-    /** Java API: an absent value is distinct from an explicitly empty value. */
-    final override def getExtensionValueOption(): Optional[String] = valueOption.toJava
-  }
+  /** Java API: an absent value is distinct from an explicitly empty value. */
+  final override def getExtensionValueOption(): Optional[String] = valueOption.toJava
+}
 
-  private final case class ExtensionImpl(override val key: String, valueOption: Option[String])
-      extends Extension {
-    override def render[R <: Rendering](r: R): r.type = {
-      r ~~ key
-      valueOption match {
-        case Some(s) => r ~~ '=' ~~# s
-        case None    => r
-      }
+private final case class LinkExtensionParamImpl(override val key: String, valueOption: Option[String])
+    extends LinkExtensionParam {
+  override def render[R <: Rendering](r: R): r.type = {
+    r ~~ key
+    valueOption match {
+      case Some(s) => r ~~ '=' ~~# s
+      case None    => r
     }
   }
 }
