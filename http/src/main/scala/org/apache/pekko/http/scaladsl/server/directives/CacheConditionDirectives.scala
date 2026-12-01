@@ -165,7 +165,7 @@ trait CacheConditionDirectives {
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
               // The wildcard matches any current representation, which the modification date shows to exist,
               // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetOrHead) complete304() else complete412()
+              if (isGetOrHead) complete304(request) else complete412()
             case _ => step4()
           }
         def step4(): Route =
