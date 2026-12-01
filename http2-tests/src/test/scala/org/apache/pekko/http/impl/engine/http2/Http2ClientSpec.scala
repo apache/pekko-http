@@ -244,6 +244,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         second.status shouldBe StatusCodes.Created
         second.attribute(requestId) shouldBe Some(SimpleRequestResponseAttribute(2))
         second.attribute(key) shouldBe None
+        secondHints.expectComplete()
         val first = setup.user.responseIn.expectNext()
         first.status shouldBe StatusCodes.OK
         first.attribute(requestId) shouldBe Some(SimpleRequestResponseAttribute(1))
