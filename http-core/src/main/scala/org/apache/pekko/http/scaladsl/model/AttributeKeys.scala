@@ -30,8 +30,8 @@ object AttributeKeys {
   val asteriskRequestTarget = AttributeKey[String](name = "asterisk-request-target")
 
   /**
-   * The Content-Length advertised by the peer in a final HEAD response that permits this field.
-   * This is received metadata, not a body length to read or a verified size.
+   * The Content-Length advertised by the peer in a final HEAD response that permits this field or in
+   * a conditional HTTP/2 GET 304 response. This is received metadata, not a body length to read or a verified size.
    *
    * @since 2.1.0
    */

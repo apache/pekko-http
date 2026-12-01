@@ -212,7 +212,12 @@ private[http] object Http2Blueprint {
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
       (renderer, request) => {
         val stream = renderer(request)
-        (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
+        val associated =
+          if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream)
+          else if (request.method == HttpMethods.GET && request.headers.nonEmpty)
+            ResponseParsing.correlateConditionalGet(stream)
+          else stream
+        (renderer, associated)
       }
 
     BidiFlow.fromFlows(

@@ -36,14 +36,30 @@ import pekko.util.OptionVal
 
 @InternalApi
 private[http2] object ResponseParsing {
-  private object HeadRequest
-  private val headRequestKey = AttributeKey[HeadRequest.type]("pekko.http.internal.http2.head-request")
+  private sealed trait RepresentationRequest
+  private object HeadRequest extends RepresentationRequest
+  private object ConditionalGetRequest extends RepresentationRequest
+  private val representationRequestKey =
+    AttributeKey[RepresentationRequest]("pekko.http.internal.http2.representation-request")
 
-  private val headOnlyAttributes: Map[AttributeKey[?], Any] = Map(headRequestKey -> HeadRequest)
+  private val headOnlyAttributes: Map[AttributeKey[?], Any] = Map(representationRequestKey -> HeadRequest)
+  private val conditionalGetOnlyAttributes: Map[AttributeKey[?], Any] =
+    Map(representationRequestKey -> ConditionalGetRequest)
 
   def expectHeadResponse(stream: Http2SubStream): Http2SubStream =
     if (stream.correlationAttributes.isEmpty) stream.withCorrelationAttributes(headOnlyAttributes)
-    else stream.withCorrelationAttributes(stream.correlationAttributes.updated(headRequestKey, HeadRequest))
+    else stream.withCorrelationAttributes(stream.correlationAttributes.updated(representationRequestKey, HeadRequest))
+
+  // Record only validators actually rendered in the initial request headers.
+  def correlateConditionalGet(stream: Http2SubStream): Http2SubStream =
+    if (stream.initialHeaders.keyValuePairs.exists {
+        case (name, _) => name == "if-none-match" || name == "if-modified-since"
+      }) {
+      if (stream.correlationAttributes.isEmpty) stream.withCorrelationAttributes(conditionalGetOnlyAttributes)
+      else
+        stream.withCorrelationAttributes(
+          stream.correlationAttributes.updated(representationRequestKey, ConditionalGetRequest))
+    } else stream
 
   def parseResponse(httpHeaderParser: HttpHeaderParser, settings: ParserSettings, attributes: Attributes)
       : Http2SubStream => HttpResponse =
@@ -84,16 +100,24 @@ private[http2] object ResponseParsing {
           malformedResponse("Informational responses must not end the stream")
 
         val correlationAttributes = subStream.correlationAttributes
-        val isHeadResponse = correlationAttributes.contains(headRequestKey)
+        val representationRequest = correlationAttributes.get(representationRequestKey)
+        val isHeadResponse = representationRequest.contains(HeadRequest)
         val entity =
           if (exposeZeroLengthResponseTrailers && contentLength == 0 && subStream.hasEntity &&
             status.allowsEntity && !isHeadResponse)
             subStream.createResponseEntityWithTrailers(contentType)
           else subStream.createEntity(contentLength, contentType)
-        val responseAttributes: Map[AttributeKey[?], Any] =
-          if (isHeadResponse)
-            AttributeKeys.withHeadRepresentationLength(correlationAttributes - headRequestKey, status, contentLength)
-          else correlationAttributes
+        val responseAttributes: Map[AttributeKey[?], Any] = representationRequest match {
+          case Some(HeadRequest) =>
+            AttributeKeys.withHeadRepresentationLength(
+              correlationAttributes - representationRequestKey, status, contentLength)
+          case Some(ConditionalGetRequest) =>
+            val publicAttributes = correlationAttributes - representationRequestKey
+            if (status == StatusCodes.NotModified && contentLength >= 0)
+              publicAttributes.updated(AttributeKeys.representationContentLength, contentLength)
+            else publicAttributes
+          case _ => correlationAttributes
+        }
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
