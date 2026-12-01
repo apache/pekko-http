@@ -75,6 +75,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`
   (`partitioned()` in Java) instead ([PR1562](https://github.com/apache/pekko-http/pull/1562)).
 
+* The `conditional` directive no longer adds default `ETag` or `Last-Modified` headers to successful
+  `PUT` responses. Headers supplied explicitly by the route are still preserved. Send validators only
+  when the submitted representation data was saved unchanged and the validators describe the new representation,
+  as required by [RFC 9110 §9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
+
 * Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
   The boundary value remains case-sensitive.
 
