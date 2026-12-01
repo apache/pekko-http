@@ -73,7 +73,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "limit leap second normalization to the end of a UTC month in Date" in {
+  "validate leap-second calendar limits for Date and Retry-After" in {
     def assertRejected(name: String, value: String): Unit =
       withClue(s"$name: $value: ") {
         HttpHeader.parse(name, value) match {
@@ -88,14 +88,21 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     HttpHeader.parse("Date", "Sat, 28 Feb 2015 23:59:60 GMT") shouldBe
     HttpHeader.ParsingResult.Ok(Date(DateTime(2015, 2, 28, 23, 59, 59)), Nil)
 
-    for (value <- Seq(
-        "Sun, 28 Feb 2016 23:59:60 GMT", // not the last day of the month
-        "Fri, 30 Dec 2016 23:59:60 GMT",
-        "Fri Dec 30 23:59:60 2016",
-        "Sat, 31 Dec 2016 12:00:60 GMT", // not the last minute of the day
-        "Sat, 31 Dec 2016 23:58:60 GMT",
-        "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
-        "Sat, 31 Dec 2016 23:59:61 GMT")) assertRejected("Date", value)
+    val invalidLeapSeconds = Seq(
+      "Sun, 28 Feb 2016 23:59:60 GMT", // not the last day of the month
+      "Fri, 30 Dec 2016 23:59:60 GMT",
+      "Fri Dec 30 23:59:60 2016",
+      "Sat, 31 Dec 2016 12:00:60 GMT", // not the last minute of the day
+      "Sat, 31 Dec 2016 23:58:60 GMT",
+      "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
+      "Sat, 31 Dec 2016 23:59:61 GMT")
+    for {
+      name <- Seq("Date", "Retry-After")
+      value <- invalidLeapSeconds
+    } assertRejected(name, value)
+
+    // Sunday is the rounded deadline's weekday, not the original date's.
+    assertRejected("Retry-After", "Sun, 31 Dec 2016 23:59:60 GMT")
 
     // These date-valued headers retain the existing rejection behavior.
     val leapSecond = "Sat, 31 Dec 2016 23:59:60 GMT"
