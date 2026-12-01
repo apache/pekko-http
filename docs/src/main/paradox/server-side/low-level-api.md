@@ -77,6 +77,12 @@ works for HTTP/1.1 and for HTTP/2 when enabled. The two-argument builder uses th
 
 The executor is application-owned and must stay available for the life of the binding. This does
 not change the executor for transport I/O or futures that explicitly choose their own context.
+
+If the executor rejects the initial handler submission with a `RejectedExecutionException`, the
+request receives `500 Internal Server Error` without running the handler. This rejection alone
+does not close the connection. A later request on the same connection can succeed if the executor
+accepts it.
+
 The option does not change `bindFlow` or `connectionSource`: a supplied graph or connection handler
 retains its own scheduling. Choose either binding-level scheduling for a direct route or an
 explicitly scheduled route function when composing the two would introduce an unnecessary hop.
