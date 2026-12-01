@@ -27,6 +27,7 @@ import scala.jdk.OptionConverters._
 import scala.jdk.javaapi.FutureConverters
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.http.RangeResponsePolicy
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ ContentType, DateTime, HttpHeader, HttpMethod, HttpResponse }
@@ -38,7 +39,10 @@ import pekko.util.ByteString
 /**
  * A known-length representation with position-based reads. The declared length and validators must describe the
  * same bytes returned by every read of a session. Reader factories and callbacks must return without blocking.
+ *
+ * @since 2.1.0
  */
+@ApiMayChange
 final class RangeResource private (private[http] val delegate: sd.RangeResource) {
   def getContentType: ContentType = delegate.contentType
   def getContentLength: Long = delegate.contentLength
@@ -69,6 +73,12 @@ final class RangeResource private (private[http] val delegate: sd.RangeResource)
       .map(response => response: HttpResponse).toJava
 }
 
+/**
+ * Creates a position-readable representation and defines its Java reader interface.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
 object RangeResource {
 
   /**
@@ -96,7 +106,10 @@ object RangeResource {
   /**
    * An asynchronous, backpressured reader for one response. Reads are consumed serially; if the response stops,
    * the current stream is cancelled. Use `close()` to initiate release of any resources owned by the whole session.
+   *
+   * @since 2.1.0
    */
+  @ApiMayChange
   trait Reader {
 
     /** Return a source that supplies exactly `length` bytes at the given zero-based offset. */

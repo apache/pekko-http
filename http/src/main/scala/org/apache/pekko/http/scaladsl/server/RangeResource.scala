@@ -20,6 +20,7 @@ package org.apache.pekko.http.scaladsl.server
 import scala.concurrent.Future
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.http.RangeResponsePolicy
 import pekko.http.impl.server.RangeResourceSource
 import pekko.http.impl.util.DefaultNoLogging
@@ -35,7 +36,10 @@ import pekko.util.ByteString
  * Construct this descriptor after the application's resource lookup. It does not acquire a reader until the
  * response body is pulled. The callbacks must return without blocking; use asynchronous sources for remote or
  * blocking I/O rather than doing the I/O directly in these callbacks.
+ *
+ * @since 2.1.0
  */
+@ApiMayChange
 final class RangeResource private (
     val contentType: ContentType,
     val contentLength: Long,
@@ -76,6 +80,12 @@ final class RangeResource private (
   }
 }
 
+/**
+ * Creates a position-readable representation and defines its reader interface.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
 object RangeResource {
 
   /**
@@ -93,7 +103,10 @@ object RangeResource {
   /**
    * A session for one materialized response. Sources are consumed serially and the active source is cancelled if
    * the response stops. Implementations must handle cancellation and release any I/O not owned by the source.
+   *
+   * @since 2.1.0
    */
+  @ApiMayChange
   trait Reader {
 
     /**

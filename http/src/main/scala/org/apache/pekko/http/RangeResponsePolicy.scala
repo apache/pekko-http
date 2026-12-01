@@ -18,9 +18,15 @@
 package org.apache.pekko.http
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.http.scaladsl.settings.RoutingSettings
 
-/** Fixed range-selection settings for standalone range responses. A provider never chooses the selected parts. */
+/**
+ * Fixed range-selection settings for standalone range responses. A provider never chooses the selected parts.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
 final class RangeResponsePolicy private (
     val rangeCountLimit: Int,
     val rangeCoalescingThreshold: Long,
@@ -40,6 +46,12 @@ final class RangeResponsePolicy private (
     new RangeResponsePolicy(rangeCountLimit, rangeCoalescingThreshold, value)
 }
 
+/**
+ * Supplies the default range-selection policy for standalone responses.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
 object RangeResponsePolicy {
   // Mirrors the defaults in pekko.http.routing; standalone users need not start a server or create RoutingSettings.
   private val default = new RangeResponsePolicy(16, 80L, false)

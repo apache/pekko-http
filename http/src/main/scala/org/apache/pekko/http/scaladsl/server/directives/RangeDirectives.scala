@@ -20,6 +20,7 @@ import java.nio.channels.FileChannel
 import java.nio.file.{ Path, StandardOpenOption }
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.event.LoggingAdapter
 import pekko.http.RangeResponsePolicy
 import pekko.http.impl.engine.rendering.BodyPartRenderer
@@ -57,8 +58,10 @@ trait RangeDirectives {
    * Optional validators use the standard conditional directive. With If-Range, options other than comparable
    * strong tags may result in sending the full representation.
    *
+   * @since 2.1.0
    * @group range
    */
+  @ApiMayChange
   def getFromRangeResource(resource: RangeResource): Route = (MethodDirectives.get | MethodDirectives.head) {
     CacheConditionDirectives.conditional(resource.entityTag, resource.lastModified) {
       ctx =>

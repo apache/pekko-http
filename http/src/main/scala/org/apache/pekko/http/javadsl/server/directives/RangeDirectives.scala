@@ -16,6 +16,7 @@ package directives
 
 import java.util.function.Supplier
 
+import org.apache.pekko.annotation.ApiMayChange
 import org.apache.pekko.http.javadsl.server.RangeResource
 import org.apache.pekko.http.scaladsl.server.{ Directives => D }
 
@@ -26,7 +27,10 @@ abstract class RangeDirectives extends PathDirectives {
    * supplies the response headers and multipart format. The reader is acquired only on response-body demand.
    * To apply Range only to GET, keep `pekko.http.server.transparent-head-requests` off (the default); otherwise
    * the server can present HEAD to this route as GET.
+   *
+   * @since 2.1.0
    */
+  @ApiMayChange
   def getFromRangeResource(resource: RangeResource): Route =
     RouteAdapter(D.getFromRangeResource(resource.delegate))
 
