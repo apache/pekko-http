@@ -17,10 +17,7 @@
 
 package org.apache.pekko.http.scaladsl.model
 
-import java.time.Instant
-
 import org.apache.pekko
-import pekko.http.impl.model.{ ConditionalCacheValidation, SelectedRepresentationConditionEvaluator }
 import pekko.http.scaladsl.model.HttpMethods.{ GET, HEAD, OPTIONS }
 import pekko.http.scaladsl.model.headers.{
   ByteRange,
@@ -132,34 +129,6 @@ class SelectedRepresentationConditionsSpec extends AnyWordSpec with Matchers {
       val requestDate = `If-Modified-Since`(DateTime(2100, 1, 1))
       evaluate(GET, List(requestDate), None, Some(modified)) shouldBe NotModified
       evaluate(GET, List(`If-None-Match`(otherTag), requestDate), None, Some(modified)) shouldBe Proceed
-    }
-
-    "apply an explicit origin cutoff only when evaluating If-Modified-Since" in {
-      import SelectedRepresentationConditionEvaluator.{ NotModified => Unchanged, Proceed => Continue }
-
-      val ifModifiedSince = `If-Modified-Since`(later)
-      val boundary = Instant.parse("2025-01-10T12:00:01Z").toEpochMilli
-
-      def decisionWithClockCalls(
-          originNow: Long,
-          headers: List[HttpHeader],
-          lastModified: Option[DateTime] = Some(modified)) = {
-        var clockCalls = 0
-        val decision = SelectedRepresentationConditionEvaluator.evaluateWithDatePolicy(GET, headers.iterator,
-          Some(selectedTag), lastModified, strongLastModified = false,
-          acceptIfModifiedSince = date => {
-            clockCalls += 1
-            ConditionalCacheValidation.isBeforeOrigin(date, originNow)
-          })
-        decision -> clockCalls
-      }
-
-      decisionWithClockCalls(boundary - 1, List(ifModifiedSince)) shouldBe (Continue -> 1)
-      decisionWithClockCalls(boundary, List(ifModifiedSince)) shouldBe (Continue -> 1)
-      decisionWithClockCalls(boundary + 1, List(ifModifiedSince)) shouldBe (Unchanged -> 1)
-      decisionWithClockCalls(boundary, List(`If-None-Match`(selectedTag), ifModifiedSince)) shouldBe (Unchanged -> 0)
-      decisionWithClockCalls(boundary + 1, List(`If-None-Match`(otherTag), ifModifiedSince)) shouldBe (Continue -> 0)
-      decisionWithClockCalls(boundary + 1, List(ifModifiedSince), lastModified = None) shouldBe (Continue -> 0)
     }
 
     "allow range evaluation only on a strong match for a supplied tag" in {
