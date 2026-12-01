@@ -14,23 +14,30 @@
 package org.apache.pekko.http.scaladsl.server
 
 import scala.annotation.nowarn
-import scala.concurrent.duration.DurationInt
-import scala.concurrent.{ Await, ExecutionContextExecutor, Future, Promise }
+import scala.concurrent.{ Await, Future, Promise }
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.scaladsl.{ Http, ServerBuilder }
-import pekko.http.scaladsl.model.{ HttpEntity, HttpRequest, HttpResponse, StatusCodes }
-import pekko.http.scaladsl.server.Directives.{ complete, extractExecutionContext, extractMaterializer }
-import pekko.stream.{ Materializer, SystemMaterializer }
-import pekko.stream.scaladsl.Flow
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.server.Directives.{ complete, extractMaterializer }
+import pekko.stream.{ Attributes, Materializer, SystemMaterializer }
+import pekko.stream.scaladsl.{ Flow, Source }
 import pekko.testkit.TestKit
+import pekko.util.ByteString
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
+object RouteResultSpec {
+  private final class BindingMaterializerMarker extends Attributes.Attribute
+}
+
 @nowarn("msg=never used")
 class RouteResultSpec extends AnyWordSpec with Matchers {
+  import RouteResultSpec.BindingMaterializerMarker
+
   "RouteResult" should {
     val route: Route = complete(StatusCodes.OK)
     "provide a conversion from Route to Flow when an ActorSystem is available" in {
@@ -62,73 +69,70 @@ class RouteResultSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  "Binding a Scala route" should {
-    for ((method, viaFlow) <- List("bind" -> false, "bindFlow" -> true); configured <- List(false, true)) {
-      val source = if (configured) "configured" else "system"
-      s"use the $source materializer through $method" in {
-        assertRouteMaterializer(configured = configured, expectConfigured = configured) {
-          (builder, route, actorSystem) =>
-            implicit val system: ActorSystem = actorSystem
-            if (viaFlow) builder.bindFlow(route) else builder.bind(route)
+  "Route.bindWithMaterializer" should {
+    "use the explicit materializer for the binding and route context" in {
+      withBindingMaterializer { (actorSystem, materializer, marker) =>
+        implicit val system: ActorSystem = actorSystem
+        val builder = http1Builder
+        assertBoundMaterializers(materializer, marker) { route =>
+          Route.bindWithMaterializer(builder, route, materializer)
         }
       }
     }
 
-    "leave an explicitly converted Route.toFunction alone" in {
-      assertRouteMaterializer(configured = true, expectConfigured = false) { (builder, route, actorSystem) =>
-        builder.bind(Route.toFunction(route)(actorSystem))
-      }
-    }
+    "leave implicit and explicit route conversions on the system materializer" in {
+      withBindingMaterializer { (actorSystem, materializer, marker) =>
+        implicit val system: ActorSystem = actorSystem
+        val builder = http1Builder.withMaterializer(materializer)
+        val default = SystemMaterializer(system).materializer
 
-    "retain the original graph and route materializer of a composed flow" in {
-      assertRouteMaterializer(configured = true, expectConfigured = false, expectedBody = "decorated") {
-        (builder, route, actorSystem) =>
-          implicit val system: ActorSystem = actorSystem
-          val converted: Flow[HttpRequest, HttpResponse, Any] = route
-          // A composed graph can keep the attributes of the implicit conversion without being that conversion.
-          val decorated = converted.map(_.withEntity(HttpEntity("decorated"))).withAttributes(converted.getAttributes)
-          builder.bindFlow(decorated)
+        assertBoundMaterializers(default, marker)(route => builder.bind(route))
+        assertBoundMaterializers(default, marker)(route => builder.bind(Route.toFunction(route)))
+        assertBoundMaterializers(default, marker)(route => builder.bindFlow(route))
+        assertBoundMaterializers(default, marker)(route => builder.bindFlow(Route.toFlow(route)))
       }
     }
   }
 
-  private def assertRouteMaterializer(
-      configured: Boolean,
-      expectConfigured: Boolean,
-      expectedBody: String = "route")(
-      bind: (ServerBuilder, Route, ActorSystem) => Future[Http.ServerBinding]): Unit = {
-    implicit val system: ActorSystem = ActorSystem("RouteMaterializerBinding")
-    val timeout = 10.seconds
-    val default = SystemMaterializer(system).materializer
-    val custom = Option.when(configured)(Materializer.createMaterializer(system))
+  private def http1Builder(implicit system: ActorSystem): ServerBuilder =
+    Http().newServerAt("127.0.0.1", 0).adaptSettings(_.withEnableHttp2(false))
+
+  private def withBindingMaterializer(
+      test: (ActorSystem, Materializer, BindingMaterializerMarker) => Unit): Unit = {
+    val system = ActorSystem("RouteMaterializerBinding")
+    val marker = new BindingMaterializerMarker
     try {
-      val observed = Promise[(Materializer, ExecutionContextExecutor)]()
-      val route: Route = extractMaterializer { materializer =>
-        extractExecutionContext { dispatcher =>
-          observed.trySuccess((materializer, dispatcher))
-          complete("route")
-        }
-      }
-      val http = Http()
-      val base = http.newServerAt("127.0.0.1", 0).adaptSettings(_.withEnableHttp2(false))
-      val builder = custom.fold(base)(base.withMaterializer)
-      val binding = Await.result(bind(builder, route, system), timeout)
-      try {
-        val response = Await.result(
-          http.singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")),
-          timeout)
-        val entity = Await.result(response.entity.toStrict(timeout)(default), timeout)
-        response.status shouldBe StatusCodes.OK
-        entity.data.utf8String shouldBe expectedBody
-        val (materializer, dispatcher) = Await.result(observed.future, timeout)
-        val expected = if (expectConfigured) custom.get else default
-        (materializer should be).theSameInstanceAs(expected)
-        (dispatcher should be).theSameInstanceAs(system.dispatcher)
-      } finally Await.result(binding.terminate(timeout), timeout)
-    } finally {
-      custom.foreach(_.shutdown())
-      TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
-    }
+      val materializer = Materializer.createMaterializer(system, Attributes(marker))
+      try test(system, materializer, marker)
+      finally materializer.shutdown()
+    } finally TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
   }
 
+  private def assertBoundMaterializers(expectedRoute: Materializer, marker: BindingMaterializerMarker)(
+      bind: Route => Future[Http.ServerBinding])(implicit system: ActorSystem): Unit = {
+    val routeMaterializer = Promise[Materializer]()
+    val bindingMarker = Promise[Option[BindingMaterializerMarker]]()
+    // The transport materializes this source when rendering the streaming response, not in the route.
+    val body = Source.fromMaterializer { (_, attributes) =>
+      val _ = bindingMarker.trySuccess(attributes.get[BindingMaterializerMarker])
+      Source.single(ByteString("ok"))
+    }
+    val route: Route = extractMaterializer { materializer =>
+      val _ = routeMaterializer.trySuccess(materializer)
+      complete(HttpResponse(entity = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 2L, body)))
+    }
+    val timeout = 10.seconds
+    val binding = Await.result(bind(route), timeout)
+    try {
+      val request = HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/")
+      val response = Await.result(Http().singleRequest(request), timeout)
+      val entity = Await.result(response.entity.toStrict(timeout)(SystemMaterializer(system).materializer), timeout)
+      response.status shouldBe StatusCodes.OK
+      entity.data shouldBe ByteString("ok")
+      Await.result(bindingMarker.future, timeout) shouldBe Some(marker)
+      (Await.result(routeMaterializer.future, timeout) should be).theSameInstanceAs(expectedRoute)
+    } finally {
+      val _ = Await.result(binding.terminate(3.seconds), timeout)
+    }
+  }
 }

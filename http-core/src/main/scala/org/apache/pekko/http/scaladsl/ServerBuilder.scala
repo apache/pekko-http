@@ -16,7 +16,6 @@ package org.apache.pekko.http.scaladsl
 import scala.concurrent.Future
 
 import org.apache.pekko
-import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
@@ -26,7 +25,7 @@ import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.util.FastFuture
 import pekko.stream.scaladsl.{ Flow, Source }
-import pekko.stream.{ Attributes, Materializer, SystemMaterializer }
+import pekko.stream.{ Materializer, SystemMaterializer }
 
 /**
  * Builder API to create server bindings.
@@ -61,9 +60,7 @@ trait ServerBuilder {
   def enableHttps(context: HttpsConnectionContext): ServerBuilder
 
   /**
-   * Use a custom `Materializer` for the binding and for a Scala route implicitly converted
-   * for `bind` or `bindFlow`. Handlers explicitly constructed from a route and flows composed
-   * after conversion keep their own route materializer.
+   * Use custom `Materializer` for the binding
    */
   def withMaterializer(materializer: Materializer): ServerBuilder
 
@@ -125,25 +122,6 @@ trait ServerBuilder {
  */
 @InternalApi
 private[http] object ServerBuilder {
-  type RequestHandler = HttpRequest => Future[HttpResponse]
-
-  final class MaterializerAwareHandler(val original: RequestHandler, createHandler: Materializer => RequestHandler)
-      extends (HttpRequest => Future[HttpResponse]) {
-    override def apply(request: HttpRequest): Future[HttpResponse] = original(request)
-    def withMaterializer(materializer: Materializer): RequestHandler = createHandler(materializer)
-  }
-
-  final class MaterializerAwareFlow(handler: MaterializerAwareHandler) extends Attributes.Attribute {
-    val original: Flow[HttpRequest, HttpResponse, NotUsed] =
-      flowFor(handler.original).addAttributes(Attributes(this))
-
-    def withMaterializer(materializer: Materializer): Flow[HttpRequest, HttpResponse, NotUsed] =
-      flowFor(handler.withMaterializer(materializer))
-
-    private def flowFor(requestHandler: RequestHandler): Flow[HttpRequest, HttpResponse, NotUsed] =
-      Flow[HttpRequest].mapAsync(1)(requestHandler)
-  }
-
   def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
     Impl(
       interface,
@@ -152,8 +130,7 @@ private[http] object ServerBuilder {
       system.classicSystem.log,
       ServerSettings(system.classicSystem),
       system,
-      SystemMaterializer(system).materializer,
-      hasMaterializerOverride = false)
+      SystemMaterializer(system).materializer)
 
   private case class Impl(
       interface: String,
@@ -162,8 +139,7 @@ private[http] object ServerBuilder {
       log: LoggingAdapter,
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
-      materializer: Materializer,
-      hasMaterializerOverride: Boolean) extends ServerBuilder {
+      materializer: Materializer) extends ServerBuilder {
     private val http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
     def onInterface(newInterface: String): ServerBuilder = copy(interface = newInterface)
@@ -172,32 +148,16 @@ private[http] object ServerBuilder {
     def withSettings(newSettings: ServerSettings): ServerBuilder = copy(settings = newSettings)
     def adaptSettings(f: ServerSettings => ServerSettings): ServerBuilder = copy(settings = f(settings))
     def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
-    def withMaterializer(newMaterializer: Materializer): ServerBuilder =
-      copy(materializer = newMaterializer, hasMaterializerOverride = true)
+    def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
 
     def connectionSource(): Source[Http.IncomingConnection, Future[ServerBinding]] =
       http.bindImpl(interface, port, context, settings, log)
 
-    def bindFlow(handlerFlow: Flow[HttpRequest, HttpResponse, ?]): Future[ServerBinding] = {
-      val resolved =
-        if (!hasMaterializerOverride) handlerFlow
-        else handlerFlow.getAttributes.get[MaterializerAwareFlow] match {
-          // Only replace the exact conversion result, never an application's composed flow.
-          case Some(routeFlow) if handlerFlow eq routeFlow.original => routeFlow.withMaterializer(materializer)
-          case _                                                    => handlerFlow
-        }
-      http.bindAndHandleImpl(resolved, interface, port, context, settings, log)(materializer)
-    }
+    def bindFlow(handlerFlow: Flow[HttpRequest, HttpResponse, ?]): Future[ServerBinding] =
+      http.bindAndHandleImpl(handlerFlow, interface, port, context, settings, log)(materializer)
 
-    def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
-      val resolved = handler match {
-        case routeHandler: MaterializerAwareHandler =>
-          if (hasMaterializerOverride) routeHandler.withMaterializer(materializer)
-          else routeHandler.original
-        case _ => handler
-      }
-      http.bindAndHandleAsyncImpl(resolved, interface, port, context, settings, parallelism = 0, log)(materializer)
-    }
+    def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
+      http.bindAndHandleAsyncImpl(handler, interface, port, context, settings, parallelism = 0, log)(materializer)
 
     def bindSync(handler: HttpRequest => HttpResponse): Future[ServerBinding] =
       bind(req => FastFuture.successful(handler(req)))

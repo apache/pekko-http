@@ -19,7 +19,8 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.InternalApi
-import pekko.http.scaladsl.ServerBuilder.MaterializerAwareHandler
+import pekko.http.scaladsl.Http.ServerBinding
+import pekko.http.scaladsl.ServerBuilder
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.server.directives.BasicDirectives
 import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings }
@@ -64,6 +65,17 @@ object Route {
   }
 
   /**
+   * Binds a route using the same materializer for the server binding and the initial request context.
+   * The supplied materializer replaces any materializer configured on the builder and remains caller-owned.
+   * The builder, materializer, and implicit system must belong to the same actor system.
+   *
+   * @since 2.1.0
+   */
+  def bindWithMaterializer(builder: ServerBuilder, route: Route, materializer: Materializer)(
+      implicit system: ClassicActorSystemProvider): Future[ServerBinding] =
+    builder.withMaterializer(materializer).bind(toFunction(route, materializer))
+
+  /**
    * Turns a `Route` into a server flow.
    *
    * This conversion is also implicitly available wherever a `Route` is used through [[RouteResult#routeToFlow]].
@@ -81,18 +93,7 @@ object Route {
    */
   @InternalApi
   private[pekko] def toFunction(route: Route, materializer: Materializer)(
-      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] =
-    prepareHandler(route).apply(materializer)
-
-  private[server] def materializerAwareHandler(route: Route)(
-      implicit system: ClassicActorSystemProvider): MaterializerAwareHandler = {
-    val materializer = SystemMaterializer(system).materializer
-    val handler = prepareHandler(route)
-    new MaterializerAwareHandler(handler(materializer), handler)
-  }
-
-  private def prepareHandler(route: Route)(
-      implicit system: ClassicActorSystemProvider): Materializer => (HttpRequest => Future[HttpResponse]) = {
+      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
     val routingLog = RoutingLog(system.classicSystem.log)
     val routingSettings = RoutingSettings(system)
     val parserSettings = ParserSettings.forServer
@@ -104,9 +105,8 @@ object Route {
         .tapply(_ => route)
     }
 
-    val dispatcher = system.classicSystem.dispatcher
-    materializer =>
-      createAsyncHandler(sealedRoute, routingLog, routingSettings, parserSettings)(dispatcher, materializer)
+    createAsyncHandler(sealedRoute, routingLog, routingSettings, parserSettings)(system.classicSystem.dispatcher,
+      materializer)
   }
 
   private[pekko] def createAsyncHandler(sealedRoute: Route, routingLog: RoutingLog, routingSettings: RoutingSettings,
