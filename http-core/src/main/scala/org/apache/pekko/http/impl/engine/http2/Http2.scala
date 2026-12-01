@@ -313,6 +313,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
   private def clientTls(host: String, port: Int, connectionContext: HttpsConnectionContext)
       : BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
+    // TODO find an alternative way to do this
     def createEngine(): SSLEngine = {
       val engine = connectionContext.engineCreator(Some((host, port)))
       engine.setUseClientMode(true)
