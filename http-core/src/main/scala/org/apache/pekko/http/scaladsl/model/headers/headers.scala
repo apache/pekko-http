@@ -153,10 +153,9 @@ object Accept extends ModeledCompanion[Accept] {
   def apply(firstMediaRange: MediaRange, otherMediaRanges: MediaRange*): Accept =
     apply(firstMediaRange +: otherMediaRanges)
   // RFC 9110 section 12.5.1 recommends rendering the weight after all media-range parameters.
-  implicit val mediaRangesRenderer: Renderer[immutable.Iterable[MediaRange]] = {
-    implicit val rangeRenderer: Renderer[MediaRange] = MediaRange.AcceptRendering
-    Renderer.defaultSeqRenderer[MediaRange]
-  }
+  implicit val mediaRangesRenderer: Renderer[immutable.Iterable[MediaRange]] =
+    Renderer.genericSeqRenderer[Renderable, MediaRange](Rendering.`, `, Rendering.Empty)(
+      Renderer.RenderableRenderer, MediaRange.AcceptRangeRenderer)
 }
 final case class Accept(mediaRanges: Seq[MediaRange]) extends jm.headers.Accept with RequestHeader {
   import Accept.mediaRangesRenderer

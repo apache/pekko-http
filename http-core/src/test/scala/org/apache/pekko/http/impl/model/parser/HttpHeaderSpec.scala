@@ -309,7 +309,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       mediaRanges shouldEqual Seq(("text", Map("level" -> "1"), 0.5f))
 
       val mediaRange = MediaRange.custom("text", Map("level" -> "1"), qValue = 0.5f)
-      ContentTypeRange(mediaRange).value shouldEqual "text/*;q=0.5; level=1"
+      val legacyValue = "text/*;q=0.5; level=1"
+      mediaRange.value shouldEqual legacyValue
+      ContentTypeRange(mediaRange).value shouldEqual legacyValue
       Accept(mediaRange).value shouldEqual expected
       parsed.value shouldEqual expected
       pekko.http.javadsl.model.HttpHeader.parse("Accept", input).value() shouldEqual expected
