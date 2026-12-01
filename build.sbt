@@ -356,6 +356,7 @@ lazy val httpScalafixRules =
 
 lazy val httpScalafixTestInput =
   Project(id = "http-scalafix-test-input", base = file("http-scalafix/scalafix-test-input"))
+    // Put the license header before the Scalafix rule comment in each input fixture.
     // These are exact input/output fixtures for migration rules, not production imports.
     .settings(Compile / scalafix / unmanagedSources := Seq.empty)
     .dependsOn(http)

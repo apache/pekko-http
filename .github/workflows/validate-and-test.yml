@@ -50,13 +50,7 @@ jobs:
           key: build-target-${{ hashFiles('**/*.sbt', 'project/build.properties', 'project/**/*.scala') }}
 
       - name: Check code is formatted
-        run: |-
-          # Pull requests already check license headers in the Headers workflow.
-          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
-            sbt checkFormatting
-          else
-            sbt checkFormatting +headerCheckAll
-          fi
+        run: sbt checkCodeStyle
 
       - name: Check for missing formatting
         run: git diff --exit-code --color
