@@ -304,7 +304,8 @@ in Java). Pekko HTTP sends the negotiated `101 Switching Protocols` before handi
 Clients should wait for the `101` before sending data in the new protocol. The flow must answer the original
 `OPTIONS` in the new protocol, without requiring the client to repeat the request.
 
-Use the handler with `bindSync`. If no acceptable offer is present, return an ordinary HTTP response.
+Pass the synchronous handlers below to `bindSync`. With `bind`, supply the acceptance response as the
+asynchronous result. If no acceptable offer is present, return an ordinary HTTP response.
 
 Scala
 :   @@snip [HttpServerSpec.scala](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/server/HttpServerSpec.scala) { #accept-custom-http1-upgrade }
