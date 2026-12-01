@@ -76,12 +76,15 @@ trait Route extends HandlerProvider {
   /**
    * Converts this route to a handler that schedules route evaluation and supplies the given executor to its
    * directives. This does not change transport I/O or application futures that use a different executor.
+   * Failures sent to the adapted execution context's `reportFailure` are logged by the actor system.
    *
    * @since 2.1.0
    */
   def function(system: ClassicActorSystemProvider, executor: Executor)
       : Function[HttpRequest, CompletionStage[HttpResponse]] = {
-    val ec = ExecutionContext.fromExecutor(requireNonNull(executor, "executor"))
+    val ec = ExecutionContext.fromExecutor(
+      requireNonNull(executor, "executor"),
+      cause => system.classicSystem.log.error(cause, "Java route execution context reported a failure"))
     val adapted = server.Route.toFunction(delegate, ec)(system)
     request => (adapted(request.asScala): Future[HttpResponse]).asJava
   }
