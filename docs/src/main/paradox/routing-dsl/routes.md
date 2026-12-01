@@ -55,6 +55,10 @@ respectively. The implicit conversions from @apidoc[RouteResult] are equivalent 
 conversions and use the actor system's materializer for the route. Changing the builder's materializer
 does not change the request context of an already converted route.
 
+For a standalone handler with a custom execution context, use `Route.toFunction(route, executionContext)`.
+It schedules route entry on the supplied execution context and makes it available in the initial request context.
+Like the other conversions above, it uses the actor system's materializer for the route.
+
 To use one materializer for both the server binding and the route's initial request context, call
 `Route.bindWithMaterializer(builder, route, materializer)`. The supplied materializer replaces any
 previous builder selection. If only an inner route needs a different materializer, use the
@@ -66,6 +70,12 @@ previous builder selection. If only an inner route needs a different materialize
 
 Pass a @javadoc[Route](org.apache.pekko.http.javadsl.server.Route) directly to `ServerBuilder.bind`.
 Use `Route.flow` if you need to adapt it to a stream graph.
+
+For a standalone handler with a custom executor, use `route.function(system, executor)`. It schedules route entry
+on that executor and supplies an execution context backed by the executor to the initial request context. The route
+still uses the actor system's materializer. Calling `withMaterializer` when binding the converted function sets the
+binding's materializer, not the route's. To use a custom materializer for both, pass the original Java DSL route to
+`builder.withMaterializer(materializer).bind(route)`.
 
 @@@
 
