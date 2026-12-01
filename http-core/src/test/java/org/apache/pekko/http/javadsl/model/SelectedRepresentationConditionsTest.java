@@ -21,10 +21,14 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.List;
 import java.util.Optional;
+import org.apache.pekko.http.javadsl.model.headers.ByteRange;
 import org.apache.pekko.http.javadsl.model.headers.EntityTag;
 import org.apache.pekko.http.javadsl.model.headers.EntityTagRange;
+import org.apache.pekko.http.javadsl.model.headers.IfMatch;
 import org.apache.pekko.http.javadsl.model.headers.IfModifiedSince;
 import org.apache.pekko.http.javadsl.model.headers.IfNoneMatch;
+import org.apache.pekko.http.javadsl.model.headers.Range;
+import org.apache.pekko.http.javadsl.model.headers.RangeUnits;
 import org.junit.jupiter.api.Test;
 
 public class SelectedRepresentationConditionsTest {
@@ -82,5 +86,24 @@ public class SelectedRepresentationConditionsTest {
             List.of(since, otherVariant),
             Optional.of(selected),
             Optional.of(modified)));
+  }
+
+  @Test
+  void distinguishesRangeEvaluationFromCallerPreconditions() {
+    EntityTag selected = EntityTag.create("selected-r1", false);
+    Range range = Range.create(RangeUnits.BYTES, ByteRange.createSlice(0, 2));
+    IfMatch earlierCondition = IfMatch.create(EntityTagRange.create(selected));
+
+    assertEquals(
+        SelectedRepresentationDecision.EVALUATE_RANGE,
+        SelectedRepresentationConditions.evaluate(
+            HttpMethods.GET, List.of(range), Optional.of(selected), Optional.empty()));
+    assertEquals(
+        SelectedRepresentationDecision.DELEGATE,
+        SelectedRepresentationConditions.evaluate(
+            HttpMethods.GET,
+            List.of(range, earlierCondition),
+            Optional.of(selected),
+            Optional.empty()));
   }
 }
