@@ -17,7 +17,7 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
-import java.net.{ InetAddress, InetSocketAddress }
+import java.net.{ Inet6Address, InetAddress, InetSocketAddress }
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -57,6 +57,28 @@ class WebSocketConnectingCoordinatorSpec extends AnyWordSpec with Matchers {
       val reused = coordinator.acquire(peer("again.test", 1, 8080))
       reused.mayStart.value shouldBe Some(Success(true))
       reused.openingFinished()
+    }
+
+    "share an opening queue only for equal IPv6 scopes" in {
+      val addressBytes = Array[Byte](0xFE.toByte, 0x80.toByte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
+      // Use numeric scopes so the test does not depend on local interfaces.
+      def scopedPeer(scope: Int): InetSocketAddress =
+        new InetSocketAddress(Inet6Address.getByAddress("scoped.test", addressBytes, scope), 8080)
+
+      val coordinator = new WebSocketConnectingCoordinator
+      val first = coordinator.acquire(scopedPeer(7))
+      val sameScope = coordinator.acquire(scopedPeer(7))
+      val differentScope = coordinator.acquire(scopedPeer(8))
+
+      first.mayStart.value shouldBe Some(Success(true))
+      sameScope.mayStart.isCompleted shouldBe false
+      differentScope.mayStart.value shouldBe Some(Success(true))
+
+      differentScope.openingFinished()
+      sameScope.mayStart.isCompleted shouldBe false
+      first.openingFinished()
+      sameScope.mayStart.value shouldBe Some(Success(true))
+      sameScope.openingFinished()
     }
 
     "withdraw a queued opening before it owns permission to dial" in {
