@@ -228,6 +228,24 @@ safely sent again, including whether its entity can be replayed. The result-awar
 support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
 if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
 
+## Per-request results on a managed connection
+
+Use `managedPersistentHttp2WithResult()` for TLS or `managedPersistentHttp2WithPriorKnowledgeAndResult()`
+for cleartext HTTP/2 to keep the same Scala or Java result and context types on a managed connection.
+A peer reset before final response headers affects only the matching request; it does not trigger
+reconnection or replay. Genuine responses and their entities keep the same contract as on a direct
+connection.
+
+If the connection ends, requests already assigned to it that still await their final headers receive a
+failure result. The client does not replay those requests. A response already delivered to the caller is
+not replaced with a second result. A waiting request keeps the same configured connection attempt budget
+and retry backoff until it is first dispatched, including when a connection opens and closes before dispatch.
+On exhaustion, the managed flow emits that request's failure result with its original context before failing.
+Later requests can use a replacement connection while the managed flow remains open.
+
+As on a direct connection, these result-aware methods do not support a custom HTTP telemetry
+implementation. The existing managed methods keep their current outcomes and telemetry support.
+
 ## Server-wide OPTIONS requests
 
 By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI

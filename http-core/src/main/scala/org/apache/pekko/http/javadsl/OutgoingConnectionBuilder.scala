@@ -125,6 +125,31 @@ trait OutgoingConnectionBuilder {
     OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = true)
 
   /**
+   * Like [[http2WithResult]], but manages a persistent TLS HTTP/2 connection. While the managed flow
+   * remains open, later requests can use a replacement connection. A reset affects only its matching
+   * request. Admitted requests that still await final response headers when the connection ends complete
+   * with a failure; they are never replayed. Already delivered responses retain their original entity lifecycle.
+   * Before its first dispatch, a waiting request keeps the same configured attempt budget and retry backoff,
+   * even if a connection opens and then closes. On exhaustion, its correlated failure result is emitted
+   * before the managed flow fails.
+   *
+   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   *
+   * @since 2.1.0
+   */
+  def managedPersistentHttp2WithResult[T](): Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], NotUsed] =
+    OutgoingConnectionBuilderImpl.managedResultJava[T](this, priorKnowledge = false)
+
+  /**
+   * Like [[managedPersistentHttp2WithResult]] but uses cleartext HTTP/2 with prior knowledge.
+   *
+   * @since 2.1.0
+   */
+  def managedPersistentHttp2WithPriorKnowledgeAndResult[T]()
+      : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], NotUsed] =
+    OutgoingConnectionBuilderImpl.managedResultJava[T](this, priorKnowledge = true)
+
+  /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
    * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
    * Cleartext prior-knowledge connections do not use this context.

@@ -241,8 +241,12 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }
       }
     }
-    for ((transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)) {
-      s"preserve request contexts for out-of-order HTTP/2 results over $transport" in {
+    for {
+      (transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)
+      managed <- List(false, true)
+    } {
+      val kind = if (managed) "managed " else ""
+      s"preserve request contexts for out-of-order ${kind}HTTP/2 results over $transport" in {
         val http = Http()
         val observedRequests = TestProbe()
         val server = http.newServerAt("127.0.0.1", 0)
@@ -254,24 +258,33 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }.futureValue
 
         try {
-          val connection =
+          val client =
             if (secure)
               http.connectionTo("pekko.example.org")
                 .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
                 .withClientConnectionSettings(
                   ClientConnectionSettings(system).withTransport(
                     ExampleHttpContexts.proxyTransport(binding.localAddress)))
-                .http2WithResult[AnyRef]()
             else
-              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledgeAndResult[
-                AnyRef]()
+              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
 
           val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
           val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
-          val connected = Source.fromPublisher(requests)
-            .viaMat(connection)(Keep.right)
-            .toMat(Sink.fromSubscriber(responses))(Keep.left)
-            .run()
+          val requestSource = Source.fromPublisher(requests)
+          val responseSink = Sink.fromSubscriber(responses)
+          val connected =
+            if (managed) {
+              val flow =
+                if (secure) client.managedPersistentHttp2WithResult[AnyRef]()
+                else client.managedPersistentHttp2WithPriorKnowledgeAndResult[AnyRef]()
+              requestSource.via(flow).runWith(responseSink)
+              None
+            } else {
+              val flow =
+                if (secure) client.http2WithResult[AnyRef]()
+                else client.http2WithPriorKnowledgeAndResult[AnyRef]()
+              Some(requestSource.viaMat(flow)(Keep.right).toMat(responseSink)(Keep.left).run())
+            }
 
           def sendAndObserve(path: String, context: AnyRef): ServerRequest = {
             requests.sendNext(HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path)) -> context)
@@ -294,7 +307,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
 
           try {
             responses.request(2)
-            connected.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort
+            connected.foreach(_.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort)
             val firstContext = new Object
             val secondContext = new Object
             val first = sendAndObserve("/first", firstContext)
@@ -308,6 +321,15 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
             first.promise.success(HttpResponse(headers = List(headers.RawHeader("x-result", "first")), entity = "done"))
             val firstResponse = expectResponse("/first", firstContext, StatusCodes.OK, "done")
             firstResponse.header("x-result").map(_.value) shouldBe Some("first")
+
+            if (managed) {
+              responses.request(1)
+              val thirdContext = new Object
+              val third = sendAndObserve("/third", thirdContext)
+              third.request.attribute(Http2.streamId) shouldBe Some(5)
+              third.promise.success(HttpResponse(entity = "still open"))
+              expectResponse("/third", thirdContext, StatusCodes.OK, "still open")
+            }
 
             requests.sendComplete()
             responses.request(1).expectComplete()
