@@ -115,12 +115,13 @@ or the peer raises its stream limit. Response headers alone do not necessarily c
 
 ## Peer-initiated connection retirement
 
-When the server sends a graceful `GOAWAY`, the HTTP/2 client stops opening streams on that connection.
-Requests already accepted by the server can finish their uploads and receive their responses. A later
-`GOAWAY` can reduce the set of accepted streams. See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
+or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
+See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
 
-Once the accepted responses have finished on the wire, the managed client can send new requests on a replacement
-connection, even while a previously accepted upload finishes on the old connection. It does not replay requests
+After the old connection's response side drains, the managed client can send new requests on a replacement
+connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
 already dispatched on the old one: a request left without a response receives the usual
 `502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
 The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
