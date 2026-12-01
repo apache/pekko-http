@@ -33,7 +33,6 @@ ThisBuild / javafmtSortImports := false
 ThisBuild / JupiterKeys.junitJupiterVersion := "6.1.3"
 ThisBuild / JupiterKeys.junitPlatformVersion := "6.1.3"
 
-addCommandAlias("checkFormatting", "scalafmtCheckAll; scalafmtSbtCheck; javafmtCheckAll")
 // The Scalafix fixture and test projects are deliberately not in the root aggregation.
 addCommandAlias(
   "checkLicenseHeaders",
@@ -42,7 +41,7 @@ addCommandAlias(
     "http-scalafix-test-output / headerCheckAll",
     "http-scalafix-tests / headerCheckAll",
     "+headerCheckAll").mkString("; "))
-addCommandAlias("checkCodeStyle", "checkFormatting; checkLicenseHeaders")
+addCommandAlias("checkCodeStyle", "scalafmtCheckAll; scalafmtSbtCheck; javafmtCheckAll; checkLicenseHeaders")
 addCommandAlias("applyCodeStyle", "+headerCreateAll; scalafmtAll; scalafmtSbt; javafmtAll")
 addCommandAlias(name = "sortImports", value = ";scalafixEnable; scalafixAll OrganizeImports; scalafmtAll")
 
