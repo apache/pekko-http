@@ -49,7 +49,7 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       Get() ~> addHeader(requested) ~> ranged(complete(entity)) ~> check {
         status shouldEqual PartialContent
         header[`Content-Range`] shouldBe None
-        val parts = Await.result(responseAs[Multipart.ByteRanges].toStrict(1.second.dilated), 1.second.dilated)
+        val parts = responseAs[Multipart.ByteRanges].toStrict(testKitSettings.DefaultTimeout.duration).futureValue
         parts.strictParts.map { part =>
           part.rangeUnit shouldEqual RangeUnits.Bytes
           part.contentRange -> part.entity.data.utf8String
