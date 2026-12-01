@@ -437,6 +437,26 @@ site should always use TLS/SSL. See also [RFC 6797](https://tools.ietf.org/html/
 When parsing `Content-Disposition`, Pekko HTTP allows spaces and horizontal tabs between a complete `filename*` value
 and the semicolon before the next parameter. This whitespace is not part of the filename.
 
+### Priority
+
+The `Priority` header expresses a preference for processing a response
+([RFC 9218, Section 5](https://www.rfc-editor.org/rfc/rfc9218.html#section-5)). It can be sent with a request or response.
+`Priority` is a plain typed header that applications can add to requests or responses. Specify an urgency from 0 to 7,
+an incremental processing preference, or both. An omitted preference remains distinct from an explicit value.
+
+Received `Priority` fields remain raw headers. A lookup by the typed header class does not parse received values.
+Call `Priority.fromHeaders` on the full collection of model headers to interpret both raw and already typed fields.
+It reads them in order and uses the last occurrence of a repeated dictionary member ([RFC 9651, Section 4.2.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2.2)).
+If the combined field is missing or cannot be read as a non-empty dictionary, there is no typed result. A result keeps
+unknown member text from the supplied model headers, not the original wire bytes. The original headers and scheduling
+are unchanged.
+
+Scala
+:   @@snip [HeaderSpec.scala](/http-core/src/test/scala/org/apache/pekko/http/scaladsl/model/headers/HeaderSpec.scala) { #priority-header }
+
+Java
+:   @@snip [ModelDocTest.java](/docs/src/test/java/docs/http/javadsl/ModelDocTest.java) { #priority-header }
+
 <a id="custom-headers"></a>
 ## Custom Headers
 
