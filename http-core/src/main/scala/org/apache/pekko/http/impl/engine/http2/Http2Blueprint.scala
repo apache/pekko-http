@@ -52,11 +52,25 @@ private[http2] sealed trait Http2IncomingStreamEvent {
   def streamId: Int
 }
 
+/** INTERNAL API */
+@InternalApi
+private[http2] sealed trait Http2ClientStreamFailure extends Http2IncomingStreamEvent {
+  def cause: Throwable
+  def correlationAttributes: Map[AttributeKey[?], ?]
+}
+
 @InternalApi
 private[http2] final case class Http2PeerReset(
     streamId: Int,
     cause: pekko.http.scaladsl.model.http2.PeerClosedStreamException,
-    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2IncomingStreamEvent
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
+
+/** INTERNAL API */
+@InternalApi
+private[http2] final case class Http2LocalUploadFailure(
+    streamId: Int,
+    cause: Throwable,
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
 
 /**
  * Represents one direction of an Http2 substream.
@@ -198,7 +212,10 @@ private[http] object Http2Blueprint {
       clientWireStack(masterHttpHeaderParser, settings, log))
   }
 
-  private[http2] type ClientResult = Either[Http2PeerReset, HttpResponse]
+  /** INTERNAL API */
+  @InternalApi
+  private[http2] final case class ClientFailure(cause: Throwable, correlationAttributes: Map[AttributeKey[?], ?])
+  private[http2] type ClientResult = Either[ClientFailure, HttpResponse]
 
   private[http2] def clientResultStack(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
@@ -212,8 +229,8 @@ private[http] object Http2Blueprint {
         settings.http2Settings.exposeZeroLengthResponseTrailers)
       (event: Http2IncomingStreamEvent) =>
         event match {
-          case substream: Http2SubStream => Right(parseResponse(substream))
-          case reset: Http2PeerReset     => Left(reset)
+          case substream: Http2SubStream         => Right(parseResponse(substream))
+          case failure: Http2ClientStreamFailure => Left(ClientFailure(failure.cause, failure.correlationAttributes))
         }
     }.filterNot {
       case Right(response) => Http2ResponseStatus.isInformational(response.status.intValue)

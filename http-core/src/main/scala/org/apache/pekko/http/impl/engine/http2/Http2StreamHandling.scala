@@ -50,6 +50,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?]): Unit
   def dispatchClientStreamFailure(frame: RstStreamFrame, correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
     false
+  def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
+      correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
+  def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -112,6 +115,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private var largestIncomingStreamId = 0
   private var outstandingConnectionLevelWindow = Http2Protocol.InitialWindowSize
   private var totalBufferedData = 0
+
+  private def replenishConnectionWindow(): Unit = {
+    val windowSizeIncrement =
+      flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData)
+    if (windowSizeIncrement > 0) {
+      multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, windowSizeIncrement))
+      outstandingConnectionLevelWindow += windowSizeIncrement
+    }
+  }
 
   /**
    * The "last peer-initiated stream that was or might be processed on the sending endpoint in this connection"
@@ -708,12 +720,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               rejectContentLength(d.streamId)
             } else onDataFrame(d)
 
-          val windowSizeIncrement =
-            flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData)
-          if (windowSizeIncrement > 0) {
-            multiplexer.pushControlFrame(WindowUpdateFrame(Http2Protocol.NoStreamId, windowSizeIncrement))
-            outstandingConnectionLevelWindow += windowSizeIncrement
-          }
+          replenishConnectionWindow()
           nextState
         }
       case r: RstStreamFrame =>
@@ -1007,6 +1014,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       trailingHeaders = None
       if (!outlet.isClosed) outlet.fail(cause)
     }
+
+    def failFromLocalUpload(cause: Throwable): Unit = {
+      val discardedData = buffer.nonEmpty
+      fail(cause)
+      // A live connection can advertise the freed connection credit to its other streams.
+      if (discardedData && !isClientReadClosed) replenishConnectionWindow()
+    }
   }
 
   trait OutStream {
@@ -1180,8 +1194,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def onUpstreamFailure(ex: Throwable): Unit = {
       log.error(ex, "Substream {} failed with {}", streamId, ex)
       multiplexer.pushControlFrame(RstStreamFrame(streamId, Http2Protocol.ErrorCode.INTERNAL_ERROR))
+      // Retire the exact sender before closing its state and admitting another request.
+      val senderRetired = streamStates.getOrNull(streamId) match {
+        case waiting: OpenSendingData if waiting.outStream eq this =>
+          val reported = dispatchClientUploadFailure(streamId, ex, waiting.correlationAttributes)
+          if (reported) cancelStream()
+          reported
+        case receiving: Open
+            if isClientResultAware && (receiving.outStream eq this) &&
+            !receiving.buffer.receivedEndStream && !receiving.buffer.isDone =>
+          cancelStream()
+          // Final headers already created the request's result. Only its unfinished entity can fail.
+          receiving.buffer.failFromLocalUpload(ex)
+          true
+        case _ => false
+      }
       handleOutgoingFailed(streamId, ex)
-      cleanupStream()
+      if (!senderRetired) cleanupStream()
     }
   }
   // needed once PUSH_PROMISE support was added

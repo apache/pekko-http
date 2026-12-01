@@ -73,18 +73,14 @@ private[http2] final class Http2ClientResultDemux(
     extends Http2ClientDemuxBase[Http2IncomingStreamEvent](
       http2Settings,
       masterHttpHeaderParser,
-      Some((frame, attrs) =>
-        Http2PeerReset(
-          frame.streamId,
-          new PeerClosedStreamException(frame.streamId, frame.errorCode),
-          attrs)))
+      Some(implicitly[Http2ClientStreamFailure <:< Http2IncomingStreamEvent]))
 
 @InternalApi
 private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http2IncomingStreamEvent](
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    resetOutput: Option[(RstStreamFrame, Map[AttributeKey[?], ?]) => Out])
-    extends Http2Demux[Out](http2Settings, Nil, false, false, resetOutput) {
+    failureOutput: Option[Http2ClientStreamFailure <:< Out])
+    extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
@@ -289,7 +285,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
     initialRemoteSettings: Seq[Setting],
     upgraded: Boolean,
     isServer: Boolean,
-    resetOutput: Option[(RstStreamFrame, Map[AttributeKey[?], ?]) => Out] = None)
+    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None)
     extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out], ServerTerminator] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
@@ -320,6 +316,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         stage.wrapTrailingHeaders(headers)
 
       override def isServer: Boolean = stage.isServer
+
+      override def isClientResultAware: Boolean = failureOutput.isDefined
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
@@ -455,11 +453,11 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var pendingSubstream: OptionVal[Http2SubStream] = OptionVal.None
       private var resumingPendingSubstream = false
 
-      // A closed wire stream can leave a reset result queued for downstream. Pause new admissions
+      // A closed stream can leave a failure result queued for downstream. Pause new admissions
       // while these results wait for demand; only already-admitted streams can then add failures.
-      private var queuedResetResults = 0
+      private var queuedFailureResults = 0
       private def canAdmitOutgoingSubstream: Boolean =
-        queuedResetResults == 0 && hasCapacityToCreateStreams
+        queuedFailureResults == 0 && hasCapacityToCreateStreams
 
       private lazy val resumePendingSubstream = getAsyncCallback[Unit] { _ =>
         resumingPendingSubstream = false
@@ -576,16 +574,16 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       val bufferedSubStreamOutput = new BufferedOutlet[Out](fromOutlet(substreamOut)) {
         override protected def doPush(event: Out): Unit = {
           if (!isServer) clientResponseAwaitingPull = true
-          if (queuedResetResults > 0 && event.isInstanceOf[Http2PeerReset]) queuedResetResults -= 1
+          if (queuedFailureResults > 0 && event.isInstanceOf[Http2ClientStreamFailure]) queuedFailureResults -= 1
           super.doPush(event)
         }
 
         override def onPull(): Unit = {
           clientResponseAwaitingPull = false
-          val before = queuedResetResults
+          val before = queuedFailureResults
           super.onPull()
           if (clientReadClosed) completeIfDone()
-          else if (before > 0 && queuedResetResults == 0) tryPullSubStreams()
+          else if (before > 0 && queuedFailureResults == 0) tryPullSubStreams()
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit =
@@ -606,13 +604,26 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       override def dispatchClientStreamFailure(frame: RstStreamFrame,
           correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
-        resetOutput match {
+        failureOutput match {
           case Some(output) =>
-            queuedResetResults += 1
-            bufferedSubStreamOutput.push(output(frame, correlationAttributes))
-            true
+            enqueueClientFailure(output(Http2PeerReset(
+              frame.streamId, new PeerClosedStreamException(frame.streamId, frame.errorCode), correlationAttributes)))
           case None => false
         }
+
+      override def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
+          correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
+        failureOutput match {
+          case Some(output) =>
+            enqueueClientFailure(output(Http2LocalUploadFailure(streamId, cause, correlationAttributes)))
+          case None => false
+        }
+
+      private def enqueueClientFailure(failure: Out): Boolean = {
+        queuedFailureResults += 1
+        bufferedSubStreamOutput.push(failure)
+        true
+      }
 
       // -----------------------------------------------------------------
       override def onAllStreamsClosed(): Unit = completeIfDone()
