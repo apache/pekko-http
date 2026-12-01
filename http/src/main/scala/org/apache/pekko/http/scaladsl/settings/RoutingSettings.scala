@@ -16,6 +16,7 @@ package org.apache.pekko.http.scaladsl.settings
 import org.apache.pekko
 import pekko.annotation.DoNotInherit
 import pekko.http.impl.settings.RoutingSettingsImpl
+import pekko.http.impl.util.SettingsCompanionImpl
 
 import com.typesafe.config.Config
 
@@ -24,7 +25,13 @@ import com.typesafe.config.Config
  */
 @DoNotInherit
 abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.settings.RoutingSettings {
-  self: RoutingSettingsImpl =>
+  // The released implementation is its own payload; the opted-in facade supplies its delegate.
+  private[settings] def underlying: RoutingSettingsImpl = this.asInstanceOf[RoutingSettingsImpl]
+
+  private def keepRangeOrder(updated: RoutingSettingsImpl): RoutingSettings =
+    if (preserveRangeRequestOrder) new RoutingSettings.RequestOrdered(updated)
+    else updated
+
   def verboseErrorMessages: Boolean
   def fileGetConditional: Boolean
   def renderVanityFooter: Boolean
@@ -49,6 +56,14 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
    */
   def rejectUnsafeResourceNames: Boolean
 
+  /**
+   * Whether to send surviving multipart byte ranges in request order for strict entities.
+   * Disabled by default. Streamed entities still use ascending byte-offset order.
+   *
+   * @since 2.1.0
+   */
+  final def preserveRangeRequestOrder: Boolean = this.isInstanceOf[RoutingSettings.RequestOrdered]
+
   /* Java APIs */
   def getVerboseErrorMessages: Boolean = this.verboseErrorMessages
   def getFileGetConditional: Boolean = this.fileGetConditional
@@ -69,32 +84,77 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
   def getRejectUnsafeResourceNames: Boolean = this.rejectUnsafeResourceNames
 
   override def withVerboseErrorMessages(verboseErrorMessages: Boolean): RoutingSettings =
-    self.copy(verboseErrorMessages = verboseErrorMessages)
+    keepRangeOrder(underlying.copy(verboseErrorMessages = verboseErrorMessages))
   override def withFileGetConditional(fileGetConditional: Boolean): RoutingSettings =
-    self.copy(fileGetConditional = fileGetConditional)
+    keepRangeOrder(underlying.copy(fileGetConditional = fileGetConditional))
   override def withRenderVanityFooter(renderVanityFooter: Boolean): RoutingSettings =
-    self.copy(renderVanityFooter = renderVanityFooter)
-  override def withRangeCountLimit(rangeCountLimit: Int): RoutingSettings = self.copy(rangeCountLimit = rangeCountLimit)
+    keepRangeOrder(underlying.copy(renderVanityFooter = renderVanityFooter))
+  override def withRangeCountLimit(rangeCountLimit: Int): RoutingSettings =
+    keepRangeOrder(underlying.copy(rangeCountLimit = rangeCountLimit))
   override def withRangeCoalescingThreshold(rangeCoalescingThreshold: Long): RoutingSettings =
-    self.copy(rangeCoalescingThreshold = rangeCoalescingThreshold)
+    keepRangeOrder(underlying.copy(rangeCoalescingThreshold = rangeCoalescingThreshold))
   override def withDecodeMaxBytesPerChunk(decodeMaxBytesPerChunk: Int): RoutingSettings =
-    self.copy(decodeMaxBytesPerChunk = decodeMaxBytesPerChunk)
-  override def withDecodeMaxSize(decodeMaxSize: Long): RoutingSettings = self.copy(decodeMaxSize = decodeMaxSize)
+    keepRangeOrder(underlying.copy(decodeMaxBytesPerChunk = decodeMaxBytesPerChunk))
+  override def withDecodeMaxSize(decodeMaxSize: Long): RoutingSettings =
+    keepRangeOrder(underlying.copy(decodeMaxSize = decodeMaxSize))
 
   /**
    * @since 2.0.0
    */
   override def withUseJarFileCache(useJarFileCache: Boolean): RoutingSettings =
-    self.copy(useJarFileCache = useJarFileCache)
+    keepRangeOrder(underlying.copy(useJarFileCache = useJarFileCache))
 
   /**
    * @since 2.0.0
    */
   override def withRejectUnsafeResourceNames(rejectUnsafeResourceNames: Boolean): RoutingSettings =
-    self.copy(rejectUnsafeResourceNames = rejectUnsafeResourceNames)
+    keepRangeOrder(underlying.copy(rejectUnsafeResourceNames = rejectUnsafeResourceNames))
+
+  /**
+   * @since 2.1.0
+   */
+  override def withPreserveRangeRequestOrder(enabled: Boolean): RoutingSettings =
+    if (enabled == preserveRangeRequestOrder) this
+    else if (enabled) new RoutingSettings.RequestOrdered(underlying)
+    else underlying
 }
 
 object RoutingSettings extends SettingsCompanion[RoutingSettings] {
-  override def apply(config: Config): RoutingSettings = RoutingSettingsImpl(config)
-  override def apply(configOverrides: String): RoutingSettings = RoutingSettingsImpl(configOverrides)
+  // Keep the released case class and its generated constructor, factory, copy and extractor intact.
+  // Only settings that opt in carry this separate immutable representation.
+  private final class RequestOrdered(override private[settings] val underlying: RoutingSettingsImpl)
+      extends RoutingSettings with Serializable {
+    override def verboseErrorMessages: Boolean = underlying.verboseErrorMessages
+    override def fileGetConditional: Boolean = underlying.fileGetConditional
+    override def renderVanityFooter: Boolean = underlying.renderVanityFooter
+    override def rangeCountLimit: Int = underlying.rangeCountLimit
+    override def rangeCoalescingThreshold: Long = underlying.rangeCoalescingThreshold
+    override def decodeMaxBytesPerChunk: Int = underlying.decodeMaxBytesPerChunk
+    override def decodeMaxSize: Long = underlying.decodeMaxSize
+    override def useJarFileCache: Boolean = underlying.useJarFileCache
+    override def rejectUnsafeResourceNames: Boolean = underlying.rejectUnsafeResourceNames
+
+    override def equals(other: Any): Boolean = other match {
+      case that: RequestOrdered => underlying == that.underlying
+      case _                    => false
+    }
+
+    override def hashCode(): Int = 31 * underlying.hashCode() + 1
+
+    override def toString: String = s"RequestOrderedRoutingSettings($underlying)"
+  }
+
+  private object Configured extends SettingsCompanionImpl[RoutingSettings]("pekko.http.routing") {
+    private val RangeOrderPath = "preserve-range-request-order"
+
+    override def fromSubConfig(root: Config, config: Config): RoutingSettings = {
+      val settings = RoutingSettingsImpl.fromSubConfig(root, config)
+      if (config.hasPath(RangeOrderPath) && config.getBoolean(RangeOrderPath))
+        new RequestOrdered(settings)
+      else settings
+    }
+  }
+
+  override def apply(config: Config): RoutingSettings = Configured(config)
+  override def apply(configOverrides: String): RoutingSettings = Configured(configOverrides)
 }
