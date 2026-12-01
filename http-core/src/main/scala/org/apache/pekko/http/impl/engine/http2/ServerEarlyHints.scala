@@ -24,13 +24,15 @@ import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko.Done
+import org.apache.pekko.annotation.InternalApi
 import org.apache.pekko.event.LoggingAdapter
 import org.apache.pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import org.apache.pekko.http.scaladsl.model.{ AttributeKey, HttpHeader }
 import org.apache.pekko.http.scaladsl.model.EarlyHintsSender
 import org.apache.pekko.stream.stage.AsyncCallback
 
-/** Owns the interim response capabilities of one enabled HTTP/2 server connection. */
+/** INTERNAL API: Owns the interim response capabilities of one enabled HTTP/2 server connection. */
+@InternalApi
 private[http2] final class ServerEarlyHints(
     mkCallback: (ServerEarlyHints.Offer => Unit) => AsyncCallback[ServerEarlyHints.Offer],
     multiplexer: () => Http2Multiplexer,
@@ -96,6 +98,7 @@ private[http2] final class ServerEarlyHints(
   }
 }
 
+@InternalApi
 private[http2] object ServerEarlyHints {
   private[http2] sealed trait State
   private final class Ready(val callback: AsyncCallback[Offer]) extends State
