@@ -48,6 +48,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit
   def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
       correlationAttributes: Map[AttributeKey[?], ?]): Unit
+  def dispatchClientStreamFailure(frame: RstStreamFrame, correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
+    false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -631,6 +633,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
         outStream.cancelStream()
+        dispatchClientStreamFailure(r, correlationAttributes)
         Closed
       case _ =>
         outStream.cancelStream()
@@ -644,6 +647,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
+      case r: RstStreamFrame if dispatchClientStreamFailure(r, correlationAttributes) =>
+        Closed
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes,
           Some(HalfClosedLocalReceivingNoContent(event.streamId)))

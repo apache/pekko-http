@@ -46,6 +46,16 @@ import pekko.stream.{ BidiShape, Graph, RateExceededException, StreamTcpExceptio
 import pekko.util.Helpers.toRootLowerCase
 import pekko.util.{ ByteString, OptionVal }
 
+/** Internal output of the opt-in client demultiplexer. */
+private[http2] sealed trait Http2IncomingStreamEvent {
+  def streamId: Int
+}
+
+private[http2] final case class Http2PeerReset(
+    streamId: Int,
+    cause: pekko.http.scaladsl.model.http2.PeerClosedStreamException,
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2IncomingStreamEvent
+
 /**
  * Represents one direction of an Http2 substream.
  */
@@ -56,7 +66,7 @@ private[http2] case class Http2SubStream(
     // or streaming as the LastChunk of a chunked data stream
     trailingHeaders: OptionVal[ParsedHeadersFrame],
     data: Either[ByteString, Source[Any /* ByteString | HttpEntity.ChunkStreamPart */, Any]],
-    correlationAttributes: Map[AttributeKey[?], ?]) {
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2IncomingStreamEvent {
   def streamId: Int = initialHeaders.streamId
   def hasEntity: Boolean = !initialHeaders.endStream
 
@@ -178,10 +188,43 @@ private[http] object Http2Blueprint {
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
       : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
-    // This is master header parser, every other usage should do .createShallowCopy()
-    // HttpHeaderParser is not thread safe and should not be called concurrently,
-    // the internal trie, however, has built-in protection and will do copy-on-write
+    // The master parser is not thread-safe; the response layer creates a shallow copy per use.
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
+    telemetry.client.atop(
+      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
+      clientDemux(settings.http2Settings, masterHttpHeaderParser)).atop(
+      clientWireStack(masterHttpHeaderParser, settings, log))
+  }
+
+  private[http2] type ClientResult = Either[Http2PeerReset, HttpResponse]
+
+  private[http2] def clientResultStack(settings: ClientConnectionSettings, log: LoggingAdapter,
+      connectionScheme: String, connectionAuthority: Uri.Authority)
+      : BidiFlow[HttpRequest, ByteString, ByteString, ClientResult, NotUsed] = {
+    val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
+    val parsed = StreamUtils.statefulAttrsMap[Http2IncomingStreamEvent, ClientResult] { attrs =>
+      val parseResponse = ResponseParsing.parseResponse(
+        masterHttpHeaderParser.createShallowCopy(),
+        settings.parserSettings,
+        attrs,
+        settings.http2Settings.exposeZeroLengthResponseTrailers)
+      (event: Http2IncomingStreamEvent) =>
+        event match {
+          case substream: Http2SubStream => Right(parseResponse(substream))
+          case reset: Http2PeerReset     => Left(reset)
+        }
+    }.filterNot {
+      case Right(response) => Http2ResponseStatus.isInformational(response.status.intValue)
+      case Left(_)         => false
+    }
+    BidiFlow.fromFlows(
+      clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
+      parsed).atop(clientResultDemux(settings.http2Settings, masterHttpHeaderParser)).atop(
+      clientWireStack(masterHttpHeaderParser, settings, log))
+  }
+
+  private def clientWireStack(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      log: LoggingAdapter): BidiFlow[FrameEvent, ByteString, ByteString, FrameEvent, NotUsed] = {
     val http2Settings = settings.http2Settings
     val frameTypesForThrottle = getFrameTypesForThrottle(http2Settings.frameTypeThrottleFrameTypes)
     val possibleThrottle =
@@ -189,10 +232,7 @@ private[http] object Http2Blueprint {
         frameTypeThrottle(frameTypesForThrottle, http2Settings.frameTypeThrottleCost,
           http2Settings.frameTypeThrottleInterval, http2Settings.frameTypeThrottleBurst)
       else BidiFlow.identity[FrameEvent, FrameEvent]
-    telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(http2Settings, masterHttpHeaderParser)).atop(
-      FrameLogger.logFramesIfEnabled(http2Settings.logFrames)).atop( // enable for debugging
+    FrameLogger.logFramesIfEnabled(http2Settings.logFrames).atop(
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
         http2Settings.hpackPolicyOptions)).atop(
       possibleThrottle).atop(
@@ -207,23 +247,26 @@ private[http] object Http2Blueprint {
 
   def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] = {
-    val exposeTrailers = settings.http2Settings.exposeZeroLengthResponseTrailers
+      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
+    BidiFlow.fromFlows(
+      clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
+      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
+        val headerParser = masterHttpHeaderParser.createShallowCopy()
+        ResponseParsing.parseResponse(
+          headerParser, settings.parserSettings, attrs, settings.http2Settings.exposeZeroLengthResponseTrailers)
+      }.filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+
+  private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
+      connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (exposeTrailers)
+      if (settings.http2Settings.exposeZeroLengthResponseTrailers)
         (renderer, request) => {
           val stream = renderer(request)
           (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
         }
       else (renderer, request) => (renderer, renderer(request))
-
-    BidiFlow.fromFlows(
-      Flow[HttpRequest].statefulMap(() =>
-        new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None),
-      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
-        val headerParser = masterHttpHeaderParser.createShallowCopy()
-        ResponseParsing.parseResponse(headerParser, settings.parserSettings, attrs, exposeTrailers)
-      }.filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+    Flow[HttpRequest].statefulMap(() =>
+      new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
   }
 
   def idleTimeoutIfConfigured(timeout: Duration): BidiFlow[ByteString, ByteString, ByteString, ByteString, NotUsed] =
@@ -375,6 +418,10 @@ private[http] object Http2Blueprint {
   def clientDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
     BidiFlow.fromGraph(new Http2ClientDemux(settings, masterHttpHeaderParser))
+
+  private[http2] def clientResultDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
+    BidiFlow.fromGraph(new Http2ClientResultDemux(settings, masterHttpHeaderParser))
 
   /**
    * Translation between substream frames and Http messages (both directions)

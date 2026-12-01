@@ -14,11 +14,13 @@
 package org.apache.pekko.http.scaladsl
 
 import scala.concurrent.Future
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.{ ApiMayChange, DoNotInherit, InternalApi }
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.http2.OutgoingConnectionBuilderImpl
 import pekko.http.javadsl.{ OutgoingConnectionBuilder => JOutgoingConnectionBuilder }
 import pekko.http.scaladsl.Http.OutgoingConnection
 import pekko.http.scaladsl.model.HttpRequest
@@ -97,6 +99,27 @@ trait OutgoingConnectionBuilder {
    */
   @ApiMayChange
   def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed]
+
+  /**
+   * Opens one TLS HTTP/2 connection and returns each final response or a peer-reset failure with its request context.
+   * Results can arrive out of order. A peer reset before final response headers affects only that request;
+   * there is no automatic retry. If a response was already delivered, subsequent failures belong to its entity.
+   * Failures of the connection itself can still fail this flow.
+   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   *
+   * @since 2.1.0
+   */
+  def http2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = false)
+
+  /**
+   * Like [[http2WithResult]] but opens a cleartext HTTP/2 connection using prior knowledge.
+   *
+   * @since 2.1.0
+   */
+  def http2WithPriorKnowledgeAndResult[T]()
+      : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = true)
 
   /**
    * Use a custom [[HttpsConnectionContext]] for the connection.

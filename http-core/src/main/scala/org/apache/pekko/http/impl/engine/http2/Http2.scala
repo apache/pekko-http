@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 import scala.util.{ Failure, Success }
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ Done, NotUsed }
 import pekko.actor.{
   ActorSystem,
   ClassicActorSystemProvider,
@@ -51,7 +51,7 @@ import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
-import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
 import pekko.stream.{ IgnoreComplete, Materializer }
 import pekko.util.ByteString
 
@@ -268,8 +268,51 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
   def outgoingConnection(host: String, port: Int, connectionContext: HttpsConnectionContext,
       clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
-      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    // TODO find an alternative way to do this
+      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    joinClientStack(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
+        connectionAuthority(host, port, "https")),
+      clientTls(host, port, connectionContext),
+      host, port, clientConnectionSettings)
+
+  private[http2] def outgoingConnectionWithResult(host: String, port: Int, connectionContext: HttpsConnectionContext,
+      clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
+      : Flow[HttpRequest, Http2Blueprint.ClientResult, Future[OutgoingConnection]] = {
+    checkClientResultTelemetry()
+    joinClientStack(
+      Http2Blueprint.clientResultStack(
+        clientConnectionSettings, log, "https", connectionAuthority(host, port, "https")),
+      clientTls(host, port, connectionContext),
+      host, port, clientConnectionSettings)
+  }
+
+  def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    joinClientStack(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
+        connectionAuthority(host, port, "http")),
+      TLSPlacebo(),
+      host, port, clientConnectionSettings)
+
+  private[http2] def outgoingConnectionPriorKnowledgeWithResult(host: String, port: Int,
+      clientConnectionSettings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, Http2Blueprint.ClientResult, Future[OutgoingConnection]] = {
+    checkClientResultTelemetry()
+    joinClientStack(
+      Http2Blueprint.clientResultStack(
+        clientConnectionSettings, log, "http", connectionAuthority(host, port, "http")),
+      TLSPlacebo(),
+      host, port, clientConnectionSettings)
+  }
+
+  private def checkClientResultTelemetry(): Unit = {
+    // The existing SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
+    if (telemetry ne NoOpTelemetry)
+      throw new UnsupportedOperationException("HTTP/2 client results do not support custom telemetry")
+  }
+
+  private def clientTls(host: String, port: Int, connectionContext: HttpsConnectionContext)
+      : BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
     def createEngine(): SSLEngine = {
       val engine = connectionContext.engineCreator(Some((host, port)))
       engine.setUseClientMode(true)
@@ -277,32 +320,19 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       engine
     }
 
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
-      connectionAuthority(host, port, "https")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
-      Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLS(createEngine _, closing = TLSClosing.eagerClose))
-
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+    TLS(createEngine _, closing = TLSClosing.eagerClose)
   }
 
-  def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings,
-      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
-      connectionAuthority(host, port, "http")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
+  private def joinClientStack[Out](
+      clientStack: BidiFlow[HttpRequest, ByteString, ByteString, Out, NotUsed],
+      tls: BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed],
+      host: String, port: Int, settings: ClientConnectionSettings)
+      : Flow[HttpRequest, Out, Future[OutgoingConnection]] = {
+    val stack = clientStack.addAttributes(prepareClientAttributes(host, port)).atop(
       Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLSPlacebo())
-
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+      LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes)).atop(tls)
+    stack.joinMat(settings.transport.connectTo(host, port, settings)(system.classicSystem))(Keep.right)
+      .addAttributes(Http.cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
   }
 
   // the port is left out when it is the scheme's default, as a `Host` header for the same target would leave it out
