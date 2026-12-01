@@ -77,6 +77,7 @@ private[http] class FrameOutHandler(
       override def onPush() =
         grab(in) match {
           case start: FrameStart                                                                                     => push(out, start)
+          case PongReply(frame)                                                                                      => push(out, frame)
           case DirectAnswer(frame)                                                                                   => push(out, frame)
           case PeerClosed(code, reason) if !replyToPeerCloseImmediately && !code.exists(Protocol.CloseCodes.isError) =>
             // let user complete it, FIXME: maybe make configurable? immediately, or timeout
@@ -97,20 +98,20 @@ private[http] class FrameOutHandler(
             }
           case ActivelyCloseWithCode(code, reason) =>
             val closeFrame = FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular), reason)
-            setHandler(in, new WaitingForPeerCloseFrame)
+            setHandler(in, new WaitingForPeerCloseFrame(replyToPing = false))
             push(out, closeFrame)
           case FrameOutHandler.ApplicationClose(frame) =>
-            setHandler(in, new WaitingForPeerCloseFrame)
+            setHandler(in, new WaitingForPeerCloseFrame(replyToPing = true))
             push(out, frame)
           case UserHandlerCompleted =>
-            setHandler(in, new WaitingForPeerCloseFrame)
+            setHandler(in, new WaitingForPeerCloseFrame(replyToPing = true))
             val frame =
               if (serverSide) inheritedAttributes.get[FrameOutHandler.CompletionClose].map(_.frame)
               else inheritedAttributes.get[ClientCompletionClose].map(_.frame)
             push(out, frame.getOrElse(FrameEvent.closeFrame(Protocol.CloseCodes.Regular)))
           case UserHandlerErredOut(e) =>
             log.error(e, "Websocket handler failed with {}", e.getMessage)
-            setHandler(in, new WaitingForPeerCloseFrame)
+            setHandler(in, new WaitingForPeerCloseFrame(replyToPing = false))
             push(out, FrameEvent.closeFrame(Protocol.CloseCodes.UnexpectedCondition, "internal error"))
         }
 
@@ -149,9 +150,10 @@ private[http] class FrameOutHandler(
     }
 
     /**
-     * we have sent out close frame and wait for peer to sent its close frame
+     * We have sent a Close and are waiting for the peer's Close. During graceful closing,
+     * a received Ping still needs a Pong reply (RFC 6455 §5.5.2).
      */
-    private class WaitingForPeerCloseFrame extends InHandler with ProcotolExceptionHandling {
+    private class WaitingForPeerCloseFrame(replyToPing: Boolean) extends InHandler with ProcotolExceptionHandling {
       startCloseTimer()
 
       override def onPush() =
@@ -163,7 +165,8 @@ private[http] class FrameOutHandler(
               setHandler(in, new WaitingForTransportClose)
               pull(in)
             }
-          case _ => pull(in) // ignore
+          case PongReply(frame) if replyToPing => push(out, frame)
+          case _                               => pull(in) // No data frames or unsolicited keep-alive frames while closing.
         }
     }
 

@@ -180,7 +180,7 @@ private[http] object FrameHandler {
           def handleControlFrame(opcode: Opcode, data: ByteString, nextHandler: InHandler): Unit = {
             setHandler(in, nextHandler)
             opcode match {
-              case Opcode.Ping => publishDirectResponse(FrameEvent.fullFrame(Opcode.Pong, None, data, fin = true))
+              case Opcode.Ping => push(out, PongReply(FrameEvent.fullFrame(Opcode.Pong, None, data, fin = true)))
               case Opcode.Pong =>
                 // ignore unsolicited Pong frame
                 pull(in)
@@ -210,8 +210,6 @@ private[http] object FrameHandler {
           def publishMessagePart(part: MessageDataPart): Unit =
             if (part.last) emitMultiple(out, Iterator(part, MessageEnd), () => setHandler(in, IdleHandler))
             else push(out, part)
-
-          def publishDirectResponse(frame: FrameStart): Unit = push(out, DirectAnswer(frame))
 
           override def onPush(): Unit = grab(in) match {
             case data: FrameData   => handleFrameData(data)
@@ -267,6 +265,9 @@ private[http] object FrameHandler {
 
   sealed trait BypassEvent extends Output
   final case class DirectAnswer(frame: FrameStart) extends BypassEvent
+
+  /** A response to the peer, not a synthetic keep-alive frame. */
+  final case class PongReply(frame: FrameStart) extends BypassEvent
   final case class ActivelyCloseWithCode(code: Option[Int], reason: String = "") extends MessagePart with BypassEvent {
     def isMessageEnd: Boolean = true
   }

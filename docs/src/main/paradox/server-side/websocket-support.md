@@ -215,8 +215,6 @@ In case you need to keep inactive connections alive, you can either tweak your i
 'keep-alive' messages regularly.
 @@@
 
-<a id="keep-alive-ping"></a>
-
 ## Ordered Close commands
 
 A framework can adapt application Close messages without writing WebSocket frames. Use
@@ -224,7 +222,8 @@ A framework can adapt application Close messages without writing WebSocket frame
 WebSocket upgrade with an application flow that receives ordinary messages and emits
 `WebSocketCommand.message` or `WebSocketCommand.close`. The factory is invoked for each materialized
 session and receives its first-peer-Close result. A locally emitted Close follows previously emitted
-messages; the stack sends and acknowledges Close frames itself.
+messages; the stack sends and acknowledges Close frames itself. It still answers incoming Ping frames
+until it receives the peer's Close.
 
 The peer result is an observation, not an instruction to send another Close. It distinguishes receiving a
 Close without a code from terminating without receiving a valid Close. An adapter can use it to publish
@@ -287,6 +286,8 @@ request `client_max_window_bits`; when it does, Pekko HTTP can include the confi
 `preferred-client-window-size` in the handshake response to ask the client to use that window size for
 client-to-server messages.
 @@@
+
+<a id="keep-alive-ping"></a>
 
 ## Automatic keep-alive Ping support
 

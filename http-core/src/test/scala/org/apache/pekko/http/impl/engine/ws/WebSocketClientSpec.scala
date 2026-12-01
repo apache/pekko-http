@@ -32,7 +32,6 @@ import pekko.http.scaladsl.model.ws.{ InvalidUpgradeResponse, WebSocketUpgradeRe
 import pekko.stream.{ ClosedShape, Materializer, SystemMaterializer }
 import pekko.stream.TLSProtocol._
 
-import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.concurrent.{ Future, Promise }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
@@ -526,6 +525,11 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         client.expectBytes(ByteString(0x80, 0x80, 0xD4, 0xD9, 0x51, 0x38))
         client.expectBytes(ByteString(0x88, 0x85, 0x3D, 0x93, 0xCB, 0x7A, 0x3E, 0x7A, 0xA9, 0x03, 0x58))
         client.commandsOut.expectCancellation()
+
+        // The peer's Ping arrives after the local Close, but before its own Close.
+        client.send(ByteString(0x89, 0x02, 0x68, 0x69)) // Ping with "hi".
+        client.expectBytes(ByteString(0x8A, 0x82, 0x9B, 0x39, 0x70, 0xBE, 0xF3, 0x50)) // Masked Pong with "hi".
+        session.peerClose.isCompleted shouldBe false
 
         // The peer's 1000 and reason are different from the local 1001 and reason.
         client.send(ByteString(0x88, 0x05, 0x03, 0xE8, 0x64, 0xC3, 0xA9))

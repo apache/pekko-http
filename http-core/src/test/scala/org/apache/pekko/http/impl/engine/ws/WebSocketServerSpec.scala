@@ -217,6 +217,10 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
             expectBytes(ByteString(0x81, 0x04, 0x6C, 0x61, 0x73, 0x74)) // Text "last".
             expectBytes(ByteString(0x88, 0x07, 0x03, 0xE9, 0x66, 0x69, 0x6E, 0xC3, 0xA9)) // Close 1001, UTF-8.
             factoryCalls.get() shouldBe 1
+
+            // The peer's Ping arrives after the local Close, but before its own Close.
+            send(ByteString(0x89, 0x82, 0x10, 0x20, 0x30, 0x40, 0x78, 0x49)) // Masked Ping with "hi".
+            expectBytes(ByteString(0x8A, 0x02, 0x68, 0x69)) // Pong with "hi".
             peerClose.future.isCompleted shouldBe false
 
             // Peer answers with a different status and a UTF-8 reason, without closing the transport yet.
