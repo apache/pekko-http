@@ -16,6 +16,15 @@ Apache Pekko HTTP provides a stream-based implementation of the WebSocket protoc
 underlying binary framing wire-protocol and provides a simple API to implement services using WebSocket.
 This guide describes the [HTTP/1.1 opening handshake](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2).
 
+## Incoming frame payload limit
+
+Set `pekko.http.server.websocket.max-inbound-frame-payload-length` to limit the payload of each
+frame received by the server. It defaults to `infinite`; a finite value must be at least 125 bytes.
+The limit counts payload bytes before decompression and excludes the frame header and masking key.
+It is independent of the server's decompressed message limit, `websocket.compression.max-allocation`,
+and does not change how the server sends frames.
+Pekko HTTP closes the WebSocket if the configured limit is exceeded.
+
 ## Model
 
 The basic unit of data exchange in the WebSocket protocol is a message. A message can either be binary message,
