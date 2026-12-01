@@ -13,13 +13,70 @@
 
 package org.apache.pekko.http.javadsl.model.ws
 
+import java.util.Optional
+import java.util.concurrent.CompletionStage
+import java.util.function.{ Function, Predicate }
+
+import scala.concurrent.ExecutionContext
+import scala.jdk.FutureConverters._
+import scala.jdk.OptionConverters._
+
 import org.apache.pekko
 import pekko.http.impl.engine.ws.FrameOutHandler
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model._
+import pekko.http.scaladsl.model.ws.{ WebSocketUpgrade => ScalaWebSocketUpgrade }
 import pekko.stream.javadsl.Flow
 
 object WebSocket {
+  private val CompressEveryMessage: Predicate[Message] = _ => true
+
+  /**
+   * Accepts a native WebSocket upgrade with ordered data and Close commands and the default
+   * compression behavior. The factory receives the separate peer Close result when materialized.
+   *
+   * @since 2.1.0
+   */
+  def handleCommandsWith(
+      upgrade: WebSocketUpgrade,
+      createHandler: Function[CompletionStage[Optional[WebSocketPeerClose]],
+        ? <: Flow[? >: Message, ? <: WebSocketCommand, ?]]): HttpResponse =
+    handleCommandsWith(upgrade, createHandler, Optional.empty[String](), true, CompressEveryMessage)
+
+  /**
+   * Accepts a native WebSocket upgrade with an optional offered subprotocol and compression filter.
+   * The factory runs once per accepted connection on materialization. Its stage reports the first
+   * Close received from the peer, not a locally sent Close. A status without a close code is distinct
+   * from an empty result when no Close was received. Do not synchronously await it from the factory.
+   *
+   * @since 2.1.0
+   */
+  def handleCommandsWith(
+      upgrade: WebSocketUpgrade,
+      createHandler: Function[CompletionStage[Optional[WebSocketPeerClose]],
+        ? <: Flow[? >: Message, ? <: WebSocketCommand, ?]],
+      subprotocol: Optional[String],
+      compressionEnabled: Boolean,
+      shouldCompress: Predicate[Message]): HttpResponse = {
+    require(createHandler ne null, "The WebSocket handler factory must not be null")
+    require(shouldCompress ne null, "The WebSocket compression filter must not be null")
+    upgrade match {
+      case scalaUpgrade: ScalaWebSocketUpgrade =>
+        ScalaWebSocketUpgrade.handleCommands(
+          scalaUpgrade,
+          peerClose => {
+            val javaPeerClose = peerClose.map(_.map[WebSocketPeerClose](close => close).toJava)(
+              ExecutionContext.parasitic).asJava
+            val handler: pekko.stream.scaladsl.Flow[Message, WebSocketCommand, Any] =
+              createHandler.apply(javaPeerClose).asScala
+            handler.map(_.asScala)
+          },
+          subprotocol.toScala,
+          compressionEnabled,
+          message => shouldCompress.test(message))
+      case _ => throw new IllegalArgumentException("WebSocket commands require a native Pekko HTTP upgrade")
+    }
+  }
 
   /**
    * If a given request is a WebSocket request a response accepting the request is returned using the given handler to

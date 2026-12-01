@@ -217,6 +217,21 @@ In case you need to keep inactive connections alive, you can either tweak your i
 
 <a id="keep-alive-ping"></a>
 
+## Ordered Close commands
+
+A framework can adapt application Close messages without writing WebSocket frames. Use
+@scala[`WebSocketUpgrade.handleCommands`]@java[`WebSocket.handleCommandsWith`] to accept a native
+WebSocket upgrade with an application flow that receives ordinary messages and emits
+`WebSocketCommand.message` or `WebSocketCommand.close`. The factory is invoked for each materialized
+session and receives its first-peer-Close result. A locally emitted Close follows previously emitted
+messages; the stack sends and acknowledges Close frames itself.
+
+The peer result is an observation, not an instruction to send another Close. It distinguishes receiving a
+Close without a code from terminating without receiving a valid Close. An adapter can use it to publish
+a framework-level close event without changing the behavior of its message stream. An adapter that
+already forwards other raw control frames, or implements its own aggregation and draining, still needs to
+manage those separate concerns.
+
 ## WebSocket compression
 
 Apache Pekko HTTP can negotiate the [RFC 7692 `permessage-deflate`](https://www.rfc-editor.org/rfc/rfc7692.html#section-7)

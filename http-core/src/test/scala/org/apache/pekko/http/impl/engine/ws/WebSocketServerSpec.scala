@@ -38,7 +38,7 @@ import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 
-import scala.concurrent.Future
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration._
 import scala.util.Try
 
@@ -164,6 +164,118 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+      "send an ordered application Close and observe the peer status through the server message API" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          override def settings = {
+            val defaults = super.settings
+            // Only the peer's Close, not the fallback deadline, should finish the exchange.
+            defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(1.hour))
+          }
+
+          val applicationReady = Promise[Unit]()
+          val peerClose = Promise[Option[WebSocketPeerClose]]()
+          val factoryCalls = new AtomicInteger()
+
+          try {
+            // A Play-style adapter translates data and close commands but does not handle raw frames.
+            type PlayOutput = Either[Message, (Int, String)]
+            val app = Source.future(applicationReady.future)
+              .mapConcat(_ => List[PlayOutput](Left(TextMessage("last")), Right((1001, "fin\u00e9"))))
+              .concat(Source.maybe[PlayOutput]) // No normal application completion triggers the Close.
+              .map {
+                case Left(message)         => WebSocketCommand.message(message)
+                case Right((code, reason)) => WebSocketCommand.close(code, reason)
+              }
+
+            sendWebSocketRequest("Sec-WebSocket-Protocol: chat\r\n")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            val response = WebSocketUpgrade.handleCommands(
+              upgrade,
+              observed => {
+                val _ = factoryCalls.incrementAndGet()
+                val _ = peerClose.completeWith(observed)
+                Flow.fromSinkAndSource[Message, WebSocketCommand](Sink.ignore, app)
+              },
+              subprotocol = Some("chat"),
+              compressionEnabled = false)
+            factoryCalls.get() shouldBe 0
+            responses.sendNext(response)
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Sec-WebSocket-Protocol: chat
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val _ = applicationReady.success(())
+            expectBytes(ByteString(0x81, 0x04, 0x6C, 0x61, 0x73, 0x74)) // Text "last".
+            expectBytes(ByteString(0x88, 0x07, 0x03, 0xE9, 0x66, 0x69, 0x6E, 0xC3, 0xA9)) // Close 1001, UTF-8.
+            factoryCalls.get() shouldBe 1
+            peerClose.future.isCompleted shouldBe false
+
+            // Peer answers with a different status and a UTF-8 reason, without closing the transport yet.
+            send(ByteString(0x88, 0x85, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x54, 0x83, 0xB9))
+            val observed = Await.result(peerClose.future, 3.seconds).getOrElse(fail("Expected the peer's Close"))
+            observed.code shouldBe Some(1000)
+            observed.reason shouldBe "d\u00e9"
+            netOut.request(1)
+            expectNetworkClose()
+          } finally {
+            val _ = applicationReady.trySuccess(())
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "adapt Java application messages and commands to the native server session" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          import pekko.http.impl.util.JavaMapping.Implicits._
+
+          val observed = Promise[java.util.Optional[pekko.http.javadsl.model.ws.WebSocketPeerClose]]()
+          try {
+            sendWebSocketRequest("")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            val response = WebSocketSessionJavaApi.serverSessionResponse(
+              upgrade,
+              java.util.Collections.singletonList[JavaMessage](JavaTextMessage.create("last")),
+              1001,
+              "bye",
+              stage => {
+                val _ = observed.completeWith(scala.jdk.javaapi.FutureConverters.asScala(stage))
+              })
+            responses.sendNext(response.asScala)
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            expectBytes(ByteString(0x81, 0x04, 0x6C, 0x61, 0x73, 0x74))
+            expectBytes(ByteString(0x88, 0x05, 0x03, 0xE9, 0x62, 0x79, 0x65))
+            send(ByteString(0x88, 0x85, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x54, 0x83, 0xB9))
+            val close = Await.result(observed.future, 3.seconds).get()
+            close.getCode.getAsInt shouldBe 1000
+            close.getReason shouldBe "d\u00e9"
+            netOut.request(1)
+            expectNetworkClose()
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+
       val openingHeaderCases = List(
         "with mixed-case and reordered opening header names" ->
         """GET /chat HTTP/1.1

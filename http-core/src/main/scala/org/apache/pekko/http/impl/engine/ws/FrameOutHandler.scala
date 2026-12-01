@@ -36,8 +36,15 @@ import pekko.util.ByteString
  * INTERNAL API
  */
 @InternalApi
-private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDuration, log: LoggingAdapter)
+private[http] class FrameOutHandler(
+    serverSide: Boolean,
+    _closeTimeout: FiniteDuration,
+    log: LoggingAdapter,
+    replyToPeerCloseImmediately: Boolean)
     extends GraphStage[FlowShape[FrameOutHandler.Input, FrameStart]] {
+  def this(serverSide: Boolean, closeTimeout: FiniteDuration, log: LoggingAdapter) =
+    this(serverSide, closeTimeout, log, replyToPeerCloseImmediately = false)
+
   val in = Inlet[FrameOutHandler.Input]("FrameOutHandler.in")
   val out = Outlet[FrameStart]("FrameOutHandler.out")
 
@@ -69,16 +76,18 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
     private object Idle extends InHandler with ProcotolExceptionHandling {
       override def onPush() =
         grab(in) match {
-          case start: FrameStart                                                     => push(out, start)
-          case DirectAnswer(frame)                                                   => push(out, frame)
-          case PeerClosed(code, reason) if !code.exists(Protocol.CloseCodes.isError) =>
+          case start: FrameStart                                                                                     => push(out, start)
+          case DirectAnswer(frame)                                                                                   => push(out, frame)
+          case PeerClosed(code, reason) if !replyToPeerCloseImmediately && !code.exists(Protocol.CloseCodes.isError) =>
             // let user complete it, FIXME: maybe make configurable? immediately, or timeout
             setHandler(in,
               new WaitingForUserHandlerClosed(FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular),
                 reason)))
             pull(in)
           case PeerClosed(code, reason) =>
-            val closeFrame = FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular), reason)
+            val closeFrame =
+              if (replyToPeerCloseImmediately && code.isEmpty) FrameEvent.emptyCloseFrame
+              else FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular), reason)
             if (serverSide) {
               push(out, closeFrame)
               completeStage()
@@ -90,6 +99,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
             val closeFrame = FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular), reason)
             setHandler(in, new WaitingForPeerCloseFrame)
             push(out, closeFrame)
+          case FrameOutHandler.ApplicationClose(frame) =>
+            setHandler(in, new WaitingForPeerCloseFrame)
+            push(out, frame)
           case UserHandlerCompleted =>
             setHandler(in, new WaitingForPeerCloseFrame)
             val frame =
@@ -114,8 +126,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
     private class WaitingForUserHandlerClosed(closeFrame: FrameStart) extends InHandler {
       def onPush() =
         grab(in) match {
-          case UserHandlerCompleted   => sendOutLastFrame()
-          case UserHandlerErredOut(e) =>
+          case UserHandlerCompleted                => sendOutLastFrame()
+          case _: FrameOutHandler.ApplicationClose => sendOutLastFrame()
+          case UserHandlerErredOut(e)              =>
             log.error(e, "Websocket handler failed while waiting for handler completion with {}", e.getMessage)
             sendOutLastFrame()
           case start: FrameStart => push(out, start)
@@ -228,6 +241,7 @@ private[pekko] final class ClientCompletionClose private[ws] (
 
 private[http] object FrameOutHandler {
   type Input = AnyRef
+  final case class ApplicationClose(frame: FrameStart)
 
   final class CompletionClose(val frame: FrameStart) extends Attributes.Attribute
   val completionCloseKey = AttributeKey[CompletionClose]("pekko.http.websocket.completion-close")
@@ -255,5 +269,14 @@ private[http] object FrameOutHandler {
   }
 
   def create(serverSide: Boolean, closeTimeout: FiniteDuration, log: LoggingAdapter): Flow[Input, FrameStart, NotUsed] =
-    Flow[Input].via(new FrameOutHandler(serverSide, closeTimeout, log)).named("frameOutHandler")
+    create(serverSide, closeTimeout, log, replyToPeerCloseImmediately = false)
+
+  def create(
+      serverSide: Boolean,
+      closeTimeout: FiniteDuration,
+      log: LoggingAdapter,
+      replyToPeerCloseImmediately: Boolean): Flow[Input, FrameStart, NotUsed] =
+    Flow[Input]
+      .via(new FrameOutHandler(serverSide, closeTimeout, log, replyToPeerCloseImmediately))
+      .named("frameOutHandler")
 }
