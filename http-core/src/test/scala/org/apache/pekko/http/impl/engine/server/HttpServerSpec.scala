@@ -188,6 +188,23 @@ class HttpServerSpec extends PekkoSpec(
         shutdownBlueprint()
       })
 
+    "deliver an ordinary response without republishing split Connection options" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        send("""GET /hello HTTP/1.1
+               |Host: example.com
+               |Connection: keep-alive
+               |Upgrade: example-protocol
+               |Connection: Upgrade
+               |
+               |""")
+        val request = expectRequest()
+        request.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+        request.attribute(AttributeKeys.webSocketUpgrade) shouldBe None
+        simpleResponse()
+      } finally shutdownBlueprint()
+    })
+
     "write the entire chunked response before closing when the application asks to close" in
     assertAllStagesStopped(new TestSetup {
       send("""GET /stream HTTP/1.1

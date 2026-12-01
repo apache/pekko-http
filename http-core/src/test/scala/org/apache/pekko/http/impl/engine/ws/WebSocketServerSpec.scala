@@ -25,7 +25,12 @@ import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, TextMessage => JavaTextMessage }
 import pekko.http.scaladsl.model.HttpHeader
-import pekko.http.scaladsl.model.headers.{ `Sec-WebSocket-Extensions`, `Sec-WebSocket-Protocol`, WebSocketExtension }
+import pekko.http.scaladsl.model.headers.{
+  Connection,
+  `Sec-WebSocket-Extensions`,
+  `Sec-WebSocket-Protocol`,
+  WebSocketExtension
+}
 import pekko.http.scaladsl.model.ws._
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
 import pekko.stream.Materializer
@@ -94,6 +99,38 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           try {
             sendWebSocketRequest("", connection = "keep-alive, UpGrAdE")
             val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val text = ByteString("hello")
+            sendWSFrame(Protocol.Opcode.Text, text, fin = true, mask = true)
+            expectWSFrame(Protocol.Opcode.Text, text, fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "accept an upgrade token on a later Connection field line" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequest("Connection: Upgrade\r\n", connection = "keep-alive")
+            val request = expectRequest()
+            request.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+            val upgrade = request.attribute(webSocketUpgrade).get
             responses.sendNext(upgrade.handleMessages(Flow[Message]))
 
             expectResponseWithWipedDate(

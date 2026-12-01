@@ -60,6 +60,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   protected def settings: ParserSettings
   protected def headerParser: HttpHeaderParser
   protected def isResponseParser: Boolean
+  protected def publishMergedConnectionHeader: Boolean = false
 
   /** invoked if the specified protocol is unknown */
   protected def onBadProtocol(input: ByteString): Nothing
@@ -90,6 +91,14 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
       expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
       sslSession: SSLSession): HttpMessageParser.StateResult
+
+  // Pass the combined field value to internal consumers without changing the published headers.
+  protected def parseEntityWithCombinedConnection(headers: List[HttpHeader], protocol: HttpProtocol, input: ByteString,
+      bodyStart: Int, clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
+      expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
+      sslSession: SSLSession, combinedConnection: Option[Connection]): HttpMessageParser.StateResult =
+    parseEntity(headers, protocol, input, bodyStart, clh, cth, isChunked, expect100continue, hostHeaderPresent,
+      closeAfterResponseCompletion, sslSession)
 
   protected final def initialHeaderBuffer: ListBuffer[HttpHeader] =
     if (settings.includeTlsSessionInfoHeader && tlsSessionInfoHeader != null) new ListBuffer() += tlsSessionInfoHeader
@@ -185,8 +194,17 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
           val explicitHttp10Close = protocol == `HTTP/1.0` && !isResponseParser && ch.exists(_.hasClose)
           if (explicitHttp10Close) onExplicitHttp10Close()
           val close = explicitHttp10Close || HttpMessage.connectionCloseExpected(protocol, ch)
+          if (ch.isDefined && publishMergedConnectionHeader) {
+            val merged = ch.get
+            val index = headers.indexWhere {
+              case h: Connection => h ne merged
+              case _             => false
+            }
+            if (index >= 0) headers(index) = merged
+          }
           setCompletionHandling(CompletionIsEntityStreamError)
-          parseEntity(headers.toList, protocol, input, lineEnd, clh, cth, isChunked, e100c, hh, close, lastSession)
+          parseEntityWithCombinedConnection(headers.toList, protocol, input, lineEnd, clh, cth, isChunked, e100c, hh,
+            close, lastSession, ch)
 
         case h: `Content-Length` => clh match {
             case None =>
