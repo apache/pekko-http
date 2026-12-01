@@ -54,8 +54,8 @@ connections, this does mean that these can delay the termination of your system 
 A better and more graceful solution to terminate an Apache Pekko HTTP server is to use the
 @java[@javadoc[ServerBinding.terminate(Duration)](org.apache.pekko.http.javadsl.ServerBinding#terminate-java.time.Duration-)]
 @scala[@scaladoc[ServerBinding.terminate(FiniteDuration)](org.apache.pekko.http.scaladsl.Http$$ServerBinding#terminate%28FiniteDuration%29:Future[HttpTerminated])]
-method, which not only performs the unbinding, but also
-handles replying to new incoming requests with (configurable) "terminating" HTTP responses.
+method, which unbinds the server and replies to new requests on existing HTTP/1.x connections
+with configurable "terminating" HTTP responses.
 It also allows setting a deadline after which any connections that are still alive will be shut down forcefully.
 More precisely, termination works by following these steps:
 
