@@ -46,11 +46,13 @@ import pekko.stream.{ BidiShape, Graph, RateExceededException, StreamTcpExceptio
 import pekko.util.Helpers.toRootLowerCase
 import pekko.util.{ ByteString, OptionVal }
 
-/** Internal output of the opt-in client demultiplexer. */
+/** INTERNAL API: Output of the opt-in client demultiplexer. */
+@InternalApi
 private[http2] sealed trait Http2IncomingStreamEvent {
   def streamId: Int
 }
 
+@InternalApi
 private[http2] final case class Http2PeerReset(
     streamId: Int,
     cause: pekko.http.scaladsl.model.http2.PeerClosedStreamException,
