@@ -63,5 +63,8 @@ known to be strong and match the selected representation's date exactly; tag com
 The evaluator does not read an entity or build a response. On `NOT_MODIFIED`, send a 304 with the applicable cache metadata
 for the same representation (including any `Vary` the 200 would include) and no body. `EVALUATE_RANGE` permits the caller
 to consider a modeled Range but does not make it satisfiable or turn it into a 206 response. If `DELEGATE` is returned,
-retain the request's preconditions and use the caller's existing handling. This opt-in helper does not change `conditional`
-or routing defaults.
+retain the request's preconditions and use the caller's existing handling.
+
+The routing directive was refactored to share the `If-Modified-Since` comparison with the standalone
+evaluator, with no intended change to routing behavior. The directive still requires the header date to
+be strictly before the origin's current time. The standalone evaluator does not consult a clock.
