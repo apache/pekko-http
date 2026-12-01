@@ -24,6 +24,7 @@ import static org.apache.pekko.http.javadsl.server.Directives.onSuccess;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ExecutorService;
@@ -31,17 +32,20 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.event.Logging;
 import org.apache.pekko.http.javadsl.Http;
 import org.apache.pekko.http.javadsl.ServerBinding;
 import org.apache.pekko.http.javadsl.ServerBuilder;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
+import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.SystemMaterializer;
 import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
+import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Test;
 
 public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
@@ -114,6 +118,44 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               .utf8String());
     } finally {
       executor.shutdownNow();
+    }
+  }
+
+  @Test
+  public void functionReportsExecutionContextFailuresToTheActorSystem() throws Exception {
+    TestKit logEvents = new TestKit(system());
+    RuntimeException failure = new RuntimeException("reported route callback failure");
+    try {
+      system().eventStream().subscribe(logEvents.getRef(), Logging.Error.class);
+      Route inspect =
+          extractExecutionContext(
+              ec -> {
+                ec.reportFailure(failure);
+                return complete("route-alive");
+              });
+      HttpResponse response =
+          inspect
+              .function(system(), Runnable::run)
+              .apply(HttpRequest.GET("/"))
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
+      assertEquals(StatusCodes.OK, response.status());
+      assertEquals(
+          "route-alive",
+          response
+              .entity()
+              .toStrict(5000, materializer())
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS)
+              .getData()
+              .utf8String());
+      logEvents.fishForMessage(
+          Duration.ofSeconds(5),
+          "the exact cause reported by the route execution context",
+          event -> event instanceof Logging.Error && ((Logging.Error) event).cause() == failure);
+    } finally {
+      system().eventStream().unsubscribe(logEvents.getRef(), Logging.Error.class);
+      system().stop(logEvents.getRef());
     }
   }
 
