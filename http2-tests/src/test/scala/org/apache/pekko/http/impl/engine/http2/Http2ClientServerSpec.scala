@@ -855,6 +855,72 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+
+    "isolate an application-cancelled upload in direct HTTP/2 results" in {
+      val http = Http()
+      val observedRequests = TestProbe()
+      val uploadReply = Promise[HttpResponse]()
+      val healthyReply = Promise[HttpResponse]()
+      val binding = http.newServerAt("127.0.0.1", 0).bind { request =>
+        observedRequests.ref ! request
+        if (request.method == HttpMethods.POST) uploadReply.future else healthyReply.future
+      }.futureValue
+
+      try {
+        val connection = http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+          .http2WithPriorKnowledgeAndResult[AnyRef]()
+        val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+        val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+        Source.fromPublisher(requests).via(connection).runWith(Sink.fromSubscriber(responses))
+
+        try {
+          responses.request(2)
+          val uploadContext = new Object
+          val healthyContext = new Object
+          val upload = TestPublisher.probe[ByteString]()
+          val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+          requests.sendNext(HttpRequest(method = HttpMethods.POST, uri = "/upload", entity = entity) -> uploadContext)
+          val receivedUpload = observedRequests.expectMsgType[HttpRequest]
+          receivedUpload.uri.path.toString shouldBe "/upload"
+          receivedUpload.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+          requests.sendNext(HttpRequest(uri = "/healthy") -> healthyContext)
+          val receivedHealthy = observedRequests.expectMsgType[HttpRequest]
+          receivedHealthy.uri.path.toString shouldBe "/healthy"
+          receivedHealthy.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+          // Let the application stop consuming after one chunk, before either handler returns a response.
+          val consumed = receivedUpload.entity.dataBytes.take(1).runWith(Sink.head)
+          upload.sendNext(ByteString("first upload chunk"))
+          consumed.futureValue shouldBe ByteString("first upload chunk")
+
+          val (uploadResult, returnedUploadContext) = responses.expectNext()
+          (returnedUploadContext eq uploadContext) shouldBe true
+          uploadResult match {
+            case scala.util.Failure(_: pekko.http.scaladsl.model.http2.PeerClosedStreamException) =>
+            case other                                                                            => fail(s"Expected an upload cancellation result, got $other")
+          }
+          upload.expectCancellation()
+
+          healthyReply.success(HttpResponse(entity = "healthy response"))
+          val (healthyResult, returnedHealthyContext) = responses.expectNext()
+          (returnedHealthyContext eq healthyContext) shouldBe true
+          healthyResult.isSuccess shouldBe true
+          val response = healthyResult.get
+          response.status shouldBe StatusCodes.OK
+          Unmarshal(response.entity).to[String].futureValue shouldBe "healthy response"
+
+          requests.sendComplete()
+          responses.request(1).expectComplete()
+        } finally responses.cancel()
+      } finally {
+        try binding.terminate(1.second).futureValue(timeout(3.seconds))
+        finally {
+          uploadReply.trySuccess(HttpResponse())
+          healthyReply.trySuccess(HttpResponse())
+        }
+      }
+    }
   }
 
   case class ServerRequest(request: HttpRequest, promise: Promise[HttpResponse]) {
