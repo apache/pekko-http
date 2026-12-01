@@ -516,7 +516,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
     "send an ordered session Close after the last streamed message and observe the peer Close" in {
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
-        client.open(() => session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+        client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
         client.commandsOut.sendNext(WebSocketCommand.message(TextMessage(Source.single("last"))))
         client.commandsOut.sendNext(WebSocketCommand.close(1001, "bye"))
 
@@ -533,7 +533,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
         // The peer's 1000 and reason are different from the local 1001 and reason.
         client.send(ByteString(0x88, 0x05, 0x03, 0xE8, 0x64, 0xC3, 0xA9))
-        session.peerClose.awaitResult(1.second.dilated).map(c => (c.code, c.reason)) shouldBe
+        session.peerClose.awaitResult(remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
         Some((Some(1000), "d\u00e9"))
         client.messagesIn.expectComplete()
         client.finishTransport()
@@ -596,12 +596,12 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         val session = client.startJavaSessionFlow()
         client.open(() =>
           scala.jdk.javaapi.FutureConverters.asScala(session.getUpgradeResponse())
-            .awaitResult(1.second.dilated).isValid)
+            .awaitResult(remainingOrDefault).isValid)
         client.commandsOut.sendNext(WebSocketCommand.close(1001, "bye"))
         client.expectBytes(ByteString(0x88, 0x85, 0xBB, 0x20, 0xB4, 0x60, 0xB8, 0xC9, 0xD6, 0x19, 0xDE))
         client.send(ByteString(0x88, 0x05, 0x03, 0xE8, 0x64, 0xC3, 0xA9))
         val peer = scala.jdk.javaapi.FutureConverters.asScala(session.getPeerClose())
-          .awaitResult(1.second.dilated).get()
+          .awaitResult(remainingOrDefault).get()
         peer.getCode.getAsInt shouldBe 1000
         peer.getReason shouldBe "d\u00e9"
         client.messagesIn.expectComplete()

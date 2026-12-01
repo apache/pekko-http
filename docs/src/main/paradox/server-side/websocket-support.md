@@ -222,14 +222,16 @@ A framework can adapt application Close messages without writing WebSocket frame
 WebSocket upgrade with an application flow that receives ordinary messages and emits
 `WebSocketCommand.message` or `WebSocketCommand.close`. The factory is invoked for each materialized
 session and receives its first-peer-Close result. A locally emitted Close follows previously emitted
-messages; the stack sends and acknowledges Close frames itself. It still answers incoming Ping frames
-until it receives the peer's Close.
+messages; the stack sends and acknowledges Close frames itself. While gracefully waiting for the
+peer's Close, the stack replies to incoming Ping frames with Pong within the existing close timeout.
+Sending a Pong does not extend that timeout.
 
-The peer result is an observation, not an instruction to send another Close. It distinguishes receiving a
-Close without a code from terminating without receiving a valid Close. An adapter can use it to publish
-a framework-level close event without changing the behavior of its message stream. An adapter that
-already forwards other raw control frames, or implements its own aggregation and draining, still needs to
-manage those separate concerns.
+The peer result is an observation, not an instruction to send another Close. A successful result
+distinguishes a Close without a status code from termination without an observed Close. The
+protocol-failure shutdown path does not report a peer Close. Handler setup failure can instead
+fail the peer result. An adapter can use an observed Close to publish a framework-level close event
+without changing the behavior of its message stream. An adapter that already forwards other raw control
+frames, or implements its own aggregation and draining, still needs to manage those separate concerns.
 
 ## WebSocket compression
 
