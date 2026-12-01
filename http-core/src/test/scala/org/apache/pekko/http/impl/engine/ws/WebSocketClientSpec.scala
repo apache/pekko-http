@@ -788,7 +788,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
                            |Connection: upgrade
                            |
                            |""")
-            val upgrade = response.awaitResult(1.second.dilated)
+            val upgrade = response.futureValue
             upgrade shouldBe a[ValidUpgrade]
             val responseHeaders = upgrade.response.headers
             val connectionTokens = responseHeaders.collect { case header: Connection => header.tokens }
