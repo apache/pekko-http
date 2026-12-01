@@ -195,8 +195,9 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       val range = Range(ByteRange(7, 12))
       val stale = EntityTag("stale")
 
+      // Put If-None-Match first to distinguish RFC precedence from header order.
       def request(ifMatch: EntityTag, ifNoneMatch: EntityTag): HttpRequest =
-        Get("/revision").withHeaders(range, `If-Match`(ifMatch), `If-None-Match`(ifNoneMatch))
+        Get("/revision").withHeaders(range, `If-None-Match`(ifNoneMatch), `If-Match`(ifMatch))
 
       request(stale, tag) ~!> route ~> check {
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
