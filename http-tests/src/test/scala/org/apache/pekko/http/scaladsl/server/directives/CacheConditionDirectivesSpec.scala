@@ -293,14 +293,45 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs responseHeaders
+        headers shouldEqual Nil
       }
       Put() ~> `If-Match`(tag) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs responseHeaders
+        headers shouldEqual Nil
       }
       Put() ~> ifUnmodifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
+        headers shouldEqual Nil
+      }
+    }
+
+    "omit pre-write validators on a successful PUT 204" in {
+      val route = conditional(tag, timestamp) { complete(NoContent) }
+
+      Put("/report", HttpEntity("replacement")) ~> `If-Match`(tag) ~> route ~> check {
+        status shouldEqual NoContent
+        headers shouldEqual Nil
+      }
+    }
+
+    "keep explicitly supplied response headers on a successful PUT 204" in {
+      val storedValidators = List[HttpHeader](ETag(EntityTag("stored")), `Last-Modified`(timestamp + 1000))
+      for (validator <- storedValidators) {
+        val writtenHeaders = List(validator, RawHeader("X-Revision", "2"))
+        val route = conditional(tag, timestamp) { complete(HttpResponse(NoContent, headers = writtenHeaders)) }
+
+        Put("/report", HttpEntity("replacement")) ~> `If-Match`(tag) ~> route ~> check {
+          status shouldEqual NoContent
+          headers shouldEqual writtenHeaders
+        }
+      }
+    }
+
+    "keep validator defaults on a non-successful PUT response" in {
+      val route = conditional(tag, timestamp) { complete(Conflict) }
+
+      Put("/report", HttpEntity("replacement")) ~> `If-Match`(tag) ~> route ~> check {
+        status shouldEqual Conflict
         headers should contain theSameElementsAs responseHeaders
       }
     }
