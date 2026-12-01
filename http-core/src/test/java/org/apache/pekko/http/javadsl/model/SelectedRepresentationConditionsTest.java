@@ -46,6 +46,24 @@ public class SelectedRepresentationConditionsTest {
   }
 
   @Test
+  void acceptsOptionalsOfValidatorSubtypes() {
+    Optional<org.apache.pekko.http.scaladsl.model.headers.EntityTag> tag =
+        Optional.of(new org.apache.pekko.http.scaladsl.model.headers.EntityTag("coded-r1", false));
+    DateTime modified = DateTime.create(2025, 1, 10, 12, 0, 0);
+    Optional<? extends DateTime> modifiedDate = Optional.of(modified);
+    IfNoneMatch matches =
+        IfNoneMatch.create(EntityTagRange.create(EntityTag.create("coded-r1", false)));
+    assertEquals(
+        SelectedRepresentationDecision.NOT_MODIFIED,
+        SelectedRepresentationConditions.evaluate(
+            HttpMethods.GET, List.of(matches), tag, modifiedDate));
+    assertEquals(
+        SelectedRepresentationDecision.NOT_MODIFIED,
+        SelectedRepresentationConditions.evaluate(
+            HttpMethods.HEAD, List.of(IfModifiedSince.create(modified)), tag, modifiedDate, false));
+  }
+
+  @Test
   void considersTheSelectedDateOnlyWhenIfNoneMatchIsAbsent() {
     DateTime modified = DateTime.create(2025, 1, 10, 12, 0, 0);
     IfModifiedSince since = IfModifiedSince.create(modified.plus(1000));

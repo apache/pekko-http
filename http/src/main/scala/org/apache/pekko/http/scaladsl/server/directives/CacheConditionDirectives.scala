@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.http.impl.model.ConditionalCacheValidation
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.DateTime
 import pekko.http.scaladsl.model.HttpMethods._
@@ -134,12 +135,10 @@ trait CacheConditionDirectives {
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
-            header[`If-Modified-Since`] match {
-              case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
-              case _                                                                           => step5()
-            }
-          } else step5()
+          if (isGetOrHead && ConditionalCacheValidation.isUnmodifiedSince(
+              header[`If-Modified-Since`], lastModified, CacheConditionDirectives.AcceptPastDate))
+            complete304()
+          else step5()
         def step5(): Route =
           if (method == GET && header[Range].isDefined)
             header[`If-Range`] match {
@@ -160,4 +159,8 @@ trait CacheConditionDirectives {
   }
 }
 
-object CacheConditionDirectives extends CacheConditionDirectives
+object CacheConditionDirectives extends CacheConditionDirectives {
+  // Preserve the existing conditional directive's origin-clock policy.
+  private[directives] val AcceptPastDate: DateTime => Boolean =
+    date => ConditionalCacheValidation.isBeforeOrigin(date, System.currentTimeMillis())
+}

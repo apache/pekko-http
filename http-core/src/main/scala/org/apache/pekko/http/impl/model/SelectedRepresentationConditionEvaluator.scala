@@ -19,8 +19,6 @@ package org.apache.pekko.http.impl.model
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.http.javadsl.model.SelectedRepresentationDecision
-import pekko.http.javadsl.model.SelectedRepresentationDecision._
 import pekko.http.scaladsl.model.{ DateTime, HttpHeader, HttpMethod, HttpMethods }
 import pekko.http.scaladsl.model.headers.{
   EntityTag,
@@ -34,17 +32,34 @@ import pekko.http.scaladsl.model.headers.{
 /** INTERNAL API. Shared implementation for the Scala and Java model entry points. */
 @InternalApi
 private[http] object SelectedRepresentationConditionEvaluator {
+  sealed trait Decision
+  case object Proceed extends Decision
+  case object EvaluateRange extends Decision
+  case object NotModified extends Decision
+  case object Delegate extends Decision
+
   def evaluate(
       method: HttpMethod,
       requestHeaders: Iterator[HttpHeader],
       entityTag: Option[EntityTag],
       lastModified: Option[DateTime],
-      strongLastModified: Boolean): SelectedRepresentationDecision = {
-    if (method != HttpMethods.GET && method != HttpMethods.HEAD) return DELEGATE
+      strongLastModified: Boolean): Decision =
+    evaluateWithDatePolicy(method, requestHeaders, entityTag, lastModified, strongLastModified,
+      ConditionalCacheValidation.AcceptAnyDate)
+
+  // Only the If-Modified-Since branch evaluates the caller's date policy.
+  def evaluateWithDatePolicy(
+      method: HttpMethod,
+      requestHeaders: Iterator[HttpHeader],
+      entityTag: Option[EntityTag],
+      lastModified: Option[DateTime],
+      strongLastModified: Boolean,
+      acceptIfModifiedSince: DateTime => Boolean): Decision = {
+    if (method != HttpMethods.GET && method != HttpMethods.HEAD) return Delegate
 
     var hasIfNoneMatch = false
     var matchesIfNoneMatch = false
-    var modifiedSince = Option.empty[DateTime]
+    var modifiedSince = Option.empty[`If-Modified-Since`]
     var delegateModifiedSince = false
     var hasRange = false
     var ignoreRange = false
@@ -57,25 +72,47 @@ private[http] object SelectedRepresentationConditionEvaluator {
           // The representation has already been selected, even when it does not publish a tag.
           matchesIfNoneMatch = matchesIfNoneMatch || range == EntityTagRange.`*` ||
             entityTag.exists(EntityTag.matchesRange(_, range, weakComparison = true))
-        case `If-Modified-Since`(date) if modifiedSince.isEmpty                                                => modifiedSince = Some(date)
+        case header: `If-Modified-Since` if modifiedSince.isEmpty                                              => modifiedSince = Some(header)
         case _: Range if !hasRange                                                                             => hasRange = true
         case `If-Range`(validator) if ifRange.isEmpty                                                          => ifRange = Some(validator)
         case header if header.is("if-match") || header.is("if-unmodified-since") || header.is("if-none-match") =>
-          return DELEGATE
+          return Delegate
         case header if header.is("if-modified-since")              => delegateModifiedSince = true
         case header if header.is("range") || header.is("if-range") => ignoreRange = true
         case _                                                     =>
       }
     }
 
-    if (matchesIfNoneMatch) NOT_MODIFIED
-    else if (!hasIfNoneMatch && delegateModifiedSince) DELEGATE
-    else if (!hasIfNoneMatch && modifiedSince.exists(date => lastModified.exists(_ <= date))) NOT_MODIFIED
-    else if (method != HttpMethods.GET || !hasRange || ignoreRange) PROCEED
+    if (matchesIfNoneMatch) NotModified
+    else if (!hasIfNoneMatch && delegateModifiedSince) Delegate
+    else if (!hasIfNoneMatch &&
+      ConditionalCacheValidation.isUnmodifiedSince(modifiedSince, lastModified, acceptIfModifiedSince)) NotModified
+    else if (method != HttpMethods.GET || !hasRange || ignoreRange) Proceed
     else if (ifRange.forall {
         case Left(tag)   => entityTag.exists(EntityTag.matches(_, tag, weakComparison = false))
         case Right(date) => strongLastModified && lastModified.contains(date)
-      }) EVALUATE_RANGE
-    else PROCEED
+      }) EvaluateRange
+    else Proceed
   }
+}
+
+/**
+ * INTERNAL API. Shared If-Modified-Since decision after the caller checks method and tag precedence.
+ */
+@InternalApi
+private[http] object ConditionalCacheValidation {
+  val AcceptAnyDate: DateTime => Boolean = _ => true
+
+  def isBeforeOrigin(date: DateTime, originNowEpochMillis: Long): Boolean =
+    date.clicks < originNowEpochMillis
+
+  def isUnmodifiedSince(
+      modifiedSince: Option[`If-Modified-Since`],
+      lastModified: Option[DateTime],
+      acceptDate: DateTime => Boolean): Boolean =
+    modifiedSince match {
+      case Some(`If-Modified-Since`(date)) =>
+        lastModified.isDefined && lastModified.get <= date && acceptDate(date)
+      case _ => false
+    }
 }

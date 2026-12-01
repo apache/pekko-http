@@ -19,6 +19,7 @@ package org.apache.pekko.http.javadsl.model
 
 import java.util.Optional
 
+import scala.jdk.OptionConverters._
 import scala.jdk.javaapi.CollectionConverters
 
 import org.apache.pekko
@@ -26,18 +27,24 @@ import pekko.http.impl.model.SelectedRepresentationConditionEvaluator
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.headers.EntityTag
 
-/** Java API for cache validation and range preconditions on a selected GET or HEAD representation. */
+/**
+ * Java API for cache validation and range preconditions on a selected GET or HEAD representation.
+ *
+ * @since 2.1.0
+ */
 object SelectedRepresentationConditions {
 
   /**
    * Evaluate an eligible selected GET or HEAD representation, as in the full overload, using a
    * modification date that is not presumed to be a strong validator.
+   *
+   * @since 2.1.0
    */
   def evaluate(
       method: HttpMethod,
       requestHeaders: java.lang.Iterable[? <: HttpHeader],
-      entityTag: Optional[EntityTag],
-      lastModified: Optional[DateTime]): SelectedRepresentationDecision =
+      entityTag: Optional[? <: EntityTag],
+      lastModified: Optional[? <: DateTime]): SelectedRepresentationDecision =
     evaluate(method, requestHeaders, entityTag, lastModified, strongLastModified = false)
 
   /**
@@ -50,16 +57,30 @@ object SelectedRepresentationConditions {
    * Pass the original method and the selected representation's validators. An empty Optional
    * means there is no validator of that kind, not that the representation is absent. If-None-Match
    * with a wildcard can match without an ETag. Only set `strongLastModified` when the date is known
-   * to be strong (RFC 9110 section 8.8.2.2). The caller owns earlier preconditions (DELEGATE),
-   * response metadata, and any range selection or data access.
+   * to be strong (RFC 9110 section 8.8.2.2). This helper does not parse raw headers or normalize
+   * repeated field lines; the caller must supply modeled fields that conform to the field grammar.
+   * The caller owns earlier preconditions (DELEGATE), response metadata, and any range selection
+   * or data access. Do not translate DELEGATE to an unconditional response.
+   *
+   * This evaluator does not read the system clock for If-Modified-Since. The routing directive
+   * retains its existing origin-clock cutoff.
+   *
+   * @since 2.1.0
    */
   def evaluate(
       method: HttpMethod,
       requestHeaders: java.lang.Iterable[? <: HttpHeader],
-      entityTag: Optional[EntityTag],
-      lastModified: Optional[DateTime],
+      entityTag: Optional[? <: EntityTag],
+      lastModified: Optional[? <: DateTime],
       strongLastModified: Boolean): SelectedRepresentationDecision =
     SelectedRepresentationConditionEvaluator.evaluate(
       method.asScala, CollectionConverters.asScala(requestHeaders).iterator.map(header => (header: HttpHeader).asScala),
-      entityTag.asScala, lastModified.asScala, strongLastModified)
+      entityTag.toScala.map((tag: EntityTag) => tag.asScala),
+      lastModified.toScala.map((date: DateTime) => date.asScala),
+      strongLastModified) match {
+      case SelectedRepresentationConditionEvaluator.Proceed       => SelectedRepresentationDecision.PROCEED
+      case SelectedRepresentationConditionEvaluator.EvaluateRange => SelectedRepresentationDecision.EVALUATE_RANGE
+      case SelectedRepresentationConditionEvaluator.NotModified   => SelectedRepresentationDecision.NOT_MODIFIED
+      case SelectedRepresentationConditionEvaluator.Delegate      => SelectedRepresentationDecision.DELEGATE
+    }
 }

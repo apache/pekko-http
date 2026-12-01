@@ -17,7 +17,11 @@
 
 package org.apache.pekko.http.javadsl.model;
 
-/** Result of checking a GET or HEAD request against a selected representation. */
+/**
+ * Result of checking a GET or HEAD request against a selected representation.
+ *
+ * @since 2.1.0
+ */
 public enum SelectedRepresentationDecision {
   /** Continue without applying a Range request. */
   PROCEED,
