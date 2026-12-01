@@ -111,16 +111,27 @@ object MediaRange {
     }
   }
 
+  /** INTERNAL API: render a media range as a member of an Accept field. */
+  @InternalApi private[http] object AcceptRendering extends Renderer[MediaRange] {
+    def render[R <: Rendering](r: R, mediaRange: MediaRange): r.type = mediaRange match {
+      case custom: Custom => custom.render(r, weightLast = true)
+      case _              => mediaRange.render(r)
+    }
+  }
+
   private final case class Custom(mainType: String, params: Map[String, String], qValue: Float)
       extends MediaRange with ValueRenderable {
     require(0.0f <= qValue && qValue <= 1.0f, "qValue must be >= 0 and <= 1.0")
     def matches(mediaType: MediaType) = matchesCustom(mainType, params, mediaType, ignoreNameCase = false)
     def withParams(params: Map[String, String]) = custom(mainType, params, qValue)
     def withQValue(qValue: Float) = if (qValue != this.qValue) custom(mainType, params, qValue) else this
-    def render[R <: Rendering](r: R): r.type = {
+    def render[R <: Rendering](r: R): r.type = render(r, weightLast = false)
+    def render[R <: Rendering](r: R, weightLast: Boolean): r.type = {
       r ~~ mainType ~~ '/' ~~ '*'
-      if (qValue < 1.0f) r ~~ ";q=" ~~ qValue
+      val weighted = qValue < 1.0f
+      if (weighted && !weightLast) r ~~ ";q=" ~~ qValue
       if (params.nonEmpty) params.foreach { case (k, v) => r ~~ ';' ~~ ' ' ~~ k ~~ '=' ~~# v }
+      if (weighted && weightLast) r ~~ ";q=" ~~ qValue
       r
     }
     override def isApplication = mainType == "application"

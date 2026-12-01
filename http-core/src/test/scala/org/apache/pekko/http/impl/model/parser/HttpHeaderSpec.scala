@@ -301,6 +301,20 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         Accept(MediaType.customBinary("application", "*+xml", MediaType.Compressible, params = Map("version" -> "2")))
     }
 
+    "Accept renders wildcard quality after its media parameters" in {
+      val input = "text/*;q=0.5;level=1"
+      val expected = "text/*; level=1;q=0.5"
+      val parsed = Accept.parseFromValueString(input).fold(errors => fail(errors.mkString(", ")), parsed => parsed)
+      val mediaRanges = parsed.mediaRanges.map(range => (range.mainType, range.params, range.qValue))
+      mediaRanges shouldEqual Seq(("text", Map("level" -> "1"), 0.5f))
+
+      val mediaRange = MediaRange.custom("text", Map("level" -> "1"), qValue = 0.5f)
+      ContentTypeRange(mediaRange).value shouldEqual "text/*;q=0.5; level=1"
+      Accept(mediaRange).value shouldEqual expected
+      parsed.value shouldEqual expected
+      pekko.http.javadsl.model.HttpHeader.parse("Accept", input).value() shouldEqual expected
+    }
+
     "Accept-Charset" in {
       "Accept-Charset: *" =!= `Accept-Charset`(HttpCharsetRange.`*`)
       "Accept-Charset: UTF-8" =!= `Accept-Charset`(`UTF-8`)
