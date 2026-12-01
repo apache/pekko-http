@@ -190,13 +190,15 @@ chooses a Close status and reason during the session rather than when building i
 A Close command follows any earlier messages on the same stream, including all parts of an earlier streamed
 message. It ends application sending; later commands are not sent. If the command stream completes without
 a Close command, ordinary completion settings still apply. Use `WebSocketCommand.close()` to explicitly
-send a Close without a code or reason. The client still answers incoming Ping frames until it receives
-the peer's Close.
+send a Close without a code or reason. While gracefully waiting for the peer's Close, the client
+replies to incoming Ping frames with Pong within the existing close timeout. Sending a Pong
+does not extend that timeout.
 
 The materialized session exposes the HTTP upgrade result separately from the first valid Close received
 from the peer. An absent peer result means that no valid Close was observed before the receiving side
-terminated. A Close with no status code is still an observed Close. This is not a transport-termination
-signal and does not turn a normal message-stream completion into an exception.
+terminated. A Close with no status code is still an observed Close. The protocol-failure shutdown
+path does not report a peer Close. This is not a transport-termination signal and does not turn a
+normal message-stream completion into an exception.
 
 ## webSocketClientLayer
 

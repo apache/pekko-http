@@ -45,9 +45,14 @@ object WebSocket {
 
   /**
    * Accepts a native WebSocket upgrade with an optional offered subprotocol and compression filter.
-   * The factory runs once per accepted connection on materialization. Its stage reports the first
-   * Close received from the peer, not a locally sent Close. A status without a close code is distinct
-   * from an empty result when no Close was received. Do not synchronously await it from the factory.
+   * The factory runs once per accepted connection on materialization and receives a peer Close stage.
+   * On successful completion, the stage contains the first valid Close observed from the peer,
+   * including a Close without a status code, or an empty `Optional` if no valid Close was observed.
+   * Handler setup failure can complete the stage exceptionally. No ordering is guaranteed between
+   * competing terminal events. The stage does not report a locally sent Close or confirm transport
+   * closure. Do not synchronously await it from the factory.
+   *
+   * @see #handleCommandsWith(WebSocketUpgrade,java.util.function.Function)
    *
    * @since 2.1.0
    */
