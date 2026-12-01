@@ -179,6 +179,7 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
   override def toString: String = "FrameEventParser"
 }
 
+@InternalApi
 private[ws] object FrameEventParserStage {
   private final case class MaxPayloadLength(value: Long) extends Attributes.Attribute
 
