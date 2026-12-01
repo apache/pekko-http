@@ -29,6 +29,7 @@ import scala.jdk.javaapi.FutureConverters
 import org.apache.pekko
 import pekko.annotation.ApiMayChange
 import pekko.http.RangeResponsePolicy
+import pekko.http.impl.util.JavaMapping
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ ContentType, DateTime, HttpHeader, HttpMethod, HttpResponse }
 import pekko.http.javadsl.model.headers.EntityTag
@@ -61,15 +62,16 @@ final class RangeResource private (private[http] val delegate: sd.RangeResource)
    * only supply Range and any remaining If-Range. Pass the original method (not HEAD rewritten to GET) and do not
    * consume a HEAD response's entity.
    */
-  def responseFor(method: HttpMethod, requestHeaders: java.lang.Iterable[HttpHeader]): Optional[HttpResponse] =
+  def responseFor(method: HttpMethod, requestHeaders: java.lang.Iterable[? <: HttpHeader]): Optional[HttpResponse] =
     responseFor(method, requestHeaders, RangeResponsePolicy.create())
 
   /** Like `responseFor` with an explicit policy. Returns an empty Optional for other methods. */
   def responseFor(
       method: HttpMethod,
-      requestHeaders: java.lang.Iterable[HttpHeader],
+      requestHeaders: java.lang.Iterable[? <: HttpHeader],
       policy: RangeResponsePolicy): Optional[HttpResponse] =
-    delegate.responseFor(method.asScala, requestHeaders.asScala.iterator.map(_.asScala).toList, policy)
+    delegate.responseFor(
+      method.asScala, requestHeaders.asScala.iterator.map(JavaMapping.HttpHeader.toScala).toList, policy)
       .map(response => response: HttpResponse).toJava
 }
 

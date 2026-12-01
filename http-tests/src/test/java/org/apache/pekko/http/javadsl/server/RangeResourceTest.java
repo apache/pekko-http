@@ -24,6 +24,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
+import org.apache.pekko.http.RangeResponsePolicy;
 import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpMethods;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
@@ -62,9 +63,19 @@ public class RangeResourceTest extends JUnitJupiterRouteTest {
         RangeResource.create(ContentTypes.TEXT_PLAIN_UTF8, data.size(), openReader);
 
     var range = Range.create(RangeUnits.BYTES, ByteRange.createSlice(4, 7));
-    HttpResponse plan = resource.responseFor(HttpMethods.GET, List.of(range)).orElseThrow();
+    List<Range> singleRangeHeaders = List.of(range);
+    HttpResponse plan = resource.responseFor(HttpMethods.GET, singleRangeHeaders).orElseThrow();
     assertEquals(StatusCodes.PARTIAL_CONTENT, plan.status());
     assertEquals(4L, plan.entity().getContentLengthOption().orElseThrow());
+
+    var twoSlices =
+        Range.create(RangeUnits.BYTES, ByteRange.createSlice(4, 7), ByteRange.createSlice(10, 11));
+    List<Range> policyHeaders = List.of(twoSlices);
+    RangeResponsePolicy singleRangeOnly = RangeResponsePolicy.create().withRangeCountLimit(1);
+    HttpResponse limitedPlan =
+        resource.responseFor(HttpMethods.GET, policyHeaders, singleRangeOnly).orElseThrow();
+    assertEquals(StatusCodes.RANGE_NOT_SATISFIABLE, limitedPlan.status());
+    assertEquals("bytes */26", limitedPlan.getHeader("Content-Range").orElseThrow().value());
     assertEquals(0, opened.get());
 
     runRoute(getFromRangeResource(resource), HttpRequest.GET("/").addHeader(range))
