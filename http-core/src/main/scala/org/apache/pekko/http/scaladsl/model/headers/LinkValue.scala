@@ -13,9 +13,15 @@
 
 package org.apache.pekko.http.scaladsl.model.headers
 
+import java.util.{ Locale, Optional }
+
+import scala.jdk.OptionConverters._
+
 import org.parboiled2.CharPredicate
 
 import org.apache.pekko
+import pekko.annotation.InternalApi
+import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.impl.util._
 import pekko.http.javadsl.{ model => jm }
@@ -50,6 +56,9 @@ object LinkParams {
   // Include ':' so URI-valued relations are quoted (see https://www.rfc-editor.org/rfc/rfc8288.html#section-3.3).
   // The earlier RFC 5988 quoted-form guidance did not list ':'; see https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.2 for tokens.
   private val reserved = CharPredicate(" ,;:")
+  private val standardNames = Set("rel", "anchor", "rev", "hreflang", "media", "title", "title*", "type")
+  // RFC 9110 §5.6.4: obs-text is opaque octets; quoted-pair can represent ASCII quote and backslash.
+  private val extensionValueChars = CharPredicate(CharacterClasses.HTAB, ' ' to '~', '\u0080' to '\u00ff')
 
   // A few convenience rels
   val next = rel("next")
@@ -57,6 +66,42 @@ object LinkParams {
   val first = rel("first")
   val last = rel("last")
   val blockedBy = rel("blocked-by")
+
+  /**
+   * Creates an extension attribute without a value.
+   * @since 2.1.0
+   */
+  def extension(name: String): Extension = ExtensionImpl(validateExtensionName(name), None)
+
+  /**
+   * Creates an extension attribute with the given unquoted value.
+   * The value must be representable in an HTTP quoted string, without charset conversion.
+   * This factory does not encode or decode RFC 8187 extended values.
+   * @since 2.1.0
+   */
+  def extension(name: String, value: String): Extension = {
+    require(isExtensionValue(value), "Link extension value must be representable in an HTTP quoted string")
+    ExtensionImpl(validateExtensionName(name), Some(value))
+  }
+
+  /** INTERNAL API: the name has matched a token. Return None to retain the parser's raw-header fallback. */
+  @InternalApi private[http] def parseExtension(name: String, value: Option[String]): Option[LinkParam] = {
+    val normalized = name.toLowerCase(Locale.ROOT)
+    if (!standardNames.contains(normalized) && value.forall(isExtensionValue))
+      Some(ExtensionImpl(normalized, value))
+    else None
+  }
+
+  private def isExtensionValue(value: String): Boolean =
+    value != null && extensionValueChars.matchesAll(value)
+
+  private def validateExtensionName(name: String): String = {
+    require(name != null && name.nonEmpty && CharacterClasses.tchar.matchesAll(name),
+      "Link extension name must be a token")
+    val normalized = name.toLowerCase(Locale.ROOT)
+    require(!standardNames.contains(normalized), "Use the typed factory for a standard Link parameter")
+    normalized
+  }
 
   /**
    * This can be either a bare word, an absolute URI, or a quoted, space-separated string of zero-or-more of either
@@ -142,6 +187,36 @@ object LinkParams {
     def render[R <: Rendering](r: R): r.type = {
       r ~~ "type="
       if (reserved.matchesAny(mediaType.value)) r ~~ '"' ~~ mediaType.value ~~ '"' else r ~~ mediaType.value
+    }
+  }
+
+  // Keep the new direct subtype last so it does not replace or reorder the existing cases.
+  /**
+   * An extension target attribute of a `Link` header.
+   *
+   * A parameter without a value has `valueOption == None`, while an explicitly empty value is `Some("")`.
+   * The `key` is normalized to lowercase; the value is not case-folded.
+   * The untyped `LinkParam.value` accessor returns an empty string for a valueless attribute.
+   *
+   * @since 2.1.0
+   */
+  sealed abstract class Extension extends LinkParam with jm.headers.LinkParam.Extension {
+    def valueOption: Option[String]
+
+    final override def value: AnyRef = valueOption.getOrElse("")
+
+    /** Java API: an absent value is distinct from an explicitly empty value. */
+    final override def getExtensionValueOption(): Optional[String] = valueOption.toJava
+  }
+
+  private final case class ExtensionImpl(override val key: String, valueOption: Option[String])
+      extends Extension {
+    override def render[R <: Rendering](r: R): r.type = {
+      r ~~ key
+      valueOption match {
+        case Some(s) => r ~~ '=' ~~# s
+        case None    => r
+      }
     }
   }
 }
