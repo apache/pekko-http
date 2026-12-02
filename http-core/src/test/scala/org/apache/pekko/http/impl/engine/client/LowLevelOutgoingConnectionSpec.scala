@@ -1238,6 +1238,45 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "send the request body after Early Hints and Continue, before the final response" in new TestSetup {
+        val request = HttpRequest(POST, uri = "/upload", headers = List(Expect.`100-continue`), entity = "sample")
+        requestsSub.sendNext(request)
+        expectWireData(
+          """POST /upload HTTP/1.1
+            |Expect: 100-continue
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 6
+            |
+            |""")
+
+        sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.css>; rel=preload\n\n")
+        sendWireData("HTTP/1.1 100 Continue\n\n")
+
+        // The actual upload must reach the transport before a final response is sent.
+        expectWireData("sample")
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Date: Tue, 01 Dec 2026 10:00:00 GMT
+            |Content-Length: 6
+            |Link: </report.css>; rel=preload
+            |
+            |stored""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.OK
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.headers.filter(_.is("link")).map(_.value) shouldBe List("</report.css>; rel=preload")
+        val body = response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated)
+        body shouldBe ByteString("stored")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
       "have a default entity and receive a `100 Continue` response" in new TestSetup {
         val entityParts = List("ABC", "DE", "FGH").map(ByteString(_))
         requestsSub.sendNext(HttpRequest(POST, headers = List(Expect.`100-continue`),
