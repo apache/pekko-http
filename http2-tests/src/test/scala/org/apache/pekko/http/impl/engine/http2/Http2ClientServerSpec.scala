@@ -608,15 +608,23 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
     val extensionMethod = HttpMethod.custom("UNKNOWN_TO_SERVER")
 
     "return Not Implemented for an unregistered request method without dispatching it" in new TestSetup {
-      sendClientRequest(HttpRequest(method = extensionMethod, uri = "http://www.example.com/test"))
-      expectClientResponse().status should be(StatusCodes.NotImplemented)
+      val request = HttpRequest(method = extensionMethod, uri = "http://www.example.com/test")
+      (1 to 2).foreach { _ =>
+        sendClientRequest(request)
+        val rejected = expectClientResponse()
+        rejected.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        rejected.status shouldBe StatusCodes.NotImplemented
+        rejected.entity.discardBytes().future.futureValue shouldBe Done
+      }
 
       sendClientRequest(HttpRequest(uri = "http://www.example.com/afterwards"))
       val serverRequest = expectServerRequest()
       serverRequest.request.method shouldBe HttpMethods.GET
       serverRequest.request.uri.path.toString shouldBe "/afterwards"
       serverRequest.sendResponse(HttpResponse(entity = "pong"))
-      expectClientResponse().status should be(StatusCodes.OK)
+      val accepted = expectClientResponse()
+      accepted.status shouldBe StatusCodes.OK
+      accepted.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString("pong")
     }
 
     "preserve the routing 405 and Allow for a registered method unavailable at the target" in new TestSetup {
