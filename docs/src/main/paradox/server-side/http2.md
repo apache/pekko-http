@@ -138,10 +138,12 @@ has the same scheme and authority as the original request. No request fields oth
 The application must be authoritative for that origin and supply the representation this promised GET should receive.
 A response carries at most one plan; attaching a new eligible plan replaces the previous one.
 
-A push is best effort. If it cannot start immediately, if the peer does not permit it, or if the original request is
-not eligible, only the primary response is sent. The server does not queue plans or accept a streaming
-companion entity. Attaching a plan returns a response, not an admission or delivery acknowledgement. The client can choose
-whether to accept or use the push. See [RFC 9113, §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4).
+A push is best effort. Pekko HTTP allows at most one reserved or active pushed stream per connection at a time.
+If that slot is occupied or a push otherwise cannot start immediately, the server sends only the primary response.
+The same applies if the peer does not permit the push or the original request is not eligible. The server does not
+queue plans or accept a streaming companion entity. Attaching a plan returns a response, not an admission or
+delivery acknowledgement. The client can choose whether to accept or use the push.
+See [RFC 9113, §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4).
 
 ## Flow-control window updates
 
