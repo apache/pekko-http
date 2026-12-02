@@ -97,11 +97,13 @@ Scala
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute
     org.apache.pekko.http.scaladsl.model.RequestResponseAssociation
+    org.apache.pekko.http.scaladsl.model.AttributeKeys#representationContentLength
     ```
 
 Java
 :   ```java
     org.apache.pekko.http.javadsl.ClientTransport
+    org.apache.pekko.http.javadsl.model.AttributeKeys#representationContentLength
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
