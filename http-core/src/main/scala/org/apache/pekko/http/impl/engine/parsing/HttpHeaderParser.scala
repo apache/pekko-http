@@ -615,17 +615,14 @@ private[http] object HttpHeaderParser {
       mode: IllegalResponseHeaderValueProcessingMode)(sb: JStringBuilder = null, ix: Int = start): (String, Int) = {
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
-    def headerValue = if (sb != null) sb.toString.trim else trimmedHeaderValue(input, start, ix)
 
     if (ix < limit)
       byteChar(input, ix) match {
-        case '\t'                                     => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
-        case '\r' if byteAt(input, ix + 1) == LF_BYTE =>
-          if (WSP(byteChar(input, ix + 2))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 3)
-          else (headerValue, ix + 2)
-        case '\n' =>
-          if (WSP(byteChar(input, ix + 1))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 2)
-          else (headerValue, ix + 1)
+        case '\t'                                                               => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
+        case c @ ('\r' | '\n') if c == '\n' || byteAt(input, ix + 1) == LF_BYTE =>
+          val next = ix + (if (c == '\r') 2 else 1)
+          if (WSP(byteChar(input, next))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), next + 1)
+          else (if (sb != null) sb.toString.trim else trimmedHeaderValue(input, start, ix), next)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
           val length = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4
           hhp.byteBuffer.clear()
