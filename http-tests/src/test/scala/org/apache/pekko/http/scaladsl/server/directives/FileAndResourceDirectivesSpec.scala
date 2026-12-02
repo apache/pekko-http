@@ -307,7 +307,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
             status shouldEqual StatusCodes.PartialContent
             header[`Content-Range`] shouldBe None
             val parts =
-              responseAs[Multipart.ByteRanges].toStrict(1.second.dilated).awaitResult(3.seconds.dilated).strictParts
+              responseAs[Multipart.ByteRanges].toStrict(testKitSettings.DefaultTimeout.duration).futureValue.strictParts
             parts.map(_.contentRange) shouldEqual expected.map { case (start, end) =>
               ContentRange(start, end, stored.size)
             }
@@ -334,7 +334,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           status shouldEqual StatusCodes.PartialContent
           header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(HttpEncodings.gzip))
           val parts =
-            responseAs[Multipart.ByteRanges].toStrict(1.second.dilated).awaitResult(3.seconds.dilated).strictParts
+            responseAs[Multipart.ByteRanges].toStrict(testKitSettings.DefaultTimeout.duration).futureValue.strictParts
           parts.map(_.contentRange) shouldEqual List(ContentRange(32, 39, stored.size), ContentRange(4, 8, stored.size))
           parts.map(_.entity.contentType.mediaType.value) shouldEqual List.fill(2)("image/svg+xml")
           parts.map(_.entity.data) shouldEqual List(stored.slice(32, 40), stored.slice(4, 9))
