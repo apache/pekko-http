@@ -120,20 +120,12 @@ Create a plan with a rooted relative URI, without an authority or fragment, and 
 representation. Attach the plan to the final response with the original request passed to the bound handler:
 
 Scala
-:   ```scala
-    val plan = Http2ServerPushPlan(Uri("/assets/site.css"), HttpResponse(entity = css))
-    val response = page.withHttp2ServerPush(request, plan)
-    ```
+:   @@snip[Http2ServerSpec.scala](/http2-tests/src/test/scala/org/apache/pekko/http/impl/engine/http2/Http2ServerSpec.scala) { #http2-server-push-response }
 
 Java
-:   ```java
-    HttpResponse.Http2ServerPushPlan plan =
-        HttpResponse.Http2ServerPushPlan.create(
-            Uri.create("/assets/site.css"), HttpResponse.create().withEntity(css));
-    HttpResponse response = page.withHttp2ServerPush(request, plan);
-    ```
+:   @@snip[Http2ServerPushExample.java](/http2-tests/src/test/java/org/apache/pekko/http/javadsl/Http2ServerPushExample.java) { #http2-server-push-response }
 
-Use the returned `response` as the ordinary handler result. For a supported bodyless HTTP/2 GET, the promised GET
+Use the returned response as the ordinary handler result. For a supported bodyless HTTP/2 GET, the promised GET
 has the same scheme and authority as the original request. No request fields other than the origin are inherited.
 The application must be authoritative for that origin and supply the representation this promised GET should receive.
 A response carries at most one plan; attaching a new eligible plan replaces the previous one.

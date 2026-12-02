@@ -27,7 +27,7 @@ import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.JavaMapping.Implicits._
-import pekko.http.javadsl.{ model => jm, settings => js }
+import pekko.http.javadsl.{ Http2ServerPushExample, settings => js }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
@@ -75,6 +75,13 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       ()
     } finally system.eventStream.unsubscribe(demand.ref)
   }
+
+  // #http2-server-push-response
+  private def withStylesheetPush(page: HttpResponse, request: HttpRequest, css: String): HttpResponse = {
+    val plan = Http2ServerPushPlan(Uri("/assets/site.css"), HttpResponse(entity = css))
+    page.withHttp2ServerPush(request, plan)
+  }
+  // #http2-server-push-response
 
   private def expectServerPush(
       network: Http2FrameHpackSupport, parentId: Int, childId: Int): Unit = {
@@ -267,8 +274,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
       for ((name, enabled, peerAllowsPush, javaApi) <- cases) {
         val peerPermission = Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, if (peerAllowsPush) 1 else 0)
-        name.inAssertAllStagesStopped(
-          new TestSetup(peerPermission) with RequestResponseProbes {
+        name in StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup(peerPermission) with RequestResponseProbes {
             override def settings: ServerSettings = {
               val defaults = super.settings
               if (!enabled) defaults
@@ -292,7 +299,6 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             }
 
             val parentId = 1
-            val target = Uri("/assets/site.css")
             network.sendFrame(SettingsAckFrame(Nil))
             val requestFields = Seq(
               ":method" -> "GET",
@@ -305,16 +311,10 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             request.protocol shouldBe HttpProtocols.`HTTP/2.0`
 
             val primary = HttpResponse(entity = "document")
+            val css = "stylesheet"
             val offered =
-              if (javaApi) {
-                val javaPrimary: jm.HttpResponse = primary
-                val plan = jm.HttpResponse.Http2ServerPushPlan.create(
-                  jm.Uri.create("/assets/site.css"), jm.HttpResponse.create().withEntity("stylesheet"))
-                javaPrimary.withHttp2ServerPush(request, plan).asScala
-              } else {
-                val plan = Http2ServerPushPlan(target, HttpResponse(entity = "stylesheet"))
-                primary.withHttp2ServerPush(request, plan)
-              }
+              if (javaApi) Http2ServerPushExample.withStylesheetPush(primary, request, css).asScala
+              else withStylesheetPush(primary, request, css)
             if (!enabled) (offered eq primary) shouldBe true
 
             awaitServerPushDemand(network.toNet)
@@ -333,7 +333,10 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               network.expectDecodedResponseHEADERSPairs(nextId, endStream = false) should contain(":status" -> "200")
               network.expectDATA(nextId, endStream = true, ByteString("next document"))
             }
-          })
+          }
+          val _ = setup.network.fromNet.sendComplete()
+          setup.expectGracefulCompletion()
+        }
       }
     }
 
