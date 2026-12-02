@@ -18,9 +18,6 @@ import scala.concurrent.{ ExecutionContextExecutor, Future }
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
-import pekko.annotation.InternalApi
-import pekko.http.scaladsl.Http.ServerBinding
-import pekko.http.scaladsl.ServerBuilder
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.server.directives.BasicDirectives
 import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings }
@@ -65,17 +62,6 @@ object Route {
   }
 
   /**
-   * Binds a route using the same materializer for the server binding and the initial request context.
-   * The supplied materializer replaces any materializer configured on the builder and remains caller-owned.
-   * The builder, materializer, and implicit system must belong to the same actor system.
-   *
-   * @since 2.1.0
-   */
-  def bindWithMaterializer(builder: ServerBuilder, route: Route, materializer: Materializer)(
-      implicit system: ClassicActorSystemProvider): Future[ServerBinding] =
-    builder.withMaterializer(materializer).bind(toFunction(route, materializer))
-
-  /**
    * Turns a `Route` into a server flow.
    *
    * This conversion is also implicitly available wherever a `Route` is used through [[RouteResult#routeToFlow]].
@@ -87,12 +73,15 @@ object Route {
     toFunction(route, SystemMaterializer(system).materializer)
 
   /**
-   * INTERNAL API
+   * Turns a `Route` into a handler using the supplied [[Materializer]] for the initial request context,
+   * including the default rejection and exception handlers.
+   * The materializer must belong to the implicit actor system and remains caller-owned.
+   * The actor system still supplies the execution context, logging and settings. A server binding's
+   * materializer is configured separately.
    *
-   * Same as `toFunction` but runs the route with the given [[Materializer]] instead of the system materializer.
+   * @since 2.1.0
    */
-  @InternalApi
-  private[pekko] def toFunction(route: Route, materializer: Materializer)(
+  def toFunction(route: Route, materializer: Materializer)(
       implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
     val routingLog = RoutingLog(system.classicSystem.log)
     val routingSettings = RoutingSettings(system)

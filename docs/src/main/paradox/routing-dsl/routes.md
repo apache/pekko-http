@@ -55,9 +55,12 @@ respectively. The implicit conversions from @apidoc[RouteResult] are equivalent 
 conversions and use the actor system's materializer for the route. Changing the builder's materializer
 does not change the request context of an already converted route.
 
-To use one materializer for both the server binding and the route's initial request context, call
-`Route.bindWithMaterializer(builder, route, materializer)`. The supplied materializer replaces any
-previous builder selection. If only an inner route needs a different materializer, use the
+For a standalone handler with a caller-supplied materializer in its initial request context,
+use `Route.toFunction(route, materializer)`. This does not select the binding's materializer.
+To use the same materializer in both places, call
+`builder.withMaterializer(materializer).bind(Route.toFunction(route, materializer))`.
+Use a materializer from the same actor system as the route conversion and the binding.
+If only an inner route needs a different materializer, use the
 @ref[`withMaterializer` directive](directives/basic-directives/withMaterializer.md).
 
 @@@

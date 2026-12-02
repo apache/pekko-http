@@ -69,13 +69,13 @@ class RouteResultSpec extends AnyWordSpec with Matchers {
     }
   }
 
-  "Route.bindWithMaterializer" should {
+  "Route.toFunction with an explicit materializer" should {
     "use the explicit materializer for the binding and route context" in {
       withBindingMaterializer { (actorSystem, materializer, marker) =>
         implicit val system: ActorSystem = actorSystem
         val builder = http1Builder
         assertBoundMaterializers(materializer, marker) { route =>
-          Route.bindWithMaterializer(builder, route, materializer)
+          builder.withMaterializer(materializer).bind(Route.toFunction(route, materializer))
         }
       }
     }
