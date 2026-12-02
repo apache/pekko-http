@@ -20,11 +20,11 @@ package org.apache.pekko.http.impl.engine.http2
 import java.net.InetSocketAddress
 import java.util.concurrent.ConcurrentLinkedQueue
 
-import scala.concurrent.Future
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
-import scala.util.{ Failure, Success }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -34,13 +34,24 @@ import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.javadsl.{ Http => JHttp }
 import pekko.http.javadsl.model.{ HttpRequest => JHttpRequest, StatusCode => JStatusCode }
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{
+  ContentTypes,
+  HttpEntity,
+  HttpMethods,
+  HttpProtocols,
+  HttpRequest,
+  HttpResponse,
+  StatusCodes
+}
+import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.telemetry.Http2ClientResultTelemetry
 import pekko.http.telemetry.Http2ClientResultTelemetry.{ RequestMetadata, ResponseMetadata }
 import pekko.japi.Pair
 import pekko.stream.javadsl.{ Sink => JSink, Source => JSource }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Sink, Source, Tcp }
+import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit.TestProbe
+import pekko.util.ByteString
 
 import org.scalatest.concurrent.ScalaFutures
 
@@ -91,6 +102,67 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
         status shouldBe StatusCodes.TooManyRequests
         body shouldBe "slow down"
         assertObservation(provider, binding, "/managed")
+      }
+    }
+
+    "report a real direct failure when the server application stops reading an upload" in {
+      val provider = Http2(system).telemetry.asInstanceOf[ResultRecordingTelemetry]
+      val receivedRequest = Promise[HttpRequest]()
+      val reply = Promise[HttpResponse]()
+      val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        val _ = receivedRequest.trySuccess(request)
+        reply.future
+      }.futureValue(timeout(3.seconds))
+
+      try {
+        val client = Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+        val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+        val results = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+        Source.fromPublisher(requests).via(client.http2WithPriorKnowledgeAndResult[AnyRef]())
+          .runWith(Sink.fromSubscriber(results))
+
+        try {
+          results.request(1)
+          val context = new Object
+          val upload = TestPublisher.probe[ByteString]()
+          val chunk = ByteString("first upload chunk")
+          val path = "/cancelled-upload"
+          val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+          requests.sendNext(HttpRequest(method = HttpMethods.POST, uri = path, entity = entity) -> context)
+
+          val received = receivedRequest.future.futureValue(timeout(3.seconds))
+          received.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          received.uri.path.toString shouldBe path
+          val consumed = received.entity.dataBytes.take(1).runWith(Sink.head)
+          upload.sendNext(chunk)
+          consumed.futureValue(timeout(3.seconds)) shouldBe chunk
+
+          val (result, returnedContext) = results.expectNext()
+          (returnedContext should be).theSameInstanceAs(context)
+          val cause = result.failed.get match {
+            case closed: PeerClosedStreamException => closed
+            case other                             => fail(s"Expected a peer-closed upload, got ${other.getClass.getSimpleName}")
+          }
+          cause.numericErrorCode shouldBe 0x8 // CANCEL
+          upload.expectCancellation()
+
+          requests.sendComplete()
+          results.request(1).expectComplete()
+          val (observedRequest, originalToken) = provider.requests.remove()
+          observedRequest.getUri.toString shouldBe path
+          val (token, observedCause) = provider.failures.remove()
+          token shouldBe path
+          (token should be).theSameInstanceAs(originalToken)
+          (observedCause should be).theSameInstanceAs(cause)
+          provider.requests.isEmpty shouldBe true
+          provider.responses.isEmpty shouldBe true
+          provider.failures.isEmpty shouldBe true
+        } finally results.cancel()
+      } finally {
+        try binding.terminate(1.second).futureValue(timeout(3.seconds))
+        finally {
+          val _ = reply.trySuccess(HttpResponse())
+        }
       }
     }
 
@@ -270,7 +342,7 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
   }
 
   private def assertObservation(provider: ResultRecordingTelemetry, binding: Http.ServerBinding, path: String): Unit = {
-    val request = provider.requests.remove()
+    val (request, _) = provider.requests.remove()
     request.getMethod shouldBe HttpMethods.GET
     request.getUri.toString shouldBe path
     request.getTarget.getHostString shouldBe "127.0.0.1"
@@ -289,13 +361,14 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
 
 // Loaded by the real telemetry extension, once per actor system.
 class ResultRecordingTelemetry(system: ActorSystem) extends TelemetrySpi with Http2ClientResultTelemetry[String] {
-  val requests = new ConcurrentLinkedQueue[RequestMetadata]
+  val requests = new ConcurrentLinkedQueue[(RequestMetadata, String)]
   val responses = new ConcurrentLinkedQueue[(String, ResponseMetadata)]
-  val failures = new ConcurrentLinkedQueue[Throwable]
+  val failures = new ConcurrentLinkedQueue[(String, Throwable)]
 
   override def onRequest(request: RequestMetadata): String = {
-    requests.add(request)
-    request.getUri.toString
+    val token = request.getUri.toString
+    val _ = requests.add(request -> token)
+    token
   }
 
   override def onResponse(token: String, response: ResponseMetadata): Unit = {
@@ -304,8 +377,7 @@ class ResultRecordingTelemetry(system: ActorSystem) extends TelemetrySpi with Ht
   }
 
   override def onFailure(token: String, cause: Throwable): Unit = {
-    failures.add(cause)
-    ()
+    val _ = failures.add(token -> cause)
   }
 
   override def client: BidiFlow[HttpRequest, HttpRequest, HttpResponse, HttpResponse, NotUsed] =
