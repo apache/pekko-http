@@ -45,7 +45,7 @@ public final class ExpectContinueRetryContext {
     return method;
   }
 
-  /** The application's request URI, which can be relative for a connection-level request. */
+  /** The original absolute URI supplied to the request-level API. */
   public Uri getRequestUri() {
     return requestUri;
   }

@@ -62,16 +62,20 @@ veto the retry, for example if a request signature covers the Expect field.
 Recovery is not used for other origins, streamed request entities, non-idempotent methods,
 or requests that supply their own Host or raw request target. They follow the usual
 `singleRequest` path. When a retry is not selected, the original response is returned without
-consuming its entity. The positive retry budget bounds the dedicated attempts and disposal of
-a replaced response. If that disposal or the second attempt fails, the request function fails
+consuming its entity. The positive retry budget bounds the wait for the first dedicated attempt's
+final response to become available, even if no retry is attempted. If a retry is selected, the
+remaining budget also covers disposal of the first response and the wait for the second attempt's
+final response to become available. The budget does not limit consumption of the response entity
+returned to the caller. If disposal or the second attempt fails, the request function fails
 instead of returning a partially consumed response or issuing another attempt. As with
 `singleRequest`, the caller must consume or discard the returned entity.
 
 Dedicated attempts still use the effective client connection settings for the origin. They bypass
 the pool's `max-connections`, `max-open-requests`, `max-retries` and
-`response-entity-subscription-timeout`. Limit the number of concurrent requests at the caller
-and consume or discard each returned entity promptly. These pool settings still apply when the
-function delegates to `singleRequest`.
+`response-entity-subscription-timeout`. Instrumentation attached to `singleRequest` or pooled
+request dispatch does not observe the dedicated attempts. Limit the number of concurrent requests
+at the caller and consume or discard each returned entity promptly. Requests delegated to
+`singleRequest` still use the usual pool settings and instrumentation.
 
 Scala
 :   @@snip [HttpClientExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/HttpClientExampleSpec.scala) { #expect-continue-retry-example }
