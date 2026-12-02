@@ -198,6 +198,42 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
+    "preserve application-selected Accept-Ranges advice over HTTP/1.1" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val advice = Map(
+        Uri.Path("/bytes") -> headers.`Accept-Ranges`(headers.RangeUnits.Bytes),
+        Uri.Path("/none") -> headers.`Accept-Ranges`())
+
+      val handler = Flow[HttpRequest].map { request =>
+        HttpResponse(headers = advice.get(request.uri.path).toList, entity = "Report ready")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        for ((uri, expected) <- List("/bytes" -> Some("bytes"), "/none" -> Some("none"), "/omitted" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[headers.`Accept-Ranges`].map(_.value) shouldBe expected
+          response.headers.filter(_.is("accept-ranges")).map(_.value) shouldBe expected.toList
+          body shouldBe ByteString("Report ready")
+        }
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
+    }
+
     "preserve GET response bodies on a connection reused for HEAD" in Utils.assertAllStagesStopped {
       val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
