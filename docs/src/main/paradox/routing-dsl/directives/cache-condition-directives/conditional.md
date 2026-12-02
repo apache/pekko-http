@@ -60,9 +60,10 @@ known to be strong and match the selected representation's date exactly; tag com
 [RFC 9110 §8.8.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.2.2) and
 [RFC 9110 §13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
 
-The evaluator does not read an entity or build a response. On `NOT_MODIFIED`, send a 304 with the applicable cache metadata
-for the same representation (including any `Vary` the 200 would include) and no body. `EVALUATE_RANGE` permits the caller
-to consider a modeled Range but does not make it satisfiable or turn it into a 206 response. If `DELEGATE` is returned,
+The evaluator does not read an entity or build a response. On @scala[`NotModified`]@java[`NOT_MODIFIED`],
+send a 304 with the applicable cache metadata for the same representation (including any `Vary` the 200 would include)
+and no body. @scala[`EvaluateRange`]@java[`EVALUATE_RANGE`] permits the caller to consider a modeled Range but
+does not make it satisfiable or turn it into a 206 response. If @scala[`Delegate`]@java[`DELEGATE`] is returned,
 retain the request's preconditions and use the caller's existing handling.
 
 The routing directive was refactored to share the `If-Modified-Since` comparison with the standalone
