@@ -183,6 +183,41 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "round-trip ordinary initial fields through both HTTP/2 stacks" in
+    StreamTestKit.assertAllStagesStopped {
+      import pekko.http.scaladsl.settings.ServerSettings
+
+      val requestSeen = Promise[HttpRequest]()
+      val handler = Http2Blueprint.handleWithStreamIdHeader(1) { request =>
+        requestSeen.success(request)
+        Future.successful(HttpResponse().addHeader(RawHeader("x-end-to-end", "from-server")))
+      }(system.dispatcher)
+      val server = handler.join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+        telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()(system)))
+      val client = Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry)
+
+      val request = Get("http://www.example.com/ordinary").addHeader(RawHeader("x-end-to-end", "from-client"))
+      // Keep the request source open while awaiting the response.
+      val (requestCompletion, responseFuture) = Source.single(request)
+        .concatMat(Source.maybe[HttpRequest])(Keep.right)
+        .via(client.join(server))
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      try {
+        // The stock parsers require the pseudo-header fields to precede these ordinary fields.
+        val response = responseFuture.futureValue
+        response.status shouldBe StatusCodes.OK
+        response.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-server")
+        val receivedRequest = requestSeen.future.futureValue
+        receivedRequest.method shouldBe GET
+        receivedRequest.uri shouldBe Uri("http://www.example.com/ordinary")
+        receivedRequest.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-client")
+      } finally {
+        requestCompletion.trySuccess(None)
+      }
+    }
+
     "retain uploads and sibling responses after ordinary interim statuses" in
     StreamTestKit.assertAllStagesStopped {
       val setup = new TestSetup with NetProbes
