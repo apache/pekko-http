@@ -42,13 +42,14 @@ object VirtualThreadServerExample {
   def main(args: Array[String]): Unit = {
     implicit val system: ActorSystem = ActorSystem("direct-style")
     try Using.resource(Executors.newVirtualThreadPerTaskExecutor()) { executor =>
-      val binding = Await.result(bind("127.0.0.1", 8080, executor) { request =>
-        request.discardEntityBytes()
-        HttpResponse(entity = s"Hello from ${request.uri.path}")
-      }, Duration.Inf)
-      try StdIn.readLine(s"Listening on ${binding.localAddress}. Press ENTER to stop.\n")
-      finally Await.result(binding.terminate(10.seconds), Duration.Inf)
-    } finally Await.result(system.terminate(), Duration.Inf)
+        val binding = Await.result(bind("127.0.0.1", 8080, executor) { request =>
+            request.discardEntityBytes()
+            HttpResponse(entity = s"Hello from ${request.uri.path}")
+          }, Duration.Inf)
+        try StdIn.readLine(s"Listening on ${binding.localAddress}. Press ENTER to stop.\n")
+        finally Await.result(binding.terminate(10.seconds), Duration.Inf)
+      }
+    finally Await.result(system.terminate(), Duration.Inf)
   }
   // #direct-style
 }
