@@ -15,7 +15,7 @@ package docs.http.scaladsl
 
 import org.apache.pekko
 import pekko.http.impl.util.ExampleHttpContexts
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCode, StatusCodes }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 
 //#bindAndHandleSecure
 import scala.concurrent.Future
@@ -80,30 +80,6 @@ object Http2Spec {
     // #http2ClientWithPriorKnowledge
   }
 
-  // #http2EarlyHintsObserver
-  def observeEarlyHints(host: String)(implicit system: ActorSystem): Future[StatusCode] = {
-    import scala.util.Failure
-
-    import org.apache.pekko.http.scaladsl.model.EarlyHintsObserver
-    import org.apache.pekko.stream.scaladsl.{ Sink, Source }
-
-    import system.dispatcher
-
-    val observer = EarlyHintsObserver.source(8)
-      .to(Sink.foreach(hint => println(hint.headers)))
-      .run()
-    val request = HttpRequest(uri = "/").addAttribute(EarlyHintsObserver.attributeKey, observer)
-
-    Source.single(request)
-      .via(Http().connectionTo(host).http2())
-      .mapAsync(1) { response =>
-        response.discardEntityBytes().future.map(_ => response.status)
-      }
-      .runWith(Sink.head)
-      .andThen { case Failure(_) => observer.complete() }
-  }
-  // #http2EarlyHintsObserver
-
   {
     // #trailingHeaders
     import org.apache.pekko
@@ -117,5 +93,113 @@ object Http2Spec {
     HttpResponse(StatusCodes.OK, entity = HttpEntity.Strict(ContentTypes.`text/plain(UTF-8)`, ByteString("Tralala")))
       .addAttribute(trailer, Trailer(RawHeader("name", "value")))
     // #trailingHeaders
+  }
+}
+
+private[scaladsl] object Http2EarlyHintsExample {
+  // #http2EarlyHintsObserver
+  import scala.concurrent.Future
+  import scala.util.Failure
+
+  import org.apache.pekko.Done
+  import org.apache.pekko.actor.ActorSystem
+  import org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder
+  import org.apache.pekko.http.scaladsl.model.{ EarlyHintsObserver, HttpRequest, StatusCode }
+  import org.apache.pekko.stream.scaladsl.{ Keep, Sink, Source }
+  import org.apache.pekko.util.ByteString
+
+  def observeEarlyHints(
+      connection: OutgoingConnectionBuilder,
+      entitySink: Sink[ByteString, Future[Done]])(
+      implicit system: ActorSystem): (Future[StatusCode], Future[Done]) = {
+    import system.dispatcher
+
+    val (observer, hintsDone) = EarlyHintsObserver.source(8)
+      .toMat(Sink.foreach(hint => println(hint.headers)))(Keep.both)
+      .run()
+    val request = HttpRequest(uri = "/").addAttribute(EarlyHintsObserver.attributeKey, observer)
+
+    val responseStatus = Source.single(request)
+      .via(connection.http2())
+      .mapAsync(1) { response =>
+        response.entity.dataBytes.runWith(entitySink).map(_ => response.status)
+      }
+      .runWith(Sink.head)
+      .andThen { case Failure(_) => observer.complete() }
+
+    (responseStatus, hintsDone)
+  }
+  // #http2EarlyHintsObserver
+}
+
+class Http2EarlyHintsExampleSpec extends org.apache.pekko.testkit.PekkoSpec with org.scalatest.concurrent.ScalaFutures {
+  import scala.concurrent.Promise
+  import scala.concurrent.duration._
+  import scala.jdk.FutureConverters._
+
+  import pekko.Done
+  import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocol, HttpProtocols }
+  import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
+  import pekko.stream.scaladsl.{ Sink, Source }
+  import pekko.util.ByteString
+
+  override implicit val patience: PatienceConfig = PatienceConfig(5.seconds, 15.millis)
+
+  "The HTTP/2 Early Hints guide" should {
+    for (language <- Seq("Scala", "Java")) {
+      s"complete the $language observer before the streamed response entity finishes" in {
+        import system.dispatcher
+
+        val requestProtocol = Promise[HttpProtocol]()
+        val bodyTail = Promise[ByteString]()
+        val binding = Http().newServerAt("127.0.0.1", 0)
+          .enableHttps(ExampleHttpContexts.exampleServerContext)
+          .withSettings(ServerSettings(system).withEnableHttp2(true))
+          .bindSync { request =>
+            val _ = requestProtocol.trySuccess(request.protocol)
+            val body = Source.single(ByteString("early ")).concat(Source.future(bodyTail.future))
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, 10L, body))
+          }
+          .futureValue
+
+        try {
+          val host = "pekko.example.org"
+          val port = binding.localAddress.getPort
+          val context = ExampleHttpContexts.exampleClientContext
+          val settings = ClientConnectionSettings(system)
+            .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+          val receivedBody = Promise[ByteString]()
+          val entitySink: Sink[ByteString, Future[Done]] = Sink.fold[ByteString, ByteString](ByteString.empty)(_ ++ _)
+            .mapMaterializedValue { consumed =>
+              val _ = receivedBody.completeWith(consumed)
+              consumed.map(_ => Done)
+            }
+
+          val observation: (Future[pekko.http.javadsl.model.StatusCode], Future[Done]) =
+            if (language == "Scala") {
+              val connection = Http().connectionTo(host).toPort(port)
+                .withCustomHttpsConnectionContext(context).withClientConnectionSettings(settings)
+              Http2EarlyHintsExample.observeEarlyHints(connection, entitySink)
+            } else {
+              val connection = pekko.http.javadsl.Http.get(system).connectionTo(host).toPort(port)
+                .withCustomHttpsConnectionContext(context).withClientConnectionSettings(settings)
+              val javaSink = entitySink.mapMaterializedValue(_.asJava).asJava[ByteString]
+              val result = docs.http.javadsl.Http2Test.observeEarlyHints(system, connection, javaSink)
+              (result.first.asScala, result.second.asScala)
+            }
+
+          val (status, hintsDone) = observation
+          requestProtocol.future.futureValue shouldBe HttpProtocols.`HTTP/2.0`
+          // The client must settle the hint sink while the response entity is still streaming.
+          hintsDone.futureValue shouldBe Done
+          bodyTail.success(ByteString("body"))
+          status.futureValue.intValue() shouldBe 200
+          receivedBody.future.futureValue shouldBe ByteString("early body")
+        } finally {
+          val _ = bodyTail.trySuccess(ByteString("body"))
+          binding.terminate(1.second).futureValue
+        }
+      }
+    }
   }
 }

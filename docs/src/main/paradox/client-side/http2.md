@@ -75,9 +75,10 @@ The Apache Pekko HTTP client doesn't support HTTP/1 to HTTP/2 negotiation over p
 The HTTP/2 client normally emits only the final response. To also observe [103 Early Hints](https://www.rfc-editor.org/rfc/rfc8297.html#section-2),
 materialize a bounded `EarlyHintsObserver` source and attach the observer to the request as a local attribute:
 
-This example sends one request over a direct TLS HTTP/2 connection. Use a host that supports HTTP/2.
-It drains the final response entity before returning the status. Hint handling runs independently. If the response
-stream fails, the application closes the observer so that queued hints can drain.
+Pass a connection builder for a TLS origin that supports HTTP/2. Use `Sink.ignore` in Scala or
+`Sink.ignore()` in Java if you only need to drain the final entity. The first result returns the status after the
+entity sink finishes. The second tracks completion of the hint sink independently. If the response stream fails,
+the application closes the observer so that queued hints can drain.
 
 Scala
 :   @@snip[Http2Spec.scala](/docs/src/test/scala/docs/http/scaladsl/Http2Spec.scala) { #http2EarlyHintsObserver }
