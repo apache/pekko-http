@@ -1769,7 +1769,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.requestOut.sendComplete()
           network.expect[GoAwayFrame]() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
           user.responseIn.ensureSubscription()
-          user.responseIn.expectNoMessage(100.millis)
+          // The precise deadline is checked with a controlled clock in Http2ClientPendingAdmissionSpec.
           expectGracefulCompletion()
         })
 
