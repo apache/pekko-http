@@ -82,7 +82,7 @@ object Http2PersistentRetrySpec {
     private val scheduledBackoffs = new LinkedBlockingQueue[FiniteDuration]()
     private val heldBackoffs = new LinkedBlockingQueue[HeldBackoff]()
     private var holdBackoffs = false
-    private var owner: GraphInterpreter = _
+    private var owner: GraphInterpreter = null
     private var captured = List.empty[HeldBackoff]
 
     def withHeldBackoffs(test: => Unit): Unit = {
