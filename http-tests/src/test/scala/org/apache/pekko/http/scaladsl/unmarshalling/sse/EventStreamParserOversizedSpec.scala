@@ -337,6 +337,14 @@ final class EventStreamParserOversizedSpec extends AsyncWordSpec with Matchers w
         }
     }
 
+    "count preserved empty data lines toward max-event-size" in {
+      val input = ByteString("data:\ndata:x\ndata:y\n\ndata:z\n\n")
+      Source.single(input)
+        .via(EventStreamParser(64, 12, emitEmptyEvents = false, OversizedSseStrategy.Truncate))
+        .runWith(Sink.seq)
+        .map(_ shouldBe Vector(ServerSentEvent("\nx"), ServerSentEvent("z")))
+    }
+
     "send oversized SSE events to dead letters and continue processing with DeadLetter strategy (max-event-size)" in {
       val oversizedEventData = ByteString(
         s"""data: before

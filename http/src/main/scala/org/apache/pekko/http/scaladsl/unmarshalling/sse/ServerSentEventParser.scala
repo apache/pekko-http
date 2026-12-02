@@ -30,8 +30,8 @@ private object ServerSentEventParser {
 
   object PosInt {
     def unapply(s: String): Option[Int] =
-      try { Some(s.trim.toInt) }
-      catch { case _: NumberFormatException => None }
+      if (s.nonEmpty && s.forall(c => c >= '0' && c <= '9')) s.toIntOption
+      else None
   }
 
   final class Builder {
@@ -71,6 +71,9 @@ private object ServerSentEventParser {
 
     def hasData: Boolean =
       data.nonEmpty
+
+    def shouldEmit(emitEmptyEvents: Boolean): Boolean =
+      hasData && (emitEmptyEvents || data.head.nonEmpty || data.size > 1)
 
     def size: Int =
       _size
@@ -165,19 +168,19 @@ private final class ServerSentEventParser(
           }
           builder.reset()
         } else if (line.isEmpty) { // An event is terminated with a new line. Complete what has been collected and publish.
-          if (builder.hasData) { // Events without data are ignored according to the spec
+          if (builder.shouldEmit(emitEmptyEvents)) {
             val event = builder.build()
             push(out, event)
           } else pull(in)
           builder.reset()
         } else { // Size is under limit. keep building event
           line match {
-            case Id                                                    => builder.setId("")
-            case Field(Data, data) if data.nonEmpty || emitEmptyEvents => builder.appendData(data)
-            case Field(EventType, t) if t.nonEmpty                     => builder.setType(t)
-            case Field(Id, id)                                         => builder.setId(id)
-            case Field(Retry, s @ PosInt(r)) if r >= 0                 => builder.setRetry(r, s.length)
-            case _                                                     => // ignore according to spec
+            case Id                                => builder.setId("")
+            case Field(Data, data)                 => builder.appendData(data)
+            case Field(EventType, t) if t.nonEmpty => builder.setType(t)
+            case Field(Id, id)                     => builder.setId(id)
+            case Field(Retry, s @ PosInt(r))       => builder.setRetry(r, s.length)
+            case _                                 => // ignore according to spec
           }
           pull(in)
         }
