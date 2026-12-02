@@ -25,11 +25,12 @@ import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
-import scala.util.Failure
+import scala.util.{ Failure, Success }
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ActorSystem
+import pekko.event.{ BusLogging, DefaultLoggingFilter, Logging, LoggingAdapter }
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.javadsl.{ Http => JHttp }
 import pekko.http.javadsl.model.{ HttpRequest => JHttpRequest, StatusCode => JStatusCode }
@@ -38,6 +39,7 @@ import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocols, HttpRequest, Http
 import pekko.japi.Pair
 import pekko.stream.javadsl.{ Sink => JSink, Source => JSource }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Sink, Source, Tcp }
+import pekko.testkit.TestProbe
 
 import org.scalatest.concurrent.ScalaFutures
 
@@ -91,6 +93,64 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
         body shouldBe "slow down"
         assertObservation(provider, binding, "/managed")
       }
+    }
+
+    "isolate provider and diagnostic exceptions from successful correlated results" in {
+      val probe = TestProbe()
+      val response = HttpResponse(StatusCodes.OK, protocol = HttpProtocols.`HTTP/2.0`, entity = "ordinary result")
+      val localResult = Flow[HttpRequest].map[Http2Blueprint.ClientResult] { request =>
+        Right(response.withAttributes(request.attributes))
+      }
+
+      def check(failOnRequest: Boolean, log: LoggingAdapter): Throwable = {
+        val cause = new IllegalStateException("ordinary provider exception")
+        val observer = new Http2ClientResultTelemetry {
+          override def onRequest(request: RequestMetadata): Optional[AnyRef] =
+            if (failOnRequest) throw cause else Optional.of[AnyRef]("ordinary token")
+          override def onResponse(token: Optional[AnyRef], response: ResponseMetadata): Unit =
+            if (!failOnRequest) throw cause
+          override def onFailure(token: Optional[AnyRef], failure: Throwable): Unit = ()
+        }
+
+        val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, NotUsed](
+          localResult, observer, InetSocketAddress.createUnresolved("example.org", 80), false, log)
+        val context = new Object
+        val (result, emittedContext) = Source.single(HttpRequest(uri = "/ordinary") -> context)
+          .via(flow).runWith(Sink.head).futureValue
+
+        (emittedContext should be).theSameInstanceAs(context)
+        result.map(_.status) shouldBe Success(StatusCodes.OK)
+        result.map(_.protocol) shouldBe Success(HttpProtocols.`HTTP/2.0`)
+        result.map(_.entity) shouldBe Success(response.entity)
+        cause
+      }
+
+      def checkEvent(failOnRequest: Boolean, phase: String): Unit = {
+        val cause = check(failOnRequest, system.log)
+        val _ = probe.fishForMessage(3.seconds) {
+          case error: Logging.Error =>
+            (error.cause eq cause) && error.message == s"HTTP/2 client result telemetry failed while observing $phase"
+          case _ => false
+        }
+      }
+
+      val _ = system.eventStream.subscribe(probe.ref, classOf[Logging.Error])
+      try {
+        checkEvent(failOnRequest = true, phase = "a request")
+        checkEvent(failOnRequest = false, phase = "a result")
+      } finally system.eventStream.unsubscribe(probe.ref)
+
+      val attempted = new ConcurrentLinkedQueue[Throwable]
+      val throwingLog = new BusLogging(system.eventStream, "http2-result-telemetry-test", getClass,
+        new DefaultLoggingFilter(() => Logging.ErrorLevel)) {
+        override protected def notifyError(cause: Throwable, message: String): Unit = {
+          val _ = attempted.add(cause)
+          throw new IllegalStateException("ordinary log adapter exception")
+        }
+      }
+      val requestCause = check(failOnRequest = true, log = throwingLog)
+      val resultCause = check(failOnRequest = false, log = throwingLog)
+      attempted.asScala.toList shouldBe List(requestCause, resultCause)
     }
 
     "pass through correlated component failures when a hook throws or the token is absent" in {

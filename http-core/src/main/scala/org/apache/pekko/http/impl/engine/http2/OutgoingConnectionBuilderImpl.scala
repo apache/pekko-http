@@ -104,6 +104,11 @@ private[pekko] object OutgoingConnectionBuilderImpl {
 
   private final class ResultObservation[T](val context: T, val token: Option[Optional[AnyRef]])
 
+  // A custom logging adapter must not fail the result flow while reporting an observer failure.
+  private def reportObservationFailure(log: LoggingAdapter, cause: Throwable, message: String): Unit =
+    try log.error(cause, message)
+    catch { case NonFatal(_) => () }
+
   // Wrap the already-correlated flow. There is still a single downstream path for real results.
   private[http2] def observeResult[T, M](
       flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M],
@@ -117,8 +122,8 @@ private[pekko] object OutgoingConnectionBuilderImpl {
           try Option(telemetry.onRequest(new Http2ClientResultTelemetry.RequestMetadata(
               request.method, request.getUri, remote, secure)))
           catch {
-            case NonFatal(_) =>
-              log.debug("HTTP/2 client result telemetry failed while observing a request")
+            case NonFatal(cause) =>
+              reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a request")
               None
           }
         (request, new ResultObservation(context, token))
@@ -134,7 +139,8 @@ private[pekko] object OutgoingConnectionBuilderImpl {
               case Failure(cause) => telemetry.onFailure(token, cause)
             }
           } catch {
-            case NonFatal(_) => log.debug("HTTP/2 client result telemetry failed while observing a result")
+            case NonFatal(cause) =>
+              reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a result")
           }
         }
         (result, observation.context)
