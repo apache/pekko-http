@@ -321,6 +321,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       val gzipFile = Files.createTempFile("pekko-http-gzip", ".txt.gz")
       val identityTag = EntityTag("identity-v1")
       val gzipTag = EntityTag("gzip-v1")
+      val gzipModifiedAt = DateTime(2020, 1, 2, 3, 4, 6)
       val body = "asset content"
       val gzipAccepted = `Accept-Encoding`(HttpEncodings.gzip)
       val vary = RawHeader("Vary", "Accept-Encoding")
@@ -330,6 +331,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         val gzipOut = new java.util.zip.GZIPOutputStream(Files.newOutputStream(gzipFile))
         try gzipOut.write(bytes)
         finally gzipOut.close()
+        Files.setLastModifiedTime(gzipFile, FileTime.fromMillis(gzipModifiedAt.clicks))
 
         val route = getFromFileWithPrecompressedGzip(
           file.toFile, identityTag, gzipFile.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
@@ -364,6 +366,31 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
             response.entity shouldEqual HttpEntity.Empty
           }
         }
+        val futureDate = `If-Modified-Since`(DateTime(2100, 1, 1))
+        val futureDateRequests = List(
+          Get().withHeaders(gzipAccepted, futureDate),
+          Get().withHeaders(gzipAccepted, `If-Match`(EntityTagRange(gzipTag)), futureDate))
+        for (req <- futureDateRequests) {
+          req ~> route ~> check {
+            status shouldEqual StatusCodes.OK
+            header[ETag] shouldEqual Some(ETag(gzipTag))
+            responseAs[Array[Byte]].toSeq shouldEqual Files.readAllBytes(gzipFile).toSeq
+          }
+        }
+
+        val pastDate = `If-Modified-Since`(gzipModifiedAt)
+        val pastDateRequests = List(
+          Get().withHeaders(gzipAccepted, pastDate),
+          Get().withHeaders(gzipAccepted, `If-Match`(EntityTagRange(gzipTag)), pastDate))
+        for (req <- pastDateRequests) {
+          req ~> route ~> check {
+            status shouldEqual StatusCodes.NotModified
+            header[ETag] shouldEqual Some(ETag(gzipTag))
+            header[`Last-Modified`] shouldEqual Some(`Last-Modified`(gzipModifiedAt))
+            response.entity shouldEqual HttpEntity.Empty
+          }
+        }
+
         val earlierPrecondition = Get().withHeaders(
           gzipAccepted, `If-Match`(EntityTagRange(identityTag)), revalidation)
         earlierPrecondition ~> route ~> check {
