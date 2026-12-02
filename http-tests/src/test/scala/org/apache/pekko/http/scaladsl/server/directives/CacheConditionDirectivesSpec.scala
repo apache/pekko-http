@@ -14,10 +14,14 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.testkit._
 
 class CacheConditionDirectivesSpec extends RoutingSpec {
 
@@ -139,7 +143,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "evaluate standalone modeled QUERY If-Match tag lists with strong comparison" in {
+    "evaluate modeled QUERY If-Match tag lists with strong comparison" in {
       val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
       val route = query { conditional(tag, timestamp) { complete("query-result") } }
       val first = `If-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
@@ -153,13 +157,13 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       request.withHeaders(first, weakLater) ~> route ~> check {
         status shouldEqual PreconditionFailed
       }
-      // A date condition keeps the request on the existing evaluator.
       request.withHeaders(first, later, `If-Unmodified-Since`(timestamp - 1000)) ~> route ~> check {
-        status shouldEqual PreconditionFailed
+        status shouldEqual OK
+        responseAs[String] shouldEqual "query-result"
       }
     }
 
-    "evaluate standalone modeled QUERY If-None-Match tag lists with weak comparison" in {
+    "evaluate modeled QUERY If-None-Match tag lists with weak comparison" in {
       val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
       val route = query { conditional(tag, timestamp) { complete("query-result") } }
       val first = `If-None-Match`(EntityTagRange(EntityTag("previous"), EntityTag("older")))
@@ -173,10 +177,53 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         status shouldEqual OK
         responseAs[String] shouldEqual "query-result"
       }
-      // A date condition keeps the request on the existing evaluator.
-      request.withHeaders(first, later, ifModifiedSince) ~> route ~> check {
-        status shouldEqual OK
-        responseAs[String] shouldEqual "query-result"
+      val note = new CustomHeader {
+        override def name: String = "X-Note"
+        override def value: String = "example"
+        override def renderInRequests(): Boolean = true
+        override def renderInResponses(): Boolean = false
+      }
+      for (additional <- List[HttpHeader](ifModifiedSince, note)) {
+        request.withHeaders(first, later, additional) ~> route ~> check {
+          status shouldEqual PreconditionFailed
+        }
+      }
+    }
+
+    "apply repeated modeled tag lists on GET, HEAD, and PUT" in {
+      val unrelated = EntityTagRange(EntityTag("previous"), EntityTag("older"))
+      val strongMatch = EntityTagRange(EntityTag("another"), tag)
+      val weakMatch = EntityTagRange(EntityTag("another"), tag.copy(weak = true))
+      val earlier = timestamp - 1000
+      val route = conditional(tag, timestamp) { complete("current revision") }
+      val matchHeaders = List(`If-Match`(unrelated), `If-Match`(strongMatch), `If-Unmodified-Since`(earlier))
+      val noneMatchHeaders = List(`If-None-Match`(unrelated), `If-None-Match`(weakMatch), `If-Modified-Since`(earlier))
+
+      Get().withHeaders(`If-Unmodified-Since`(earlier)) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      val wireRoute = extractRequest { request =>
+        val matchLines = request.headers.collect {
+          case `If-Match`(EntityTagRange.Default(tags)) => tags.map(_.tag)
+        }
+        matchLines shouldEqual List(List("previous", "older"), List("another", "fresh"))
+        request.header[`If-Unmodified-Since`].isDefined shouldBe true
+        route
+      }
+      locally {
+        implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+        Get().withHeaders(matchHeaders) ~!> wireRoute ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual OK
+          responseAs[String] shouldEqual "current revision"
+        }
+      }
+      Head().withHeaders(noneMatchHeaders) ~> route ~> check {
+        status shouldEqual NotModified
+        header[ETag] shouldBe Some(ETag(tag))
+      }
+      Put("/report", HttpEntity("replacement")).withHeaders(noneMatchHeaders) ~> route ~> check {
+        status shouldEqual PreconditionFailed
       }
     }
 

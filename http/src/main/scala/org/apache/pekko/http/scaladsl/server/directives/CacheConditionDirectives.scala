@@ -15,7 +15,6 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
-import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.DateTime
 import pekko.http.scaladsl.model.HttpMethods._
@@ -108,10 +107,33 @@ trait CacheConditionDirectives {
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
+        // The first modeled field was already compared. Only combine additional concrete tag lists.
+        def matchesAdditionalTagRanges(name: String, tag: EntityTag, weakComparison: Boolean): Boolean = {
+          val fields = request.headers.iterator
+          var seenFirst = false
+          var matched = false
+          while (fields.hasNext) {
+            val field = fields.next()
+            if (field.is(name)) {
+              val range = field match {
+                case `If-Match`(range: EntityTagRange.Default)      => range
+                case `If-None-Match`(range: EntityTagRange.Default) => range
+                case _                                              => return false
+              }
+              if (!seenFirst) seenFirst = true
+              else if (!matched) matched = matchesRange(tag, range, weakComparison)
+            }
+          }
+          matched
+        }
+
         def step1(): Route =
           header[`If-Match`] match {
             case Some(`If-Match`(im)) if eTag.isDefined =>
-              if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
+              val tag = eTag.get
+              val matched = matchesRange(tag, im, weakComparison = false) ||
+                matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
+              if (matched) step3() else complete412()
             case _ => step2()
           }
         def step2(): Route =
@@ -122,7 +144,10 @@ trait CacheConditionDirectives {
         def step3(): Route =
           header[`If-None-Match`] match {
             case Some(`If-None-Match`(inm)) if eTag.isDefined =>
-              if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
+              val tag = eTag.get
+              val matched = matchesRange(tag, inm, weakComparison = true) ||
+                matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
+              if (!matched) step5()
               else if (isGetOrHead) complete304()
               else complete412()
             case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
@@ -155,70 +180,7 @@ trait CacheConditionDirectives {
           else step6()
         def step6(): Route = addResponseHeaders(route)
 
-        def evaluateQueryTagLists(selectedTag: EntityTag): Route = {
-          // The public EntityTag constructor does not enforce the opaque-tag alphabet.
-          val visibleTagChar = CharacterClasses.`etagc-base`
-          def supportedTag(tag: EntityTag): Boolean = {
-            if ((tag eq null) || (tag.tag eq null)) return false
-            val value = tag.tag
-            var i = 0
-            while (i < value.length) {
-              val c = value.charAt(i)
-              if (c > 0xFF || (c < 0x80 && !visibleTagChar(c))) return false
-              i += 1
-            }
-            true
-          }
-
-          if (!supportedTag(selectedTag)) return step1()
-
-          val Absent = 0
-          val NoMatch = 1
-          val Match = 2
-          val Unsupported = 3
-
-          def collectTags(previous: Int, range: EntityTagRange, weakComparison: Boolean): Int = range match {
-            case EntityTagRange.Default(tags) =>
-              var result = if (previous == Match) Match else NoMatch
-              val candidates = tags.iterator
-              while (candidates.hasNext) {
-                val tag = candidates.next()
-                if (!supportedTag(tag)) return Unsupported
-                if (result != Match && matches(selectedTag, tag, weakComparison)) result = Match
-              }
-              result
-            // Standalone wildcards and any other shapes retain the existing evaluator.
-            case _ => Unsupported
-          }
-
-          // Check both complete fields before making a decision, even after finding a matching tag.
-          val fields = request.headers.iterator
-          var ifMatch = Absent
-          var ifNoneMatch = Absent
-          while (fields.hasNext) fields.next() match {
-            case `If-Match`(range) =>
-              ifMatch = collectTags(ifMatch, range, weakComparison = false)
-              if (ifMatch == Unsupported) return step1()
-            case `If-None-Match`(range) =>
-              ifNoneMatch = collectTags(ifNoneMatch, range, weakComparison = true)
-              if (ifNoneMatch == Unsupported) return step1()
-            case _: `If-Modified-Since` | _: `If-Unmodified-Since` => return step1()
-            case raw: RawHeader                                    =>
-              raw.lowercaseName match {
-                case "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" => return step1()
-                case _                                                                          =>
-              }
-            case _: ModeledHeader =>
-            case _                => return step1()
-          }
-
-          if (ifMatch == NoMatch) complete412()
-          else if (ifNoneMatch == Match) complete412()
-          else step6()
-        }
-
-        if (method == QUERY && eTag.isDefined) evaluateQueryTagLists(eTag.get)
-        else step1()
+        step1()
       }
     }
   }
