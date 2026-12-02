@@ -149,6 +149,16 @@ with a status that disallows content keep their existing entity behavior. The ch
 coding on HTTP/2. If an application forwards the entity over HTTP/1.1, it can be rendered with chunked transfer
 coding instead of `Content-Length: 0`.
 
+## Advertised representation length on a conditional GET
+
+For an HTTP/2 GET that sends `If-None-Match` or `If-Modified-Since`, a `304 Not Modified` response can
+advertise the length of the selected representation. Read it with the same
+@ref[response attribute used for HEAD](request-and-response.md#representation-length-of-a-head-response).
+A missing field gives no value, and an explicit zero gives a value of zero. This is the peer's declared
+length for the corresponding GET 200, not a body length or a verified size; the 304 entity is unchanged.
+See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6) and
+[§15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5).
+
 ## HPACK dynamic table insertion
 
 If an outgoing field usually carries a new value, adding it to the HPACK dynamic table can push out entries

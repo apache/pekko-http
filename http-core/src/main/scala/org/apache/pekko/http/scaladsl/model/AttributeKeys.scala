@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.scaladsl.model
 
+import org.apache.pekko.annotation.{ ApiMayChange, InternalApi }
 import org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgrade
 
 object AttributeKeys {
@@ -27,4 +28,22 @@ object AttributeKeys {
    * @since 2.1.0
    */
   val asteriskRequestTarget = AttributeKey[String](name = "asterisk-request-target")
+
+  /**
+   * The Content-Length advertised by the peer in a final HEAD response that permits this field or in
+   * a conditional HTTP/2 GET 304 response. This is received metadata, not a body length to read or a verified size.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  val representationContentLength: AttributeKey[Long] = AttributeKey[Long]("representation-content-length")
+
+  /** INTERNAL API */
+  @InternalApi
+  private[http] def withHeadRepresentationLength(
+      attributes: Map[AttributeKey[?], Any], status: StatusCode, length: Long): Map[AttributeKey[?], Any] =
+    // RFC 9110 §8.6: HEAD is not limited to 200. Informational and 204 responses cannot advertise a length.
+    if (length >= 0 && status.intValue >= 200 && status.intValue != 204)
+      attributes.updated(representationContentLength, length)
+    else attributes
 }
