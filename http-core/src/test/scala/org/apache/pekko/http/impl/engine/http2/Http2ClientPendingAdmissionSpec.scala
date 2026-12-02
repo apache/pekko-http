@@ -300,7 +300,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
               (failureCause eq cause) shouldBe true
               attributes.get(contextKey) match {
                 case Some(returned: SimpleRequestResponseAttribute[?]) => (returned eq context) shouldBe true
-                case _                                                  => fail("expected the original upload context")
+                case _                                                 => fail("expected the original upload context")
               }
             case other => fail(s"expected the queued local upload failure, got $other")
           }
