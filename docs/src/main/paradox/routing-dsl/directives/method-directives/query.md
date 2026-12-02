@@ -37,6 +37,11 @@ from the content. A resource that does not support a declared type can return `4
 and use `Accept-Query` to advertise its supported query formats. See
 [RFC 10008 §§2–2.1](https://www.rfc-editor.org/rfc/rfc10008.html#section-2).
 
+Direct route tests (`~>` in Scala and `TestRoute.run` in Java) start with a constructed request and
+do not run the server parser. Supply a typed entity in these tests too. For a local client/server
+exchange, use `~!>` in Scala (see @ref[Integration Testing Routes](../../testkit.md#integration-testing-routes))
+or `TestRoute.runClientServer` in Java.
+
 When constructing `Accept-Query` in Scala or Java, use media-parameter names representable as
 [Structured Field keys](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.1.2), distinct ignoring case,
 and printable ASCII parameter values. Construction throws `IllegalArgumentException` for parameters that
