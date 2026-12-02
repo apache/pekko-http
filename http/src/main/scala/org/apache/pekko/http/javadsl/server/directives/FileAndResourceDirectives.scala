@@ -164,6 +164,8 @@ abstract class FileAndResourceDirectives extends ExecutionDirectives {
    *
    * This opt-in serves whole representations and does not apply byte ranges or compress files on demand.
    * Do not enclose it in a directive or filter that changes the selected representation's bytes.
+   *
+   * @since 2.1.0
    */
   def getFromFileWithPrecompressedGzip(
       file: File,
