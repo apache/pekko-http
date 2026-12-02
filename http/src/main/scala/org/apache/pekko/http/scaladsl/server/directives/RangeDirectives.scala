@@ -68,7 +68,9 @@ trait RangeDirectives {
 
       def indexRange(entityLength: Long)(range: ByteRange): IndexRange =
         range match {
-          case ByteRange.Slice(start, end)    => new IndexRange(start, math.min(end + 1, entityLength))
+          case ByteRange.Slice(start, end) =>
+            val endExclusive = if (end < entityLength) end + 1 else entityLength
+            new IndexRange(start, endExclusive)
           case ByteRange.FromOffset(first)    => new IndexRange(first, entityLength)
           case ByteRange.Suffix(suffixLength) => new IndexRange(math.max(0, entityLength - suffixLength), entityLength)
         }
