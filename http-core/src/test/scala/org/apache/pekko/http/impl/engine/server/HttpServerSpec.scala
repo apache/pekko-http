@@ -207,7 +207,9 @@ class HttpServerSpec extends PekkoSpec(
         send(offer.take(split))
         send(offer.drop(split))
         val request = expectRequest()
-        val response = Http1Upgrade.accept(request) { original =>
+        val upgrade = Http1ProtocolUpgrade.fromRequest(request)
+        upgrade should not be empty
+        val response = upgrade.get.accept { original =>
           original.method shouldBe OPTIONS
           original.protocol shouldBe HttpProtocols.`HTTP/1.1`
           original.uri shouldBe Uri("http://example.com/capabilities")
@@ -225,8 +227,7 @@ class HttpServerSpec extends PekkoSpec(
               value
             }
         }
-        response should not be empty
-        responses.sendNext(response.get.addHeader(RawHeader("X-Upgrade-Feature", "echo")))
+        responses.sendNext(response.addHeader(RawHeader("X-Upgrade-Feature", "echo")))
         expectResponseWithWipedDate(
           """HTTP/1.1 101 Switching Protocols
             |Upgrade: example-probe
@@ -256,7 +257,8 @@ class HttpServerSpec extends PekkoSpec(
       offerProtocol()
       val request = expectRequest()
       request.method shouldBe OPTIONS
-      val proposed = Http1Upgrade.accept(request)(_ => fail("a declined handler must not be created")).get
+      val proposed = Http1ProtocolUpgrade.fromRequest(request).get
+        .accept(_ => fail("a declined handler must not be created"))
       responses.sendNext(proposed.withStatus(StatusCodes.OK))
       expectResponseWithWipedDate(
         """HTTP/1.1 200 OK
@@ -272,7 +274,7 @@ class HttpServerSpec extends PekkoSpec(
              |""")
       val next = expectRequest()
       next.uri shouldBe Uri("http://example.com/next")
-      Http1Upgrade.accept(next)(_ => Flow[ByteString]) shouldBe None
+      Http1ProtocolUpgrade.fromRequest(next) shouldBe None
       simpleResponse()
       shutdownBlueprint()
     })
@@ -376,7 +378,7 @@ class HttpServerSpec extends PekkoSpec(
       val request = expectRequest()
       request.method shouldBe OPTIONS
       request.header[Upgrade].map(_.protocols) shouldBe Some(Seq(UpgradeProtocol("EXAMPLE-PROBE")))
-      Http1Upgrade.accept(request)(_ => Flow[ByteString]) shouldBe None
+      Http1ProtocolUpgrade.fromRequest(request) shouldBe None
       simpleResponse()
       shutdownBlueprint()
     })
@@ -406,7 +408,7 @@ class HttpServerSpec extends PekkoSpec(
         })
       val request = Http1Upgrade.attachOffer(HttpRequest(OPTIONS, "/capabilities")
         .addAttribute(Http1Upgrade.boundaryKey, boundary))
-      val intent = Http1Upgrade.accept(request)(_ => Flow[ByteString]).get
+      val intent = Http1ProtocolUpgrade.fromRequest(request).get.accept(_ => Flow[ByteString])
       val accepted = Http1Upgrade.decide(Some(boundary), intent, canSwitch = true)
       accepted.status shouldBe StatusCodes.SwitchingProtocols
       decision.isCompleted shouldBe false

@@ -176,9 +176,6 @@ private[http] object Http1Upgrade {
 
   def offerFor(request: HttpRequest): Option[Offer] = request.attribute(offerKey)
 
-  def accept(request: HttpRequest)(handler: HttpRequest => Flow[ByteString, ByteString, Any]): Option[HttpResponse] =
-    offerFor(request).map(_.accept(handler))
-
   private val negotiationHeaders =
     Set("connection", "upgrade", "content-length", "content-type", "transfer-encoding", "trailer",
       "upgradetootherprotocolresponseheader")
