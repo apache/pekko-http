@@ -114,6 +114,7 @@ Java
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#withResponseEntitySubscriptionTimeout
     org.apache.pekko.http.javadsl.settings.PoolImplementation
     org.apache.pekko.http.javadsl.settings.ServerSentEventSettings
+    org.apache.pekko.http.impl.engine.http2.Http2ClientResultTelemetry
     ```
   
 ## Versioning and Compatibility
