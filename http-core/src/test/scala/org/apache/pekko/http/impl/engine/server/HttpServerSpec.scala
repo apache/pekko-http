@@ -537,6 +537,53 @@ class HttpServerSpec extends PekkoSpec(
       } finally binding.terminate(1.second).awaitResult(8.seconds)
     }
 
+    "accept a custom HTTP/1.1 upgrade after an asynchronous application decision" in {
+      val requestSeen = Promise[HttpRequest]()
+      val response = Promise[HttpResponse]()
+
+      val binding = Http().newServerAt("127.0.0.1", 0, Seq(Http1UpgradeProtocol("example-probe", "2")))
+        .withSettings(ServerSettings(system).withEnableHttp2(false))
+        .bind { request =>
+          val _ = requestSeen.trySuccess(request)
+          response.future
+        }.awaitResult(8.seconds)
+      try {
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, 5000)
+          socket.setSoTimeout(5000)
+          val input = new BufferedReader(new InputStreamReader(socket.getInputStream, UTF_8))
+          val host = s"127.0.0.1:${binding.localAddress.getPort}"
+          val offerText = optionsOffer.utf8String.replace("EXAMPLE-PROBE", "EXAMPLE-PROBE/2")
+          socket.getOutputStream.write(offerText.replace("example.com", host).getBytes(UTF_8))
+          socket.getOutputStream.flush()
+
+          val request = requestSeen.future.awaitResult(8.seconds)
+          val offer = Http1ProtocolUpgrade.fromRequest(request).getOrElse(fail("Expected a registered upgrade offer"))
+          offer.protocol.name shouldBe "example-probe"
+          offer.protocol.version shouldBe Some("2")
+          val accepted = offer.accept { original =>
+            original.method shouldBe OPTIONS
+            original.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            original.uri.path.toString shouldBe "/capabilities"
+            original.entity.isKnownEmpty shouldBe true
+            val greeting = ByteString(s"${original.method.value} ${original.uri.path}\n")
+            Flow[ByteString].take(0).prepend(Source.single(greeting))
+          }
+          val _ = response.success(accepted.addHeader(RawHeader("X-Upgrade-Feature", "async")))
+
+          input.readLine() shouldBe "HTTP/1.1 101 Switching Protocols"
+          val headers = Iterator.continually(input.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+          headers should contain("Upgrade: example-probe/2")
+          headers should contain("Connection: Upgrade")
+          headers should contain("X-Upgrade-Feature: async")
+          input.readLine() shouldBe "OPTIONS /capabilities"
+        }
+      } finally {
+        val _ = response.trySuccess(HttpResponse())
+        binding.terminate(1.second).awaitResult(8.seconds)
+      }
+    }
+
     "write the entire chunked response before closing when the application asks to close" in
     assertAllStagesStopped(new TestSetup {
       send("""GET /stream HTTP/1.1
