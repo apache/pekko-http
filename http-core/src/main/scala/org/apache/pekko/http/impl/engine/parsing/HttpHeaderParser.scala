@@ -76,7 +76,7 @@ import pekko.util.ByteString
  *
  * The `values` array contains the payload data addressed by trie leaf nodes.
  * Since we address them via the nodes MSB and zero is reserved the trie
- * cannot hold more then 255 items, so this array has a fixed size of 255.
+ * cannot hold more than 255 items, so this array has a fixed size of 255.
  */
 @InternalApi
 private[engine] final class HttpHeaderParser private (
@@ -185,7 +185,7 @@ private[engine] final class HttpHeaderParser private (
       case OutOfTrieSpaceException => // if we cannot insert we drop back to simply creating new header instances
         val (headerValue, endIx) = scanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,
           log, settings.illegalResponseHeaderValueProcessingMode)()
-        resultHeader = RawHeader(headerName, headerValue.trim)
+        resultHeader = RawHeader(headerName, headerValue)
         endIx
     }
   }
@@ -587,12 +587,11 @@ private[http] object HttpHeaderParser {
       // TODO: optimize by running the header value parser directly on the input ByteString (rather than an extracted String); seems done?
       val (headerValue, endIx) = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
         settings.illegalResponseHeaderValueProcessingMode)()
-      val trimmedHeaderValue = headerValue.trim
-      val header = parser(trimmedHeaderValue, hhp.markTimeDependent) match {
+      val header = parser(headerValue, hhp.markTimeDependent) match {
         case HeaderParser.Success(h)     => h
         case HeaderParser.Failure(error) =>
           onIllegalHeader(error.withSummaryPrepended(s"Illegal '$headerName' header").withErrorHeaderName(headerName))
-          RawHeader(headerName, trimmedHeaderValue)
+          RawHeader(headerName, headerValue)
         case HeaderParser.RuleNotFound =>
           throw new IllegalStateException(s"Unexpected RuleNotFound exception for modeled header [$headerName]")
       }
@@ -607,28 +606,29 @@ private[http] object HttpHeaderParser {
         : (HttpHeader, Int) = {
       val (headerValue, endIx) =
         scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)()
-      RawHeader(headerName, headerValue.trim) -> endIx
+      RawHeader(headerName, headerValue) -> endIx
     }
   }
 
   @tailrec private def scanHeaderValue(hhp: HttpHeaderParser, input: ByteString, start: Int, limit: Int,
       log: LoggingAdapter,
       mode: IllegalResponseHeaderValueProcessingMode)(sb: JStringBuilder = null, ix: Int = start): (String, Int) = {
-    hhp.byteBuffer.clear()
-
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
+    def headerValue = if (sb != null) sb.toString.trim else trimmedHeaderValue(input, start, ix)
+
     if (ix < limit)
       byteChar(input, ix) match {
         case '\t'                                     => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
         case '\r' if byteAt(input, ix + 1) == LF_BYTE =>
           if (WSP(byteChar(input, ix + 2))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 3)
-          else (if (sb != null) sb.toString else asciiString(input, start, ix), ix + 2)
+          else (headerValue, ix + 2)
         case '\n' =>
           if (WSP(byteChar(input, ix + 1))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 2)
-          else (if (sb != null) sb.toString else asciiString(input, start, ix), ix + 1)
+          else (headerValue, ix + 1)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
           val length = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4
+          hhp.byteBuffer.clear()
           var i = 0
           while (i < length) {
             hhp.byteBuffer.put(byteAt(input, ix + i))
@@ -680,6 +680,12 @@ private[http] object HttpHeaderParser {
     else fail(s"HTTP header value exceeds the configured limit of ${limit - start - 2} characters",
       StatusCodes.RequestHeaderFieldsTooLarge)
   }
+
+  @tailrec private def trimmedHeaderValue(input: ByteString, start: Int, end: Int): String =
+    if (start == end) ""
+    else if (byteChar(input, start) <= ' ') trimmedHeaderValue(input, start + 1, end)
+    else if (byteChar(input, end - 1) <= ' ') trimmedHeaderValue(input, start, end - 1)
+    else asciiString(input, start, end)
 
   def fail(summary: String, status: StatusCode = StatusCodes.BadRequest) =
     throw new ParsingException(status, ErrorInfo(summary))
