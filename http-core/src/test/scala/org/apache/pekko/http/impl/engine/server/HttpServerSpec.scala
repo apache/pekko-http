@@ -205,7 +205,8 @@ class HttpServerSpec extends PekkoSpec(
         val offer = optionsOffer
         val split = offer.indexOfSlice(ByteString("Connection:"))
         send(offer.take(split))
-        send(offer.drop(split))
+        // Keep one complete protocol line with the final header chunk to exercise the parser handoff.
+        send(offer.drop(split) ++ ByteString("capability?\n"))
         val request = expectRequest()
         val upgrade = Http1ProtocolUpgrade.fromRequest(request)
         upgrade should not be empty
@@ -219,7 +220,8 @@ class HttpServerSpec extends PekkoSpec(
 
           // Answer the original OPTIONS before waiting for any new protocol message.
           Flow[ByteString]
-            .take(1)
+            .via(Framing.delimiter(ByteString("\n"), maximumFrameLength = 64))
+            .take(2)
             .map(bytes => ByteString("echo: ") ++ bytes)
             .prepend(Source.single(ByteString(s"features for ${original.uri.path}: echo")))
             .mapMaterializedValue { value =>
@@ -239,7 +241,8 @@ class HttpServerSpec extends PekkoSpec(
             |""")
         requests.expectComplete()
         netOut.expectUtf8EncodedString("features for /capabilities: echo")
-        send(ByteString("status"))
+        netOut.expectUtf8EncodedString("echo: capability?")
+        send(ByteString("status\n"))
         netOut.expectUtf8EncodedString("echo: status")
         netOut.expectComplete()
         materializations.get() shouldBe 1
