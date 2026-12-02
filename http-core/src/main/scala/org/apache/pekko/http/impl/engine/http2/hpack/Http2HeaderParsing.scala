@@ -33,10 +33,10 @@ private[pekko] object Http2HeaderParsing {
   }
 
   object Scheme extends HeaderParser[String](":scheme") {
-    // validated here, like ':path' and ':authority', so that a malformed value fails only its own stream: left to
-    // `Uri.apply` in RequestParsing, the IllegalUriException escapes the request parsing stage and with it the
-    // whole connection fails. An empty value is let through, since Pekko HTTP clients before #1342 sent one for a
-    // request with a relative URI.
+    // Validate scheme syntax during decompression, as with ':path' and ':authority'.
+    // RequestParsing separately validates the assembled request URI against the HttpRequest model.
+    // Allow an empty scheme for compatibility with Pekko HTTP clients before #1342, which sent one
+    // for a request with a relative URI.
     override def parse(name: String, value: String, parserSettings: ParserSettings): String =
       try Uri.normalizeScheme(value)
       catch {

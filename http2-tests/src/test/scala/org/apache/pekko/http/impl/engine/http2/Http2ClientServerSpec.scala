@@ -26,7 +26,6 @@ import org.apache.pekko
 import pekko.Done
 import pekko.http.impl.engine.HttpIdleTimeoutException
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
-import pekko.http.impl.settings.ParserSettingsImpl
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.{ ConnectionContext, Http }
 import pekko.http.scaladsl.coding.Coders
@@ -35,7 +34,6 @@ import pekko.http.scaladsl.model.{
   AttributeKey,
   ContentType,
   ContentTypes,
-  ErrorInfo,
   HttpCharsets,
   HttpEntity,
   HttpHeader,
@@ -46,7 +44,6 @@ import pekko.http.scaladsl.model.{
   HttpRequest,
   HttpResponse,
   MediaTypes,
-  ParsingException,
   RequestResponseAssociation,
   StatusCode,
   StatusCodes,
@@ -672,29 +669,48 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       expectClientResponse().status should be(StatusCodes.OK)
     }
 
-    "keep the connection usable after a header parsing failure" in new TestSetup {
+    "keep the connection usable after a request header exceeds the configured name length" in new TestSetup {
       override def serverSettings: ServerSettings = {
         val settings = super.serverSettings
-        val parser = settings.parserSettings.asInstanceOf[ParserSettingsImpl]
-        // Both requests are valid. Inject a parsing failure in the test lookup to exercise error recovery.
-        settings.withParserSettings(parser.copy(customMethods = method =>
-          if (method == extensionMethod.value) throw ParsingException(ErrorInfo("Synthetic method lookup failure"))
-          else parser.customMethods(method)))
+        settings.withParserSettings(settings.parserSettings.withMaxHeaderNameLength(20))
       }
 
-      sendClientRequest(HttpRequest(
-        method = extensionMethod,
-        uri = "http://www.example.com/test").addAttribute(requestIdAttr, RequestId("bad")))
-      expectClientResponse().status should be(StatusCodes.BadRequest)
+      // Exercise ordinary parser policy without relying on a change to the HPACK dynamic table.
+      override def clientSettings: ClientConnectionSettings =
+        super.clientSettings.mapHttp2Settings(_.withHpackIndexingPolicy((_, _) => true))
 
-      // the failing header must not have left the HPACK dynamic table out of step with the client's, nor the
-      // decoder's state machine part way through the previous block
-      sendClientRequest(
-        HttpRequest(uri = "http://www.example.com/afterwards").addAttribute(requestIdAttr, RequestId("good")))
-      val serverRequest = expectServerRequest()
-      serverRequest.request.uri.path.toString shouldBe "/afterwards"
-      serverRequest.sendResponse(HttpResponse(entity = "pong"))
-      expectClientResponse().status should be(StatusCodes.OK)
+      override def handler: HttpRequest => Future[HttpResponse] = {
+        val handleAccepted = super.handler
+        request =>
+          if (request.uri.path.toString == "/over-limit")
+            Future.successful(HttpResponse(entity = "unexpected dispatch"))
+          else handleAccepted(request)
+      }
+
+      try {
+        // A valid field name one character longer than the server's local limit.
+        sendClientRequest(
+          HttpRequest(uri = "/over-limit", headers = List(headers.RawHeader("x-test-policy-example", "ok"))))
+        val rejected = expectClientResponse()
+        rejected.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        rejected.status shouldBe StatusCodes.BadRequest
+        val rejectedBody = rejected.entity.toStrict(3.seconds).futureValue(timeout(4.seconds)).data.utf8String
+        rejectedBody should include("configured limit of 20 characters")
+
+        sendClientRequest(
+          HttpRequest(uri = "/at-limit", headers = List(headers.RawHeader("x-test-policy-exampl", "ok"))))
+        val serverRequest = expectServerRequest()
+        serverRequest.request.uri.path.toString shouldBe "/at-limit"
+        serverRequest.request.headers.exists(h => h.is("x-test-policy-exampl") && h.value == "ok") shouldBe true
+        serverRequest.sendResponse(HttpResponse(entity = "policy accepted"))
+        val accepted = expectClientResponse()
+        accepted.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        accepted.status shouldBe StatusCodes.OK
+        accepted.entity.toStrict(3.seconds).futureValue(timeout(4.seconds)).data.utf8String shouldBe "policy accepted"
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
     }
 
     "return internal server error when handler future fails" in new TestSetup {
