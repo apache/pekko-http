@@ -174,6 +174,38 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends PekkoSpecWithMate
         client.requestsOut.sendComplete()
       })
 
+    "complete an admitted Early Hints observer when the managed connection fails" in
+    StreamTestKit.assertAllStagesStopped {
+      val setup = new TestSetup(tls)
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(1).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      try {
+        val id = RequestId("observed")
+        hints.request(1)
+        setup.client.responsesIn.request(1)
+        setup.client.sendRequest(HttpRequest(uri = "/observed")
+          .addAttribute(requestIdAttr, id)
+          .addAttribute(EarlyHintsObserver.attributeKey, observer))
+
+        // The real HTTP/2 server received the request, but has not sent a final response.
+        val admitted = setup.server.expectRequest().request
+        admitted.uri.path.toString shouldBe "/observed"
+        admitted.attribute(Http2.streamId) should not be empty
+        setup.killConnection()
+
+        val response = setup.client.responsesIn.expectNext()
+        response.status shouldBe StatusCodes.BadGateway
+        response.attribute(requestIdAttr) shouldBe Some(id)
+        response.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+        val body = Unmarshal(response.entity).to[String].futureValue
+        body shouldBe "The server closed the connection before delivering a response."
+        hints.expectComplete()
+      } finally {
+        hints.cancel()
+        setup.shutdown()
+      }
+    }
+
     def reconnectionTests(withBackoff: Boolean): Unit = {
       val changeSettings: Http2ClientSettings => Http2ClientSettings =
         if (withBackoff) s => s.withBaseConnectionBackoff(300.millis).withMaxConnectionBackoff(800.millis)
