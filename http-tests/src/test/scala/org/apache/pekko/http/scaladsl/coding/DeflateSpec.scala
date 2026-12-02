@@ -112,10 +112,13 @@ class DeflateSpec extends CoderSpec {
       first.endCalls.get() shouldEqual 1
       second.endCalls.get() shouldEqual 1
     }
-    "release the inflater when decoding is truncated" in {
+    "reject a truncated zlib stream and release the inflater" in {
       val inflater = new TrackingInflater
-      // Truncated deflate streams complete without exception (completeStage on truncation)
-      decodeWith(inflater, streamEncode(smallTextBytes).dropRight(5))
+      val compressed = streamEncode(smallTextBytes)
+      val failure = decoderWith(inflater).decode(compressed.dropRight(4)).failed.awaitResult(3.seconds.dilated)
+      failure shouldBe a[ZipException]
+      failure.getMessage shouldBe "Truncated DEFLATE stream"
+      inflater.awaitEnd(3.seconds.dilated)
       inflater.endCalls.get() shouldEqual 1
     }
     "release the deflater when encoding completes" in {
