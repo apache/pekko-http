@@ -87,19 +87,19 @@ trait ServerBuilder {
    * @since 2.1.0
    */
   @ApiMayChange
-  def bindWithContext(
+  def bindWithHandlerFactory(
       createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
     throw new UnsupportedOperationException("Contextual binding is not supported by this server builder")
 
   /**
-   * Builds a handler as in `bindWithContext`, using the supplied execution context both in the
+   * Builds a handler as in `bindWithHandlerFactory`, using the supplied execution context both in the
    * factory's context and for invoking the resulting request handler. Each request is submitted
    * once to this context; transport I/O and any dispatchers chosen inside the handler are unchanged.
    *
    * @since 2.1.0
    */
   @ApiMayChange
-  def bindWithContext(
+  def bindWithHandlerFactory(
       executionContext: ExecutionContext,
       createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
     throw new UnsupportedOperationException("Contextual binding is not supported by this server builder")
@@ -187,13 +187,13 @@ private[http] object ServerBuilder {
     def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
       http.bindAndHandleAsyncImpl(handler, interface, port, context, settings, parallelism = 0, log)(materializer)
 
-    override def bindWithContext(
+    override def bindWithHandlerFactory(
         createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
       val dispatcher = materializer.executionContext
       bind(createHandler(new ServerBindingContext(system, materializer, dispatcher, dispatcher)))
     }
 
-    override def bindWithContext(
+    override def bindWithHandlerFactory(
         executionContext: ExecutionContext,
         createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
       val selected = ContextualRequestBinding.fromScala(executionContext)

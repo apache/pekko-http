@@ -71,7 +71,7 @@ trait Route extends HandlerProvider {
     flow(system.classicSystem, SystemMaterializer(system).materializer)
 
   /**
-   * Creates a handler factory for `ServerBuilder.bindWithContext`. The initial route context,
+   * Creates a handler factory for `ServerBuilder.bindWithHandlerFactory`. The initial route context,
    * including default exception and rejection handling, uses the binding's context.
    * This does not change standalone `flow` or `function` conversions.
    *
@@ -95,11 +95,11 @@ trait Route extends HandlerProvider {
    * @since 2.1.0
    */
   @ApiMayChange
-  def functionWithContext(system: ClassicActorSystemProvider, materializer: Materializer, executor: Executor)
+  def functionOn(system: ClassicActorSystemProvider, materializer: Materializer, executor: Executor)
       : Function[HttpRequest, CompletionStage[HttpResponse]] = {
     val selected = ContextualRequestBinding.fromJava(
       executor, cause => system.classicSystem.log.error(cause, "Unhandled route executor failure"))
-    val handle = scaladsl.server.Route.toFunctionWithContext(delegate, materializer, selected)(system)
+    val handle = scaladsl.server.Route.toFunctionOn(delegate, materializer, selected)(system)
     request => (handle(request.asScala): Future[HttpResponse]).asJava
   }
 

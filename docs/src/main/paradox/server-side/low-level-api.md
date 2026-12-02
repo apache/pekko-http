@@ -43,7 +43,7 @@ the @ref[HTTP Model](../common/http-model.md) for more information on how HTTP m
 
 ## Contextual handler binding
 
-Applications that build their own asynchronous request handler can use `ServerBuilder.bindWithContext`
+Applications that build their own asynchronous request handler can use `ServerBuilder.bindWithHandlerFactory`
 in either DSL. The factory is called once during binding with the actor system, the builder's effective
 materializer and the selected execution context. This is an integration point for framework adapters
 that use the core server without Pekko HTTP's routing DSL.

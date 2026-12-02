@@ -130,7 +130,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
           Http.get(system())
               .newServerAt("127.0.0.1", 0)
               .withMaterializer(custom)
-              .bindWithContext(
+              .bindWithHandlerFactory(
                   executor,
                   context -> {
                     assertSame(executor, context.getExecutor());
@@ -187,7 +187,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
           Http.get(system())
               .newServerAt("127.0.0.1", 0)
               .withMaterializer(custom)
-              .bindWithContext(
+              .bindWithHandlerFactory(
                   context -> {
                     assertSame(custom.executionContext(), context.getExecutor());
                     return inspect.handlerFactory().apply(context);
@@ -222,7 +222,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
                     pending, value -> complete(value + "/" + Thread.currentThread().getName()));
               });
       CompletionStage<HttpResponse> result =
-          inspect.functionWithContext(system(), custom, executor).apply(HttpRequest.GET("/"));
+          inspect.functionOn(system(), custom, executor).apply(HttpRequest.GET("/"));
       assertEquals(threadName, entered.get(5, TimeUnit.SECONDS));
       // The executor fence lets the route attach onSuccess while the stage is still incomplete.
       executor.submit(() -> {}).get(5, TimeUnit.SECONDS);

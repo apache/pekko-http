@@ -56,7 +56,7 @@ Note: There is also an implicit conversion from @scala[@scaladoc[Route](org.apac
 
 ## Binding a route with its runtime context
 
-Use `bindWithContext` when the route's initial request context should use the builder's materializer.
+Use `bindWithHandlerFactory` when the route's initial request context should use the builder's materializer.
 This includes the outer default exception and rejection handlers, not just the inner route. To also
 choose where the route is invoked, pass a @scala[`ExecutionContext`]@java[`Executor`].
 
@@ -64,9 +64,9 @@ choose where the route is invoked, pass a @scala[`ExecutionContext`]@java[`Execu
 
 ```scala
 val builder = Http().newServerAt("127.0.0.1", 8080).withMaterializer(materializer)
-builder.bindWithContext(Route.handlerFactory(route))
+builder.bindWithHandlerFactory(Route.handlerFactory(route))
 // Or select the route executor explicitly:
-builder.bindWithContext(applicationExecutionContext, Route.handlerFactory(route))
+builder.bindWithHandlerFactory(applicationExecutionContext, Route.handlerFactory(route))
 ```
 
 A pre-converted handler or flow, including one from the implicit route conversions, keeps the
@@ -80,9 +80,9 @@ context chosen by that conversion. Those conversions continue to behave the same
 ```java
 ServerBuilder builder = Http.get(system).newServerAt("127.0.0.1", 8080)
     .withMaterializer(materializer);
-builder.bindWithContext(route.handlerFactory());
+builder.bindWithHandlerFactory(route.handlerFactory());
 // Or select the route executor explicitly:
-builder.bindWithContext(applicationExecutor, route.handlerFactory());
+builder.bindWithHandlerFactory(applicationExecutor, route.handlerFactory());
 ```
 
 The existing `builder.bind(route)` already supplies the builder's materializer to a Java route and
@@ -91,7 +91,7 @@ does not add an execution step.
 @@@
 
 When converting a route independently of a server builder, pass both resources explicitly with
-@scala[`Route.toFunctionWithContext(route, materializer, applicationExecutionContext)`]@java[`route.functionWithContext(system, materializer, applicationExecutor)`].
+@scala[`Route.toFunctionOn(route, materializer, applicationExecutionContext)`]@java[`route.functionOn(system, materializer, applicationExecutor)`].
 The returned handler schedules route entry on the supplied executor. Use the factory forms above
 when the server builder already owns this choice; combining both forms would schedule entry twice.
 

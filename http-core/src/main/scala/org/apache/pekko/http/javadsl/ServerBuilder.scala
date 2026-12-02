@@ -106,20 +106,20 @@ trait ServerBuilder {
    * @since 2.1.0
    */
   @ApiMayChange
-  def bindWithContext(
+  def bindWithHandlerFactory(
       createHandler: Function[ServerBindingContext, Function[HttpRequest, CompletionStage[HttpResponse]]])
       : CompletionStage[ServerBinding] =
     throw new UnsupportedOperationException("Contextual binding is not supported by this server builder")
 
   /**
-   * Builds a handler as in `bindWithContext`, using the supplied executor both in the
+   * Builds a handler as in `bindWithHandlerFactory`, using the supplied executor both in the
    * factory's context and for invoking the resulting request handler. Each request is submitted
    * once to this executor; transport I/O and any executors chosen inside the handler are unchanged.
    *
    * @since 2.1.0
    */
   @ApiMayChange
-  def bindWithContext(
+  def bindWithHandlerFactory(
       executor: Executor,
       createHandler: Function[ServerBindingContext, Function[HttpRequest, CompletionStage[HttpResponse]]])
       : CompletionStage[ServerBinding] =
@@ -217,7 +217,7 @@ object ServerBuilder {
     def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] =
       bindHandler(handler.apply(_).asScala.map(_.asScala))
 
-    override def bindWithContext(
+    override def bindWithHandlerFactory(
         createHandler: Function[ServerBindingContext, Function[HttpRequest, CompletionStage[HttpResponse]]])
         : CompletionStage[ServerBinding] = {
       val dispatcher = materializer.executionContext
@@ -225,7 +225,7 @@ object ServerBuilder {
       bindHandler(asScalaContextualHandler(handler))
     }
 
-    override def bindWithContext(
+    override def bindWithHandlerFactory(
         executor: Executor,
         createHandler: Function[ServerBindingContext, Function[HttpRequest, CompletionStage[HttpResponse]]])
         : CompletionStage[ServerBinding] = {

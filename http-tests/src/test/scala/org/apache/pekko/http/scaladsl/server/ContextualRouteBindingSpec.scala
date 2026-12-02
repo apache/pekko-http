@@ -65,8 +65,9 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
             RouteResult.Complete(HttpResponse(entity = s"$entry/${Thread.currentThread().getName}"))
           }(context.executionContext)
         }
-        val binding = Await.result(bindAddress(materializer).bindWithContext(executor, Route.handlerFactory(route)),
-          waitTimeout)
+        val binding =
+          Await.result(bindAddress(materializer).bindWithHandlerFactory(executor, Route.handlerFactory(route)),
+            waitTimeout)
         try responseBody(sendRequest(binding)) shouldBe s"$threadName/$threadName"
         finally Await.result(binding.terminate(waitTimeout), waitTimeout + 1.second)
       } finally {
@@ -93,7 +94,7 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
           result
         }
         val createHandler = Route.handlerFactory(route)
-        val binding = Await.result(bindAddress(materializer).bindWithContext { context =>
+        val binding = Await.result(bindAddress(materializer).bindWithHandlerFactory { context =>
             (context.executionContext should be).theSameInstanceAs(expected)
             handlerCreations.incrementAndGet()
             createHandler(context)
@@ -131,7 +132,7 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
           entered.success(Thread.currentThread().getName)
           result
         }
-        val handle = Route.toFunctionWithContext(route, materializer, executor)
+        val handle = Route.toFunctionOn(route, materializer, executor)
         val result = handle(HttpRequest())
         Await.result(entered.future, waitTimeout) shouldBe threadName
         release.success(())

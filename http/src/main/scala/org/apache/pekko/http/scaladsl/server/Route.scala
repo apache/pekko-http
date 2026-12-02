@@ -84,7 +84,7 @@ object Route {
    * @since 2.1.0
    */
   @ApiMayChange
-  def toFunctionWithContext(route: Route, materializer: Materializer, executionContext: ExecutionContext)(
+  def toFunctionOn(route: Route, materializer: Materializer, executionContext: ExecutionContext)(
       implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
     val selected = ContextualRequestBinding.fromScala(executionContext)
     val handler = contextualHandler(route, Objects.requireNonNull(materializer, "materializer"), selected)
@@ -92,7 +92,7 @@ object Route {
   }
 
   /**
-   * Creates a handler factory for `ServerBuilder.bindWithContext`. The initial route context,
+   * Creates a handler factory for `ServerBuilder.bindWithHandlerFactory`. The initial route context,
    * including default exception and rejection handling, uses the binding's context.
    * This does not change `toFunction`, `toFlow`, or the corresponding implicit conversions.
    *
