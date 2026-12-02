@@ -449,6 +449,30 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
     }
 
     "a response with a Strict body," - {
+      "status 200 with optional application-declared Accept-Ranges" in new TestSetup(None) {
+        val response = HttpResponse(entity = "Report ready")
+        val name = "Accept-Ranges:"
+        val cases = List(
+          response.addHeader(`Accept-Ranges`(RangeUnits.Bytes)) -> List("bytes"),
+          response.addHeader(`Accept-Ranges`()) -> List("none"),
+          response -> Nil)
+
+        cases.foreach {
+          case (input, expected) =>
+            val (rendered, _) = renderResponse(ResponseRenderingContext(input))
+            val sections = rendered.split("\r\n\r\n", 2)
+            sections.length shouldBe 2
+            val headerLines = sections(0).linesIterator
+            headerLines.next() shouldBe "HTTP/1.1 200 OK"
+            val values = headerLines.collect {
+              case line if line.regionMatches(true, 0, name, 0, name.length) =>
+                line.substring(name.length).trim
+            }.toList
+            values shouldBe expected
+            sections(1) shouldBe "Report ready"
+        }
+      }
+
       "status 201 with Location and Content-Location for the created representation" in new TestSetup(None) {
         val resource = Uri("/reports/42")
         val response = HttpResponse(
@@ -1172,21 +1196,25 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
 
     def renderToImpl(expected: String, checkClose: Option[Boolean]): Matcher[ResponseRenderingContext] =
       equal(expected.stripMarginWithNewline("\r\n") -> checkClose).matcher[(String, Option[Boolean])].compose { ctx =>
-        val resultFuture =
-          // depends on renderer being completed fused and synchronous and finished in less steps than the configured event horizon
-          CollectorStage.resultAfterSourceElements(
-            Source.single(ctx),
-            rendererFactory.renderer.named("renderer")
-              .map {
-                case ResponseRenderingOutput.HttpData(bytes)          => bytes
-                case _: ResponseRenderingOutput.SwitchToOtherProtocol =>
-                  throw new IllegalStateException("Didn't expect protocol switch response")
-              })
-
-        Await.result(resultFuture, awaitAtMost) match {
-          case (result, completed) => result.reduceLeft(_ ++ _).utf8String -> checkClose.map(_ => completed)
-        }
+        val (rendered, completed) = renderResponse(ctx)
+        rendered -> checkClose.map(_ => completed)
       }
+
+    private[rendering] final def renderResponse(ctx: ResponseRenderingContext): (String, Boolean) = {
+      val resultFuture =
+        // requires the fused renderer to finish synchronously within the configured event horizon
+        CollectorStage.resultAfterSourceElements(
+          Source.single(ctx),
+          rendererFactory.renderer.named("renderer")
+            .map {
+              case ResponseRenderingOutput.HttpData(bytes)          => bytes
+              case _: ResponseRenderingOutput.SwitchToOtherProtocol =>
+                throw new IllegalStateException("Didn't expect protocol switch response")
+            })
+
+      val (result, completed) = Await.result(resultFuture, awaitAtMost)
+      result.reduceLeft(_ ++ _).utf8String -> completed
+    }
 
     def currentTimeMillis(): Long = DateTime(2011, 8, 25, 9, 10, 29).clicks /* provide a stable date for testing */
   }
