@@ -42,6 +42,10 @@ do not run the server parser. Supply a typed entity in these tests too. For a lo
 exchange, use `~!>` in Scala (see @ref[Integration Testing Routes](../../testkit.md#integration-testing-routes))
 or `TestRoute.runClientServer` in Java.
 
+`Accept-Query` encodes media ranges as Structured Field Strings or Tokens. Media type parameter
+values also use only Strings or Tokens, with the same meaning in either form. See
+[RFC 10008 §3](https://www.rfc-editor.org/rfc/rfc10008.html#section-3).
+
 When constructing `Accept-Query` in Scala or Java, use media-parameter names representable as
 [Structured Field keys](https://www.rfc-editor.org/rfc/rfc9651.html#section-3.1.2), distinct ignoring case,
 and printable ASCII parameter values. Construction throws `IllegalArgumentException` for parameters that
