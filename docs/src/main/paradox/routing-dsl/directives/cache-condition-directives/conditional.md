@@ -35,8 +35,10 @@ Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.o
 If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
 it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
 
-For a GET with `Range`, a tag-form `If-Range` only permits range processing when it strongly matches the current entity
-tag supplied to `conditional`. If no current tag was supplied or it does not match, the directive ignores `Range`.
+When a GET includes `Range` and a tag-form `If-Range`, a supplied entity tag must strongly match or `conditional`
+ignores `Range`. If this call was not supplied the relevant validator (an entity tag for the tag form or a modification
+time for the date form), it leaves `Range` unchanged. For example, `conditional(lastModified) { getFromFile(file) }`
+still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
 
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.

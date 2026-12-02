@@ -263,33 +263,32 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally file.delete()
     }
 
-    "ignore Range when a selected file has no ETag for If-Range" in {
+    "preserve a matching If-Range when an inner file route supplies the ETag" in {
       val file = Files.createTempFile("pekkoHttpTest", null).toFile
       try {
         val content = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         writeAllText(content, file)
-        // Advertise the modification time without generating a file ETag.
-        val route = mapSettings(_.withFileGetConditional(false)) {
+        val route = mapSettings(_.withFileGetConditional(true)) {
           conditional(DateTime(file.lastModified)) {
             getFromFile(file)
           }
         }
 
+        val tag = Get() ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual content
+          header[ETag].map(_.etag).getOrElse(fail("Expected an ETag for the file"))
+        }
+        tag.weak shouldBe false
+
         val range = Range(ByteRange(5, 9))
-        Get().withHeaders(range) ~!> route ~> check {
-          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        Get().withHeaders(range, `If-Range`(tag)) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
           status shouldEqual StatusCodes.PartialContent
-          header[ETag] shouldBe None
+          header[ETag] shouldEqual Some(ETag(tag))
           header[`Content-Range`].map(_.value) shouldBe Some("bytes 5-9/26")
           responseAs[String] shouldEqual "FGHIJ"
-        }
-
-        Get().withHeaders(range, `If-Range`(EntityTag("prior-revision", weak = false))) ~!> route ~> check {
-          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
-          status shouldEqual StatusCodes.OK
-          header[ETag] shouldBe None
-          header[`Content-Range`] shouldBe None
-          responseAs[String] shouldEqual content
         }
       } finally file.delete()
     }

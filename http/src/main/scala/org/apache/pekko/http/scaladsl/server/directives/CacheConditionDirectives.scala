@@ -143,7 +143,7 @@ trait CacheConditionDirectives {
         def step5(): Route =
           if (method == GET && header[Range].isDefined)
             header[`If-Range`] match {
-              case Some(`If-Range`(Left(tag))) if eTag.isEmpty || !matches(eTag.get, tag, weakComparison = false) =>
+              case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
                 innerRouteWithRangeHeaderFilteredOut
               case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
                 // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.
