@@ -34,6 +34,10 @@ when possible. See [RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
 If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
 it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
+Without an `eTag`, a concrete `If-None-Match` tag list cannot match, but for GET and HEAD it still takes
+precedence over `If-Modified-Since`. When `If-None-Match: *` is evaluated, a supplied `lastModified`
+indicates a current representation, so the directive returns `304 Not Modified` for GET and HEAD or
+`412 Precondition Failed` for other methods.
 
 When a GET includes `Range` and a tag-form `If-Range`, a supplied entity tag must strongly match or `conditional`
 ignores `Range`. If this call was not supplied the relevant validator (an entity tag for the tag form or a modification
@@ -43,8 +47,9 @@ still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.r
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.
 
-The overloads accept an @apidoc[EntityTag], a `lastModified` timestamp, or both.
-Use the directive near the leaf of the route, once the selected representation and its available validators are known.
+Since this directive requires the @apidoc[EntityTag] and `lastModified` time stamp for the resource as concrete arguments
+it is usually used quite deep down in the route structure (i.e. close to the leaf-level), where the exact resource
+targeted by the request has already been established and the respective ETag/Last-Modified values can be determined.
 
 The @ref[FileAndResourceDirectives](../file-and-resource-directives/index.md) internally use the `conditional` directive for ETag and Last-Modified support
 (if the `pekko.http.routing.file-get-conditional` setting is enabled).
