@@ -460,7 +460,7 @@ public final class Encoder {
     // These fields comprise the doubly linked list used for iteration.
     HeaderEntry before, after;
 
-    // These fields comprise the chained list for header fields with the same hash.
+    // next follows the name bucket; nextExact follows the name/value fingerprint bucket.
     HeaderEntry next, nextExact;
     int hash;
 
