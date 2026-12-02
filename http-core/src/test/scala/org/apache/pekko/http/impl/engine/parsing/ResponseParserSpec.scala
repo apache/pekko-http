@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.parsing
 
-import scala.concurrent.{ Await, Future }
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -763,6 +763,37 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
   }
 }
 
-class ResponseParserCRLFSpec extends ResponseParserSpec("CRLF", "\r\n")
+class ResponseParserCRLFSpec extends ResponseParserSpec("CRLF", "\r\n") {
+  "The HTTP/1.1 response parser" should {
+    "keep Early Hints and Continue on the same pending request" in {
+      val settings = ParserSettings(system)
+      val parser = new HttpResponseParser(settings, HttpHeaderParser(settings, system.log))
+      val continue = Promise[Unit]()
+      parser.setContextForNextResponse(HttpResponseParser.ResponseContext(POST, Some(continue)))
+
+      // Parsing returns synchronously, so each check observes the gate after that response was consumed.
+      def accept(message: String): ResponseOutput =
+        parser.parseSessionBytes(SessionBytes(TLSPlacebo.dummySession, ByteString(message, "ASCII")))
+
+      accept("HTTP/1.1 103 Early Hints\r\nLink: </preview.css>; rel=preload\r\n\r\n") shouldBe NeedMoreData
+      continue.future.value shouldBe None
+
+      accept("HTTP/1.1 100 Continue\r\n\r\n") shouldBe NeedMoreData
+      continue.future.value shouldBe Some(scala.util.Success(()))
+
+      val response = accept(
+        "HTTP/1.1 200 OK\r\nContent-Length: 8\r\nLink: </final.css>; rel=preload\r\n\r\naccepted") match {
+        case finalResponse: ResponseStart => finalResponse
+        case other                        => fail(s"Expected a final response, got $other")
+      }
+      response.statusCode shouldBe OK
+      response.protocol shouldBe `HTTP/1.1`
+      response.headers.filter(_.is("link")).map(_.value) shouldBe List("</final.css>; rel=preload")
+      val expectedEntity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("accepted"))
+      response.createEntity shouldBe StrictEntityCreator(expectedEntity)
+      parser.onPull() shouldBe MessageEnd
+    }
+  }
+}
 
 class ResponseParserLFSpec extends ResponseParserSpec("LF", "\n")
