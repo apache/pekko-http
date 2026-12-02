@@ -213,6 +213,48 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       binding.unbind()
     }
 
+    "negotiate the second offered subprotocol over a loopback WebSocket connection" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val host = "127.0.0.1"
+      val offered = Promise[Seq[String]]()
+      val bindingFuture = Http().newServerAt(host, 0).bindSync { request =>
+        val upgrade = request.attribute(webSocketUpgrade).get
+        val protocols = upgrade.requestedProtocols
+        val _ = offered.trySuccess(protocols)
+        upgrade.handleMessages(Flow[Message], protocols.find(_ == "echo"))
+      }
+      val binding = Await.result(bindingFuture, timeout)
+
+      try {
+        val outgoing =
+          Source.single[Message](TextMessage("subprotocol echo")).concatMat(Source.maybe[Message])(Keep.right)
+        val client = Flow.fromSinkAndSourceMat(TestSink[Message](), outgoing)(Keep.both)
+        val request = WebSocketRequest(
+          s"ws://$host:${binding.localAddress.getPort}/echo",
+          extraHeaders = Nil,
+          subprotocols = Seq("chat", "echo"))
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(request, client)
+
+        try {
+          Await.result(upgrade, timeout) match {
+            case ValidUpgrade(response, chosenSubprotocol) =>
+              response.status shouldBe StatusCodes.SwitchingProtocols
+              response.headers.filter(_.is("sec-websocket-protocol")).map(_.value) shouldBe Seq("echo")
+              chosenSubprotocol shouldBe Some("echo")
+            case other => fail(s"Expected a WebSocket upgrade, got $other")
+          }
+          Await.result(offered.future, timeout) shouldBe Seq("chat", "echo")
+          val echoed = incoming.requestNext().asTextMessage.asScala.toStrict(timeout)
+          Await.result(echoed, timeout).text shouldBe "subprotocol echo"
+
+          finish.trySuccess(None) shouldBe true
+          incoming.request(1).expectComplete()
+        } finally {
+          val _ = finish.trySuccess(None)
+        }
+      } finally Await.result(binding.terminate(1.second.dilated), timeout)
+    }
+
     "negotiate managed compression and echo a text message over a loopback connection" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val host = "127.0.0.1"
