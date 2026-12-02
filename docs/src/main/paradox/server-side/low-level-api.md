@@ -41,6 +41,21 @@ Apart from regarding a socket bound on the server-side as a @apidoc[Source[Incom
 message: The entities of HTTP requests and responses are generally modeled as a @apidoc[Source[ByteString, \_]]. See also
 the @ref[HTTP Model](../common/http-model.md) for more information on how HTTP messages are represented in Apache Pekko HTTP.
 
+## Contextual handler binding
+
+Applications that build their own asynchronous request handler can use `ServerBuilder.bindWithContext`
+in either DSL. The factory is called once during binding with the actor system, the builder's effective
+materializer and the selected execution context. This is an integration point for framework adapters
+that use the core server without Pekko HTTP's routing DSL.
+
+The form without an explicit executor uses the configured materializer's execution context in the factory's context and
+invokes the resulting handler as `bind` usually does. The explicit form submits the handler invocation
+once to the selected executor, without moving transport I/O or bypassing the existing HTTP/2 request
+dispatch. Transport and its dispatchers must still make progress. Handler errors and executor rejection follow
+the binding's normal handler-failure behavior. The server does not shut down caller-owned executors or
+materializers. An existing handler or flow, or dispatchers already selected by the application, are not
+rewritten. For routing DSL examples, see @ref[Binding a route with its runtime context](../routing-dsl/routes.md#binding-a-route-with-its-runtime-context).
+
 ## Starting and Stopping
 
 On the most basic level an Apache Pekko HTTP server is bound by invoking the `bind` method of the @scala[@scaladoc[org.apache.pekko.http.scaladsl.Http](org.apache.pekko.http.scaladsl.Http$)]@java[@javadoc[org.apache.pekko.http.javadsl.Http](org.apache.pekko.http.javadsl.Http)]

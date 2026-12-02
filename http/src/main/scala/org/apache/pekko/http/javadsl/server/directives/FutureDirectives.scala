@@ -18,7 +18,7 @@ import java.util.concurrent.CompletionStage
 import java.util.function.{ BiFunction, Function => JFunction }
 import java.util.function.Supplier
 
-import scala.concurrent.ExecutionContext.Implicits.global
+import scala.concurrent.{ ExecutionContext, Future }
 import scala.jdk.FutureConverters._
 import scala.util.{ Failure, Success, Try }
 
@@ -38,7 +38,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @group future
    */
   def onComplete[T](f: Supplier[CompletionStage[T]], inner: JFunction[Try[T], Route]) = RouteAdapter {
-    D.onComplete(f.get.asScala.recover(unwrapCompletionException)) { value =>
+    D.onComplete(normalize(f.get())) { value =>
       inner(value).delegate
     }
   }
@@ -50,7 +50,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @group future
    */
   def onComplete[T](cs: CompletionStage[T], inner: JFunction[Try[T], Route]) = RouteAdapter {
-    D.onComplete(cs.asScala.recover(unwrapCompletionException)) { value =>
+    D.onComplete(normalize(cs)) { value =>
       inner(value).delegate
     }
   }
@@ -65,7 +65,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @since 2.0.0
    */
   def onComplete[T](f: Supplier[CompletionStage[T]], inner: BiFunction[T, Throwable, Route]) = RouteAdapter {
-    D.onComplete(f.get.asScala.recover(unwrapCompletionException)) { value =>
+    D.onComplete(normalize(f.get())) { value =>
       handle(value, inner).delegate
     }
   }
@@ -80,7 +80,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @since 2.0.0
    */
   def onComplete[T](cs: CompletionStage[T], inner: BiFunction[T, Throwable, Route]) = RouteAdapter {
-    D.onComplete(cs.asScala.recover(unwrapCompletionException)) { value =>
+    D.onComplete(normalize(cs)) { value =>
       handle(value, inner).delegate
     }
   }
@@ -97,7 +97,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    */
   def onCompleteWithBreaker[T](breaker: CircuitBreaker, f: Supplier[CompletionStage[T]],
       inner: JFunction[Try[T], Route]) = RouteAdapter {
-    D.onCompleteWithBreaker(breaker)(f.get.asScala.recover(unwrapCompletionException)) { value =>
+    D.onCompleteWithBreaker(breaker)(normalize(f.get())) { value =>
       inner(value).delegate
     }
   }
@@ -117,7 +117,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    */
   def onCompleteWithBreaker[T](breaker: CircuitBreaker, f: Supplier[CompletionStage[T]],
       inner: BiFunction[T, Throwable, Route]) = RouteAdapter {
-    D.onCompleteWithBreaker(breaker)(f.get.asScala.recover(unwrapCompletionException)) { value =>
+    D.onCompleteWithBreaker(breaker)(normalize(f.get())) { value =>
       handle(value, inner).delegate
     }
   }
@@ -131,7 +131,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @group future
    */
   def onSuccess[T](f: Supplier[CompletionStage[T]], inner: JFunction[T, Route]) = RouteAdapter {
-    D.onSuccess(f.get.asScala.recover(unwrapCompletionException)) { value =>
+    D.onSuccess(normalize(f.get())) { value =>
       inner(value).delegate
     }
   }
@@ -145,7 +145,7 @@ abstract class FutureDirectives extends FormFieldDirectives {
    * @group future
    */
   def onSuccess[T](cs: CompletionStage[T], inner: JFunction[T, Route]) = RouteAdapter {
-    D.onSuccess(cs.asScala.recover(unwrapCompletionException)) { value =>
+    D.onSuccess(normalize(cs)) { value =>
       inner(value).delegate
     }
   }
@@ -169,6 +169,11 @@ abstract class FutureDirectives extends FormFieldDirectives {
     case Success(v)  => inner.apply(v, null)
     case Failure(ex) => inner.apply(null.asInstanceOf[T], ex)
   }
+
+  // Exception normalization invokes no route and needs no global-executor hop. The Scala directive
+  // uses the request execution context for pending futures; its completed fast path can run inline.
+  private def normalize[T](stage: CompletionStage[T]): Future[T] =
+    stage.asScala.recover(unwrapCompletionException)(ExecutionContext.parasitic)
 
   // TODO: This might need to be raised as an issue to scala-java8-compat instead.
   // Right now, having this in Java:
