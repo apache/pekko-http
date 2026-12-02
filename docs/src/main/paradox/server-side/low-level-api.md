@@ -298,11 +298,14 @@ option. The request is still delivered to the usual handler; use normal routing 
 whether to accept it. Read @scala[`offer.protocol`]@java[`offer.getProtocol()`] to choose a handler for the
 selected protocol and version. Return an ordinary HTTP response to decline.
 
-To accept, return `offer.accept(handler)` from the request handler. Its handler receives the original completed
-HTTP request and creates the selected protocol's `Flow[ByteString, ByteString, _]` (a `Flow<ByteString, ByteString, ?>`
-in Java). Pekko HTTP sends the negotiated `101 Switching Protocols` before handing the connection to that flow.
-Clients should wait for the `101` before sending data in the new protocol. The flow must answer the original
-`OPTIONS` in the new protocol, without requiring the client to repeat the request.
+To accept, return `offer.accept(handler)` from the request handler. While preparing the acceptance response,
+Pekko HTTP invokes `handler` with the original completed HTTP request to create the selected protocol's
+`Flow[ByteString, ByteString, _]` (a `Flow<ByteString, ByteString, ?>` in Java). Pekko HTTP emits the negotiated
+`101 Switching Protocols` to the connection output before materializing that flow. Emission does not confirm
+that the client has received the response.
+
+Clients using this API should wait until they receive the `101` before sending data in the new protocol. The flow
+must answer the original `OPTIONS` in the new protocol, without requiring the client to repeat the request.
 
 Pass the synchronous handlers below to `bindSync`. With `bind`, supply the acceptance response as the
 asynchronous result. If no acceptable offer is present, return an ordinary HTTP response.
