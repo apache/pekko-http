@@ -100,6 +100,46 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
+    "preserve cache metadata and the entity on ordinary responses" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val expiresAt = DateTime(2030, 8, 25, 9, 12, 29)
+      val freshness: List[HttpHeader] = List(
+        headers.`Cache-Control`(headers.CacheDirectives.`max-age`(120)), headers.Expires(expiresAt))
+
+      val handler = Flow[HttpRequest].map { request =>
+        val responseHeaders = if (request.uri.path == Uri.Path("/cached")) Age(0L) :: freshness else freshness
+        HttpResponse(headers = responseHeaders, entity = "current edition")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        for ((uri, expectedAge) <- List("/cached" -> Some(0L), "/direct" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[Age].map(_.deltaSeconds) shouldBe expectedAge
+          response.headers.count(_.is("age")) shouldBe expectedAge.size
+          response.header[headers.`Cache-Control`].map(_.directives) shouldBe
+          Some(Seq(headers.CacheDirectives.`max-age`(120)))
+          response.header[headers.Expires].map(_.date) shouldBe Some(expiresAt)
+          body shouldBe ByteString("current edition")
+        }
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
+    }
+
     "preserve request data chunk extensions over HTTP/1.1" in Utils.assertAllStagesStopped {
       val chunks: List[ChunkStreamPart] =
         List(Chunk(ByteString("first"), "label=sample;part=first"), Chunk("second"), LastChunk)
