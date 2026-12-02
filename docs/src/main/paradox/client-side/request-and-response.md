@@ -45,3 +45,16 @@ Scala
 
 Java
 :  @@snip[ClientSingleRequestExample.java](/docs/src/test/java/docs/http/javadsl/ClientSingleRequestExample.java){ #unmarshal-response-body }
+
+### Reading repeated response fields
+
+A response can advertise several query formats in repeated
+[`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3) field lines.
+With modeled header parsing enabled, use
+@scala[`response.headers[T]`, with the modeled `Accept-Query` as the type, and read each header's `mediaRanges`]
+@java[`response.getHeaders(AcceptQuery.class)` and read each header's `getMediaRanges()`].
+Read the returned ranges in order. The singular lookup returns only the first matching modeled header.
+
+To inspect raw values also, match the field name in
+@scala[`response.headers`]@java[`response.getHeaders()`]. This also works when modeled parsing is disabled.
+If a matching raw header remains, do not assume the typed headers describe the entire advertisement.
