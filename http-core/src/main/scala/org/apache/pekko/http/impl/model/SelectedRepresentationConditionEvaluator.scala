@@ -43,7 +43,18 @@ private[http] object SelectedRepresentationConditionEvaluator {
       requestHeaders: Iterator[HttpHeader],
       entityTag: Option[EntityTag],
       lastModified: Option[DateTime],
-      strongLastModified: Boolean): Decision = {
+      strongLastModified: Boolean): Decision =
+    evaluateWithDatePolicy(method, requestHeaders, entityTag, lastModified, strongLastModified,
+      ConditionalCacheValidation.AcceptAnyDate)
+
+  // The caller supplies only the If-Modified-Since cutoff; precedence stays in this evaluator.
+  private[http] def evaluateWithDatePolicy(
+      method: HttpMethod,
+      requestHeaders: Iterator[HttpHeader],
+      entityTag: Option[EntityTag],
+      lastModified: Option[DateTime],
+      strongLastModified: Boolean,
+      acceptIfModifiedSince: DateTime => Boolean): Decision = {
     if (method != HttpMethods.GET && method != HttpMethods.HEAD) return Delegate
 
     var hasIfNoneMatch = false
@@ -75,8 +86,7 @@ private[http] object SelectedRepresentationConditionEvaluator {
     if (matchesIfNoneMatch) NotModified
     else if (!hasIfNoneMatch && delegateModifiedSince) Delegate
     else if (!hasIfNoneMatch &&
-      ConditionalCacheValidation.isUnmodifiedSince(modifiedSince, lastModified,
-        ConditionalCacheValidation.AcceptAnyDate)) NotModified
+      ConditionalCacheValidation.isUnmodifiedSince(modifiedSince, lastModified, acceptIfModifiedSince)) NotModified
     else if (method != HttpMethods.GET || !hasRange || ignoreRange) Proceed
     else if (ifRange.forall {
         case Left(tag)   => entityTag.exists(EntityTag.matches(_, tag, weakComparison = false))
