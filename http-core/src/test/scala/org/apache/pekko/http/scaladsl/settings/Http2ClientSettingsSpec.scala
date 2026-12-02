@@ -22,9 +22,14 @@ import java.time.temporal.ChronoUnit
 import com.typesafe.config.{ ConfigException, ConfigFactory }
 
 import org.apache.pekko
+import pekko.actor.ActorSystem
 import pekko.http.javadsl
+import pekko.http.scaladsl.{ ClientTransport, Http }
+import pekko.stream.scaladsl.Flow
 import pekko.testkit.PekkoSpec
+import pekko.util.ByteString
 
+import scala.concurrent.Future
 import scala.concurrent.duration._
 
 class Http2ClientSettingsSpec extends PekkoSpec {
@@ -91,6 +96,32 @@ class Http2ClientSettingsSpec extends PekkoSpec {
       val enabled = settings.withSendGoAwayOnGracefulClose(true)
       enabled.getSendGoAwayOnGracefulClose shouldBe true
       enabled.withSendGoAwayOnGracefulClose(false).getSendGoAwayOnGracefulClose shouldBe false
+    }
+
+    "pass the opt-in to the transport through both direct connection builders" in {
+      val observed = Vector.newBuilder[(String, Int, Boolean)]
+      val transport = new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] = {
+          val _ = observed += ((host, port, settings.http2Settings.sendGoAwayOnGracefulClose))
+          Flow[ByteString].mapMaterializedValue(_ => fail("The builder must not materialize the transport"))
+        }
+      }
+
+      val scalaDefaults = ClientConnectionSettings(system).withTransport(transport)
+      val scalaSettings = scalaDefaults.mapHttp2Settings(_.withSendGoAwayOnGracefulClose(true))
+      val _ = Http().connectionTo("scala.example").toPort(8443).withClientConnectionSettings(scalaSettings).http2()
+
+      val javaDefaults = javadsl.settings.ClientConnectionSettings.create(system)
+        .withTransport(javadsl.ClientTransport.fromScala(transport))
+      val javaSettings = javaDefaults.withHttp2Settings(
+        javaDefaults.getHttp2Settings.withSendGoAwayOnGracefulClose(true))
+      val _ = javadsl.Http.get(system).connectionTo("java.example").toPort(8443)
+        .withClientConnectionSettings(javaSettings).http2()
+
+      observed.result() shouldBe Vector(("scala.example", 8443, true), ("java.example", 8443, true))
+      scalaDefaults.http2Settings.sendGoAwayOnGracefulClose shouldBe false
+      javaDefaults.getHttp2Settings.getSendGoAwayOnGracefulClose shouldBe false
     }
 
     "preserve the setting and its value semantics across ordinary copies" in {
