@@ -20,7 +20,6 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.event.Logging
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, Flags, FrameType, SettingIdentifier }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
@@ -33,7 +32,7 @@ import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
-import pekko.stream.OverflowStrategy
+import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy }
 import pekko.stream.TLSProtocol.{ SendBytes, SessionBytes, SslTlsInbound, SslTlsOutbound }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
 import pekko.stream.testkit.TestPublisher
@@ -59,22 +58,6 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
   """)
     with Eventually {
   override def failOnSevereMessages: Boolean = true
-
-  private def awaitServerPushDemand(outgoing: ByteStringSinkProbe): Unit = {
-    // The fixture has consumed the initial server ACK and admitted the request before observing future demand.
-    // Wait for the actual state transition rather than racing a downstream request with the app response.
-    val demand = TestProbe()
-    system.eventStream.subscribe(demand.ref, classOf[Logging.Debug])
-    try {
-      outgoing.request(1)
-      demand.fishForMessage(3.seconds.dilated) {
-        case event: Logging.Debug =>
-          event.logClass == classOf[Http2ServerDemux] && event.message == "Changing state from Idle to WaitingForData"
-        case _ => false
-      }
-      ()
-    } finally system.eventStream.unsubscribe(demand.ref)
-  }
 
   // #http2-server-push-response
   private def withStylesheetPush(page: HttpResponse, request: HttpRequest, css: String): HttpResponse = {
@@ -276,6 +259,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         val peerPermission = Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, if (peerAllowsPush) 1 else 0)
         name in StreamTestKit.assertAllStagesStopped {
           val setup = new TestSetup(peerPermission) with RequestResponseProbes {
+            // Keep the whole graph on the calling thread so the peer probe's request processes the
+            // mux pull before returning. A pull on the usual dispatcher would race the response.
+            override protected def streamAttributes: Attributes =
+              super.streamAttributes.and(ActorAttributes.dispatcher(CallingThreadDispatcher.Id))
+
             override def settings: ServerSettings = {
               val defaults = super.settings
               if (!enabled) defaults
@@ -312,12 +300,13 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
             val primary = HttpResponse(entity = "document")
             val css = "stylesheet"
+            // The SETTINGS ACK has been drained, leaving this pull available to the push handoff.
+            network.toNet.request(1)
             val offered =
               if (javaApi) Http2ServerPushExample.withStylesheetPush(primary, request, css).asScala
               else withStylesheetPush(primary, request, css)
             if (!enabled) (offered eq primary) shouldBe true
 
-            awaitServerPushDemand(network.toNet)
             user.emitResponse(parentId, offered)
             if (enabled && peerAllowsPush) expectServerPush(network, parentId, 2)
             else {

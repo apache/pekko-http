@@ -17,7 +17,6 @@ import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.event.Logging
 import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
   GoAwayFrame,
@@ -46,11 +45,11 @@ import pekko.http.scaladsl.model.{
 }
 import pekko.http.scaladsl.model.headers.{ Expect, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
+import pekko.stream.{ ActorAttributes, Attributes, FlowShape, Inlet, Outlet }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler, StageLogging }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
-import pekko.testkit.TestProbe
+import pekko.testkit.CallingThreadDispatcher
 import pekko.util.{ ByteString, OptionVal }
 
 /**
@@ -503,6 +502,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
       .viaMat(server.joinMat(Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(
         Keep.both))(Keep.both))(Keep.both)
       .toMat(TestSink[HttpRequest]())(Keep.both)
+      .withAttributes(ActorAttributes.dispatcher(CallingThreadDispatcher.Id))
       .run()
 
     def handshake(enablePush: Boolean = true): Unit = {
@@ -536,21 +536,12 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           ":path" -> (origin.path -> origin.rawQueryString)),
         None, None))
       val request = requests.expectNext()
+      // The calling-thread graph processes the peer's pull before this call returns.
+      outgoing.request(1)
       val primary = HttpResponse().addAttribute(Http2.streamId, parentId)
       val response = primary.withHttp2ServerPush(request, Http2ServerPushPlan(Uri("/asset.css"), companion))
-
-      val demand = TestProbe()
-      system.eventStream.subscribe(demand.ref, classOf[Logging.Debug])
-      try {
-        outgoing.request(1)
-        val _ = demand.fishForMessage(3.seconds) {
-          case event: Logging.Debug =>
-            event.logClass == classOf[Http2ServerDemux] && event.message == "Changing state from Idle to WaitingForData"
-          case _ => false
-        }
-        responses.sendNext(response)
-        outgoing.expectNext()
-      } finally system.eventStream.unsubscribe(demand.ref)
+      responses.sendNext(response)
+      outgoing.expectNext()
     }
 
     def expectPrimary(id: Int): Unit =
