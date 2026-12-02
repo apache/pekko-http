@@ -115,7 +115,10 @@ Java
     org.apache.pekko.http.javadsl.settings.PoolImplementation
     org.apache.pekko.http.javadsl.settings.ServerSentEventSettings
     ```
-  
+
+Scala and Java
+:   `org.apache.pekko.http.telemetry.Http2ClientResultTelemetry` and its nested metadata types.
+
 ## Versioning and Compatibility
 
 The Apache Pekko HTTP Team currently does not intend to break binary compatibility, i.e. no binary incompatible 2.x.y release is currently planned.
