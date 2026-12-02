@@ -246,7 +246,7 @@ Later requests can use a replacement connection while the managed flow remains o
 
 The existing managed response-only methods keep their current outcomes and telemetry support.
 
-### Result telemetry
+## Result telemetry
 
 With no custom telemetry provider, direct and managed result flows work without any additional observation.
 A provider configured by `pekko.http.http2-telemetry-class` can additionally implement
