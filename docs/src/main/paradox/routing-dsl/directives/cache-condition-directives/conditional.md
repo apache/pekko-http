@@ -32,16 +32,17 @@ partial response. This change does not establish that a date is a strong validat
 when possible. See [RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
 
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
-Preconditions that need an unavailable validator are skipped.
+If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
+it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
+
 For a GET with `Range`, a tag-form `If-Range` only permits range processing when it strongly matches the current entity
 tag supplied to `conditional`. If no current tag was supplied or it does not match, the directive ignores `Range`.
 
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.
 
-Since this directive requires the @apidoc[EntityTag] and `lastModified` time stamp for the resource as concrete arguments
-it is usually used quite deep down in the route structure (i.e. close to the leaf-level), where the exact resource
-targeted by the request has already been established and the respective ETag/Last-Modified values can be determined.
+The overloads accept an @apidoc[EntityTag], a `lastModified` timestamp, or both.
+Use the directive near the leaf of the route, once the selected representation and its available validators are known.
 
 The @ref[FileAndResourceDirectives](../file-and-resource-directives/index.md) internally use the `conditional` directive for ETag and Last-Modified support
 (if the `pekko.http.routing.file-get-conditional` setting is enabled).
