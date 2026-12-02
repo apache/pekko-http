@@ -174,7 +174,9 @@ The timeout covers sending the PING and waiting for its acknowledgment together.
 fixes the boundary without waiting for an acknowledgment. If the hard termination deadline would expire
 before or at the end of the advisory, the server fixes the boundary immediately so it can drain within the
 remaining time. The hard deadline still wins if the transport cannot write the final GOAWAY in time.
-Set the timeout to `0s` (the default) to keep single-phase shutdown. This setting applies only to HTTP/2.
+The advisory timeout must be finite and non-negative, unlike `max-connection-age-grace`, which also accepts
+`infinite`. Set the advisory timeout to `0s` (the default) to keep single-phase shutdown. This setting applies
+only to HTTP/2.
 
 ## Trailing headers
 
