@@ -33,6 +33,8 @@ when possible. See [RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc
 
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
 Preconditions that need an unavailable validator are skipped.
+For a GET with `Range`, a tag-form `If-Range` only permits range processing when it strongly matches the current entity
+tag supplied to `conditional`. If no current tag was supplied or it does not match, the directive ignores `Range`.
 
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.

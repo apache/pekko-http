@@ -263,6 +263,37 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally file.delete()
     }
 
+    "ignore Range when a selected file has no ETag for If-Range" in {
+      val file = Files.createTempFile("pekkoHttpTest", null).toFile
+      try {
+        val content = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        writeAllText(content, file)
+        // Advertise the modification time without generating a file ETag.
+        val route = mapSettings(_.withFileGetConditional(false)) {
+          conditional(DateTime(file.lastModified)) {
+            getFromFile(file)
+          }
+        }
+
+        val range = Range(ByteRange(5, 9))
+        Get().withHeaders(range) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.PartialContent
+          header[ETag] shouldBe None
+          header[`Content-Range`].map(_.value) shouldBe Some("bytes 5-9/26")
+          responseAs[String] shouldEqual "FGHIJ"
+        }
+
+        Get().withHeaders(range, `If-Range`(EntityTag("prior-revision", weak = false))) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          header[ETag] shouldBe None
+          header[`Content-Range`] shouldBe None
+          responseAs[String] shouldEqual content
+        }
+      } finally file.delete()
+    }
+
     "return multiple ranges from a file at once" in {
       val file = Files.createTempFile("pekkoHttpTest", null).toFile
       try {
