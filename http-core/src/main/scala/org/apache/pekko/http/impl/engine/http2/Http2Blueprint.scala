@@ -214,7 +214,7 @@ private[http] object Http2Blueprint {
         val stream = renderer(request)
         val associated =
           if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream)
-          else if (request.method == HttpMethods.GET && request.headers.nonEmpty)
+          else if (request.method.value == HttpMethods.GET.value && request.headers.nonEmpty)
             ResponseParsing.correlateConditionalGet(stream)
           else stream
         (renderer, associated)

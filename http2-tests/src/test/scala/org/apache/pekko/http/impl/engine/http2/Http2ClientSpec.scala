@@ -1427,8 +1427,13 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           (HttpMethods.HEAD, "HEAD", StatusCodes.NotModified, Some(31L), false),
           (HttpMethods.GET, "GET", StatusCodes.NotModified, Option.empty[Long], false),
           (HttpMethods.GET, "GET", StatusCodes.NotModified, Some(0L), false),
-          (HttpMethods.GET, "GET", StatusCodes.NotModified, Some(123L), false))) {
-        val requestKind = if (method == HttpMethods.HEAD) "HEAD" else "conditional GET"
+          (HttpMethods.GET, "GET", StatusCodes.NotModified, Some(123L), false),
+          (HttpMethod.custom("GET"), "GET", StatusCodes.NotModified, Some(47L), false))) {
+        val requestKind = method match {
+          case HttpMethods.HEAD => "HEAD"
+          case HttpMethods.GET  => "conditional GET"
+          case _                => "conditional GET with a custom method model"
+        }
         val suffix = if (exposeTrailers) " with zero-length response trailers enabled" else ""
         s"expose $requestKind representation length $declaredLength on ${status.intValue}$suffix" in
         StreamTestKit.assertAllStagesStopped {
