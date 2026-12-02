@@ -95,7 +95,8 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
 
     "pass through correlated component failures when a hook throws or the token is absent" in {
       val cause = new IllegalStateException("ordinary local failure")
-      val tokens = new ConcurrentLinkedQueue[(AnyRef, Throwable)]
+      val responses = new ConcurrentLinkedQueue[(Optional[AnyRef], ResponseMetadata)]
+      val failures = new ConcurrentLinkedQueue[(Optional[AnyRef], Throwable)]
       val observer = new Http2ClientResultTelemetry {
         override def onRequest(request: Http2ClientResultTelemetry.RequestMetadata): Optional[AnyRef] =
           request.getUri.toString match {
@@ -103,10 +104,11 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
             case "/throwing-request-observer" => throw new IllegalStateException("ordinary request observer failure")
             case path                         => Optional.of[AnyRef](path)
           }
-        override def onResponse(token: Optional[AnyRef], response: Http2ClientResultTelemetry.ResponseMetadata): Unit =
-          throw new AssertionError("expected a failure, not a response")
+        override def onResponse(token: Optional[AnyRef], response: ResponseMetadata): Unit = {
+          val _ = responses.add(token -> response)
+        }
         override def onFailure(token: Optional[AnyRef], failure: Throwable): Unit = {
-          tokens.add(token.orElse("no token") -> failure)
+          val _ = failures.add(token -> failure)
           throw new IllegalStateException("ordinary observer failure")
         }
       }
@@ -130,8 +132,10 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
           (foundContext should be).theSameInstanceAs(context)
           result shouldBe Failure(cause)
       }
-      tokens.asScala.toList.map(_._1) shouldBe List("/component", "no token")
-      tokens.asScala.foreach(_._2 should be theSameInstanceAs cause)
+      val observedFailures = failures.asScala.toList
+      observedFailures.map(_._1) shouldBe List(Optional.of[AnyRef]("/component"), Optional.empty[AnyRef]())
+      observedFailures.foreach(_._2 should be theSameInstanceAs cause)
+      responses.isEmpty shouldBe true
     }
   }
 
