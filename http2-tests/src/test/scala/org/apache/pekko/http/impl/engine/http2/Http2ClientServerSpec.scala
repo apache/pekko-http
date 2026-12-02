@@ -365,6 +365,29 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "combine split Cookie fields at the HTTP/2 application boundary" in new TestSetup {
+      val first = headers.Cookie("theme", "dark")
+      val second = headers.Cookie("language", "en")
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/preferences", headers = List(first, second)))
+        val serverRequest = expectServerRequest()
+        val request = serverRequest.request
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.headers.count(_.is("cookie")) shouldBe 1
+        val cookiePairs = request.header[headers.Cookie].map(_.cookies.map(pair => pair.name -> pair.value))
+        cookiePairs shouldBe Some(Seq("theme" -> "dark", "language" -> "en"))
+        serverRequest.sendResponse(HttpResponse())
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "preserve Allow without sending content on an HTTP/2 HEAD 405 response" in new TestSetup {
       override def serverSettings: ServerSettings = super.serverSettings.withTransparentHeadRequests(false)
 
