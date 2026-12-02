@@ -250,16 +250,17 @@ The existing managed response-only methods keep their current outcomes and telem
 
 With no custom telemetry provider, direct and managed result flows work without any additional observation.
 A provider configured by `pekko.http.http2-telemetry-class` can additionally implement
-`org.apache.pekko.http.impl.engine.http2.Http2ClientResultTelemetry`. Configured providers that implement
+`org.apache.pekko.http.telemetry.Http2ClientResultTelemetry`. Configured providers that implement
 only the legacy SPI cannot observe result flows: constructing one throws `UnsupportedOperationException`
 rather than silently skipping their instrumentation.
 
 The observer receives request metadata before transport admission. When the flow emits a result, the observer
 receives either the final response status and protocol or the cause carried by that failure result. It does not
 change requests or results, subscribe to request or response entities, observe individual connection attempts,
-or receive a guaranteed callback on cancellation or connection termination. Its optional token is for lightweight
-metadata only, not for resources that need a terminal callback. Hooks run synchronously and must not block;
-the same provider can observe concurrent flows.
+or receive a guaranteed callback on cancellation or connection termination. A provider may return a token of its
+own type for lightweight correlation metadata, or `null` to observe results without a token. The token must not own
+resources that need a terminal callback. Hooks run synchronously and must not block; the same provider can
+observe concurrent flows.
 
 ## Server-wide OPTIONS requests
 

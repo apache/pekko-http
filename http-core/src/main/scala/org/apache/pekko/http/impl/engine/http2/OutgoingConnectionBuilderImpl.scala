@@ -14,7 +14,6 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
-import java.util.Optional
 import java.util.concurrent.CompletionStage
 
 import scala.concurrent.{ ExecutionContext, Future }
@@ -37,6 +36,7 @@ import pekko.http.scaladsl.HttpsConnectionContext
 import pekko.http.scaladsl.OutgoingConnectionBuilder
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.http.telemetry.{ Http2ClientResultMetadata, Http2ClientResultTelemetry }
 import pekko.japi.Pair
 import pekko.stream.javadsl.{ Flow => JFlow }
 import pekko.stream.scaladsl.{ Flow, Keep }
@@ -102,7 +102,14 @@ private[pekko] object OutgoingConnectionBuilderImpl {
     }
   }
 
-  private final class ResultObservation[T](val context: T, val token: Option[Optional[AnyRef]])
+  private sealed trait ResultObservation[T, Token] {
+    def context: T
+  }
+
+  private final case class StartedResultObservation[T, Token](context: T, token: Token)
+      extends ResultObservation[T, Token]
+  private final case class SkippedResultObservation[T, Token](context: T)
+      extends ResultObservation[T, Token]
 
   // A custom logging adapter must not fail the result flow while reporting an observer failure.
   private def reportObservationFailure(log: LoggingAdapter, cause: Throwable, message: String): Unit =
@@ -110,38 +117,39 @@ private[pekko] object OutgoingConnectionBuilderImpl {
     catch { case NonFatal(_) => () }
 
   // Wrap the already-correlated flow. There is still a single downstream path for real results.
-  private[http2] def observeResult[T, M](
+  private[http2] def observeResult[T, Token, M](
       flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M],
-      telemetry: Http2ClientResultTelemetry,
+      telemetry: Http2ClientResultTelemetry[Token],
       remote: InetSocketAddress,
       secure: Boolean,
       log: LoggingAdapter): Flow[(HttpRequest, T), (Try[HttpResponse], T), M] =
     Flow[(HttpRequest, T)].map {
       case (request, context) =>
-        val token =
-          try Option(telemetry.onRequest(new Http2ClientResultTelemetry.RequestMetadata(
-              request.method, request.getUri, remote, secure)))
-          catch {
-            case NonFatal(cause) =>
-              reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a request")
-              None
-          }
-        (request, new ResultObservation(context, token))
-    }.viaMat(correlateResult[ResultObservation[T], M](flow))(Keep.right).map {
-      case (result, observation) =>
-        observation.token.foreach { token =>
+        val observation: ResultObservation[T, Token] =
           try {
-            result match {
-              case Success(response) =>
-                telemetry.onResponse(token,
-                  new Http2ClientResultTelemetry.ResponseMetadata(
-                    response.status, response.protocol))
-              case Failure(cause) => telemetry.onFailure(token, cause)
-            }
+            val metadata = Http2ClientResultMetadata.request(request.method, request.getUri, remote, secure)
+            StartedResultObservation(context, telemetry.onRequest(metadata))
           } catch {
             case NonFatal(cause) =>
-              reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a result")
+              reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a request")
+              SkippedResultObservation[T, Token](context)
           }
+        (request, observation)
+    }.viaMat(correlateResult[ResultObservation[T, Token], M](flow))(Keep.right).map {
+      case (result, observation) =>
+        observation match {
+          case StartedResultObservation(_, token) =>
+            try {
+              result match {
+                case Success(response) =>
+                  telemetry.onResponse(token, Http2ClientResultMetadata.response(response.status, response.protocol))
+                case Failure(cause) => telemetry.onFailure(token, cause)
+              }
+            } catch {
+              case NonFatal(cause) =>
+                reportObservationFailure(log, cause, "HTTP/2 client result telemetry failed while observing a result")
+            }
+          case SkippedResultObservation(_) => ()
         }
         (result, observation.context)
     }
@@ -219,9 +227,9 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M],
         priorKnowledge: Boolean): Flow[(HttpRequest, T), (Try[HttpResponse], T), M] =
       Http2(system.classicSystem).telemetry match {
-        case telemetry: Http2ClientResultTelemetry =>
+        case telemetry: Http2ClientResultTelemetry[?] =>
           val remote = InetSocketAddress.createUnresolved(host, port.getOrElse(if (priorKnowledge) 80 else 443))
-          observeResult[T, M](flow, telemetry, remote, !priorKnowledge, log)
+          observeResult(flow, telemetry, remote, !priorKnowledge, log)
         case _ => correlateResult[T, M](flow)
       }
 

@@ -48,6 +48,7 @@ import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
+import pekko.http.telemetry.Http2ClientResultTelemetry
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
@@ -307,7 +308,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
   private def checkClientResultTelemetry(): Unit = {
     // The legacy SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
-    if ((telemetry ne NoOpTelemetry) && !telemetry.isInstanceOf[Http2ClientResultTelemetry])
+    if ((telemetry ne NoOpTelemetry) && !telemetry.isInstanceOf[Http2ClientResultTelemetry[?]])
       throw new UnsupportedOperationException(
         "HTTP/2 client results require custom telemetry to implement Http2ClientResultTelemetry")
   }

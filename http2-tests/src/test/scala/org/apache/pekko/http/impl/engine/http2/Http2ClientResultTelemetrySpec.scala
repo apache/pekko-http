@@ -18,7 +18,6 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
-import java.util.Optional
 import java.util.concurrent.ConcurrentLinkedQueue
 
 import scala.concurrent.Future
@@ -36,14 +35,14 @@ import pekko.http.javadsl.{ Http => JHttp }
 import pekko.http.javadsl.model.{ HttpRequest => JHttpRequest, StatusCode => JStatusCode }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.telemetry.Http2ClientResultTelemetry
+import pekko.http.telemetry.Http2ClientResultTelemetry.{ RequestMetadata, ResponseMetadata }
 import pekko.japi.Pair
 import pekko.stream.javadsl.{ Sink => JSink, Source => JSource }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Sink, Source, Tcp }
 import pekko.testkit.TestProbe
 
 import org.scalatest.concurrent.ScalaFutures
-
-import Http2ClientResultTelemetry.{ RequestMetadata, ResponseMetadata }
 
 class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
       "pekko.http.http2-telemetry-class = org.apache.pekko.http.impl.engine.http2.ResultRecordingTelemetry")
@@ -104,15 +103,15 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
 
       def check(failOnRequest: Boolean, log: LoggingAdapter): Throwable = {
         val cause = new IllegalStateException("ordinary provider exception")
-        val observer = new Http2ClientResultTelemetry {
-          override def onRequest(request: RequestMetadata): Optional[AnyRef] =
-            if (failOnRequest) throw cause else Optional.of[AnyRef]("ordinary token")
-          override def onResponse(token: Optional[AnyRef], response: ResponseMetadata): Unit =
+        val observer = new Http2ClientResultTelemetry[String] {
+          override def onRequest(request: RequestMetadata): String =
+            if (failOnRequest) throw cause else "ordinary token"
+          override def onResponse(token: String, response: ResponseMetadata): Unit =
             if (!failOnRequest) throw cause
-          override def onFailure(token: Optional[AnyRef], failure: Throwable): Unit = ()
+          override def onFailure(token: String, failure: Throwable): Unit = ()
         }
 
-        val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, NotUsed](
+        val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, String, NotUsed](
           localResult, observer, InetSocketAddress.createUnresolved("example.org", 80), false, log)
         val context = new Object
         val (result, emittedContext) = Source.single(HttpRequest(uri = "/ordinary") -> context)
@@ -153,21 +152,84 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
       attempted.asScala.toList shouldBe List(requestCause, resultCause)
     }
 
+    "observe a successful result for a null token without losing request correlation" in {
+      final class TestToken
+      val typedToken = new TestToken
+      val requests = new ConcurrentLinkedQueue[String]
+      val responses = new ConcurrentLinkedQueue[(TestToken, ResponseMetadata)]
+      val failures = new ConcurrentLinkedQueue[Throwable]
+      val observer = new Http2ClientResultTelemetry[TestToken] {
+        override def onRequest(request: RequestMetadata): TestToken = {
+          val path = request.getUri.toString
+          requests.add(path)
+          path match {
+            case "/typed-token" => typedToken
+            case "/no-token"    => null
+            case other          => fail(s"Unexpected request: $other")
+          }
+        }
+
+        override def onResponse(token: TestToken, response: ResponseMetadata): Unit = {
+          responses.add((token, response))
+          ()
+        }
+
+        override def onFailure(token: TestToken, cause: Throwable): Unit = {
+          failures.add(cause)
+          ()
+        }
+      }
+
+      // The test transport echoes request attributes and emits two modeled responses in reverse order.
+      val localResult = Flow[HttpRequest].grouped(2).mapConcat[Http2Blueprint.ClientResult] { requests =>
+        requests.reverse.map { request =>
+          val status = request.uri.toString match {
+            case "/typed-token" => StatusCodes.OK
+            case "/no-token"    => StatusCodes.Accepted
+            case other          => fail(s"Unexpected request: $other")
+          }
+          Right(HttpResponse(status = status, protocol = HttpProtocols.`HTTP/2.0`).withAttributes(request.attributes))
+        }
+      }
+
+      val firstContext = new Object
+      val secondContext = new Object
+      val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, TestToken, NotUsed](
+        localResult, observer, InetSocketAddress.createUnresolved("example.com", 80), false, system.log)
+      val inputs = List(
+        HttpRequest(uri = "/typed-token") -> firstContext,
+        HttpRequest(uri = "/no-token") -> secondContext)
+      val results = Source(inputs)
+        .via(flow)
+        .runWith(Sink.seq)
+        .futureValue
+
+      results.map(_._1.get.status) shouldBe Seq(StatusCodes.Accepted, StatusCodes.OK)
+      (results.head._2 should be).theSameInstanceAs(secondContext)
+      (results(1)._2 should be).theSameInstanceAs(firstContext)
+      requests.asScala.toList shouldBe List("/typed-token", "/no-token")
+      val seen = responses.asScala.toList
+      seen.map(_._2.getStatus) shouldBe List(StatusCodes.Accepted, StatusCodes.OK)
+      seen.head._1 shouldBe null
+      (seen(1)._1 should be).theSameInstanceAs(typedToken)
+      failures.isEmpty shouldBe true
+    }
+
     "pass through correlated component failures when a hook throws or the token is absent" in {
       val cause = new IllegalStateException("ordinary local failure")
-      val responses = new ConcurrentLinkedQueue[(Optional[AnyRef], ResponseMetadata)]
-      val failures = new ConcurrentLinkedQueue[(Optional[AnyRef], Throwable)]
-      val observer = new Http2ClientResultTelemetry {
-        override def onRequest(request: Http2ClientResultTelemetry.RequestMetadata): Optional[AnyRef] =
+      val responses = new ConcurrentLinkedQueue[(String, ResponseMetadata)]
+      val failures = new ConcurrentLinkedQueue[(String, Throwable)]
+      val observer = new Http2ClientResultTelemetry[String] {
+        override def onRequest(request: RequestMetadata): String =
           request.getUri.toString match {
-            case "/no-token"                  => Optional.empty[AnyRef]()
+            case "/no-token"                  => null
             case "/throwing-request-observer" => throw new IllegalStateException("ordinary request observer failure")
-            case path                         => Optional.of[AnyRef](path)
+            case path                         => path
           }
-        override def onResponse(token: Optional[AnyRef], response: ResponseMetadata): Unit = {
+        override def onResponse(token: String, response: ResponseMetadata): Unit = {
           val _ = responses.add(token -> response)
         }
-        override def onFailure(token: Optional[AnyRef], failure: Throwable): Unit = {
+        override def onFailure(token: String, failure: Throwable): Unit = {
           val _ = failures.add(token -> failure)
           throw new IllegalStateException("ordinary observer failure")
         }
@@ -175,7 +237,7 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
       val localResult = Flow[HttpRequest].map[Http2Blueprint.ClientResult] { request =>
         Left(Http2Blueprint.ClientFailure(cause, request.attributes))
       }
-      val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, NotUsed](
+      val flow = OutgoingConnectionBuilderImpl.observeResult[AnyRef, String, NotUsed](
         localResult,
         observer,
         InetSocketAddress.createUnresolved("example.org", 80),
@@ -193,7 +255,7 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
           result shouldBe Failure(cause)
       }
       val observedFailures = failures.asScala.toList
-      observedFailures.map(_._1) shouldBe List(Optional.of[AnyRef]("/component"), Optional.empty[AnyRef]())
+      observedFailures.map(_._1) shouldBe List("/component", null)
       observedFailures.foreach(_._2 should be theSameInstanceAs cause)
       responses.isEmpty shouldBe true
     }
@@ -216,7 +278,7 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
     request.isSecure shouldBe false
 
     val (token, response) = provider.responses.remove()
-    token.get shouldBe path
+    token shouldBe path
     response.getStatus shouldBe StatusCodes.TooManyRequests
     response.getProtocol shouldBe HttpProtocols.`HTTP/2.0`
     provider.requests.isEmpty shouldBe true
@@ -226,22 +288,22 @@ class Http2ClientResultTelemetrySpec extends PekkoSpecWithMaterializer(
 }
 
 // Loaded by the real telemetry extension, once per actor system.
-class ResultRecordingTelemetry(system: ActorSystem) extends TelemetrySpi with Http2ClientResultTelemetry {
+class ResultRecordingTelemetry(system: ActorSystem) extends TelemetrySpi with Http2ClientResultTelemetry[String] {
   val requests = new ConcurrentLinkedQueue[RequestMetadata]
-  val responses = new ConcurrentLinkedQueue[(Optional[AnyRef], ResponseMetadata)]
+  val responses = new ConcurrentLinkedQueue[(String, ResponseMetadata)]
   val failures = new ConcurrentLinkedQueue[Throwable]
 
-  override def onRequest(request: RequestMetadata): Optional[AnyRef] = {
+  override def onRequest(request: RequestMetadata): String = {
     requests.add(request)
-    Optional.of[AnyRef](request.getUri.toString)
+    request.getUri.toString
   }
 
-  override def onResponse(token: Optional[AnyRef], response: ResponseMetadata): Unit = {
+  override def onResponse(token: String, response: ResponseMetadata): Unit = {
     responses.add(token -> response)
     ()
   }
 
-  override def onFailure(token: Optional[AnyRef], cause: Throwable): Unit = {
+  override def onFailure(token: String, cause: Throwable): Unit = {
     failures.add(cause)
     ()
   }
