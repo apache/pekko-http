@@ -24,6 +24,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
@@ -71,6 +72,18 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
         contentType shouldEqual ContentTypes.`application/octet-stream`
         responseEntity.contentLengthOption shouldEqual Some(3L)
         responseAs[Array[Byte]] shouldEqual Array[Byte](3, 4, 5)
+      }
+    }
+
+    "clamp a closed range to the representation length over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange(7, 12)))
+      request ~!> completeWithRangedBytes(10) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 7-9/10")
+        responseEntity.contentLengthOption shouldEqual Some(3L)
+        responseAs[Array[Byte]] shouldEqual Array[Byte](7, 8, 9)
       }
     }
 
