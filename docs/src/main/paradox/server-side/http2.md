@@ -121,8 +121,11 @@ response can advertise that length without enclosing any content. The count must
 [RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
 
 Pass `Some(tag), None, length` in Scala or `Optional.of(tag), Optional.empty(), length` and the inner route
-supplier in Java for an ETag-based check. Use the usual `conditional` directive if the length is unknown. The
-usual directive, HEAD requests and HTTP/1.x requests keep their existing behavior. This also excludes the
+supplier in Java for an ETag-based check. The directive does not compute the length or verify it against the
+corresponding `200 OK` response. Use zero only when that response would carry zero content octets, not merely
+because the `304` has no body. Use the usual `conditional` directive if the length is unknown.
+
+The usual directive, HEAD requests and HTTP/1.x requests keep their existing behavior. This also excludes the
 initial HTTP/1.1 h2c upgrade request; subsequent HTTP/2 requests on that connection can use the option.
 
 ## Limiting the lifetime of connections
