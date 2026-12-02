@@ -29,6 +29,8 @@ patch versions. However, binary compatibility will be attempted to be kept as mu
 
 Scala
 :   ```scala
+    org.apache.pekko.http.scaladsl.server.Route#handlerFactory
+    org.apache.pekko.http.scaladsl.server.Route#toFunctionOn
     org.apache.pekko.http.scaladsl.server.directives.FileUploadDirectives#storeUploadedFile
     org.apache.pekko.http.scaladsl.server.directives.FileUploadDirectives#storeUploadedFiles
     org.apache.pekko.http.scaladsl.server.directives.FileUploadDirectives#fileUploadAll
@@ -42,6 +44,10 @@ Scala
 Java
 :   ```java
     org.apache.pekko.http.javadsl.common.PartialApplication#bindParameter
+    org.apache.pekko.http.javadsl.server.Route#handlerFactory
+    org.apache.pekko.http.javadsl.server.Route#functionOn
+    org.apache.pekko.http.javadsl.server.directives.RouteAdapter#handlerFactory (compiler-generated forwarder)
+    org.apache.pekko.http.javadsl.server.directives.RouteAdapter#functionOn (compiler-generated forwarder)
     org.apache.pekko.http.javadsl.server.Directives#anyOf (all overloads)
     org.apache.pekko.http.javadsl.server.Directives#allOf (all overloads)
     org.apache.pekko.http.javadsl.server.directives.FileUploadDirectives#storeUploadedFile
@@ -72,6 +78,8 @@ Java
 
 Scala
 :   ```scala
+    org.apache.pekko.http.ServerBindingContext
+    org.apache.pekko.http.scaladsl.ServerBuilder#bindWithHandlerFactory (all overloads)
     org.apache.pekko.http.scaladsl.ClientTransport
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsClient
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
@@ -101,6 +109,8 @@ Scala
 
 Java
 :   ```java
+    org.apache.pekko.http.ServerBindingContext
+    org.apache.pekko.http.javadsl.ServerBuilder#bindWithHandlerFactory (all overloads)
     org.apache.pekko.http.javadsl.ClientTransport
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
