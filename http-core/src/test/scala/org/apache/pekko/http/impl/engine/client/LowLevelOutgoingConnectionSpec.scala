@@ -1498,6 +1498,31 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    for ((token, body, advertised) <- List(("HEAD", "", Some(5L)), ("head", "hello", None))) {
+      s"interpret the case-sensitive custom method token '$token' on an HTTP/1.1 response" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(method = HttpMethod.custom(token)))
+        expectWireData(
+          s"""$token / HTTP/1.1
+             |Host: example.com
+             |User-Agent: pekko-http/test
+             |Content-Length: 0
+             |
+             |""")
+        sendWireData(ByteString(s"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n$body"))
+
+        val response = expectResponse()
+        response.status shouldEqual StatusCodes.OK
+        response.attribute(AttributeKeys.representationContentLength) shouldEqual advertised
+        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated) shouldEqual
+        ByteString(body)
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+    }
+
     List(
       ("without Content-Length", StatusCodes.OK, Option.empty[Long]),
       ("with zero Content-Length", StatusCodes.OK, Some(0L)),

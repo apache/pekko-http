@@ -1492,6 +1492,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           response.entity.contentLengthOption shouldBe Some(0L)
         })
 
+      for ((token, body, advertised) <- Seq(("HEAD", "", Some(5L)), ("head", "hello", None))) {
+        s"interpret the case-sensitive custom method token '$token' on an HTTP/2 response".inAssertAllStagesStopped(
+          new TestSetup {
+            val streamId = 1
+            user.emitRequest(HttpRequest(HttpMethod.custom(token), uri = "https://www.example.com/"))
+            network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) should contain(":method" -> token)
+            network.sendHEADERS(streamId, endStream = body.isEmpty,
+              Seq(RawHeader(":status", "200"), `Content-Length`(5)))
+            if (body.nonEmpty) network.sendDATA(streamId, endStream = true, ByteString(body))
+
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.attribute(AttributeKeys.representationContentLength) shouldBe advertised
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString(body)
+          })
+      }
+
       for ((status, declaredLength, exposeTrailers) <- Seq(
           (StatusCodes.OK, Option.empty[Long], false),
           (StatusCodes.OK, Some(0L), false),
