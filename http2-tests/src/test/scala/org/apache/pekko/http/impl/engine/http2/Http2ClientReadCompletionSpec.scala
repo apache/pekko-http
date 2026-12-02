@@ -98,7 +98,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     assertAllStagesStopped {
       val parser = HttpHeaderParser(settings.parserSettings, system.log)
       val transportFlow = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-      val connection = Http2Blueprint.clientDemux(settings.http2Settings, parser).joinMat(transportFlow)(Keep.right)
+      val connection = Http2Blueprint.clientDemux(settings, parser).joinMat(transportFlow)(Keep.right)
       val ((requests, (wire, peer)), cancelResponseOutlet) = TestSource[Http2SubStream]()
         .viaMat(connection)(Keep.both)
         .toMat(cancellationOnlySink)(Keep.both)
@@ -314,7 +314,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
     Http2Blueprint
       .httpLayerClient(parser, clientSettings, system.log)
-      .atopMat(Http2Blueprint.clientDemux(clientSettings.http2Settings, parser))(Keep.right)
+      .atopMat(Http2Blueprint.clientDemux(clientSettings, parser))(Keep.right)
       .joinMat(transport)(Keep.both)
   }
 
