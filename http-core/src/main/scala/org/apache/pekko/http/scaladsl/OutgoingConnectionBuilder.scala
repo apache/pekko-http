@@ -107,7 +107,8 @@ trait OutgoingConnectionBuilder {
    * Requests are not automatically retried.
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
-   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   * This method throws `UnsupportedOperationException` if the configured HTTP telemetry provider
+   * does not implement `Http2ClientResultTelemetry`.
    *
    * @since 2.1.0
    */
@@ -133,7 +134,8 @@ trait OutgoingConnectionBuilder {
    * even if a connection opens and then closes. On exhaustion, its correlated failure result is emitted
    * before the managed flow fails.
    *
-   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   * This method throws `UnsupportedOperationException` if the configured HTTP telemetry provider
+   * does not implement `Http2ClientResultTelemetry`.
    *
    * @since 2.1.0
    */

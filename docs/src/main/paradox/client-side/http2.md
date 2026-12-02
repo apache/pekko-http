@@ -224,9 +224,10 @@ After a final response, the client does not emit a second result for that reques
 separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
 
 These methods do not retry requests. A caller that implements retries must decide whether a request can be
-safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
-support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
-if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
+safely sent again, including whether its entity can be replayed.
+
+Result flows do not run the legacy client telemetry `BidiFlow`. Existing response-only methods and their
+telemetry support are unchanged. See [Result telemetry](#result-telemetry) for opt-in observation.
 
 ## Per-request results on a managed connection
 
@@ -243,8 +244,22 @@ and retry backoff until it is first dispatched, including when a connection open
 On exhaustion, the managed flow emits that request's failure result with its original context before failing.
 Later requests can use a replacement connection while the managed flow remains open.
 
-As on a direct connection, these result-aware methods do not support a custom HTTP telemetry
-implementation. The existing managed methods keep their current outcomes and telemetry support.
+The existing managed response-only methods keep their current outcomes and telemetry support.
+
+### Result telemetry
+
+With no custom telemetry provider, direct and managed result flows work without any additional observation.
+A provider configured by `pekko.http.http2-telemetry-class` can additionally implement
+`org.apache.pekko.http.impl.engine.http2.Http2ClientResultTelemetry`. Configured providers that implement
+only the legacy SPI cannot observe result flows: constructing one throws `UnsupportedOperationException`
+rather than silently skipping their instrumentation.
+
+The observer receives request metadata before transport admission. When the flow emits a result, the observer
+receives either the final response status and protocol or the cause carried by that failure result. It does not
+change requests or results, subscribe to request or response entities, observe individual connection attempts,
+or receive a guaranteed callback on cancellation or connection termination. Its optional token is for lightweight
+metadata only, not for resources that need a terminal callback. Hooks run synchronously and must not block;
+the same provider can observe concurrent flows.
 
 ## Server-wide OPTIONS requests
 

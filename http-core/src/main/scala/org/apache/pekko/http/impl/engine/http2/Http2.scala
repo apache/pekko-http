@@ -306,9 +306,10 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   }
 
   private def checkClientResultTelemetry(): Unit = {
-    // The existing SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
-    if (telemetry ne NoOpTelemetry)
-      throw new UnsupportedOperationException("HTTP/2 client results do not support custom telemetry")
+    // The legacy SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
+    if ((telemetry ne NoOpTelemetry) && !telemetry.isInstanceOf[Http2ClientResultTelemetry])
+      throw new UnsupportedOperationException(
+        "HTTP/2 client results require custom telemetry to implement Http2ClientResultTelemetry")
   }
 
   private def clientTls(host: String, port: Int, connectionContext: HttpsConnectionContext)
