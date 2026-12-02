@@ -18,13 +18,14 @@ package org.apache.pekko.http.javadsl.model.sse;
 
 import java.util.Optional;
 import java.util.OptionalInt;
+import org.apache.pekko.util.ByteString;
 import org.apache.pekko.util.OptionalUtil;
 import scala.Option;
 import scala.jdk.javaapi.OptionConverters;
 
 /**
- * Representation of a server-sent event. According to the specification, an empty data field
- * designates an event which is to be ignored which is useful for heartbeats.
+ * Representation of a server-sent event. By default Pekko HTTP ignores events with empty data on
+ * reception. This can be changed with {@code pekko.http.sse.emit-empty-events}.
  */
 public abstract class ServerSentEvent {
 
@@ -72,7 +73,7 @@ public abstract class ServerSentEvent {
    * Creates a {@link ServerSentEvent}.
    *
    * @param data data, may span multiple lines
-   * @param retry reconnection delay in milliseconds
+   * @param retry non-negative reconnection delay in milliseconds
    */
   public static ServerSentEvent create(String data, int retry) {
     return org.apache.pekko.http.scaladsl.model.sse.ServerSentEvent.apply(data, retry);
@@ -84,7 +85,7 @@ public abstract class ServerSentEvent {
    * @param data data, may span multiple lines
    * @param type optional type, must not contain \n or \r
    * @param id optional id, must not contain \n or \r
-   * @param retry optional reconnection delay in milliseconds
+   * @param retry optional non-negative reconnection delay in milliseconds
    */
   public static ServerSentEvent create(
       String data, Optional<String> type, Optional<String> id, OptionalInt retry) {
@@ -93,6 +94,16 @@ public abstract class ServerSentEvent {
         OptionConverters.toScala(type),
         OptionConverters.toScala(id),
         OptionalUtil.convertOptionalToScala(retry));
+  }
+
+  /**
+   * Encodes this event as one UTF-8 {@code text/event-stream} record, including its terminating
+   * blank line. CRLF, CR and LF in the data are encoded as logical line breaks.
+   *
+   * @since 2.1.0
+   */
+  public ByteString encode() {
+    return create(getData(), getEventType(), getId(), getRetry()).encode();
   }
 
   /** Data, may span multiple lines. */
