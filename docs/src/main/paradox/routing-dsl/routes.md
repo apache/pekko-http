@@ -57,9 +57,12 @@ does not change the request context of an already converted route.
 
 For a standalone handler with a caller-supplied materializer in its initial request context,
 use `Route.toFunction(route, materializer)`. This does not select the binding's materializer.
-To use the same materializer in both places, call
-`builder.withMaterializer(materializer).bind(Route.toFunction(route, materializer))`.
-Use a materializer from the same actor system as the route conversion and the binding.
+To select the same materializer for the binding and the initial route context:
+
+@@snip [RouteMaterializerExampleSpec.scala]($root$/src/test/scala/docs/http/scaladsl/RouteMaterializerExampleSpec.scala) { #bind-with-materializer }
+
+Prefer using a materializer from the same actor system as the route conversion and binding
+so that stream stages share their actor-system lifecycle.
 If only an inner route needs a different materializer, use the
 @ref[`withMaterializer` directive](directives/basic-directives/withMaterializer.md).
 
@@ -68,7 +71,10 @@ If only an inner route needs a different materializer, use the
 @@@ div { .group-java }
 
 Pass a @javadoc[Route](org.apache.pekko.http.javadsl.server.Route) directly to `ServerBuilder.bind`.
-Use `Route.flow` if you need to adapt it to a stream graph.
+With this overload, `builder.withMaterializer(materializer).bind(route)` uses the configured
+materializer both for the binding and for the route's initial request context. It does not
+change a handler or flow that has already been created from a route. Use `Route.flow` if you
+need to adapt a route to a stream graph.
 
 @@@
 

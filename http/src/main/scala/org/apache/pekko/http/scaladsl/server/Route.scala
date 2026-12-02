@@ -75,9 +75,10 @@ object Route {
   /**
    * Turns a `Route` into a handler using the supplied [[Materializer]] for the initial request context,
    * including the default rejection and exception handlers.
-   * The materializer must belong to the implicit actor system and remains caller-owned.
+   * The materializer remains caller-owned.
    * The actor system still supplies the execution context, logging and settings. A server binding's
-   * materializer is configured separately.
+   * materializer is configured separately. Prefer a materializer from the implicit actor system
+   * so that stream stages share the handler's actor-system lifecycle.
    *
    * @since 2.1.0
    */
