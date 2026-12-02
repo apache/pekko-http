@@ -38,6 +38,22 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
 
   def bytes(length: Byte) = Array.tabulate[Byte](length)(_.toByte)
 
+  "Closed byte range endpoint conversion" should {
+    "match unbounded arithmetic at the representation and Long boundaries" in {
+      val lengths = Seq(1L, 2L, Long.MaxValue)
+      val ends = Seq(0L, 1L, Long.MaxValue - 1L, Long.MaxValue)
+      for {
+        length <- lengths
+        end <- ends
+      } {
+        val expected = (BigInt(end) + 1).min(BigInt(length))
+        withClue(s"end=$end, length=$length: ") {
+          BigInt(ByteRangeEnd.exclusiveOffset(end, length)) shouldBe expected
+        }
+      }
+    }
+  }
+
   "The `withRangeSupport` directive" should {
     def completeWithRangedBytes(length: Byte) =
       wrs(complete(HttpEntity.Default(ContentTypes.`application/octet-stream`, length,
