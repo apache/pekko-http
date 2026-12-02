@@ -228,6 +228,52 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    Seq("streamed" -> 0, "still collecting" -> 2).foreach { case (description, minCollectSize) =>
+      s"restore only shared receive credit for a $description request cancelled by the peer" in {
+        val initialWindow = Http2Protocol.InitialWindowSize
+        // One byte is enough to cross the stock controller's low-water mark when it is released.
+        // The peer still has initialWindow - 1 bytes available throughout this request.
+        val settings = Http2ServerSettings("")
+          .withIncomingConnectionLevelBufferSize(2 * initialWindow)
+          .withMinCollectStrictEntitySize(minCollectSize)
+        val bidi = BidiFlow.fromGraph(new Http2ServerDemux(settings, Nil, upgraded = false))
+        val ((_, (outgoing, incoming)), requests) = TestSource[Http2SubStream]()
+          .viaMat(bidi.joinMat(Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(
+            Keep.both))(Keep.right))(Keep.both)
+          .toMat(TestSink[Http2SubStream]())(Keep.both)
+          .run()
+
+        try {
+          outgoing.request(8)
+          requests.request(1)
+          val serverSettings = outgoing.expectNext().asInstanceOf[SettingsFrame]
+          incoming.sendNext(SettingsFrame(Nil))
+          incoming.sendNext(SettingsAckFrame(serverSettings.settings))
+          outgoing.expectNext() shouldBe SettingsAckFrame(Nil)
+
+          val streamId = 1
+          val headers = ParsedHeadersFrame(streamId, endStream = false,
+            Seq(":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> "/upload"),
+            None, None)
+          incoming.sendNext(headers)
+          if (minCollectSize == 0) requests.expectNext().initialHeaders shouldBe headers
+          incoming.sendNext(DataFrame(streamId, endStream = false, ByteString("x")))
+          val before = ByteString("before!!")
+          incoming.sendNext(PingFrame(ack = false, before))
+          outgoing.expectNext() shouldBe PingFrame(ack = true, before)
+
+          incoming.sendNext(RstStreamFrame(streamId, ErrorCode.CANCEL))
+          outgoing.expectNext() shouldBe WindowUpdateFrame(Http2Protocol.NoStreamId, initialWindow + 1)
+          val after = ByteString("after!!!")
+          incoming.sendNext(PingFrame(ack = false, after))
+          outgoing.expectNext() shouldBe PingFrame(ack = true, after)
+        } finally {
+          outgoing.cancel()
+          requests.cancel()
+        }
+      }
+    }
+
     "release only the response on the stream granted more send credit" in {
       val bidi = BidiFlow.fromGraph(new Http2ServerDemux(Http2ServerSettings(""), Nil, upgraded = false))
       val ((responses, (outgoingFrames, incomingFrames)), requests) = TestSource[Http2SubStream]()

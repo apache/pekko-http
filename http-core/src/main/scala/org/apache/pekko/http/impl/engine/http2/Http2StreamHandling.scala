@@ -717,7 +717,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           nextState
         }
       case r: RstStreamFrame =>
+        val bufferedBeforeReset = totalBufferedData
         onRstStreamFrame(r)
+        // Both a collecting request and a dispatched entity may release buffered bytes here.
+        if (totalBufferedData < bufferedBeforeReset && !isClientReadClosed) reconcileConnectionReceiveCredit()
         Closed
 
       case h: ParsedHeadersFrame if h.endStream && violatesContentLength(h.streamId, 0, endStream = true) =>
