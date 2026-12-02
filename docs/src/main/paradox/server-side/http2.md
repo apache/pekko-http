@@ -49,7 +49,7 @@ Java
 
 Note that currently only `newServerAt(...).bind` and `newServerAt(...).bindSync`
 support HTTP/2 but not `bindFlow` or `connectionSource(): Source`.
-The server-side APIs do not expose a way for applications to initiate HTTP/2 server push.
+Applications can opt in to @ref[same-origin server push](#optional-same-origin-server-push) on native HTTP/2 bindings.
 
 HTTP/2 over TLS uses [Application-Layer Protocol Negotiation (ALPN)](https://www.rfc-editor.org/rfc/rfc7301.html)
 to negotiate whether both client and server support HTTP/2. ALPN support is included in the Java versions supported by
@@ -102,6 +102,40 @@ For this reason the approach is known as HTTP/2 with
 
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
+
+## Optional same-origin server push
+
+Server push is off by default. To allow an application to offer a push for each response on native HTTP/2
+connections, set:
+
+```hocon
+pekko.http.server.http2.server-push-enabled = on
+```
+
+This option does not enable HTTP/2 itself. It applies to native HTTP/2 via TLS/ALPN or cleartext prior knowledge.
+The HTTP/1.1 fallback and legacy HTTP/1.1 upgrade path never deliver plans. The server respects the peer's
+HTTP/2 push preference; the built-in Pekko HTTP client does not opt in.
+
+Create a plan with a rooted relative URI, without an authority or fragment, and a complete strict `200 OK`
+representation. Attach the plan to the final response with the original request passed to the bound handler:
+
+Scala
+:   @@snip[Http2ServerSpec.scala](/http2-tests/src/test/scala/org/apache/pekko/http/impl/engine/http2/Http2ServerSpec.scala) { #http2-server-push-response }
+
+Java
+:   @@snip[Http2ServerPushExample.java](/http2-tests/src/test/java/org/apache/pekko/http/javadsl/Http2ServerPushExample.java) { #http2-server-push-response }
+
+Use the returned response as the ordinary handler result. For a supported bodyless HTTP/2 GET, the promised GET
+has the same scheme and authority as the original request. No request fields other than the origin are inherited.
+The application must be authoritative for that origin and supply the representation this promised GET should receive.
+A response carries at most one plan; attaching a new eligible plan replaces the previous one.
+
+A push is best effort. Pekko HTTP allows at most one reserved or active pushed stream per connection at a time.
+If that slot is occupied or a push otherwise cannot start immediately, the server sends only the primary response.
+The same applies if the peer does not permit the push or the original request is not eligible. The server does not
+queue plans or accept a streaming companion entity. Attaching a plan returns a response, not an admission or
+delivery acknowledgement. The client can choose whether to accept or use the push.
+See [RFC 9113, §8.4](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.4).
 
 ## Flow-control window updates
 

@@ -81,23 +81,7 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
           // a HEADERS frame to work around https://github.com/golang/go/issues/47851.
           if (endStream && kvs.isEmpty) push(eventsOut, DataFrame(streamId, endStream, ByteString.empty))
           else {
-            applyPendingTableSize()
-            kvs.foreach {
-              case (key, value: String) =>
-                // RFC 9113 8.2.1: a field name or value carrying a NUL, CR or LF is malformed and must not be sent.
-                // The value can be attacker-controlled (a RawHeader, CustomHeader or a response trailer), so drop the
-                // offending field instead of encoding it, mirroring the HTTP/1.1 renderer's CR/LF guard.
-                if (HeaderCompression.hasIllegalChar(key) || HeaderCompression.hasIllegalChar(value))
-                  // debug, not warning: the value can be attacker-influenced (reflected into a header), so a warning
-                  // here would be a log-flooding vector; the HTTP/1.1 renderer drops such headers silently too
-                  log.debug("Dropping HTTP/2 header [{}] because its name or value contains a CR, LF or NUL", key)
-                else
-                  encoder.encodeHeader(os, key, value, false, policy)
-              case (key, value) =>
-                throw new IllegalStateException(
-                  s"Didn't expect key-value-pair [$key] -> [$value](${value.getClass}) here.")
-            }
-            val result = os.takeByteString() // hands the array over without copying and starts a new block
+            val result = encodeBlock(kvs)
             if (result.size <= currentMaxFrameSize)
               push(eventsOut, HeadersFrame(streamId, endStream, endHeaders = true, result, prioInfo))
             else {
@@ -121,7 +105,50 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
                 })
             }
           }
+        case OutboundPushStart(parentStreamId, promisedFields, child) =>
+          val promiseBlock = encodeBlock(promisedFields)
+          val childBlock = encodeBlock(child.keyValuePairs)
+          // PUSH_PROMISE reserves four payload bytes for the promised stream ID.
+          val promiseFrames = blockFrames(parentStreamId, currentMaxFrameSize - Integer.BYTES, promiseBlock) {
+            (last, bytes) => PushPromiseFrame(parentStreamId, last, child.streamId, bytes)
+          }
+          val childFrames = blockFrames(child.streamId, currentMaxFrameSize, childBlock) { (last, bytes) =>
+            HeadersFrame(child.streamId, child.endStream, last, bytes, child.priorityInfo)
+          }
+          emitMultiple(eventsOut, promiseFrames ++ childFrames)
+
         case x => push(eventsOut, x)
+      }
+
+      private def blockFrames(streamId: Int, firstCapacity: Int, block: ByteString)(
+          firstFrame: (Boolean, ByteString) => FrameEvent): Iterator[FrameEvent] =
+        if (block.size <= firstCapacity) Iterator.single(firstFrame(true, block))
+        else {
+          val fragments = Iterator.iterate(block.drop(firstCapacity))(_.drop(currentMaxFrameSize)).takeWhile(_.nonEmpty)
+          Iterator.single(firstFrame(false, block.take(firstCapacity))) ++ fragments.map { remaining =>
+            ContinuationFrame(streamId, endHeaders = remaining.size <= currentMaxFrameSize,
+              remaining.take(currentMaxFrameSize))
+          }
+        }
+
+      private def encodeBlock(kvs: Seq[(String, AnyRef)]): ByteString = {
+        applyPendingTableSize()
+        kvs.foreach {
+          case (key, value: String) =>
+            // RFC 9113 8.2.1: a field name or value carrying a NUL, CR or LF is malformed and must not be sent.
+            // The value can be attacker-controlled (a RawHeader, CustomHeader or a response trailer), so drop the
+            // offending field instead of encoding it, mirroring the HTTP/1.1 renderer's CR/LF guard.
+            if (HeaderCompression.hasIllegalChar(key) || HeaderCompression.hasIllegalChar(value))
+              // debug, not warning: the value can be attacker-influenced (reflected into a header), so a warning
+              // here would be a log-flooding vector; the HTTP/1.1 renderer drops such headers silently too
+              log.debug("Dropping HTTP/2 header [{}] because its name or value contains a CR, LF or NUL", key)
+            else
+              encoder.encodeHeader(os, key, value, false, policy)
+          case (key, value) =>
+            throw new IllegalStateException(
+              s"Didn't expect key-value-pair [$key] -> [$value](${value.getClass}) here.")
+        }
+        os.takeByteString() // hands the array over without copying and starts a new block
       }
 
       // RFC 7541 section 4.2 requires preserving the intervening minimum as well as the final size.

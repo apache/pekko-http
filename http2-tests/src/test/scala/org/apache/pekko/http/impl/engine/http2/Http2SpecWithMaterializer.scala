@@ -63,6 +63,8 @@ abstract class Http2SpecWithMaterializer(configOverrides: String) extends PekkoS
     // hook to modify server settings
     def settings: ServerSettings = ServerSettings(system).withServerHeader(None)
 
+    protected def streamAttributes: Attributes = Attributes.inputBuffer(1, 1)
+
     final def theServer: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] =
       modifyServer(Http2Blueprint.serverStack(settings, system.log, telemetry = NoOpTelemetry,
         dateHeaderRendering = Http().dateHeaderRendering))
@@ -73,7 +75,7 @@ abstract class Http2SpecWithMaterializer(configOverrides: String) extends PekkoS
       handlerFlow
         .joinMat(theServer)(Keep.right)
         .join(Flow.fromSinkAndSource(toNet.sink, Source.fromPublisher(fromNet)))
-        .withAttributes(Attributes.inputBuffer(1, 1))
+        .withAttributes(streamAttributes)
         .run()
 
     val network = new NetworkSide(fromNet, toNet, framesOut) with Http2FrameHpackSupport

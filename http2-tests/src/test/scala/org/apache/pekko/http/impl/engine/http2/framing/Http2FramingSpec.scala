@@ -21,8 +21,21 @@ import FrameEvent._
 import org.apache.pekko
 import pekko.event.Logging
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
+import pekko.http.impl.engine.http2.hpack.HeaderCompression
+import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.ws.BitBuilder
 import pekko.http.impl.util._
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  AttributeKeys,
+  DateTime,
+  HttpResponse,
+  SimpleRequestResponseAttribute,
+  Trailer,
+  Uri
+}
+import pekko.http.scaladsl.model.headers.{ Date, RawHeader }
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
@@ -495,6 +508,88 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             xxxxxxxx=1
          """ should parseTo(GoAwayFrame(0x21, ErrorCode.PROTOCOL_ERROR, hex"1"))
       }
+    }
+  }
+
+  "The outbound HTTP/2 push codec" should {
+    "encode the promise and child headers before the next response with shared HPACK state" in {
+      val parentStreamId = 5
+      val promisedStreamId = 2
+      val witnessName = "x-response-witness"
+      val date = Date(DateTime(2026, 1, 1, 0, 0, 0))
+      val witness = RawHeader(witnessName, "ordinary")
+      val key = AttributeKey[SimpleRequestResponseAttribute[String]]("push-rendering-association")
+      val association = SimpleRequestResponseAttribute("parent only")
+      val renderer = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering.Unavailable)
+
+      val primaryResponse = HttpResponse(headers = List(date, witness), entity = "home")
+        .addAttribute(Http2.streamId, parentStreamId)
+        .addAttribute(key, association)
+      val primary = renderer(primaryResponse)
+      val childResponse = HttpResponse(headers = List(date, witness))
+        .addAttribute(AttributeKeys.trailer, Trailer(RawHeader("x-result", "saved")))
+        .addAttribute(key, association)
+      val pushed = renderer.preparePushStart(parentStreamId, promisedStreamId,
+        Uri("https://example.org/home"), Uri("/asset.css"), childResponse)
+
+      primary.data shouldBe Left(ByteString("home"))
+      primary.correlationAttributes.get(key) shouldBe Some(association)
+      pushed.response.data shouldBe Left(ByteString.empty)
+      pushed.response.correlationAttributes shouldBe empty
+      pushed.response.trailingHeaders.isDefined shouldBe true
+      val trailer = pushed.response.trailingHeaders.get
+      trailer.streamId shouldBe promisedStreamId
+      trailer.endStream shouldBe true
+      trailer.keyValuePairs shouldBe Seq("x-result" -> "saved")
+
+      val decoder = new pekko.http.shaded.com.twitter.hpack.Decoder(8192, 4096)
+      val marker = new Object
+      def readHeaders(block: ByteString): (Vector[(String, String)], Boolean) = {
+        val fields = Vector.newBuilder[(String, String)]
+        var reused = false
+        decoder.decode(block.asInputStream,
+          (name: String, value: String, cached: AnyRef, _: Boolean) => {
+            fields += name -> value
+            // Only the custom dynamic field gets a marker. Leave shared static entries untouched.
+            if (name == witnessName) {
+              reused = cached eq marker
+              marker
+            } else cached
+          })
+        decoder.endHeaderBlock() shouldBe false
+        fields.result() -> reused
+      }
+
+      val probe = Http2FrameProbe()
+      Source(List[FrameEvent](pushed.start, primary.initialHeaders))
+        .via(HeaderCompression)
+        .map(FrameRenderer.render)
+        .runWith(probe.sink)
+
+      val promise = probe.expect[PushPromiseFrame]()
+      promise.streamId shouldBe parentStreamId
+      promise.promisedStreamId shouldBe promisedStreamId
+      promise.endHeaders shouldBe true
+      val (promiseHeaders, _) = readHeaders(promise.headerBlockFragment)
+      promiseHeaders shouldBe Vector(
+        ":method" -> "GET",
+        ":scheme" -> "https",
+        ":authority" -> "example.org",
+        ":path" -> "/asset.css")
+
+      // The empty child still has a trailing field section, so its opening headers must not end the stream.
+      val (childHeaders, childReused) = readHeaders(probe.expectHeaderBlock(promisedStreamId, endStream = false))
+      childHeaders should contain(":status" -> "200")
+      childHeaders should contain("content-length" -> "0")
+      childHeaders should contain(witnessName -> "ordinary")
+      childReused shouldBe false
+
+      val (primaryHeaders, primaryReused) = readHeaders(probe.expectHeaderBlock(parentStreamId, endStream = false))
+      primaryHeaders should contain(":status" -> "200")
+      primaryHeaders should contain("content-length" -> "4")
+      primaryHeaders should contain(witnessName -> "ordinary")
+      primaryReused shouldBe true
+      probe.expectComplete()
     }
   }
 

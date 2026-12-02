@@ -75,6 +75,12 @@ private[http] object FrameEvent {
       promisedStreamId: Int,
       headerBlockFragment: ByteString) extends StreamFrameEvent
 
+  /** Server-local encoder handoff; the connection has already chosen the parent and reserved the child ID. */
+  private[http2] final case class OutboundPushStart(
+      parentStreamId: Int,
+      promisedFields: Seq[(String, String)],
+      childHeaders: ParsedHeadersFrame) extends FrameEvent
+
   final case class RstStreamFrame(streamId: Int, errorCode: ErrorCode) extends StreamFrameEvent
   final case class SettingsFrame(settings: Seq[Setting]) extends FrameEvent
   final case class SettingsAckFrame(acked: Seq[Setting]) extends FrameEvent

@@ -69,6 +69,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def tryPullSubStreams(): Unit
 
   private val streamStates = new mutable.LongMap[StreamState](settings.maxConcurrentStreams)
+
+  protected def localPushOwner: Http2ServerPush.Owner = null
+  private var localPushStreamId = 0
+  private var localPushStreamState: StreamState = null
+
+  protected final def hasLiveOrReservedPush: Boolean = {
+    val owner = localPushOwner
+    (owner ne null) && owner.hasLiveOrReserved
+  }
+
+  protected final def ownsLocalPushId(streamId: Int): Boolean = {
+    val owner = localPushOwner
+    (owner ne null) && owner.owns(streamId)
+  }
+
   // Stream ids of incoming HEAD requests. The response to a HEAD request must not carry content
   // (RFC 9110 section 9.3.2), but the response path only ever sees an HttpResponse and so cannot know the request
   // method. Entries are removed when the response is created or when the stream is closed.
@@ -160,6 +175,35 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def activeStreamCount(): Int = streamStates.size
 
+  protected final def awaitsOrdinaryResponse(streamId: Int): Boolean =
+    streamStates.getOrNull(streamId).isInstanceOf[HalfClosedRemoteWaitingForOutgoingStream]
+
+  // The composite already committed the initial child HEADERS. Register before OutStream can enqueue strict DATA.
+  protected final def activateLocalPush(child: Http2ServerPush.Reservation): Unit = {
+    localPushOwner.activate(child)
+    val stream = child.prepared.response
+    val id = stream.streamId
+    if (stream.initialHeaders.endStream) closeLocalPush(id)
+    else {
+      localPushStreamId = id
+      localPushStreamState = HalfClosedRemoteWaitingForOutgoingStream(0)
+      val outgoing = updateStateAndReturn(id,
+        state => {
+          val out = OutStream(stream)
+          (state.handleOutgoingCreated(out, stream.correlationAttributes), out)
+        }, "activateLocalPush")
+      val _ = finishOutgoingIfPossible(outgoing)
+    }
+  }
+
+  protected final def retireLocalPushAbove(lastId: Int): Unit =
+    if (localPushStreamId > lastId)
+      updateState(localPushStreamId,
+        state => {
+          state.shutdown()
+          Closed
+        }, "retireLocalPushAbove")
+
   /** Called by Http2ServerDemux to let the state machine handle StreamFrameEvents */
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
@@ -190,10 +234,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes),
           "handleOutgoingCreated")
         // A strict empty entity has no DATA to schedule and no upstream completion callback to send its trailers.
-        outStream.endStreamIfPossible().foreach { frame =>
-          multiplexer.pushControlFrame(frame)
-          handleOutgoingEnded(stream.streamId)
-        }
+        val _ = finishOutgoingIfPossible(outStream)
       }
     } else
       // stream was cancelled by peer before our response was ready
@@ -209,6 +250,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (zeroIndex < 0) outgoing
     else outgoing.copy(initialHeaders = headers.copy(keyValuePairs = pairs.patch(zeroIndex, Nil, 1)))
   }
+
+  // Outside a DATA transition, hand off the terminal frame before retiring the stream.
+  private def finishOutgoingIfPossible(outStream: OutStream): Boolean =
+    outStream.endStreamIfPossible() match {
+      case Some(frame) =>
+        multiplexer.pushControlFrame(frame)
+        handleOutgoingEnded(outStream.streamId)
+        true
+      case None => false
+    }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
   def handleOutgoingEnded(streamId: Int): Unit =
@@ -254,8 +305,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def incomingStreamPulled(streamId: Int): Unit =
     updateState(streamId, _.incomingStreamPulled(), "incomingStreamPulled")
 
-  private def updateAllStates(handle: StreamState => StreamState, event: String, eventArg: AnyRef = null): Unit =
+  private def updateAllStates(handle: StreamState => StreamState, event: String, eventArg: AnyRef = null): Unit = {
     streamStates.keys.foreach(streamId => updateState(streamId.toInt, handle, event, eventArg))
+    if (localPushStreamId != 0) updateState(localPushStreamId, handle, event, eventArg)
+  }
 
   private def updateState(
       streamId: Int, handle: StreamState => StreamState, event: String, eventArg: AnyRef = null): Unit =
@@ -279,8 +332,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.remove(streamId)
     headRequestStreamIds -= streamId
     remainingContentLength -= streamId
-    if (streamStates.isEmpty) onAllStreamsClosed()
+    if (streamStates.isEmpty && !hasLiveOrReservedPush) onAllStreamsClosed()
     tryPullSubStreams()
+  }
+
+  private def closeLocalPush(streamId: Int): Unit = {
+    if (localPushStreamId == streamId) {
+      localPushStreamId = 0
+      localPushStreamState = null
+    }
+    if (localPushOwner.retire(streamId) && streamStates.isEmpty) onAllStreamsClosed()
   }
 
   private var stateMachineRunning = false
@@ -289,13 +350,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     require(!stateMachineRunning, "State machine already running")
     stateMachineRunning = true
 
-    val oldState = streamFor(streamId)
+    val ownedPush = ownsLocalPushId(streamId)
+    val oldState =
+      if (ownedPush) {
+        if (streamId == localPushStreamId) localPushStreamState else Closed
+      } else streamFor(streamId)
 
     val (newState, ret) = handle(oldState)
-    newState match {
-      case Closed   => streamClosed(streamId)
-      case newState => streamStates.put(streamId, newState)
-    }
+    if (ownedPush) {
+      if (newState eq Closed) closeLocalPush(streamId)
+      else localPushStreamState = newState
+    } else
+      newState match {
+        case Closed   => streamClosed(streamId)
+        case newState => streamStates.put(streamId, newState)
+      }
 
     debug(
       s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
@@ -307,7 +376,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (deferredStreamToEnqueue != -1) {
       val streamId = deferredStreamToEnqueue
       deferredStreamToEnqueue = -1
-      if (streamStates.contains(streamId))
+      if (streamStates.contains(streamId) || localPushStreamId == streamId)
         multiplexer.enqueueOutStream(streamId)
     }
     ret
@@ -342,7 +411,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /** Called to cleanup any state when the connection is torn down */
-  def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
+  def shutdownStreamHandling(): Unit = {
+    try updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
+    finally {
+      val owner = localPushOwner
+      if (owner ne null) {
+        localPushStreamId = 0
+        localPushStreamState = null
+        owner.clearOnShutdown()
+      }
+    }
+  }
 
   def resetStream(streamId: Int, errorCode: ErrorCode): Unit = {
     // Hand the RST_STREAM to the multiplexer first: closing the last stream can complete the connection once all
@@ -1165,12 +1244,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def onUpstreamFinish(): Unit = {
       upstreamClosed = true
 
-      endStreamIfPossible().foreach { frame =>
-        multiplexer.pushControlFrame(frame)
-        // also notify state machine that stream is done
-        handleOutgoingEnded(streamId)
-        cleanupStream()
-      }
+      if (finishOutgoingIfPossible(this)) cleanupStream()
     }
     override def onUpstreamFailure(ex: Throwable): Unit = {
       log.error(ex, "Substream {} failed with {}", streamId, ex)

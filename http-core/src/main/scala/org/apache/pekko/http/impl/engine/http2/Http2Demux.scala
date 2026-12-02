@@ -122,6 +122,10 @@ private[http2] class Http2ServerDemux(
     case None => _ => false
   }
 
+  override def createPushMetadataOwner(attributes: Attributes): Option[Http2ServerPush.Owner] =
+    attributes.get[Http2ServerPush.Metadata].flatMap(options =>
+      Http2ServerPush.forBinding(http2Settings, upgraded, options.renderer))
+
   def completionTimeout: FiniteDuration =
     throw new IllegalArgumentException("Completion timeout not supported for servers")
 
@@ -285,6 +289,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
+  def createPushMetadataOwner(attributes: Attributes): Option[Http2ServerPush.Owner] = None
+
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
@@ -299,6 +305,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
+
+      private val pushMetadataOwner = stage.createPushMetadataOwner(inheritedAttributes).orNull
+      override protected val localPushOwner: Http2ServerPush.Owner =
+        if ((pushMetadataOwner ne null) && inheritedAttributes.get[Http2ServerPush.Metadata].exists(_.deliver))
+          pushMetadataOwner
+        else null
 
       override def settings: Http2CommonSettings = http2Settings
 
@@ -453,7 +465,26 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       }
 
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
-        handleOutgoingCreated(sub)
+        if (localPushOwner eq null) handleOutgoingCreated(sub)
+        else {
+          var reserved: Http2ServerPush.Reservation = null
+          val handedOff = !terminating && Http2ServerPush.pendingOffer(sub).exists { offer =>
+            multiplexer.tryPushOptionalControlFrame {
+              localPushOwner
+                .tryReserve(offer.parent, offer.origin, offer.target, offer.response) {
+                  awaitsOrdinaryResponse(sub.streamId)
+                }
+                .map { child =>
+                  reserved = child
+                  child.prepared.start
+                }
+            }
+          }
+          // Submit the ordinary response before scheduling child DATA. The first child HEADERS are already committed
+          // in the compound item, and the reservation keeps the stage open through this primary transition.
+          handleOutgoingCreated(Http2ServerPush.withoutOffer(sub))
+          if (handedOff) activateLocalPush(reserved)
+        }
         tryPullSubStreams()
       }
 
@@ -477,11 +508,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                 if (!multiplexer.updateConnectionLevelWindow(increment))
                   pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR,
                     "WINDOW_UPDATE would exceed maximum connection-level flow-control window size")
-              case p: PriorityFrame    => multiplexer.updatePriority(p)
+              case p: PriorityFrame                                            => multiplexer.updatePriority(p)
+              case _: PushPromiseFrame if isServer && (localPushOwner ne null) =>
+                failStage(new Http2Compliance.Http2ProtocolException(
+                  ErrorCode.PROTOCOL_ERROR, "An HTTP/2 server must not receive PUSH_PROMISE", lastStreamId()))
+                return
               case s: StreamFrameEvent =>
-                if (!terminating)
-                  handleStreamEvent(s)
-                else if (s.streamId <= lastIdBeforeTermination)
+                if (!terminating || s.streamId <= lastIdBeforeTermination || ownsLocalPushId(s.streamId))
                   handleStreamEvent(s)
                 else
                   // make clear that we are not accepting any more data on other streams
@@ -490,8 +523,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               case SettingsFrame(settings) =>
                 if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
 
-                if (multiplexer.applyAndAcknowledgeSettings(settings)(applyRemoteSettings(settings)))
+                if (multiplexer.applyAndAcknowledgeSettings(settings) {
+                    if (localPushOwner eq null) applyRemoteSettings(settings)
+                    else applyRemoteSettingsWithPushPermission(settings)
+                  })
                   tryPullSubStreams()
+
+              case GoAwayFrame(lastId, _, _) if localPushOwner ne null =>
+                localPushOwner.stopOpening()
+                retireLocalPushAbove(lastId & Int.MaxValue)
 
               case SettingsAckFrame(_) =>
               // Currently, we only expect an ack for the initial settings frame, sent
@@ -567,8 +607,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           }
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
-          correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
+        val substream = Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes)
+        bufferedSubStreamOutput.push {
+          if (pushMetadataOwner eq null) substream
+          else Http2ServerPush.markAdmitted(pushMetadataOwner, substream)
+        }
+      }
 
       // -----------------------------------------------------------------
       override def onAllStreamsClosed(): Unit = completeIfDone()
@@ -613,8 +658,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           }
           return
         }
-        val noMoreOutgoingStreams =
-          (terminating || (isClosed(substreamIn) && pendingSubstream.isEmpty)) && activeStreamCount() == 0
+        val noMoreOutgoingStreams = (terminating || (isClosed(substreamIn) && pendingSubstream.isEmpty)) &&
+          activeStreamCount() == 0 && !hasLiveOrReservedPush
         def allOutgoingDataFlushed = isClosed(frameOut) || multiplexer.hasFlushedAllData
         if (noMoreOutgoingStreams && allOutgoingDataFlushed) {
           log.debug("Closing connection after all streams are done and all data has been flushed.")
@@ -696,10 +741,36 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         settingsAppliedOk
       }
 
+      // Check the optional server's peer permission before applying or acknowledging the frame.
+      private def applyRemoteSettingsWithPushPermission(settings: Seq[Setting]): Boolean = {
+        var permission: Option[Boolean] = None
+        var concurrent: Option[Int] = None
+        val validPermission = settings.forall {
+          case Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, value) if value == 0 || value == 1 =>
+            permission = Some(value == 1)
+            true
+          case Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, _) =>
+            false
+          case Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
+            concurrent = Some(value)
+            true
+          case _ => true
+        }
+        if (validPermission) {
+          val applied = applyRemoteSettings(settings)
+          if (applied) localPushOwner.peerSettingsApplied(permission, concurrent)
+          applied
+        } else {
+          failStage(new Http2Compliance.Http2ProtocolException(
+            ErrorCode.PROTOCOL_ERROR, "Invalid SETTINGS_ENABLE_PUSH value", lastStreamId()))
+          false
+        }
+      }
+
       override protected def onTimer(timerKey: Any): Unit = timerKey match {
         case ConfigurablePing.Tick =>
           // don't do anything unless there are active streams
-          if (activeStreamCount() > 0) {
+          if (activeStreamCount() > 0 || hasLiveOrReservedPush) {
             pingState.onTick()
             if (pingState.pingAckOverdue()) {
               pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Ping ack timeout")
