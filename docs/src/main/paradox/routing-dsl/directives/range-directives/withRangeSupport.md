@@ -47,9 +47,11 @@ By default, multipart response parts are sent in ascending byte-offset order. Se
 `RoutingSettings.withPreserveRangeRequestOrder(true)` in Scala or Java to send the surviving parts in the
 requested order when the inner route returns an already strict in-memory entity. A coalesced part in this mode is
 ordered by the position of the last requested range that contributed to it.
-@ref[getFromFile](../file-and-resource-directives/getFromFile.md) also uses this setting for regular files,
-reading only the selected byte ranges through a single file handle opened when streaming starts.
-Other streamed entities still send parts in byte-offset order and are read only once.
+@ref[getFromFile](../file-and-resource-directives/getFromFile.md) uses the same setting for the regular-file entity
+it creates. With the setting enabled, it reads the selected ranges by position through one file handle opened on first
+demand, but only if at least two ranges remain after coalescing. If only one range remains, it uses the existing
+stream-slicing path. Other streamed entities still send multipart parts in ascending byte-offset order and read the
+source only once.
 This setting does not change which ranges are selected or coalesced.
 
 This directive is transparent to non-`GET` requests.
