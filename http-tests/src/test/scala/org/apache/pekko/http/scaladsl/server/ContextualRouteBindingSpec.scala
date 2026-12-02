@@ -17,7 +17,7 @@
 
 package org.apache.pekko.http.scaladsl.server
 
-import java.util.concurrent.{ Executors, RejectedExecutionException }
+import java.util.concurrent.{ CountDownLatch, Executors, RejectedExecutionException, TimeUnit }
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
@@ -39,8 +39,8 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
       .withSettings(ServerSettings(system).withEnableHttp2(false))
       .withMaterializer(materializer)
 
-  private def sendRequest(binding: Http.ServerBinding): Future[HttpResponse] =
-    Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/"))
+  private def sendRequest(binding: Http.ServerBinding, path: String = "/"): Future[HttpResponse] =
+    Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}$path"))
 
   private def responseBody(result: Future[HttpResponse]): String = {
     val response = Await.result(result, waitTimeout)
@@ -73,6 +73,73 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
       } finally {
         materializer.shutdown()
         executor.shutdownNow()
+      }
+    }
+
+    "finish a health request on a separate binding while the business executor is occupied" in {
+      val businessExecutor = ExecutionContext.fromExecutorService(Executors.newSingleThreadExecutor())
+      val managementThread = "contextual-health-route"
+      val managementExecutor = ExecutionContext.fromExecutorService(
+        Executors.newSingleThreadExecutor(task => new Thread(task, managementThread)))
+      val releaseBusiness = new CountDownLatch(1)
+      val businessEntered = Promise[Unit]()
+      val healthEntered = Promise[Unit]()
+      val releaseHealth = Promise[Unit]()
+      var businessBinding: Option[Http.ServerBinding] = None
+      var managementBinding: Option[Http.ServerBinding] = None
+
+      try {
+        val business = Await.result(bindAddress(materializer).bind { request =>
+            request.uri.path.toString shouldBe "/business"
+            Future {
+              businessEntered.success(())
+              if (!releaseBusiness.await(3L * waitTimeout.toMillis, TimeUnit.MILLISECONDS))
+                throw new IllegalStateException("business worker was not released")
+              HttpResponse(entity = "business")
+            }(businessExecutor)
+          }, waitTimeout)
+        businessBinding = Some(business)
+
+        val managementRoute: Route = context => {
+          context.request.uri.path.toString shouldBe "/health"
+          (context.executionContext should be).theSameInstanceAs(managementExecutor)
+          Thread.currentThread().getName shouldBe managementThread
+          val result = releaseHealth.future.map { _ =>
+            RouteResult.Complete(HttpResponse(entity = s"healthy/${Thread.currentThread().getName}"))
+          }(context.executionContext)
+          healthEntered.success(())
+          result
+        }
+        val management = Await.result(
+          bindAddress(materializer).bindWithHandlerFactory(managementExecutor, Route.handlerFactory(managementRoute)),
+          waitTimeout)
+        managementBinding = Some(management)
+
+        val businessResponse = sendRequest(business, "/business")
+        Await.result(businessEntered.future, waitTimeout)
+        val queued = Future("queued")(businessExecutor)
+
+        val healthResponse = sendRequest(management, "/health")
+        Await.result(healthEntered.future, waitTimeout)
+        releaseHealth.success(())
+        responseBody(healthResponse) shouldBe s"healthy/$managementThread"
+        businessResponse.isCompleted shouldBe false
+        queued.isCompleted shouldBe false
+
+        releaseBusiness.countDown()
+        responseBody(businessResponse) shouldBe "business"
+        Await.result(queued, waitTimeout) shouldBe "queued"
+      } finally {
+        releaseBusiness.countDown()
+        releaseHealth.trySuccess(())
+        try managementBinding.foreach(binding => Await.result(binding.terminate(waitTimeout), waitTimeout + 1.second))
+        finally {
+          try businessBinding.foreach(binding => Await.result(binding.terminate(waitTimeout), waitTimeout + 1.second))
+          finally {
+            managementExecutor.shutdownNow()
+            businessExecutor.shutdownNow()
+          }
+        }
       }
     }
 
