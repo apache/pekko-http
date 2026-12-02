@@ -13,15 +13,11 @@
 
 package docs.http.javadsl;
 
-import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.http.javadsl.HttpsConnectionContext;
-import org.apache.pekko.http.javadsl.ServerBinding;
-import org.apache.pekko.http.javadsl.model.EarlyHintsSender;
-import org.apache.pekko.http.javadsl.model.HttpEntities;
 // #trailingHeaders
 import org.apache.pekko.http.javadsl.model.Trailer;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
@@ -44,47 +40,6 @@ import org.apache.pekko.http.javadsl.Http;
 // #bindAndHandleSecure
 
 class Http2Test {
-  // #sendEarlyHints
-  CompletionStage<ServerBinding> bindWithEarlyHints(
-      ActorSystem system, HttpsConnectionContext httpsConnectionContext) {
-    List<RawHeader> hintFields =
-        List.of(RawHeader.create("Link", "</main.css>; rel=preload; as=style"));
-    Function<HttpRequest, CompletionStage<HttpResponse>> renderPage =
-        request ->
-            CompletableFuture.supplyAsync(
-                () ->
-                    HttpResponse.create()
-                        .withEntity(HttpEntities.create("Page for " + request.getUri().path())),
-                system.dispatcher());
-
-    return Http.get(system)
-        .newServerAt("localhost", 8443)
-        .enableHttps(httpsConnectionContext)
-        .adaptSettings(
-            settings ->
-                settings
-                    .withEnableHttp2(true)
-                    .withHttp2Settings(settings.getHttp2Settings().withEarlyHintsEnabled(true)))
-        .bind(
-            (HttpRequest request) -> {
-              CompletionStage<HttpResponse> finalResponse = renderPage.apply(request);
-              EarlyHintsSender.get(request)
-                  .ifPresent(
-                      sender ->
-                          sender
-                              .send(hintFields)
-                              .whenComplete(
-                                  (done, error) -> {
-                                    if (error != null) {
-                                      system.log().debug("Early Hints were not sent");
-                                    }
-                                  }));
-              return finalResponse;
-            });
-  }
-
-  // #sendEarlyHints
-
   void testBindAndHandleAsync() {
     Function<HttpRequest, CompletionStage<HttpResponse>> asyncHandler =
         r -> CompletableFuture.completedFuture(HttpResponse.create());

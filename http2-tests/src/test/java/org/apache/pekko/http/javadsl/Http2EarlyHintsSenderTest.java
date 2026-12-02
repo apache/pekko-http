@@ -39,6 +39,44 @@ import org.junit.jupiter.api.Test;
 
 public class Http2EarlyHintsSenderTest {
 
+  // #sendEarlyHints
+  public static CompletionStage<ServerBinding> bindWithEarlyHints(
+      ActorSystem system,
+      String interfaceName,
+      int port,
+      HttpsConnectionContext httpsConnectionContext,
+      Function<HttpRequest, CompletionStage<HttpResponse>> renderPage) {
+    List<RawHeader> hintFields =
+        List.of(RawHeader.create("Link", "</main.css>; rel=preload; as=style"));
+
+    return Http.get(system)
+        .newServerAt(interfaceName, port)
+        .enableHttps(httpsConnectionContext)
+        .adaptSettings(
+            settings ->
+                settings
+                    .withEnableHttp2(true)
+                    .withHttp2Settings(settings.getHttp2Settings().withEarlyHintsEnabled(true)))
+        .bind(
+            (HttpRequest request) -> {
+              CompletionStage<HttpResponse> finalResponse = renderPage.apply(request);
+              EarlyHintsSender.get(request)
+                  .ifPresent(
+                      sender ->
+                          sender
+                              .send(hintFields)
+                              .whenComplete(
+                                  (done, error) -> {
+                                    if (error != null) {
+                                      system.log().debug("Early Hints were not sent");
+                                    }
+                                  }));
+              return finalResponse;
+            });
+  }
+
+  // #sendEarlyHints
+
   @Test
   public void usesEarlyHintsFromAnHttp2HandlerAndPreservesHttp1Fallback() throws Exception {
     ActorSystem system = ActorSystem.create("Http2EarlyHintsSenderTest");

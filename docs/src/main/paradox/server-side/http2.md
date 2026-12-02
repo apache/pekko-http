@@ -42,11 +42,13 @@ To opt in for one binding, set its HTTP/2 server settings as shown below. To cha
 that use your configuration, set `pekko.http.server.http2.early-hints-enabled = on`.
 This setting does not enable HTTP/2 itself or send any hints automatically.
 
+Supply the listening address, TLS context, and asynchronous function that renders the final page.
+
 Scala
-:   @@snip[Http2Spec.scala](/docs/src/test/scala/docs/http/scaladsl/Http2Spec.scala) { #sendEarlyHints }
+:   @@snip[Http2ClientServerSpec.scala](/http2-tests/src/test/scala/org/apache/pekko/http/impl/engine/http2/Http2ClientServerSpec.scala) { #sendEarlyHints }
 
 Java
-:   @@snip[Http2Test.java](/docs/src/test/java/docs/http/javadsl/Http2Test.java) { #sendEarlyHints }
+:   @@snip[Http2EarlyHintsSenderTest.java](/http2-tests/src/test/java/org/apache/pekko/http/javadsl/Http2EarlyHintsSenderTest.java) { #sendEarlyHints }
 
 Start computing the final response immediately and offer the hint independently. In these examples the final
 response does not wait for the hint. If the final response reaches the HTTP/2 stack before the hint can be sent,
