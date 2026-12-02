@@ -101,33 +101,15 @@ final case class ServerSentEvent(
       val sizeHint =
         8L + data.length + fieldFraming + eventType.fold(0)(_.length) + id.fold(0)(_.length) + retry.fold(0)(_ => 17)
       val builder = new java.lang.StringBuilder(math.min(sizeHint, Int.MaxValue.toLong).toInt)
-      // EventSource removes one optional ASCII space after a field's colon.
-      def appendValue(value: String, start: Int, end: Int): Unit = {
-        if (start < end && value.charAt(start) == ' ') builder.append(' ')
-        builder.append(value, start, end).append('\n')
-      }
-
-      var start = 0
-      var i = 0
-      while (i < data.length) {
-        val c = data.charAt(i)
-        if (c == '\r' || c == '\n') {
-          builder.append("data:")
-          appendValue(data, start, i)
-          if (c == '\r' && i + 1 < data.length && data.charAt(i + 1) == '\n') i += 1
-          start = i + 1
-        }
-        i += 1
-      }
-      builder.append("data:")
-      appendValue(data, start, data.length)
+      ServerSentEventLineEncoding.appendLines(builder, "data:", data, preserveLeadingSpace = true)
       if (eventType.isDefined && eventType.get.nonEmpty) {
         builder.append("event:")
-        appendValue(eventType.get, 0, eventType.get.length)
+        ServerSentEventLineEncoding.appendValue(builder, eventType.get, 0, eventType.get.length,
+          preserveLeadingSpace = true)
       }
       if (id.isDefined) {
         builder.append("id:")
-        appendValue(id.get, 0, id.get.length)
+        ServerSentEventLineEncoding.appendValue(builder, id.get, 0, id.get.length, preserveLeadingSpace = true)
       }
       if (retry.isDefined) builder.append("retry:").append(retry.get).append('\n')
       ByteString(builder.append('\n').toString, UTF_8)

@@ -236,3 +236,5 @@ setting `max-line-size = 0` and `max-event-size = 0` to disable limits entirely,
 Notice that if you are looking for a resilient way to permanently subscribe to an event stream,
 Apache Pekko Connectors provides the [EventSource](https://pekko.apache.org/docs/pekko-connectors/current/sse.html) 
 connector which reconnects automatically with the id of the last seen event.
+
+To emit a comment-only keepalive without dispatching a message to a browser, use `ServerSentEventEncoder.encodeComment("")`. The same encoder can attach a comment and a data event in one record with `ServerSentEventEncoder.encode(event, comment)`. The existing `heartbeat` remains an empty data event. The caller supplies the stream and determines its keepalive interval.
