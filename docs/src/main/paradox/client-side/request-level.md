@@ -61,8 +61,10 @@ veto the retry, for example if a request signature covers the Expect field.
 
 Recovery is not used for other origins, streamed request entities, non-idempotent methods,
 or requests that supply their own Host or raw request target. They follow the usual
-`singleRequest` path. When a retry is not selected, the original response is returned without
-consuming its entity. The positive retry budget bounds the wait for the first dedicated attempt's
+`singleRequest` path. A request may also take that path when it uses another spelling of the
+same IPv6 address: the origin check compares the host values stored in the two URIs. When a
+retry is not selected, the original response is returned without consuming its entity. The
+positive retry budget bounds the wait for the first dedicated attempt's
 final response to become available, even if no retry is attempted. If a retry is selected, the
 remaining budget also covers disposal of the first response and the wait for the second attempt's
 final response to become available. The budget does not limit consumption of the response entity
