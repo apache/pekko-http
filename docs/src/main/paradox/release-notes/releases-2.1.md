@@ -127,5 +127,5 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   The untyped value accessor is non-null. Use the typed optional accessor to distinguish a bare extension
   from an explicitly empty value. Scala callers that exhaustively match the original variants should also
   handle `LinkParams.Extension` when reading modeled headers.
-  In a modeled `Link` value, a `type` hint is quoted when another attribute follows, so the next
-  attribute stays separate. The rendering of a final `type` hint is unchanged.
+  In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
+  value follows it. A `type` hint in the last position renders as before.
