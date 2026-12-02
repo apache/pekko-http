@@ -72,7 +72,7 @@ It is separate from `getFromFile` and its settings. Do not wrap it in `encodeRes
 representation after selection: the supplied strong ETag describes the bytes of the selected file.
 
 Scala
-:  ``getFromFileWithPrecompressedGzip(file, identityTag, gzipFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)``
+:  @@snip [FileAndResourceDirectivesSpec.scala](/http-tests/src/test/scala/org/apache/pekko/http/scaladsl/server/directives/FileAndResourceDirectivesSpec.scala) { #getFromFileWithPrecompressedGzip }
 
 Java
 :  @@snip [FileAndResourceDirectivesExamplesTest.java](/docs/src/test/java/docs/http/javadsl/server/directives/FileAndResourceDirectivesExamplesTest.java) { #getFromFileWithPrecompressedGzip }

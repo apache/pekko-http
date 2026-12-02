@@ -333,6 +333,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         finally gzipOut.close()
         Files.setLastModifiedTime(gzipFile, FileTime.fromMillis(gzipModifiedAt.clicks))
 
+        // #getFromFileWithPrecompressedGzip
         val route = getFromFileWithPrecompressedGzip(
           file.toFile, identityTag, gzipFile.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
         Get() ~> route ~> check {
@@ -342,6 +343,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           header[`Content-Encoding`] shouldEqual None
           responseAs[String] shouldEqual body
         }
+        // #getFromFileWithPrecompressedGzip
         val gzipRequest = Get().withHeaders(
           gzipAccepted, `If-None-Match`(EntityTagRange(identityTag)), Range(ByteRange(0, 3)))
         gzipRequest ~> route ~> check {
@@ -401,6 +403,17 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           missing.toFile, identityTag, gzipFile.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
         Get().withHeaders(gzipAccepted, revalidation) ~> missingRoute ~> check {
           handled shouldEqual false
+        }
+
+        Files.notExists(missing) shouldBe true
+        val identityOnlyRoute = getFromFileWithPrecompressedGzip(
+          file.toFile, identityTag, missing.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
+        Get().withHeaders(gzipAccepted) ~> identityOnlyRoute ~> check {
+          status shouldEqual StatusCodes.OK
+          headers.filter(_.is("vary")) shouldEqual List(vary)
+          header[ETag] shouldEqual Some(ETag(identityTag))
+          header[`Content-Encoding`] shouldEqual None
+          responseAs[Array[Byte]].toSeq shouldEqual bytes.toSeq
         }
       } finally {
         Files.deleteIfExists(gzipFile)
