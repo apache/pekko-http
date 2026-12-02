@@ -118,12 +118,8 @@ private[http2] object RequestParsing {
         method match {
           case UnregisteredMethod =>
             // No request is created or dispatched, but still apply the request model's URI checks.
-            try {
-              HttpRequest.verifyUri(targetUri)
-              MethodNotImplemented(subStream.streamId)
-            } catch {
-              case ex: IllegalUriException => BadRequest(ex.info, subStream.streamId)
-            }
+            HttpRequest.verifyUri(targetUri)
+            MethodNotImplemented(subStream.streamId)
           case supported: HttpMethod =>
             val entity = subStream.createEntity(contentLength, contentType)
 
@@ -243,6 +239,8 @@ private[http2] object RequestParsing {
         }
       } catch {
         case bre: ParsingException => BadRequest(bre.info, subStream.streamId)
+        // Both paths validate the URI: construction for known methods, verifyUri for unknown methods.
+        case ex: IllegalUriException => BadRequest(ex.info, subStream.streamId)
       }
     }
   }
