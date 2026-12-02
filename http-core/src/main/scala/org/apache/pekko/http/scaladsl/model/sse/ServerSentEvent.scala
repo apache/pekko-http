@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.OptionConverters._
 
 import org.apache.pekko
+import pekko.http.impl.util.ByteStringOutputStream
 import pekko.http.javadsl.model
 import pekko.util.ByteString
 
@@ -60,6 +61,27 @@ object ServerSentEvent {
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
 
+  private final class Field(name: String) {
+    private val prefix = name.getBytes(UTF_8)
+
+    def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
+      out.write(prefix)
+      if (start < end && bytes(start) == ' ') out.write(' ') // EventSource consumes one optional space.
+      out.write(bytes, start, end - start)
+      out.write('\n')
+    }
+
+    def write(out: ByteStringOutputStream, value: String): Unit = {
+      val encoded = value.getBytes(UTF_8)
+      write(out, encoded, 0, encoded.length)
+    }
+  }
+
+  private val DataField = new Field("data:")
+  private val EventField = new Field("event:")
+  private val IdField = new Field("id:")
+  private val RetryField = new Field("retry:")
+
   private def noNewLine(s: String) = s.forall(c => c != '\n' && c != '\r')
 }
 
@@ -91,46 +113,39 @@ final case class ServerSentEvent(
    * @since 2.1.0
    */
   override def encode: ByteString = {
+    // Keep the JDK's bulk string searches for the common single-line payload.
     if (eventType.isEmpty && id.isEmpty && retry.isEmpty &&
       !data.startsWith(" ") && data.indexOf('\n') < 0 && data.indexOf('\r') < 0) {
-      ByteString("data:" + data + "\n\n", UTF_8)
+      ByteString(s"data:$data\n\n", UTF_8)
     } else {
-      // Size for one data line and the optional fields without scanning the payload twice.
+      // Estimate one data line and the optional fields without a separate sizing pass.
       // Keep the Int-valued folds: their Scala 2.13 method signatures affect the default serialization UID.
       val fieldFraming = (if (eventType.isDefined) 8 else 0) + (if (id.isDefined) 5 else 0)
       val sizeHint =
         8L + data.length + fieldFraming + eventType.fold(0)(_.length) + id.fold(0)(_.length) + retry.fold(0)(_ => 17)
-      val builder = new java.lang.StringBuilder(math.min(sizeHint, Int.MaxValue.toLong).toInt)
-      // EventSource removes one optional ASCII space after a field's colon.
-      def appendValue(value: String, start: Int, end: Int): Unit = {
-        if (start < end && value.charAt(start) == ' ') builder.append(' ')
-        builder.append(value, start, end).append('\n')
-      }
+      val out = new ByteStringOutputStream(math.min(sizeHint, Int.MaxValue.toLong).toInt)
 
+      // In UTF-8 the ASCII field delimiters cannot occur inside a multibyte character.
+      // Encode the complete data once and reuse its slices without allocating a String per line.
+      val bytes = data.getBytes(UTF_8)
       var start = 0
       var i = 0
-      while (i < data.length) {
-        val c = data.charAt(i)
-        if (c == '\r' || c == '\n') {
-          builder.append("data:")
-          appendValue(data, start, i)
-          if (c == '\r' && i + 1 < data.length && data.charAt(i + 1) == '\n') i += 1
+      while (i < bytes.length) {
+        val b = bytes(i)
+        if (b == '\r' || b == '\n') {
+          DataField.write(out, bytes, start, i)
+          if (b == '\r' && i + 1 < bytes.length && bytes(i + 1) == '\n') i += 1
           start = i + 1
         }
         i += 1
       }
-      builder.append("data:")
-      appendValue(data, start, data.length)
-      if (eventType.isDefined && eventType.get.nonEmpty) {
-        builder.append("event:")
-        appendValue(eventType.get, 0, eventType.get.length)
-      }
-      if (id.isDefined) {
-        builder.append("id:")
-        appendValue(id.get, 0, id.get.length)
-      }
-      if (retry.isDefined) builder.append("retry:").append(retry.get).append('\n')
-      ByteString(builder.append('\n').toString, UTF_8)
+      DataField.write(out, bytes, start, bytes.length)
+
+      if (eventType.isDefined && eventType.get.nonEmpty) EventField.write(out, eventType.get)
+      if (id.isDefined) IdField.write(out, id.get)
+      if (retry.isDefined) RetryField.write(out, retry.get.toString)
+      out.write('\n')
+      out.takeByteString()
     }
   }
 

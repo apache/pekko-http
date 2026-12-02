@@ -51,9 +51,14 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
   }
 
   "Calling encode" should {
-    "return a single data line" in {
+    "preserve a one-space payload after EventSource removes the optional separator space" in {
       val event = ServerSentEvent(" ")
       event.encode shouldBe ByteString.fromString("data:  \n\n")
+    }
+
+    "preserve tabs that are not SSE line endings" in {
+      ServerSentEvent("one\ttwo").encode shouldBe ByteString("data:one\ttwo\n\n")
+      ServerSentEvent("one\ttwo\r\n\tthree").encode shouldBe ByteString("data:one\ttwo\ndata:\tthree\n\n")
     }
 
     "normalize CR, LF and CRLF without losing empty or indented data lines" in {
