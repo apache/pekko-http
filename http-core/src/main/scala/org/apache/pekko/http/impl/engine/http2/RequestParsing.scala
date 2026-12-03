@@ -85,10 +85,18 @@ private[http2] object RequestParsing {
           contentLength: Long,
           cookies: StringBuilder,
           headers: VectorBuilder[HttpHeader]): HttpRequest = {
-        // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-        checkRequiredPseudoHeader(":scheme", scheme)
-        checkRequiredPseudoHeader(":method", method)
-        checkRequiredPseudoHeader(":path", pathAndRawQuery)
+        val regularConnect = method == HttpMethods.CONNECT && serverSettings.http2Settings.acceptConnectRequests
+        if (regularConnect) {
+          checkRequiredPseudoHeader(":authority", authority)
+          if (scheme != null || pathAndRawQuery != null || authority.host.isEmpty || authority.port <= 0 ||
+            authority.port > 65535 || authority.userinfo.nonEmpty)
+            protocolError("Invalid regular CONNECT request target")
+        } else {
+          // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+          checkRequiredPseudoHeader(":scheme", scheme)
+          checkRequiredPseudoHeader(":method", method)
+          checkRequiredPseudoHeader(":path", pathAndRawQuery)
+        }
 
         if (cookies != null) {
           // Compress 'cookie' headers if present
@@ -97,30 +105,40 @@ private[http2] object RequestParsing {
 
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
 
-        val entity = subStream.createEntity(contentLength, contentType)
+        val entity = if (regularConnect) HttpEntity.Empty else subStream.createEntity(contentLength, contentType)
 
         // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
         // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
         val effectiveMethod =
           if (method == HttpMethods.HEAD && serverSettings.transparentHeadRequests) HttpMethods.GET else method
 
-        val (path, rawQueryString) = pathAndRawQuery
-        val asterisk = path match {
-          case Uri.Path.Segment("*", Uri.Path.Empty) => true
-          case _                                     => false
-        }
-        if (asterisk) {
-          if (method != HttpMethods.OPTIONS)
-            parseError("An asterisk request target is only supported for OPTIONS", ":path")
-          if (!serverSettings.http2Settings.acceptAsteriskOptions)
-            parseError("Server-wide OPTIONS is disabled", ":path")
-        }
-        val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
-        val uri = Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
+        var asterisk = false
+        val uri =
+          if (regularConnect) Uri("", authority, Uri.Path.Empty, None)
+          else {
+            val (path, rawQueryString) = pathAndRawQuery
+            asterisk = path match {
+              case Uri.Path.Segment("*", Uri.Path.Empty) => true
+              case _                                     => false
+            }
+            if (asterisk) {
+              if (method != HttpMethods.OPTIONS)
+                parseError("An asterisk request target is only supported for OPTIONS", ":path")
+              if (!serverSettings.http2Settings.acceptAsteriskOptions)
+                parseError("Server-wide OPTIONS is disabled", ":path")
+            }
+            val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
+            Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
+          }
         val streamAttributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
         // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
         val attributes =
-          if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
+          if (regularConnect)
+            streamAttributes.updated(AttributeKeys.http2ConnectData,
+              new Http2ConnectData(subStream.createEntity(-1, OptionVal.None).dataBytes,
+                subStream.correlationAttributes(Http2ConnectData.acceptance).asInstanceOf[Http2ConnectData.Acceptance]))
+          else if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*")
+          else streamAttributes
 
         new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
       }

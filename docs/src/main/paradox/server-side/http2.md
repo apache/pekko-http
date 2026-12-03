@@ -103,6 +103,47 @@ For this reason the approach is known as HTTP/2 with
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
 
+## Application-handled CONNECT streams
+
+Regular HTTP/2 CONNECT ([RFC 9113, Section 8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5))
+is disabled by default. Enable it for applications that handle the tunnel locally:
+
+```hocon
+pekko.http.server.http2.accept-connect-requests = true
+```
+
+An enabled server delivers the CONNECT request to the application before waiting for tunnel bytes. The target
+host and port are in the URI authority. The request entity is empty. Incoming tunnel bytes are separate: use the
+Scala `AttributeKeys.http2ConnectData` attribute's `data` source or the Java attribute's `getData()` source.
+Exposing the source in a request attribute is a Pekko HTTP API choice, not a protocol requirement. It keeps
+incoming tunnel data separate without changing ordinary request-entity handling.
+Discarding or strictifying the request entity does not consume that source. Ordinary request-entity size limits
+apply to the request entity, not to the tunnel bytes.
+
+`accept` configures only outgoing bytes; it does not by itself consume the incoming source. For an accepted tunnel,
+the application owns that single-use source: consume it once in the tunnel flow or with a separate consumer.
+For a send-only tunnel, drain the input once (for example, with `Sink.ignore`) under your application's lifetime policy.
+A peer's end-of-stream signal does not consume bytes that are still buffered.
+
+Completion of the outgoing source closes only the send direction. Cancelling a still-live incoming source
+(for example, with `Sink.cancelled`) aborts an accepted tunnel, including any active outgoing source. If both
+directions have already finished on the wire, cancellation only discards any input still buffered locally.
+Normal completion of the incoming source does not stop outgoing data. Cancelling input is not an independent
+receive-side half-close. To keep sending while ignoring incoming bytes, drain instead of cancelling. The server
+does not automatically claim an unmaterialized input source: an application may need to begin reading it only
+after its own destination connection is established.
+
+After deciding to accept the request, return the response made by calling the attribute value's `accept` method
+with the outgoing byte stream (a response entity in Scala or a Java DSL source in Java). The returned response
+has status 200; you can add response headers. Changing the status to a non-2xx final status sends an ordinary
+rejection response, not a tunnel. Returning a regular 2xx response without explicit acceptance is a handler error:
+the server returns 500 rather than establishing a tunnel. Do not wait for incoming tunnel data before returning
+the response: the peer may wait for the success headers before sending data.
+Apply the authentication, target policy, and stream lifetime limits required by your application.
+
+Pekko HTTP does not open a connection to the specified authority. This setting does not change HTTP/1.1,
+add an HTTP/2 CONNECT client API, or enable extended CONNECT (including WebSocket over HTTP/2).
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
