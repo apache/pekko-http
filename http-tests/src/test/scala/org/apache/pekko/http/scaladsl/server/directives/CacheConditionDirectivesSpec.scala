@@ -58,6 +58,31 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore conditional request fields on resource OPTIONS over HTTP/1.1" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val route = path("report") {
+        extractRequest { request =>
+          request.header[`If-None-Match`] shouldBe Some(`If-None-Match`(EntityTag("fresh")))
+          conditional(tag, lastModified) {
+            options {
+              respondWithHeader(Allow(HttpMethods.OPTIONS)) {
+                complete("report capabilities")
+              }
+            }
+          }
+        }
+      }
+
+      Options("/report").addHeader(RawHeader("If-None-Match", "\"fresh\"")) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        header[Allow] shouldBe Some(Allow(HttpMethods.OPTIONS))
+        header[ETag] shouldBe Some(ETag("fresh"))
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldBe "report capabilities"
+      }
+    }
+
     "return OK for non-matching resources" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK

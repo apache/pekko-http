@@ -81,6 +81,8 @@ trait CacheConditionDirectives {
    *
    * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
    * for the specification's precondition evaluation order.
+   * OPTIONS ignores request preconditions per https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1
+   * but still gets the response's validator headers from this directive.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -180,7 +182,8 @@ trait CacheConditionDirectives {
           else step6()
         def step6(): Route = addResponseHeaders(route)
 
-        step1()
+        if (method.value == OPTIONS.value) step6()
+        else step1()
       }
     }
   }
