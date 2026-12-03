@@ -437,6 +437,8 @@ lazy val docs = project("docs")
       "canonical.base_url" -> "https://pekko.apache.org/docs/pekko-http/current",
       "pekko.version" -> PekkoCoreDependency.version,
       "jackson.xml.version" -> Dependencies.jacksonXmlVersion,
+      "bouncycastle.version" -> Dependencies.bouncyCastleVersion,
+      "conscrypt.version" -> Dependencies.conscryptVersion,
       "scalafix.version" -> _root_.scalafix.sbt.BuildInfo.scalafixVersion, // grab from scalafix plugin directly
       "extref.pekko-docs.base_url" -> s"https://pekko.apache.org/docs/pekko/${PekkoCoreDependency.default.link}/%s",
       "javadoc.java.base_url" -> "https://docs.oracle.com/en/java/javase/11/docs/api/java.base/",
