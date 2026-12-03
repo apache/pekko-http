@@ -101,23 +101,24 @@ private final class HttpsProxyGraphStage(
       private var state: State = Starting
 
       lazy val parser = {
-        val p = new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
-          override def handleInformationalResponses = false
+        val p =
+          new HttpResponseParser(settings.parserSettings, HttpHeaderParser.forResponse(settings.parserSettings, log)) {
+            override def handleInformationalResponses = false
 
-          override protected def parseMessage(input: ByteString, offset: Int): StateResult = {
-            // hacky, we want in the first branch *all fragments* of the first response
-            if (offset == 0) {
-              super.parseMessage(input, offset)
-            } else {
-              if (input.size > offset) {
-                emit(RemainingBytes(input.drop(offset)))
+            override protected def parseMessage(input: ByteString, offset: Int): StateResult = {
+              // hacky, we want in the first branch *all fragments* of the first response
+              if (offset == 0) {
+                super.parseMessage(input, offset)
               } else {
-                emit(NeedMoreData)
+                if (input.size > offset) {
+                  emit(RemainingBytes(input.drop(offset)))
+                } else {
+                  emit(NeedMoreData)
+                }
+                terminate()
               }
-              terminate()
             }
           }
-        }
         p.setContextForNextResponse(HttpResponseParser.ResponseContext(HttpMethods.CONNECT, None))
         p
       }

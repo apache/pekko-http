@@ -149,7 +149,8 @@ private[http] object WebSocketClientBlueprint {
           // a special version of the parser which only parses one message and then reports the remaining data
           // if some is available
           val parser: HttpResponseParser =
-            new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
+            new HttpResponseParser(settings.parserSettings,
+              HttpHeaderParser.forResponse(settings.parserSettings, log)) {
               var first = true
               override def handleInformationalResponses = false
               override protected def parseMessage(input: ByteString, offset: Int): StateResult = {
