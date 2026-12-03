@@ -53,17 +53,17 @@ Java
 
 ### Reading repeated response fields
 
-For list-valued response fields such as `Cache-Control`, `Allow`, and
-[`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3), the HTTP/1.1 client keeps each
+For list-valued response fields such as `Cache-Control` and `Allow`, the HTTP/1.1 client keeps each
 successfully modeled field line as a separate header object. The typed lookup
 @scala[`response.header[T]`]@java[`response.getHeader(headerClass)`] returns only the first matching header.
 Use @scala[`response.headers[T]`]@java[`response.getHeaders(headerClass)`] to read all matching modeled headers in response order.
 
-For `Accept-Query`, use
-@scala[the modeled `Accept-Query` type for `T` and read each header's `mediaRanges`]
-@java[`AcceptQuery.class` and read each header's `getMediaRanges()`].
+For a valid [`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3) field, the HTTP/1.1 client
+combines the lines in the same response field section into one modeled header, preserving media range order. Use
+@scala[the modeled `Accept-Query` type for `T` and read the header's `mediaRanges`]
+@java[`AcceptQuery.class` and read the header's `getMediaRanges()`].
 
 A field line that cannot be parsed into its model may be kept as a `RawHeader` alongside modeled lines of
 the same name. Lookups by the modeled header type do not include those raw lines. To see both, filter by
 field name in @scala[`response.headers`]@java[`response.getHeaders()`].
-This also works for `Accept-Query` when modeled header parsing is disabled.
+When modeled header parsing is disabled, this also shows the separate raw `Accept-Query` lines.

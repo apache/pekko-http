@@ -194,7 +194,7 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
-    "expose repeated Accept-Query field lines on a bound HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+    "combine modeled Accept-Query fields while preserving raw lines over HTTP/1.1" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val host = "127.0.0.1"
       val advertised = List(
@@ -220,15 +220,18 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         val (response, body) = receive(defaultSettings)
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
         response.status shouldBe StatusCodes.OK
-        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some("text/xml")
-        val formats = response.headers[headers.`Accept-Query`].flatMap(_.mediaRanges).map(_.value)
+        val combinedValue = "text/xml, application/json"
+        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some(combinedValue)
+        val modeledHeaders = response.headers[headers.`Accept-Query`]
+        modeledHeaders.size shouldBe 1
+        val formats = modeledHeaders.flatMap(_.mediaRanges).map(_.value)
         formats shouldBe List("text/xml", "application/json")
         val javaHeaders = response.getHeaders(classOf[pekko.http.javadsl.model.headers.AcceptQuery]).asScala
-        javaHeaders.map(_.value()).toList shouldBe List("text/xml", "application/json")
+        javaHeaders.map(_.value()).toList shouldBe List(combinedValue)
         val relevantHeaders = response.headers
           .filter(h => h.is("accept-query") || h.is("age"))
           .map(h => h.lowercaseName -> h.value)
-        relevantHeaders shouldBe List("accept-query" -> "text/xml", "age" -> "0", "accept-query" -> "application/json")
+        relevantHeaders shouldBe List("accept-query" -> combinedValue, "age" -> "0")
         body shouldBe ByteString("query ready")
 
         val unmodeledParser = defaultSettings.parserSettings.withModeledHeaderParsing(false)
