@@ -238,6 +238,54 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           }
         }
       }
+      "acknowledge a peer-first Close while the server command source stays open" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          override def settings = {
+            val defaults = super.settings
+            defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(1.hour))
+          }
+
+          val commands = TestPublisher.probe[WebSocketCommand]()
+          val peerClose = Promise[Option[WebSocketPeerClose]]()
+          try {
+            sendWebSocketRequest("")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(WebSocketUpgrade.handleCommands(
+              upgrade,
+              observed => {
+                val _ = peerClose.completeWith(observed)
+                Flow.fromSinkAndSource[Message, WebSocketCommand](Sink.ignore, Source.fromPublisher(commands))
+              },
+              subprotocol = None,
+              compressionEnabled = false))
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            commands.expectRequest() should be > 0L
+            peerClose.future.isCompleted shouldBe false
+
+            // The peer initiates Close (1000, "ok") without completing the connection input.
+            send(ByteString(0x88, 0x84, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x5F, 0x2B))
+            expectBytes(ByteString(0x88, 0x04, 0x03, 0xE8, 0x6F, 0x6B))
+            Await.result(peerClose.future, remainingOrDefault).map(close => (close.code, close.reason)) shouldBe
+            Some((Some(1000), "ok"))
+            val _ = commands.expectCancellation()
+            netOut.request(1)
+            expectNetworkClose()
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
       "adapt Java application messages and commands to the native server session" in Utils.assertAllStagesStopped {
         new TestSetup {
           import pekko.http.impl.util.JavaMapping.Implicits._
