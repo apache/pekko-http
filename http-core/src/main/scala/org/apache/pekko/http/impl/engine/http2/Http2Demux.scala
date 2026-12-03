@@ -602,6 +602,13 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
         bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
 
+      override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
+          correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
+        if (isClientResultAware)
+          bufferedSubStreamOutput.push(new Http2ClientResponseSubStream(
+            initialHeaders, Right(source), correlationAttributes, buffer.clientResponseBodyRecipient))
+        else super.dispatchStreamingSubstream(initialHeaders, source, correlationAttributes, buffer)
+
       override def dispatchClientStreamFailure(frame: RstStreamFrame,
           correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
         failureOutput match {

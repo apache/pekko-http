@@ -73,6 +73,21 @@ private[http2] final case class Http2LocalUploadFailure(
     cause: Throwable,
     correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
 
+/** INTERNAL API */
+@InternalApi
+private[http2] trait ClientResponseBodyRecipient {
+  def onBodyNotExposed(): Unit
+}
+
+/** INTERNAL API */
+@InternalApi
+private[http2] final class Http2ClientResponseSubStream(
+    headers: ParsedHeadersFrame,
+    streamData: Right[ByteString, Source[Any, Any]],
+    attributes: Map[AttributeKey[?], ?],
+    val bodyRecipient: ClientResponseBodyRecipient)
+    extends Http2SubStream(headers, OptionVal.None, streamData, attributes)
+
 /**
  * Represents one direction of an Http2 substream.
  */
@@ -230,6 +245,11 @@ private[http] object Http2Blueprint {
         settings.http2Settings.exposeZeroLengthResponseTrailers)
       (event: Http2IncomingStreamEvent) =>
         event match {
+          case substream: Http2ClientResponseSubStream =>
+            val response = parseResponse(substream)
+            // The parser, not the wire state, knows whether it used the transport-owned source.
+            if (response.entity.isStrict) substream.bodyRecipient.onBodyNotExposed()
+            Right(response)
           case substream: Http2SubStream         => Right(parseResponse(substream))
           case failure: Http2ClientStreamFailure => Left(ClientFailure(failure.cause, failure.correlationAttributes))
         }
