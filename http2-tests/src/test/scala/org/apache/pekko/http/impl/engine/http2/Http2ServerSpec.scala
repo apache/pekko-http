@@ -2245,8 +2245,15 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
         network.sendRequestHEADERS(3, upload.withUri("https://example.org/independent"), endStream = false)
         val independent = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
-        network.sendDATA(3, endStream = true, ByteString("independent"))
-        independent.expectUtf8EncodedString("independent")
+        // This ordinary entity needs more credit than is left on the paused stream.
+        val partOne = ByteString("a" * 12288)
+        val partTwo = ByteString("b" * 12288)
+        val bodySize = partOne.length + partTwo.length
+        network.remainingWindowForIncomingData(1) should be < bodySize
+        network.remainingWindowForIncomingData(3) should be >= bodySize
+        network.sendDATA(3, endStream = false, partOne)
+        network.sendDATA(3, endStream = true, partTwo)
+        independent.expectBytes(partOne ++ partTwo)
         independent.expectComplete()
         user.emitResponse(3, HttpResponse())
         network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
@@ -2254,6 +2261,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
         resumed.expectBytes(chunk ++ chunk ++ chunk)
         network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe 131070
         network.remainingWindowForIncomingData(1) shouldBe 65535
         network.sendDATA(1, endStream = true, ByteString("done"))
         resumed.expectUtf8EncodedString("done")

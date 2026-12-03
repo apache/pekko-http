@@ -1041,13 +1041,22 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         val second = network.expect[HeadersFrame]().streamId
         network.sendHEADERS(second, endStream = false, Seq(RawHeader(":status", "200")))
         val independent = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
-        network.sendDATA(second, endStream = true, ByteString("independent"))
-        independent.expectUtf8EncodedString("independent")
+        // This ordinary entity needs more credit than is left on the paused stream.
+        val partOne = ByteString("a" * 12288)
+        val partTwo = ByteString("b" * 12288)
+        val bodySize = partOne.length + partTwo.length
+        network.remainingWindowForIncomingData(first) should be < bodySize
+        network.remainingWindowForIncomingData(second) should be >= bodySize
+        network.sendDATA(second, endStream = false, partOne)
+        network.sendDATA(second, endStream = true, partTwo)
+        independent.expectBytes(partOne ++ partTwo)
         independent.expectComplete()
 
         val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
         resumed.expectBytes(chunk ++ chunk ++ chunk)
         network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe 131070
         network.remainingWindowForIncomingData(first) shouldBe 65535
         network.sendDATA(first, endStream = true, ByteString("done"))
         resumed.expectUtf8EncodedString("done")
