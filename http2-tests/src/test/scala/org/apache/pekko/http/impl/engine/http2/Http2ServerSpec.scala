@@ -2222,7 +2222,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         }))
     }
 
-    "isolate connection receive credit from a paused request body".inAssertAllStagesStopped(
+    "update receive credit and deliver another request while a request body is paused".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings = ServerSettings("""
           pekko.http.server.http2 {

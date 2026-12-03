@@ -1015,7 +1015,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
-    "isolate connection receive credit from a paused response body".inAssertAllStagesStopped(
+    "update receive credit and deliver another response while a response body is paused".inAssertAllStagesStopped(
       new TestSetup {
         override def settings: ClientConnectionSettings = ClientConnectionSettings("""
           pekko.http.client.http2 {

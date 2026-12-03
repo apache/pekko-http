@@ -246,6 +246,19 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       effectiveServer.getHpackIndexingPolicy.get() shouldBe theSameInstanceAs(policy)
     }
 
+    "apply the strict collection limit only while receive isolation is enabled" in {
+      val enabled = Http2ServerSettings(system).withMaxConcurrentStreams(1)
+        .withMinCollectStrictEntitySize(65535).withIncomingFlowControlIsolatedStreams(1)
+      enabled.minCollectStrictEntitySize shouldBe 65535
+      enabled.incomingFlowControlIsolatedStreams shouldBe 1
+
+      val disabled = enabled.withIncomingFlowControlIsolatedStreams(0).withMinCollectStrictEntitySize(65536)
+      disabled.minCollectStrictEntitySize shouldBe 65536
+      disabled.incomingFlowControlIsolatedStreams shouldBe 0
+      intercept[IllegalArgumentException](disabled.withIncomingFlowControlIsolatedStreams(1))
+        .getMessage should include("min-collect-strict-entity-size <= 65535")
+    }
+
     "validate startup window capacity for isolated receive flow control" in {
       val serverConfig = "pekko.http.server.http2.incoming-flow-control-isolated-streams = 2"
       val clientConfig = "pekko.http.client.http2.incoming-flow-control-isolated-streams = 2"

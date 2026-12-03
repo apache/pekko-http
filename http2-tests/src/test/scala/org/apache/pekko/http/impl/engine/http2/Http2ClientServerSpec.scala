@@ -685,7 +685,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
-    "carry independent HTTP/2 calls through isolated receive windows" in new TestSetup {
+    "complete a second HTTP/2 exchange before resuming the first with receive isolation enabled" in new TestSetup {
       override def serverSettings: ServerSettings =
         ServerSettings("pekko.http.server.http2.incoming-flow-control-isolated-streams = 1")
       override def clientSettings: ClientConnectionSettings =
