@@ -39,7 +39,7 @@ object WebSocket {
    */
   def handleCommandsWith(
       upgrade: WebSocketUpgrade,
-      createHandler: Function[CompletionStage[Optional[WebSocketPeerClose]],
+      createHandler: Function[? >: CompletionStage[Optional[WebSocketPeerClose]],
         ? <: Flow[? >: Message, ? <: WebSocketCommand, ?]]): HttpResponse =
     handleCommandsWith(upgrade, createHandler, Optional.empty[String](), true, CompressEveryMessage)
 
@@ -50,7 +50,8 @@ object WebSocket {
    * including a Close without a status code, or an empty `Optional` if no valid Close was observed.
    * Handler setup failure can complete the stage exceptionally. No ordering is guaranteed between
    * competing terminal events. The stage does not report a locally sent Close or confirm transport
-   * closure. Do not synchronously await it from the factory.
+   * closure. Do not synchronously await it from the factory. The factory and compression
+   * filter may accept supertypes of the peer Close stage and message, respectively.
    *
    * @see #handleCommandsWith(WebSocketUpgrade,java.util.function.Function)
    *
@@ -58,11 +59,11 @@ object WebSocket {
    */
   def handleCommandsWith(
       upgrade: WebSocketUpgrade,
-      createHandler: Function[CompletionStage[Optional[WebSocketPeerClose]],
+      createHandler: Function[? >: CompletionStage[Optional[WebSocketPeerClose]],
         ? <: Flow[? >: Message, ? <: WebSocketCommand, ?]],
       subprotocol: Optional[String],
       compressionEnabled: Boolean,
-      shouldCompress: Predicate[Message]): HttpResponse = {
+      shouldCompress: Predicate[? >: Message]): HttpResponse = {
     require(createHandler ne null, "The WebSocket handler factory must not be null")
     require(shouldCompress ne null, "The WebSocket compression filter must not be null")
     upgrade match {

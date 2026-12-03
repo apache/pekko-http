@@ -286,13 +286,14 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           }
         }
       }
-      "adapt Java application messages and commands to the native server session" in Utils.assertAllStagesStopped {
+      "accept Java session callback supertypes on the native server session" in Utils.assertAllStagesStopped {
         new TestSetup {
           import pekko.http.impl.util.JavaMapping.Implicits._
 
           val observed = Promise[java.util.Optional[pekko.http.javadsl.model.ws.WebSocketPeerClose]]()
+          val compressionChecks = new AtomicInteger()
           try {
-            sendWebSocketRequest("")
+            sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
             val upgrade = expectRequest().attribute(webSocketUpgrade).get
             val response = WebSocketSessionJavaApi.serverSessionResponse(
               upgrade,
@@ -301,18 +302,21 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
               "bye",
               stage => {
                 val _ = observed.completeWith(scala.jdk.javaapi.FutureConverters.asScala(stage))
-              })
+              },
+              compressionChecks)
             responses.sendNext(response.asScala)
             expectResponseWithWipedDate(
               """HTTP/1.1 101 Switching Protocols
                 |Upgrade: websocket
                 |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Sec-WebSocket-Extensions: permessage-deflate
                 |Server: pekko-http/test
                 |Date: XXXX
                 |Connection: upgrade
                 |
                 |""")
             expectBytes(ByteString(0x81, 0x04, 0x6C, 0x61, 0x73, 0x74))
+            compressionChecks.get() shouldBe 1
             expectBytes(ByteString(0x88, 0x05, 0x03, 0xE9, 0x62, 0x79, 0x65))
             send(ByteString(0x88, 0x85, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x54, 0x83, 0xB9))
             val close = Await.result(observed.future, 3.seconds).get()
