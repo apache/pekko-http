@@ -79,14 +79,7 @@ trait CodingDirectives {
 
   // decoding
 
-  /**
-   * Decodes the incoming request using the given Decoder.
-   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
-   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
-   *
-   * @group coding
-   */
-  def decodeRequestWith(decoder: Decoder): Directive0 = {
+  private def decodeMatchingRequest(decoder: Decoder, acceptedEncoding: Directive0): Directive0 = {
     def applyDecoder: Directive0 =
       if (decoder == Coders.NoCoding) pass
       else
@@ -103,6 +96,17 @@ trait CodingDirectives {
           } & withSizeLimit(settings.decodeMaxSize)
         }
 
+    acceptedEncoding & applyDecoder & cancelRejections(classOf[UnsupportedRequestEncodingRejection])
+  }
+
+  /**
+   * Decodes the incoming request using the given Decoder.
+   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
+   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
+   *
+   * @group coding
+   */
+  def decodeRequestWith(decoder: Decoder): Directive0 = {
     def acceptedEncoding: Directive0 = decoder match {
       case flow: FlowCoder =>
         extractRequest.flatMap { request =>
@@ -121,10 +125,16 @@ trait CodingDirectives {
       case _ => requestEncodedWith(decoder.encoding)
     }
 
-    requestEntityEmpty | (
-      acceptedEncoding &
-      applyDecoder &
-      cancelRejections(classOf[UnsupportedRequestEncodingRejection]))
+    requestEntityEmpty | decodeMatchingRequest(decoder, acceptedEncoding)
+  }
+
+  // Use Directive.or for a selection fallback: it does not retry after the inner route has run.
+  private def decodeLegacyGzipRequest: Directive0 = {
+    val acceptedEncoding: Directive0 = extractRequest.flatMap { request =>
+      if (!request.entity.isKnownEmpty && Decoder.hasSingleModeledGzipAlias(request)) pass
+      else reject
+    }
+    decodeMatchingRequest(Coders.Gzip, acceptedEncoding)
   }
 
   /**
@@ -142,22 +152,26 @@ trait CodingDirectives {
    * Decodes the incoming request if it is encoded with one of the given
    * encoders. If the request encoding doesn't match one of the given encoders
    * the request is rejected with an `UnsupportedRequestEncodingRejection`.
-   * If no decoders are given the default encoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+   * If no decoders are given, uses the same defaults and legacy gzip behavior as [[decodeRequest]].
    *
    * @group coding
    */
-  def decodeRequestWith(decoders: Decoder*): Directive0 =
-    theseOrDefault(decoders).map(decodeRequestWith).reduce(_ | _)
+  def decodeRequestWith(decoders: Decoder*): Directive0 = {
+    val configured = theseOrDefault(decoders).map(decodeRequestWith).reduce(_ | _)
+    if (decoders.isEmpty) configured | decodeLegacyGzipRequest
+    else configured
+  }
 
   /**
-   * Decompresses the incoming request if it is `gzip` or `deflate` compressed.
+   * Decompresses the incoming request if it is `gzip` or `deflate` compressed. Also accepts `x-gzip`
+   * as the only modeled content coding in a single field.
    * Uncompressed requests are passed through untouched.
    * If the request encoded with another encoding the request is rejected with an `UnsupportedRequestEncodingRejection`.
    *
    * @group coding
    */
   def decodeRequest: Directive0 =
-    decodeRequestWith(DefaultCoders: _*)
+    decodeRequestWith(DefaultCoders: _*) | decodeLegacyGzipRequest
 
   /**
    * Inspects the response entity and adds a `Content-Encoding: gzip` response header if

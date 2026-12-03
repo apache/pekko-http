@@ -62,6 +62,13 @@ object Decoder {
   private[coding] def isGzipAlias(encoding: HttpEncoding): Boolean =
     encoding.value.equalsIgnoreCase("x-gzip")
 
+  @InternalApi
+  private[scaladsl] def hasSingleModeledGzipAlias(message: HttpMessage): Boolean =
+    Coders.singleContentEncodingHeader(message).exists {
+      case `Content-Encoding`(Seq(encoding)) => isGzipAlias(encoding)
+      case _                                 => false
+    }
+
   private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self =
     message match {
       case _: HttpResponse =>

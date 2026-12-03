@@ -20,7 +20,9 @@
 ## Description
 
 Decodes the incoming request if it is encoded with one of the given encoders.
-If the request encoding doesn't match one of the given encoders the request is rejected with an @apidoc[UnsupportedRequestEncodingRejection]. If no decoders are given the default encoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+If the request encoding doesn't match one of the given encoders the request is rejected with an @apidoc[UnsupportedRequestEncodingRejection].
+With no decoders, this directive uses the defaults (`Gzip`, `Deflate`, `NoCoding`) and the legacy `x-gzip` handling of
+@ref[decodeRequest](decodeRequest.md). An explicit decoder list keeps matching its configured coding names.
 For a non-empty request using a built-in decoder, multiple modeled content codings are rejected before decoding,
 whether they appear in one `Content-Encoding` field or across multiple fields. The default rejection handler returns
 `415 Unsupported Media Type`: the decoder arguments are alternatives, not a decoding pipeline. This does not change
