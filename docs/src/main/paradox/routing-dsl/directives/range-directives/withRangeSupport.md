@@ -42,13 +42,25 @@ length of the selected representation is known.
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 
+By default, multipart response parts are sent in ascending byte-offset order. Set
+`pekko.http.routing.preserve-range-request-order = on` or use
+`RoutingSettings.withPreserveRangeRequestOrder(true)` in Scala or Java to send the surviving parts in the
+requested order when the inner route returns an already strict in-memory entity.
+@ref[getFromFile](../file-and-resource-directives/getFromFile.md) uses the same setting for the regular-file entity
+it creates. With the setting enabled, it reads the selected ranges by position through one file handle opened on first
+demand, but only if at least two ranges remain after coalescing. If only one range remains, it uses the existing
+stream-slicing path. Other streamed entities still send multipart parts in ascending byte-offset order and read the
+source only once.
+This setting does not change which ranges are selected or coalesced.
+
 This directive is transparent to non-`GET` requests.
 
 Pekko HTTP recognizes the `bytes` range unit case-insensitively in `Range`, `Accept-Ranges`, and
 `Content-Range`. It also recognizes the reserved `none` value in `Accept-Ranges` case-insensitively.
 Modeled values render the recognized names in lowercase.
 
-See also: [RFC 9110, Section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14).
+See also: [RFC 9110, Section 14](https://www.rfc-editor.org/rfc/rfc9110.html#section-14) and
+[Section 15.3.7.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.2).
 
 ## Example
 
