@@ -344,6 +344,23 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
         dateHeaderRendering = DateHeaderRendering.Unavailable) shouldBe empty
     }
 
+    "render pseudo-header fields before ordinary initial fields" in {
+      val (requestControl, requestFields) = requestPairs(marker).splitAt(4)
+      val expectedRequestControl = Seq(
+        ":method" -> "GET",
+        ":scheme" -> "https",
+        ":authority" -> "example.com",
+        ":path" -> "/ordinary")
+      requestControl should contain theSameElementsAs expectedRequestControl
+      requestFields.forall { case (name, _) => !name.startsWith(":") } shouldBe true
+      requestFields should contain("x-end-to-end" -> "kept")
+
+      val (responseControl, responseFields) = responsePairs(marker).splitAt(1)
+      responseControl shouldEqual Seq(":status" -> "200")
+      responseFields.forall { case (name, _) => !name.startsWith(":") } shouldBe true
+      responseFields should contain("x-end-to-end" -> "kept")
+    }
+
     "lowercase a raw application initial field name without changing its value" in {
       val header = RawHeader("X-Report-Label", "Spring Menu 2026")
       val expected = Seq("x-report-label" -> "Spring Menu 2026")
