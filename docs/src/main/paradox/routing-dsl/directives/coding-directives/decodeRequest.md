@@ -21,6 +21,9 @@
 
 Decompresses the incoming request if it is `gzip` or `deflate` compressed. Uncompressed requests are passed through untouched.
 If the request encoded with another encoding the request is rejected with an @apidoc[UnsupportedRequestEncodingRejection].
+A request body with multiple modeled content codings is rejected rather than partially decoded. See
+@ref[decodeRequestWith](decodeRequestWith.md) for the scope of this check.
+
 If the request entity after decoding exceeds `pekko.http.routing.decode-max-size` the stream fails with an
 @scala[@scaladoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)]@java[@javadoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)].
 

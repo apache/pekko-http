@@ -22,7 +22,7 @@ import org.apache.pekko
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.coding.Coders._
-import pekko.http.scaladsl.coding.Encoder
+import pekko.http.scaladsl.coding.{ Decoder, Encoder }
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.ContentTypes.`application/octet-stream`
 import pekko.http.scaladsl.model.HttpCharsets._
@@ -32,7 +32,7 @@ import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers.{ Trailer => TrailerHeader, _ }
 import pekko.http.scaladsl.model.headers.HttpEncodings._
 import pekko.http.scaladsl.testkit.RouteTestTimeout
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -258,6 +258,54 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         status shouldBe OK
         responseAs[String] shouldBe "Hello"
         response.header[`Accept-Encoding`] shouldBe None
+      }
+    }
+
+    "reject multiple modeled request codings without entering the inner route over HTTP/1.1" in {
+      val layered = Deflate.encodeAsync(helloGzipped).awaitResult(3.seconds.dilated)
+      val combined = List(RawHeader("Content-Encoding", "gzip, deflate"))
+      val repeated = List(RawHeader("Content-Encoding", "gzip"), RawHeader("Content-Encoding", "deflate"))
+      val cases = List(Gzip -> combined, Gzip.withMaxBytesPerChunk(1024) -> repeated)
+
+      for ((decoder, fields) <- cases) {
+        val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val inner: Route = context => {
+          invoked.set(true)
+          context.complete("accepted")
+        }
+        val route = extractRequest { request =>
+          val codings = request.headers.collect { case header: `Content-Encoding` => header.encodings }.flatten
+          codings shouldEqual Seq(gzip, deflate)
+          decodeRequestWith(decoder) { inner }
+        }
+
+        Post("/", layered).withHeaders(fields) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe UnsupportedMediaType
+          response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+          Some(Seq(HttpEncodingRange(gzip), identity.withQValue(0f)))
+          invoked.get() shouldBe false
+        }
+      }
+    }
+
+    "keep delegating to a custom decoder with the same name as a built-in decoder" in {
+      val layered = Deflate.encodeAsync(helloGzipped).awaitResult(3.seconds.dilated)
+      val delegated = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val custom = new Decoder {
+        override val encoding: HttpEncoding = gzip
+        override val maxBytesPerChunk: Int = Decoder.MaxBytesPerChunkDefault
+        override def withMaxBytesPerChunk(maxBytesPerChunk: Int): Decoder = this
+        override def decoderFlow = Flow[ByteString]
+        override def decodeMessage(message: HttpMessage): message.Self = {
+          delegated.set(true)
+          message.self
+        }
+      }
+
+      Post("/", layered) ~> `Content-Encoding`(gzip, deflate) ~> decodeRequestWith(custom) { yeah } ~> check {
+        status shouldBe OK
+        delegated.get() shouldBe true
       }
     }
 
