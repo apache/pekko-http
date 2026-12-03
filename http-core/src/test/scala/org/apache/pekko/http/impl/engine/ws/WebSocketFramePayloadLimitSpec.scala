@@ -17,20 +17,23 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
-import scala.concurrent.Promise
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.ActorSystem
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util.PekkoSpecWithMaterializer
-import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.{ ClientTransport, Http }
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
 import pekko.http.scaladsl.model.StatusCodes
 import pekko.http.scaladsl.model.ws.{ BinaryMessage, Message, PeerClosedConnectionException, WebSocketRequest }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
 import pekko.util.ByteString
 
 import com.typesafe.config.ConfigFactory
@@ -128,8 +131,13 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
       }.futureValue
       try {
+        val peerReadEof = Promise[Done]()
+        val defaults = ClientConnectionSettings(system).withIdleTimeout(Duration.Inf)
+        // A local close timer must not end the read before the peer's EOF.
+        val settings = defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(1.hour))
+          .withTransport(observeTcpReadEof(peerReadEof))
         val client = http.webSocketClientFlow(
-          WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}"))
+          WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}"), settings = settings)
         val ((send, upgrade), received) = TestSource[Message]()
           .viaMat(client)(Keep.both)
           .toMat(Sink.ignore)(Keep.both)
@@ -139,7 +147,8 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         inside(received.failed.futureValue) {
           case close: PeerClosedConnectionException => close.closeCode shouldBe 1009
         }
-        // The client acknowledges the peer's Close and can wait for TCP closure afterwards.
+        // Do not complete the application source or terminate the binding before the TCP read ends.
+        peerReadEof.future.futureValue shouldBe Done
       } finally binding.terminate(1.second).futureValue
     }
 
@@ -170,5 +179,39 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         send.expectCancellation()
       } finally binding.terminate(1.second).futureValue
     }
+  }
+
+  private def observeTcpReadEof(result: Promise[Done]): ClientTransport = new ClientTransport {
+    override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+        implicit actorSystem: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+      ClientTransport.TCP.connectTo(host, port, settings)(actorSystem)
+        .via(new GraphStage[FlowShape[ByteString, ByteString]] {
+          private val in = Inlet[ByteString]("ObserveTcpReadEof.in")
+          private val out = Outlet[ByteString]("ObserveTcpReadEof.out")
+          override val shape = FlowShape(in, out)
+
+          override def createLogic(attributes: Attributes): GraphStageLogic =
+            new GraphStageLogic(shape) with InHandler with OutHandler {
+              override def onPush(): Unit = push(out, grab(in))
+              override def onPull(): Unit = pull(in)
+
+              override def onUpstreamFinish(): Unit = {
+                val _ = result.trySuccess(Done)
+                completeStage()
+              }
+
+              override def onUpstreamFailure(cause: Throwable): Unit = {
+                val _ = result.tryFailure(cause)
+                failStage(cause)
+              }
+
+              override def onDownstreamFinish(cause: Throwable): Unit = {
+                val _ = result.tryFailure(new IllegalStateException("TCP read was cancelled before peer EOF", cause))
+                super.onDownstreamFinish(cause)
+              }
+
+              setHandlers(in, out, this)
+            }
+        })
   }
 }
