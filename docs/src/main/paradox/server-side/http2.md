@@ -125,9 +125,13 @@ the application owns that single-use source: consume it once in the tunnel flow 
 For a send-only tunnel, drain the input once (for example, with `Sink.ignore`) under your application's lifetime policy.
 A peer's end-of-stream signal does not consume bytes that are still buffered.
 
-Completion of the outgoing source closes only the send direction. If the send direction has finished and the
-peer has not ended its send direction, cancelling the incoming source (for example, with `Sink.cancelled`)
-aborts the tunnel. Cancelling input is not an independent receive-side half-close.
+Completion of the outgoing source closes only the send direction. Cancelling a still-live incoming source
+(for example, with `Sink.cancelled`) aborts an accepted tunnel, including any active outgoing source. If both
+directions have already finished on the wire, cancellation only discards any input still buffered locally.
+Normal completion of the incoming source does not stop outgoing data. Cancelling input is not an independent
+receive-side half-close. To keep sending while ignoring incoming bytes, drain instead of cancelling. The server
+does not automatically claim an unmaterialized input source: an application may need to begin reading it only
+after its own destination connection is established.
 
 After deciding to accept the request, return the response made by calling the attribute value's `accept` method
 with the outgoing byte stream (a response entity in Scala or a Java DSL source in Java). The returned response

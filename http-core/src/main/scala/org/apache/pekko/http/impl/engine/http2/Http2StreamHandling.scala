@@ -217,6 +217,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           } else outgoing
         omitZeroHeadContentLength(headResponse)
       } else if (successfulConnect && accepted) {
+        streamFor(outgoing.streamId) match {
+          case receiving: ReceivingDataWithBuffer => receiving.acceptConnect()
+          case _                                  =>
+        }
         // After success DATA bytes belong to the tunnel; they are not HTTP response content.
         outgoing.copy(
           initialHeaders = outgoing.initialHeaders.copy(
@@ -833,6 +837,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     self: Product =>
     protected def buffer: IncomingStreamBuffer
 
+    final def acceptConnect(): Unit = buffer.markConnectAccepted()
+    final def ownsIncoming(candidate: IncomingStreamBuffer): Boolean = buffer eq candidate
+
     // A reset or downstream cancellation can also mark the buffer closed, but closes its outlet as well.
     final def canDrainAfterClientReadClosed: Boolean = buffer.receivedEndStream && !buffer.isDone
 
@@ -963,22 +970,55 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
+    private var connectAccepted: Boolean = false
     private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
     outlet.setHandler(this)
+
+    def markConnectAccepted(): Unit = connectAccepted = true
 
     def onPull(): Unit = incomingStreamPulled(streamId)
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-      // For a client that is draining after read EOF, the writer has already been retired.
-      if (!isClientReadClosed) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
-      wasClosed = true
-      val hadBufferedData = buffer.nonEmpty
-      discardBuffer()
-      trailingHeaders = None
-      // Reconcile before removing the stream, which can finish a draining connection.
-      if (hadBufferedData && !isClientReadClosed) reconcileConnectionReceiveCredit()
-      // FIXME: go through state machine and don't manipulate vars directly here
-      streamClosed(streamId)
+      if (connectAccepted) abortAcceptedTunnel()
+      else {
+        // For a client that is draining after read EOF, the writer has already been retired.
+        if (!isClientReadClosed) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+        wasClosed = true
+        val hadBufferedData = buffer.nonEmpty
+        discardBuffer()
+        trailingHeaders = None
+        // Reconcile before removing the stream, which can finish a draining connection.
+        if (hadBufferedData && !isClientReadClosed) reconcileConnectionReceiveCredit()
+        // FIXME: go through state machine and don't manipulate vars directly here
+        streamClosed(streamId)
+      }
+    }
+
+    private def abortAcceptedTunnel(): Unit = {
+      // A late subscriber may cancel after the stream has already been retired. Only its current owner
+      // may stop the writer, use the stream ID on the wire, or release its slot.
+      streamStates.getOrNull(streamId) match {
+        case owner: ReceivingDataWithBuffer if owner.ownsIncoming(this) =>
+          val localStillSending = owner match {
+            case sending: Sending =>
+              sending.cancelSending()
+              true
+            case _ => false
+          }
+          val peerStillSending = !wasClosed
+          val hadBufferedData = buffer.nonEmpty
+          wasClosed = true
+          discardBuffer()
+          trailingHeaders = None
+          if (!isClientReadClosed) {
+            // If both directions have already finished on the wire, only local buffered input remains.
+            if (localStillSending || peerStillSending)
+              multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+            if (hadBufferedData) reconcileConnectionReceiveCredit()
+          }
+          streamClosed(streamId)
+        case _ =>
+      }
     }
 
     /**

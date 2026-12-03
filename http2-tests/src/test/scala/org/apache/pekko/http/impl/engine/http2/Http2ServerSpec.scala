@@ -183,6 +183,41 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDATA(siblingStreamId, endStream = true, ByteString("sibling"))
       })
 
+    "cancel a tunnel while the application is still sending".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withAcceptConnectRequests(true).withMaxConcurrentStreams(1))
+
+        val streamId = 1
+        val headerPairs = Seq(":method" -> "CONNECT", ":authority" -> "example.com:443")
+        network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        val tunnel = user.expectRequest().attribute(AttributeKeys.http2ConnectData).get
+        val outgoing = TestPublisher.probe[ByteString]()
+        user.emitResponse(streamId,
+          tunnel.accept(HttpEntity.Chunked.fromData(
+            ContentTypes.`application/octet-stream`, Source.fromPublisher(outgoing))))
+
+        network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap should contain(":status" -> "200")
+        outgoing.sendNext(ByteString("hello"))
+        network.expectDATA(streamId, endStream = false, ByteString("hello"))
+
+        // Abort from the application before either endpoint sends END_STREAM.
+        val _ = tunnel.data.runWith(Sink.cancelled)
+        outgoing.expectCancellation()
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+
+        val siblingStreamId = 3
+        val siblingRequest = Seq(":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.com",
+          ":path" -> "/after-abort")
+        network.sendHEADERS(siblingStreamId, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(siblingRequest))
+        user.expectRequest().uri.path.toString shouldBe "/after-abort"
+        user.emitResponse(siblingStreamId, HttpResponse(entity = "sibling"))
+        network.expectDecodedResponseHEADERSPairs(siblingStreamId, endStream = false).toMap should contain(
+          ":status" -> "200")
+        network.expectDATA(siblingStreamId, endStream = true, ByteString("sibling"))
+      })
+
     "emit a tunnel FIN as DATA when the outgoing CONNECT entity is empty".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withAcceptConnectRequests(true))
