@@ -437,10 +437,10 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "ignore `If-Match` if the ETag is omitted" in {
-      Get() ~> `If-Match`(EntityTag("old")) ~> timestampedOnly ~> check {
+    "ignore a concrete If-Match when neither an ETag nor a modification date is known" in {
+      Get() ~> `If-Match`(EntityTag("old")) ~> conditional(None, None) { completeOk } ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs (List(`Last-Modified`(timestamp)))
+        headers shouldEqual Nil
       }
     }
 
@@ -452,6 +452,14 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
     }
 
     for (method <- List(HttpMethods.GET, HttpMethods.HEAD)) {
+      s"return PreconditionFailed for ${method.value} with a concrete If-Match on a date-only representation" in {
+        val request = HttpRequest(method = method, headers = List(`If-Match`(EntityTag("old"))))
+        request ~> timestampedOnly ~> check {
+          status shouldEqual PreconditionFailed
+          headers shouldEqual Nil
+        }
+      }
+
       s"ignore If-Modified-Since for ${method.value} with a concrete If-None-Match but no ETag" in {
         val request = HttpRequest(method = method, headers = List(`If-None-Match`(EntityTag("old")), ifModifiedSince))
         request ~> timestampedOnly ~> check {
