@@ -247,6 +247,27 @@ The `:authority` pseudo-header carries only the selected host and optional port.
 requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
 requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
 
+## Per-request results on a direct connection
+
+Use `http2WithResult()` for TLS or `http2WithPriorKnowledgeAndResult()` for cleartext HTTP/2
+when the same connection carries multiple requests and the caller needs a separate outcome for each request.
+When using these methods, send each request together with a caller-defined context. The result carries that
+same context, even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
+Java uses a `Pair` with an `HttpResponseResult` result.
+
+Before the client receives final response headers, a peer reset produces a failure for that request. If an
+admitted request's upload source fails, the result carries the source's original exception without converting it
+to a peer-reset exception. Both failures carry the original request context. An actual HTTP response, including a
+non-success status such as `429`, is still a response result.
+
+After a final response, the client does not emit a second result for that request. Read the response entity
+separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
+
+These methods do not retry requests. A caller that implements retries must decide whether a request can be
+safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
+support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
+if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
+
 ## Server-wide OPTIONS requests
 
 By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI
