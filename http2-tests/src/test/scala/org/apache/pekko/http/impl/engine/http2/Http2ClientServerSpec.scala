@@ -20,7 +20,7 @@ import javax.net.ssl.SSLEngine
 
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
-import scala.util.Using
+import scala.util.{ Try, Using }
 
 import org.apache.pekko
 import pekko.Done
@@ -285,6 +285,81 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }
       }
     }
+    for ((transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)) {
+      s"preserve request contexts for out-of-order HTTP/2 results over $transport" in {
+        val http = Http()
+        val observedRequests = TestProbe()
+        val server = http.newServerAt("127.0.0.1", 0)
+        val builder = if (secure) server.enableHttps(ExampleHttpContexts.exampleServerContext) else server
+        val binding = builder.bind { request =>
+          val reply = Promise[HttpResponse]()
+          observedRequests.ref ! ServerRequest(request, reply)
+          reply.future
+        }.futureValue
+
+        try {
+          val connection =
+            if (secure)
+              http.connectionTo("pekko.example.org")
+                .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+                .withClientConnectionSettings(
+                  ClientConnectionSettings(system).withTransport(
+                    ExampleHttpContexts.proxyTransport(binding.localAddress)))
+                .http2WithResult[AnyRef]()
+            else
+              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledgeAndResult[
+                AnyRef]()
+
+          val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+          val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+          val connected = Source.fromPublisher(requests)
+            .viaMat(connection)(Keep.right)
+            .toMat(Sink.fromSubscriber(responses))(Keep.left)
+            .run()
+
+          def sendAndObserve(path: String, context: AnyRef): ServerRequest = {
+            requests.sendNext(HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path)) -> context)
+            val observed = observedRequests.expectMsgType[ServerRequest]
+            observed.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            observed.request.uri.path.toString shouldBe path
+            observed
+          }
+
+          def expectResponse(path: String, context: AnyRef, status: StatusCode, body: String): HttpResponse = {
+            val (outcome, associated) = responses.expectNext()
+            (associated eq context) shouldBe true
+            outcome.isSuccess shouldBe true
+            val response = outcome.get
+            response.status shouldBe status
+            response.attribute(requestIdAttr) shouldBe Some(RequestId(path))
+            Unmarshal(response.entity).to[String].futureValue shouldBe body
+            response
+          }
+
+          try {
+            responses.request(2)
+            connected.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort
+            val firstContext = new Object
+            val secondContext = new Object
+            val first = sendAndObserve("/first", firstContext)
+            val second = sendAndObserve("/second", secondContext)
+
+            second.promise.success(HttpResponse(
+              StatusCodes.TooManyRequests, List(headers.`Retry-After`(7L)), entity = "slow down"))
+            val secondResponse = expectResponse("/second", secondContext, StatusCodes.TooManyRequests, "slow down")
+            secondResponse.header[headers.`Retry-After`].map(_.value) shouldBe Some("7")
+
+            first.promise.success(HttpResponse(headers = List(headers.RawHeader("x-result", "first")), entity = "done"))
+            val firstResponse = expectResponse("/first", firstContext, StatusCodes.OK, "done")
+            firstResponse.header("x-result").map(_.value) shouldBe Some("first")
+
+            requests.sendComplete()
+            responses.request(1).expectComplete()
+          } finally responses.cancel()
+        } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "decode a streamed request with built-in gzip over HTTP/2" in new TestSetup {
       import pekko.http.scaladsl.coding.Coders.Gzip
       import pekko.http.scaladsl.server.Directives._
