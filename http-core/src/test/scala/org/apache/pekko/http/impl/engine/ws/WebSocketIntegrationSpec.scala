@@ -329,31 +329,40 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       } finally Await.result(binding.terminate(1.second.dilated), timeout)
     }
 
-    "negotiate managed compression and echo a text message over a loopback connection" in Utils.assertAllStagesStopped {
+    "negotiate managed compression and echo successive text messages over a loopback connection" in
+    Utils.assertAllStagesStopped {
       val clientSettings = ClientConnectionSettings("pekko.http.client.websocket.compression.max-allocation = 64")
       val managedClient = clientSettings.withWebsocketSettings(
         clientSettings.websocketSettings.withClientCompressionEnabled(true))
       withManagedCompressionEchoServer { (uri, timeout) =>
-        val message = TextMessage("loopback echo")
         val incoming = Flow[Message]
           .mapAsync(1) {
             case text: TextMessage => text.toStrict(timeout)
             case other             => fail(s"Expected a text echo, got $other")
           }
-          .toMat(Sink.head)(Keep.right)
-        // Keep the outgoing side open until the echo has been consumed.
-        val outgoing = Source.single[Message](message).concat(Source.maybe[Message])
-        val client = Flow.fromSinkAndSourceCoupledMat(incoming, outgoing)(Keep.left)
-        val (upgrade, echo) = Http().singleWebSocketRequest(
+          .toMat(Sink.queue[TextMessage.Strict]())(Keep.right)
+        val outgoing = Source.queue[Message](1)
+        val client = Flow.fromSinkAndSourceCoupledMat(incoming, outgoing)(Keep.both)
+        val (upgrade, (echoes, sends)) = Http().singleWebSocketRequest(
           WebSocketRequest(uri),
           client,
           settings = managedClient)
 
-        val result = Await.result(upgrade, timeout)
-        result shouldBe a[ValidUpgrade]
-        val extensions = result.response.header[`Sec-WebSocket-Extensions`]
-        extensions.map(_.extensions.map(_.name)) shouldBe Some(Seq("permessage-deflate"))
-        Await.result(echo, timeout) shouldBe message
+        try {
+          val result = Await.result(upgrade, timeout)
+          result shouldBe a[ValidUpgrade]
+          val extensions = result.response.header[`Sec-WebSocket-Extensions`]
+          extensions.map(_.extensions.map(_.name)) shouldBe Some(Seq("permessage-deflate"))
+
+          // Observe each echo before sending the next message on the same connection.
+          for (text <- List("first loopback echo", "second loopback echo")) {
+            sends.offer(TextMessage(text)) shouldBe QueueOfferResult.Enqueued
+            Await.result(echoes.pull(), timeout).map(_.text) shouldBe Some(text)
+          }
+        } finally {
+          sends.complete()
+          echoes.cancel()
+        }
       }
     }
 
