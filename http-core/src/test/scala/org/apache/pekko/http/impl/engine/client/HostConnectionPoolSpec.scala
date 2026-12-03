@@ -87,6 +87,14 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
 
   "An HTTP/1.1 TCP connection pool" should {
     "complete a close-delimited response at EOF and use a new connection for the next request" in {
+      checkCloseDelimitedResponse(Seq("hello ", "world"))
+    }
+
+    "complete a zero-byte close-delimited response only at EOF and use a new connection for the next request" in {
+      checkCloseDelimitedResponse(Nil)
+    }
+
+    def checkCloseDelimitedResponse(chunks: Seq[String]): Unit = {
       val http = Http()
       val host = "127.0.0.1"
       val connections = TestSubscriber.probe[Http.IncomingConnection]()
@@ -123,10 +131,10 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
           firstResponse.status shouldBe StatusCodes.OK
           firstResponse.protocol shouldBe HttpProtocols.`HTTP/1.1`
           firstResponse.entity shouldBe a[HttpEntity.CloseDelimited]
-          body.sendNext(ByteString("hello "))
-          received.expectUtf8EncodedString("hello ")
-          body.sendNext(ByteString("world"))
-          received.expectUtf8EncodedString("world")
+          chunks.foreach { chunk =>
+            body.sendNext(ByteString(chunk))
+            received.expectUtf8EncodedString(chunk)
+          }
           received.expectNoBytes(100.millis.dilated)
           body.sendComplete()
           received.expectComplete()
@@ -148,6 +156,9 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
           nextBody.request(1)
           nextBody.expectComplete()
           unfinishedBody = None
+
+          connections.request(1)
+          connections.expectNoMessage(100.millis.dilated)
         } finally {
           stopServerConnections.shutdown()
           unfinishedBody.foreach(_.cancel())
