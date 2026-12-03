@@ -58,8 +58,8 @@ successfully modeled field line as a separate header object. The typed lookup
 @scala[`response.header[T]`]@java[`response.getHeader(headerClass)`] returns only the first matching header.
 Use @scala[`response.headers[T]`]@java[`response.getHeaders(headerClass)`] to read all matching modeled headers in response order.
 
-For a valid [`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3) field, the HTTP/1.1 client
-combines the lines in the initial response header section into one modeled header, preserving media range order.
+For a valid [`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3) field, the HTTP/1.1 and HTTP/2
+clients combine the lines in the initial response header section into one modeled header, preserving media range order.
 Send Accept-Query in that section, not as a trailer. Use
 @scala[the modeled `Accept-Query` type for `T` and read the header's `mediaRanges`]
 @java[`AcceptQuery.class` and read the header's `getMediaRanges()`].
@@ -67,4 +67,7 @@ Send Accept-Query in that section, not as a trailer. Use
 A field line that cannot be parsed into its model may be kept as a `RawHeader` alongside modeled lines of
 the same name. Lookups by the modeled header type do not include those raw lines. To see both, filter by
 field name in @scala[`response.headers`]@java[`response.getHeaders()`].
-When modeled header parsing is disabled, this also shows the separate raw `Accept-Query` lines.
+
+If the combined initial `Accept-Query` field cannot be modeled, typed lookups return no advertisement.
+The individual raw entries remain in response order for inspection by name; they do not advertise supported formats.
+When modeled header parsing is disabled, name-based inspection shows the separate raw `Accept-Query` lines as well.

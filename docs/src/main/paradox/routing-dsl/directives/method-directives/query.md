@@ -51,13 +51,13 @@ When constructing `Accept-Query` in Scala or Java, use media-parameter names rep
 and printable ASCII parameter values. Construction throws `IllegalArgumentException` for parameters that
 do not meet these requirements.
 
-When modeled header parsing is enabled, the client combines `Accept-Query` field lines separately within
-each received response header section or trailer section. If the combined value cannot be parsed, the field
-is omitted for that section rather than exposing a partial advertisement, as described in
-[RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2). Exposed trailers remain in the
-last entity chunk, separate from the initial response headers. Disabled modeling is unchanged. This
-receive-side behavior does not change outbound support or imply permission to send `Accept-Query` as a
-trailer ([RFC 9110 §6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1)).
+When modeled header parsing is enabled, the client combines `Accept-Query` lines in the initial response
+header section. If parsing the whole field fails, there is no modeled advertisement
+([RFC 9651 §4.2](https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2)); the individual raw entries
+remain available by name for inspection only. Disabling modeled header parsing leaves these lines separate
+and raw. Send `Accept-Query` in the initial header section, not as a trailer
+([RFC 9110 §6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1)).
+The client leaves existing trailer handling unchanged in the last entity chunk, separate from the initial headers.
 
 For date-based revalidation with `If-Modified-Since`, use
 @ref[`conditional`](../cache-condition-directives/conditional.md) after the application has
