@@ -17,23 +17,29 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
+import scala.concurrent.Promise
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.Done
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
 import pekko.http.scaladsl.model.StatusCodes
-import pekko.http.scaladsl.model.ws.{ BinaryMessage, Message, WebSocketRequest }
+import pekko.http.scaladsl.model.ws.{ BinaryMessage, Message, PeerClosedConnectionException, WebSocketRequest }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.util.ByteString
 
 import com.typesafe.config.ConfigFactory
+import org.scalatest.Inside
 
-class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() {
+class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with Inside {
+  private val receiverLimit = 125L // Smallest supported limit; all control frames still fit.
+  private val overLimitMessage = BinaryMessage(ByteString("a" * (receiverLimit.toInt + 1)))
+
   "The incoming WebSocket frame payload limit" must {
     "keep distinct settings for clients and servers without changing the unlimited defaults" in {
       val defaultConfig = system.settings.config
@@ -112,6 +118,57 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() {
         upgrade.futureValue.response.status shouldBe StatusCodes.SwitchingProtocols
         echo.futureValue.asBinaryMessage.asScala.toStrict(3.seconds).futureValue.data shouldBe payload
       } finally binding.unbind().futureValue
+    }
+
+    "send close status 1009 to the client when the server's frame limit is exceeded" in {
+      val http = Http()
+      val server = ServerSettings(system)
+        .mapWebsocketSettings(_.withMaxInboundFramePayloadLength(receiverLimit))
+      val binding = http.newServerAt("127.0.0.1", 0).withSettings(server).bindSync {
+        _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
+      }.futureValue
+      try {
+        val client = http.webSocketClientFlow(
+          WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}"))
+        val ((send, upgrade), received) = TestSource[Message]()
+          .viaMat(client)(Keep.both)
+          .toMat(Sink.ignore)(Keep.both)
+          .run()
+        upgrade.futureValue.response.status shouldBe StatusCodes.SwitchingProtocols
+        send.sendNext(overLimitMessage)
+        inside(received.failed.futureValue) {
+          case close: PeerClosedConnectionException => close.closeCode shouldBe 1009
+        }
+        // The client acknowledges the peer's Close and can wait for TCP closure afterwards.
+      } finally binding.terminate(1.second).futureValue
+    }
+
+    "send close status 1009 to the server when the client's frame limit is exceeded" in {
+      val http = Http()
+      val serverObservedClose = Promise[Done]()
+      val outgoing = Source.single[Message](overLimitMessage).concat(Source.maybe[Message])
+      val app = Flow.fromSinkAndSourceMat(Sink.ignore, outgoing)(Keep.left).mapMaterializedValue { done =>
+        val _ = serverObservedClose.completeWith(done)
+      }
+      val binding = http.newServerAt("127.0.0.1", 0).bindSync {
+        _.attribute(webSocketUpgrade).get.handleMessages(app, None)
+      }.futureValue
+      try {
+        val defaults = ClientConnectionSettings(system)
+        val settings = defaults.withWebsocketSettings(
+          defaults.websocketSettings.withMaxInboundFramePayloadLength(receiverLimit))
+        val client = http.webSocketClientFlow(
+          WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}"), settings = settings)
+        val ((send, upgrade), _) = TestSource[Message]()
+          .viaMat(client)(Keep.both)
+          .toMat(Sink.ignore)(Keep.both)
+          .run()
+        upgrade.futureValue.response.status shouldBe StatusCodes.SwitchingProtocols
+        inside(serverObservedClose.future.failed.futureValue) {
+          case close: PeerClosedConnectionException => close.closeCode shouldBe 1009
+        }
+        send.expectCancellation()
+      } finally binding.terminate(1.second).futureValue
     }
   }
 }
