@@ -31,7 +31,9 @@ import pekko.stream.testkit._
 import pekko.stream.scaladsl.GraphDSL.Implicits._
 import org.scalatest.concurrent.Eventually
 
-import java.net.InetSocketAddress
+import java.io.BufferedInputStream
+import java.net.{ InetSocketAddress, Socket }
+import java.nio.charset.StandardCharsets.US_ASCII
 import javax.net.ssl.SSLSession
 import javax.security.auth.x500.X500Principal
 import pekko.Done
@@ -42,7 +44,7 @@ import pekko.util.ByteString
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit._
 
-import scala.util.{ Failure, Success }
+import scala.util.{ Failure, Success, Using }
 
 class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       """
@@ -229,6 +231,60 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
 
       binding.unbind()
+    }
+
+    "send a Close reply before ending its TCP output without waiting for the close timeout" in
+    Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      // Make the close timeout much longer than the socket read budget, so it cannot cause the observed EOF.
+      val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])
+        }, timeout)
+
+      try {
+        Using.resource(new Socket) { peer =>
+          peer.connect(binding.localAddress, timeout.toMillis.toInt)
+          peer.setSoTimeout(timeout.toMillis.toInt)
+          val input = new BufferedInputStream(peer.getInputStream)
+          val output = peer.getOutputStream
+          // Only the server under test handles the upgrade and frames. The peer uses an ordinary RFC 6455 request.
+          val opening =
+            s"""GET /echo HTTP/1.1
+               |Host: 127.0.0.1:${binding.localAddress.getPort}
+               |Upgrade: websocket
+               |Connection: Upgrade
+               |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+               |Sec-WebSocket-Version: 13
+               |
+               |""".stripMargin.replace("\n", "\r\n")
+          output.write(opening.getBytes(US_ASCII))
+
+          val headers = new StringBuilder
+          val endOfHeaders = "\r\n\r\n"
+          while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+            val next = input.read()
+            withClue("reading the opening handshake: ") { next should be >= 0 }
+            headers.append(next.toChar)
+          }
+          headers.endsWith(endOfHeaders) shouldBe true
+          headers.result().linesIterator.next() should startWith("HTTP/1.1 101 ")
+
+          output.write(WSTestUtils.frame(Protocol.Opcode.Text, ByteString("echo"), fin = true, mask = true).toArray)
+          // Unmasked final Text frame, then an unmasked final Close with status 1000 and no reason.
+          val echo = ByteString(0x81, 0x04) ++ ByteString("echo")
+          ByteString(input.readNBytes(echo.length)) shouldBe echo
+
+          output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+          val close = ByteString(0x88, 0x02, 0x03, 0xE8)
+          ByteString(input.readNBytes(close.length)) shouldBe close
+
+          // The client's write side is still open, so EOF must come from the server.
+          input.read() shouldBe -1
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
     }
 
     "negotiate the second offered subprotocol over a loopback WebSocket connection" in Utils.assertAllStagesStopped {
