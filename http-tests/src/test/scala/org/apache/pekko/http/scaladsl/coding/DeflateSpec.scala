@@ -14,7 +14,7 @@
 package org.apache.pekko.http.scaladsl.coding
 
 import java.io.{ InputStream, OutputStream }
-import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.{ ConcurrentLinkedQueue, CountDownLatch, TimeUnit }
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip._
 
@@ -86,6 +86,32 @@ class DeflateSpec extends CoderSpec {
       inflater.awaitEnd(3.seconds.dilated)
       inflater.endCalls.get() shouldEqual 1
     }
+    "release each inflater when decoding concatenated members is cancelled early" in {
+      val inflaters = new ConcurrentLinkedQueue[TrackingInflater]()
+      val decoder = new DeflateDecompressor(maxBytesPerChunk = 1) {
+        override protected[coding] def createInflater(noWrap: Boolean): Inflater = {
+          val inflater = new TrackingInflater
+          inflaters.add(inflater)
+          inflater
+        }
+      }
+      val compressed = streamEncode(ByteString("a")) ++ streamEncode(ByteString("bc"))
+
+      val output = Source.single(compressed).concat(Source.maybe[ByteString])
+        .via(decoder)
+        .take(2)
+        .runWith(Sink.seq)
+        .awaitResult(3.seconds.dilated)
+
+      output shouldEqual Seq(ByteString("a"), ByteString("b"))
+      inflaters.size() shouldEqual 2
+      val first = inflaters.poll()
+      val second = inflaters.poll()
+      first.awaitEnd(3.seconds.dilated)
+      second.awaitEnd(3.seconds.dilated)
+      first.endCalls.get() shouldEqual 1
+      second.endCalls.get() shouldEqual 1
+    }
     "release the inflater when decoding is truncated" in {
       val inflater = new TrackingInflater
       // Truncated deflate streams complete without exception (completeStage on truncation)
@@ -147,9 +173,9 @@ class DeflateSpec extends CoderSpec {
       endLatch.await(atMost.toMillis, TimeUnit.MILLISECONDS)
 
     override def end(): Unit = {
+      super.end()
       endCalls.incrementAndGet()
       endLatch.countDown()
-      super.end()
     }
   }
 
