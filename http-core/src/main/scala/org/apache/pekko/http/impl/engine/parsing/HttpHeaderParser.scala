@@ -616,16 +616,24 @@ private[http] object HttpHeaderParser {
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
 
+    @tailrec def trimHeaderValue(start: Int, end: Int): String =
+      if (start == end) ""
+      else if (byteChar(input, start) <= ' ') trimHeaderValue(start + 1, end)
+      else if (byteChar(input, end - 1) <= ' ') trimHeaderValue(start, end - 1)
+      else asciiString(input, start, end)
+
     if (ix < limit)
       byteChar(input, ix) match {
         case '\t'                                                               => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
         case c @ ('\r' | '\n') if c == '\n' || byteAt(input, ix + 1) == LF_BYTE =>
-          val next = ix + (if (c == '\r') 2 else 1)
-          if (WSP(byteChar(input, next))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), next + 1)
-          else (if (sb != null) sb.toString.trim else trimmedHeaderValue(input, start, ix), next)
+          val next = if (c == '\n') ix + 1 else ix + 2
+          val endOfValue = !WSP(byteChar(input, next))
+          val trimmedValue = if (sb != null) sb.toString.trim else trimHeaderValue(start, ix)
+          if (endOfValue) (trimmedValue, next)
+          else scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), next + 1)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
-          val length = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4
           hhp.byteBuffer.clear()
+          val length = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4
           var i = 0
           while (i < length) {
             hhp.byteBuffer.put(byteAt(input, ix + i))
@@ -677,12 +685,6 @@ private[http] object HttpHeaderParser {
     else fail(s"HTTP header value exceeds the configured limit of ${limit - start - 2} characters",
       StatusCodes.RequestHeaderFieldsTooLarge)
   }
-
-  @tailrec private def trimmedHeaderValue(input: ByteString, start: Int, end: Int): String =
-    if (start == end) ""
-    else if (byteChar(input, start) <= ' ') trimmedHeaderValue(input, start + 1, end)
-    else if (byteChar(input, end - 1) <= ' ') trimmedHeaderValue(input, start, end - 1)
-    else asciiString(input, start, end)
 
   def fail(summary: String, status: StatusCode = StatusCodes.BadRequest) =
     throw new ParsingException(status, ErrorInfo(summary))
