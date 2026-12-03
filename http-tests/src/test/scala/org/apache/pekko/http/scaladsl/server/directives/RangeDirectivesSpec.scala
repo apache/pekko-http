@@ -137,6 +137,29 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "return two disjoint multipart ranges over HTTP/1.1 with default settings" in {
+      val originalType = ContentTypes.`application/octet-stream`
+      val entity = HttpEntity(originalType, ByteString("alpha" + ".".repeat(200) + "omega"))
+      val requested = Range(ByteRange(0, 4), ByteRange(205, 209))
+      val timeout = 3.seconds.dilated
+
+      Get().withHeaders(requested) ~!> withRangeSupport(complete(entity)) ~> check {
+        status shouldEqual PartialContent
+        headers.exists(_.is("content-range")) shouldBe false
+        mediaType.withParams(Map.empty) shouldEqual MediaTypes.`multipart/byteranges`
+        mediaType.params.get("boundary").exists(_.nonEmpty) shouldBe true
+
+        val parts = Await.result(responseAs[Multipart.ByteRanges].toStrict(timeout), timeout).strictParts
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        parts.size shouldEqual 2
+        parts.map { part =>
+          (part.rangeUnit, part.contentRange, part.entity.contentType, part.entity.data)
+        } should contain theSameElementsAs Seq(
+          (RangeUnits.Bytes, ContentRange(0, 4, 210), originalType, ByteString("alpha")),
+          (RangeUnits.Bytes, ContentRange(205, 209, 210), originalType, ByteString("omega")))
+      }
+    }
+
     "return a mediaType of 'multipart/byteranges' for a ranged request with multiple ranges" in {
       Get() ~> addHeader(Range(ByteRange(0, 10), ByteRange(0, 10))) ~> completeWithRangedBytes(10) ~> check {
         mediaType.withParams(Map.empty) shouldEqual MediaTypes.`multipart/byteranges`
