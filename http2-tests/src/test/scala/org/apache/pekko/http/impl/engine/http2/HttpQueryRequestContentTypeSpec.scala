@@ -40,7 +40,7 @@ import org.scalatest.concurrent.ScalaFutures
 
 class HttpQueryRequestContentTypeSpec extends PekkoSpecWithMaterializer with ScalaFutures {
   "QUERY requests" should {
-    "preserve declared media types over TLS and reject an untyped HTTP/1.1 QUERY" in {
+    "preserve declared media types and reject untyped QUERY requests over HTTP/1.1 and HTTP/2 TLS" in {
       import system.dispatcher
 
       val handledRequests = new AtomicInteger
@@ -86,19 +86,19 @@ class HttpQueryRequestContentTypeSpec extends PekkoSpecWithMaterializer with Sca
           responses should contain theSameElementsAs List(
             (protocol, StatusCodes.OK, s"${protocol.value}|QUERY|text/plain; charset=UTF-8|"),
             (protocol, StatusCodes.OK, s"${protocol.value}|QUERY|text/plain; charset=UTF-8|limit=2"))
+
+          val handledBeforeUntyped = handledRequests.get()
+          val untypedResponse = Source.single(HttpRequest(HttpMethods.QUERY, "/search", entity = HttpEntity.Empty))
+            .via(connection)
+            .mapAsync(1) { response =>
+              response.discardEntityBytes().future.map(_ => (response.protocol, response.status))
+            }
+            .runWith(Sink.head)
+            .futureValue(timeout(8.seconds))
+
+          untypedResponse shouldBe ((protocol, StatusCodes.BadRequest))
+          handledRequests.get() shouldBe handledBeforeUntyped
         }
-
-        val handledBeforeUntyped = handledRequests.get()
-        val untypedResponse = Source.single(HttpRequest(HttpMethods.QUERY, "/search"))
-          .via(client.https())
-          .mapAsync(1) { response =>
-            response.discardEntityBytes().future.map(_ => (response.protocol, response.status))
-          }
-          .runWith(Sink.head)
-          .futureValue(timeout(8.seconds))
-
-        untypedResponse shouldBe ((HttpProtocols.`HTTP/1.1`, StatusCodes.BadRequest))
-        handledRequests.get() shouldBe handledBeforeUntyped
       } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
     }
   }

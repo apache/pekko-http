@@ -399,6 +399,16 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         request.entity.contentType.mediaType.value shouldBe "application/x-www-form-urlencoded"
       }
 
+      "reject QUERY without a declared content type" in {
+        val info = parseExpectError(Vector(
+          ":method" -> "QUERY",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "/search"))
+
+        info.summary shouldBe "Malformed request: QUERY request requires a valid Content-Type header"
+      }
+
       // The ":scheme" pseudo-header field includes the scheme portion of
       // the target URI ([RFC3986], Section 3.1).
       //
