@@ -379,6 +379,37 @@ class Http2PingSchedulingSpec extends Http2SpecWithMaterializer("""
         } finally scheduler.resumePending()
       })
 
+    "use the last admitted stream ID when keepalive expires during the advisory".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        override def advisoryTimeout: FiniteDuration = 10.seconds
+
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(1.second))
+
+        sendGet(1, "/in-flight")
+        expectGet("/in-flight")
+        try {
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          network.expectFrame(FrameType.PING, ByteFlag.Zero, 0, ConfigurablePing.Ping.data)
+          val keepaliveDeadline = 1.second.fromNow
+
+          val terminated = serverTerminator.terminate(1.minute)
+          expectAdvisory()
+          terminated.isCompleted shouldBe false
+
+          // Fence on the real monotonic clock before delivering the next keepalive tick.
+          // Neither PING is acknowledged, and the advisory timer has not run.
+          awaitAssert { keepaliveDeadline.isOverdue() shouldBe true }
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+
+          val payload = new ByteReader(network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0))
+          payload.readIntBE() shouldBe 1
+          payload.readIntBE() shouldBe ErrorCode.PROTOCOL_ERROR.id
+        } finally scheduler.resumePending()
+      })
+
     "send the final boundary immediately if the initial hard deadline is no larger than the advisory"
       .inAssertAllStagesStopped(new AdvisorySetup {
         sendGet(1, "/finish-before-deadline")
