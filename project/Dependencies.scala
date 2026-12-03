@@ -29,6 +29,13 @@ object Dependencies {
   val h2specArtifactExtension = if (h2specExe.endsWith("exe")) "zip" else "tar.gz"
   val h2specUrl =
     s"https://github.com/summerwind/h2spec/releases/download/v$h2specVersion/$h2specName.$h2specArtifactExtension"
+  final case class H2specAsset(bytes: Long, sha256: String)
+  // Each size and SHA-256 was measured from the corresponding official v2.6.0 release archive.
+  val h2specAsset = Map(
+    "h2spec_linux_amd64" -> H2specAsset(5207004L, "157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318"),
+    "h2spec_darwin_amd64" -> H2specAsset(5223559L, "981cb9f90a6f5e36300063022bd4eb7438d3dcf66d63a146a8541359697d1601"),
+    "h2spec_windows_amd64" -> H2specAsset(5060866L, "57b608578bd9c8c3b6b821c2ab64925a6caee16185b356fff611a7a86fe8e697"))
+    .get(h2specName)
   val classGraphVersion = "5.0.2"
   val zstdJniVersion = "1.6.0-1"
 
@@ -98,9 +105,6 @@ object Dependencies {
       val classGraph = "io.github.classgraph" % "classgraph" % classGraphVersion % "test"
       val zstdJni = Compile.zstdJni % "test"
 
-      // HTTP/2
-
-      val h2spec = ("io.github.summerwind" % h2specName % h2specVersion % "test").from(h2specUrl)
     }
 
   }
@@ -143,7 +147,7 @@ object Dependencies {
     l ++= Seq(zstdJni % Optional))
 
   lazy val http2Tests = Seq(
-    l ++= Seq(Test.h2spec) ++ junitJupiterTestDeps.value)
+    l ++= junitJupiterTestDeps.value)
 
   lazy val httpTestkit = Seq(
     versionDependentDeps(

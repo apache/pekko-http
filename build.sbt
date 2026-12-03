@@ -10,10 +10,15 @@
 import ValidatePullRequest._
 import net.bzzt.reproduciblebuilds.ReproducibleBuildsPlugin.reproducibleBuildsCheckResolver
 import com.github.pjfanning.pekkobuild._
-import Dependencies.{ h2specExe, h2specName }
+import Dependencies.{ h2specArtifactExtension, h2specAsset, h2specExe, h2specName, h2specUrl, h2specVersion }
 import com.typesafe.sbt.MultiJvmPlugin.autoImport._
-import java.nio.file.Files
+import java.io.OutputStream
+import java.net.URI
+import java.nio.file.{ Files, Path, StandardCopyOption }
 import java.nio.file.attribute.{ PosixFileAttributeView, PosixFilePermission }
+import java.security.{ DigestInputStream, MessageDigest }
+import java.util.HexFormat
+import javax.net.ssl.HttpsURLConnection
 
 import sbtdynver.GitDescribeOutput
 import spray.boilerplate.BoilerplatePlugin
@@ -154,46 +159,161 @@ lazy val http = project("http")
   .enablePlugins(BootstrapGenjavadoc, BoilerplatePlugin)
   .enablePlugins(ReproducibleBuildsPlugin)
 
+lazy val h2specSuite = "org.apache.pekko.http.impl.engine.http2.H2SpecIntegrationSpec"
+lazy val h2specProject = LocalProject("http2-h2spec")
+lazy val http2DefinedTests = taskKey[Seq[TestDefinition]]("Discover the HTTP/2 suites")
+lazy val h2specPrResults = taskKey[Tests.Output]("Run the existing HTTP/2 conformance suite during PR validation")
+lazy val prepareH2spec = taskKey[Unit]("Provision the pinned h2spec binary for the conformance suite")
+
 lazy val http2Tests = project("http2-tests")
   .settings(AutomaticModuleName.settings("pekko.http.http2"))
   .dependsOn(httpCore, httpTestkit % "test", httpCore % "test->test")
   .addPekkoModuleDependency("pekko-stream", "provided", PekkoCoreDependency.default)
   .addPekkoModuleDependency("pekko-stream-testkit", "test", PekkoCoreDependency.default)
   .settings(Dependencies.http2Tests)
-  .settings {
-    lazy val h2specPath = Def.task {
-      (Test / target).value / h2specName / h2specExe
-    }
-    Seq(
-      Test / run / fork := true,
-      Test / fork := true,
-      Test / run / sbt.Keys.connectInput := true,
-      Test / javaOptions += "-Dh2spec.path=" + h2specPath.value,
-      Test / resourceGenerators += Def.task {
-        val log = streams.value.log
-        val h2spec = h2specPath.value
-
-        if (!h2spec.exists) {
-          log.info("Extracting h2spec to " + h2spec)
-
-          for (zip <- (Test / update).value.select(artifact = artifactFilter(name = h2specName, extension = "zip")))
-            IO.unzip(zip, (Test / target).value / h2specName)
-
-          for (tarGz <- (Test / update).value.select(artifact = artifactFilter(name = h2specName, extension = "gz")))
-            Untar.unTarGz(tarGz, (Test / target).value / h2specName)
-
-          // Set the executable bit on the expected path to fail if it doesn't exist
-          for (view <- Option(Files.getFileAttributeView(h2spec.toPath, classOf[PosixFileAttributeView]))) {
-            val permissions = view.readAttributes.permissions
-            if (permissions.add(PosixFilePermission.OWNER_EXECUTE))
-              view.setPermissions(permissions)
-          }
-        }
-        Seq(h2spec)
-      })
-  }
+  .settings(inConfig(Test)(Seq(http2DefinedTests := Defaults.detectTests.value)))
+  .settings(
+    Test / run / fork := true,
+    Test / fork := true,
+    Test / run / sbt.Keys.connectInput := true,
+    Test / definedTests := (Test / http2DefinedTests).value.filterNot(_.name == h2specSuite),
+    ValidatePR / definedTests := (Test / definedTests).value,
+    ValidatePR / additionalTasks += h2specPrResults,
+    h2specPrResults := Def.taskDyn {
+      (ValidatePR / validatePRprojectBuildMode).value match {
+        case _: BuildCommentForcedAll => Def.task((h2specProject / Test / executeTests).value)
+        case _                        => Def.task((h2specProject / ValidatePR / executeTests).value)
+      }
+    }.value)
   .enablePlugins(NoPublish) // only contains tests these days
   .disablePlugins(MimaPlugin) // experimental module still
+
+// Not aggregated: ordinary tests and benchmarks have no dependency on the native tool.
+lazy val http2H2spec = project("http2-h2spec")
+  .dependsOn(http2Tests % "test->compile,test")
+  .enablePlugins(NoPublish)
+  .disablePlugins(MimaPlugin)
+  .settings {
+    val h2specDirectory = Def.setting(target.value / "h2spec" / h2specVersion / h2specName)
+    val h2specPath = Def.setting(h2specDirectory.value / h2specExe)
+
+    Seq(
+      Test / fork := true,
+      Test / javaOptions += "-Dh2spec.path=" + h2specPath.value,
+      Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((http2Tests / baseDirectory).value),
+      ValidatePR / forkOptions := (Test / forkOptions).value,
+      Test / definedTests := {
+        val selected = (http2Tests / Test / http2DefinedTests).value.filter(_.name == h2specSuite)
+        require(selected.size == 1, s"Expected one compiled suite for $h2specSuite, found ${selected.size}")
+        selected
+      },
+      ValidatePR / definedTests := (Test / definedTests).value,
+      ValidatePR / fullClasspath := (Test / fullClasspath).value,
+      prepareH2spec := {
+        val directory = h2specDirectory.value
+        val executable = h2specPath.value
+        IO.createDirectory(directory)
+        val archive = locateH2specArchive(directory, offline.value, streams.value.log)
+        val install = FileFunction.cached(directory / "extract-cache", FilesInfo.hash, FilesInfo.hash) { _ =>
+          IO.withTemporaryDirectory { extracted =>
+            if (h2specArtifactExtension == "zip") IO.unzip(archive, extracted)
+            else Untar.unTarGz(archive, extracted)
+            val unpacked = extracted / h2specExe
+            require(unpacked.isFile, s"Expected $h2specExe in the h2spec archive")
+            val staged = Files.createTempFile(directory.toPath, "h2spec-", "-" + h2specExe)
+            try {
+              IO.copyFile(unpacked, staged.toFile)
+              markH2specExecutable(staged)
+              Files.move(staged, executable.toPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            } finally Files.deleteIfExists(staged)
+          }
+          Set(executable)
+        }
+        install(Set(archive))
+        markH2specExecutable(executable.toPath)
+        require(executable.isFile && executable.canExecute, s"h2spec is not executable: $executable")
+      },
+      Test / executeTests := checkedH2specResults((Test / executeTests).dependsOn(prepareH2spec).value),
+      ValidatePR / executeTests := checkedH2specResults((ValidatePR / executeTests).dependsOn(prepareH2spec).value))
+  }
+
+def markH2specExecutable(path: Path): Unit =
+  for (view <- Option(Files.getFileAttributeView(path, classOf[PosixFileAttributeView]))) {
+    val permissions = view.readAttributes.permissions
+    if (permissions.add(PosixFilePermission.OWNER_EXECUTE))
+      view.setPermissions(permissions)
+  }
+
+def checkedH2specResults(results: Tests.Output): Tests.Output = {
+  if (results.overall == TestResult.Passed)
+    require(results.events.values.exists(_.passedCount > 0), s"The conformance task did not run $h2specSuite")
+  results
+}
+
+def locateH2specArchive(directory: File, offlineMode: Boolean, log: Logger): File = {
+  val asset = h2specAsset.getOrElse(sys.error(s"No pinned h2spec $h2specVersion release archive for $h2specName"))
+
+  def verify(archive: File): File = {
+    require(archive.isFile, s"h2spec archive does not exist: $archive")
+    val badArchive = s"Discard $archive and use the official h2spec $h2specVersion release archive."
+    require(archive.length() == asset.bytes, s"Unexpected h2spec archive length. $badArchive")
+    val digest = MessageDigest.getInstance("SHA-256")
+    val in = new DigestInputStream(Files.newInputStream(archive.toPath), digest)
+    try in.transferTo(OutputStream.nullOutputStream())
+    finally in.close()
+    val actual = HexFormat.of().formatHex(digest.digest())
+    require(actual == asset.sha256, s"h2spec archive SHA-256 mismatch. $badArchive")
+    archive
+  }
+
+  sys.props.get("pekko.http.h2spec.archive") match {
+    case Some(path) => verify(file(path))
+    case None       =>
+      val cached = directory / s"$h2specName.$h2specArtifactExtension"
+      if (cached.exists) verify(cached)
+      else {
+        require(!offlineMode,
+          s"h2spec archive is not cached at $cached; provision it once online or supply the archive")
+        val download = Files.createTempFile(directory.toPath, "h2spec-", ".part")
+        try {
+          log.info(s"Downloading h2spec $h2specVersion from its official release")
+          downloadH2specArchive(download, asset.bytes)
+          verify(download.toFile)
+          Files.move(download, cached.toPath, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+          cached
+        } finally Files.deleteIfExists(download)
+      }
+  }
+}
+
+def downloadH2specArchive(target: Path, expectedBytes: Long): Unit = {
+  // The JDK HTTPS connection verifies TLS and only follows redirects with the same scheme.
+  val connection = URI.create(h2specUrl).toURL.openConnection().asInstanceOf[HttpsURLConnection]
+  connection.setInstanceFollowRedirects(true)
+  connection.setConnectTimeout(10000)
+  connection.setReadTimeout(30000)
+  try {
+    val status = connection.getResponseCode
+    require(status == 200, s"h2spec release download returned HTTP $status")
+    val length = connection.getContentLengthLong
+    require(length == -1L || length == expectedBytes, "Unexpected h2spec release archive length")
+    val in = connection.getInputStream
+    try {
+      val out = Files.newOutputStream(target)
+      try {
+        val buffer = new Array[Byte](8192)
+        var remaining = expectedBytes
+        while (remaining > 0L) {
+          val read = in.read(buffer, 0, math.min(remaining, buffer.length.toLong).toInt)
+          require(read > 0, "Incomplete h2spec release archive download")
+          out.write(buffer, 0, read)
+          remaining -= read
+        }
+        require(in.read() == -1, "h2spec release archive download exceeds the pinned size")
+      } finally out.close()
+    } finally in.close()
+  } finally connection.disconnect()
+}
 
 lazy val httpTestkit = project("http-testkit")
   .settings(AutomaticModuleName.settings("pekko.http.testkit"))
