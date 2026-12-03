@@ -45,6 +45,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
   before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.
 
+* Server marshalling now matches `Accept` media-range `charset` parameters against a textual response's
+  declared charset, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  This includes custom fixed encodings that explicitly render a charset parameter. Open-charset alternatives
+  use the charset already selected by the existing logic, without searching for a different one. If no
+  representation is selected and an open alternative's selected charset has no matching range, its prior
+  eligible fallback remains available. A matching zero-weight range is still an exclusion. This does not
+  change the separate `Accept-Charset` defaults or add a charset to types such as `application/json`.
+
 * For HTTP/1.1 `OPTIONS *`, the server now builds the effective URI from the request's Host field with an empty
   path and query, as specified by [RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3).
   The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
