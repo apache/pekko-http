@@ -109,6 +109,24 @@ private[http] trait Http2InternalServerSettings
 @DoNotInherit
 trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http2CommonSettings {
   self: Http2ServerSettings.Http2ServerSettingsImpl =>
+
+  /**
+   * Whether application-handled regular HTTP/2 CONNECT requests are enabled. Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def acceptConnectRequests: Boolean = self.connectRequestsEnabled
+
+  /** @since 2.1.0 */
+  @ApiMayChange
+  override def withAcceptConnectRequests(value: Boolean): Http2ServerSettings =
+    withAcceptConnectRequestsImpl(value)
+
+  private[http] def withAcceptConnectRequestsImpl(value: Boolean): Http2ServerSettings =
+    if (value == acceptConnectRequests) this
+    else copy(connectRequestsEnabled = value)
+
   def requestEntityChunkSize: Int
   def withRequestEntityChunkSize(newValue: Int): Http2ServerSettings = copy(requestEntityChunkSize = newValue)
 
@@ -289,7 +307,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalServerSettings],
       asteriskOptionsEnabled: Boolean,
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      connectRequestsEnabled: Boolean)
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -316,7 +335,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     Http2CommonSettings.validate(this)
 
     // Some public Scala withers infer this implementation as their result. Keep the published constructor
-    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    // and copy descriptors; a copy compiled before these settings must preserve them on the receiver.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -342,7 +361,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None, false)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -371,7 +390,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
         asteriskOptionsEnabled = this.asteriskOptionsEnabled,
-        outboundHpackPolicy = this.outboundHpackPolicy)
+        outboundHpackPolicy = this.outboundHpackPolicy,
+        connectRequestsEnabled = this.connectRequestsEnabled)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -395,14 +415,15 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
         asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+          this.outboundHpackPolicy,
+        connectRequestsEnabled: Boolean = this.connectRequestsEnabled): Http2ServerSettingsImpl =
       new Http2ServerSettingsImpl(
         maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
-        outboundHpackPolicy)
+        outboundHpackPolicy, connectRequestsEnabled)
   }
 
   private[http] object Http2ServerSettingsImpl
@@ -456,7 +477,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      connectRequestsEnabled = c.hasPath("accept-connect-requests") && c.getBoolean("accept-connect-requests")
     )
   }
 }
