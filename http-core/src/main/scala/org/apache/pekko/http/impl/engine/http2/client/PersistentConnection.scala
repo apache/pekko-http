@@ -171,7 +171,6 @@ private[http2] object PersistentConnection {
             become(newState)
             if (requestOutPulled) {
               if (isAvailable(requestIn)) newState.dispatchBufferedRequest()
-              else if (isClosed(requestIn)) requestOut.complete()
               else if (!hasBeenPulled(requestIn)) pull(requestIn)
             }
           }
