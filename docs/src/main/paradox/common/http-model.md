@@ -469,6 +469,19 @@ Scala
 Java
 :   @@snip [CustomHeaderExampleTest.java](/docs/src/test/java/docs/http/javadsl/CustomHeaderExampleTest.java) { #header-value-pf }
 
+At the HTTP model layer, @scala[`message.header[T]`]@java[`message.getHeader(HeaderClass.class)`]
+looks for an existing typed instance; it does not run a custom parser. A custom field received from
+the network normally remains a @apidoc[RawHeader]. To parse it on demand without registration or
+routing, pass the message to @scala[`MyHeader.findIn(message)`]@java[`myHeaderFactory.findIn(message)`].
+The helper parses the first matching field name, case-insensitively, and leaves the original message
+unchanged. It does not combine repeated lines or fall back to a later field if parsing fails.
+
+@scala[The result is `Success(Some(header))` when parsed, `Success(None)` when absent, or
+`Failure(cause)` when invalid.]
+@java[The result is a populated `Optional` when parsed and an empty `Optional` when absent.
+An invalid value propagates the factory's parsing exception; an optional enhancement can
+catch the factory's documented exception and choose its own fallback.]
+
 @@@ note { .group-scala }
 When defining custom headers, it is better to extend @apidoc[ModeledCustomHeader] instead of its parent @apidoc[CustomHeader].
 Custom headers that extend @apidoc[ModeledCustomHeader] automatically comply with the pattern matching semantics that usually apply to built-in

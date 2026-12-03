@@ -117,6 +117,21 @@ abstract class ModeledCustomHeaderCompanion[H <: ModeledCustomHeader[H]] {
 
   def parse(value: String): Try[H]
 
+  /**
+   * Parses the first field in the message whose name matches this companion, ignoring case.
+   * Returns `Success(None)` when the field is absent and `Failure` when its value cannot be parsed.
+   * This does not change the message or try subsequent occurrences after a parse error.
+   *
+   * @since 2.1.0
+   */
+  def findIn(message: HttpMessage): Try[Option[H]] = {
+    val fieldName = lowercaseName
+    message.headers.find(_.is(fieldName)) match {
+      case Some(field) => Try(parse(field.value)).flatten.map(Some(_))
+      case None        => Success(None)
+    }
+  }
+
   def apply(value: String): H =
     parse(value) match {
       case Success(parsed) => parsed

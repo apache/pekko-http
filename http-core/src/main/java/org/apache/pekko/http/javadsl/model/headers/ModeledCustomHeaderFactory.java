@@ -15,6 +15,7 @@ package org.apache.pekko.http.javadsl.model.headers;
 
 import java.util.Optional;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
+import org.apache.pekko.http.javadsl.model.HttpMessage;
 import org.apache.pekko.util.Helpers;
 
 /**
@@ -49,5 +50,18 @@ public abstract class ModeledCustomHeaderFactory<H extends ModeledCustomHeader> 
       return Optional.of(parse(header.value()));
     }
     return Optional.empty();
+  }
+
+  /**
+   * Parses the first field in the message whose name matches this factory, ignoring case. Returns
+   * an empty optional only when the field is absent. This does not change the message or try
+   * subsequent occurrences after a parse error.
+   *
+   * @throws RuntimeException if the factory's parser rejects the value
+   * @since 2.1.0
+   */
+  public Optional<H> findIn(final HttpMessage message) {
+    final Optional<HttpHeader> header = message.getHeader(lowercaseName());
+    return header.isPresent() ? Optional.of(parse(header.get().value())) : Optional.empty();
   }
 }
