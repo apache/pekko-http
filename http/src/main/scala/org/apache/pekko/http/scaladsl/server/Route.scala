@@ -18,6 +18,7 @@ import scala.concurrent.{ ExecutionContextExecutor, Future }
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
+import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.server.directives.BasicDirectives
 import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings }
@@ -73,16 +74,12 @@ object Route {
     toFunction(route, SystemMaterializer(system).materializer)
 
   /**
-   * Turns a `Route` into a handler using the supplied [[Materializer]] for the initial request context,
-   * including the default rejection and exception handlers.
-   * The materializer remains caller-owned.
-   * The actor system still supplies the execution context, logging and settings. A server binding's
-   * materializer is configured separately. Prefer a materializer from the implicit actor system
-   * so that stream stages share the handler's actor-system lifecycle.
+   * INTERNAL API
    *
-   * @since 2.1.0
+   * Same as `toFunction` but runs the route with the given [[Materializer]] instead of the system materializer.
    */
-  def toFunction(route: Route, materializer: Materializer)(
+  @InternalApi
+  private[pekko] def toFunction(route: Route, materializer: Materializer)(
       implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
     val routingLog = RoutingLog(system.classicSystem.log)
     val routingSettings = RoutingSettings(system)

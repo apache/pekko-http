@@ -23,25 +23,32 @@ import org.apache.pekko
 import pekko.actor.ClassicActorSystemProvider
 import pekko.http.scaladsl.{ Http, ServerBuilder }
 import pekko.http.scaladsl.model.{ HttpRequest, StatusCodes }
-import pekko.http.scaladsl.server.{ Route, RoutingSpec }
-import pekko.stream.Materializer
+import pekko.http.scaladsl.server.{ Directives, Route, RoutingSpec }
+import pekko.stream.{ Materializer, SystemMaterializer }
 
 class RouteMaterializerExampleSpec extends RoutingSpec {
   // #bind-with-materializer
+  def scopedRoute(route: Route, materializer: Materializer): Route = {
+    val sealedRoute: Route = Route.seal(route)
+    Directives.withMaterializer(materializer) { sealedRoute }
+  }
+
   def bindRoute(builder: ServerBuilder, route: Route, materializer: Materializer)(
       implicit system: ClassicActorSystemProvider): Future[Http.ServerBinding] =
-    builder.withMaterializer(materializer).bind(Route.toFunction(route, materializer))
+    builder.withMaterializer(materializer).bind(scopedRoute(route, materializer))
   // #bind-with-materializer
 
-  "Route.toFunction" should {
-    "use the explicitly supplied materializer in the initial route context" in {
+  "A materializer-scoped route" should {
+    "use the supplied materializer after Scala route conversion" in {
       val materializer = Materializer.createMaterializer(system)
       try {
+        (SystemMaterializer(system).materializer eq materializer) shouldBe false
         val route = extractMaterializer { observed =>
           (observed should be).theSameInstanceAs(materializer)
           complete(StatusCodes.OK)
         }
-        val response = Route.toFunction(route, materializer)(system)(HttpRequest()).futureValue
+        val handler = Route.toFunction(scopedRoute(route, materializer))(system)
+        val response = handler(HttpRequest()).futureValue
         response.status shouldBe StatusCodes.OK
       } finally materializer.shutdown()
     }

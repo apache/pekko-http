@@ -51,30 +51,29 @@ instances to convert rejections and exceptions into appropriate HTTP responses f
 @@@ div { .group-scala }
 
 Use `Route.toFunction` or `Route.toFlow` to adapt a route for `ServerBuilder.bind` or `bindFlow`,
-respectively. The implicit conversions from @apidoc[RouteResult] are equivalent to these explicit
-conversions and use the actor system's materializer for the route. Changing the builder's materializer
-does not change the request context of an already converted route.
+respectively. The equivalent implicit conversions in @apidoc[RouteResult] start the route with the
+actor system's materializer. `ServerBuilder.withMaterializer` selects the binding's materializer
+but does not change the route conversion.
 
-For a standalone handler with a caller-supplied materializer in its initial request context,
-use `Route.toFunction(route, materializer)`. This does not select the binding's materializer.
-To select the same materializer for the binding and the initial route context:
+To also supply a materializer to the route and its default rejection and exception handlers,
+seal the complete route once and wrap it in the @ref[`withMaterializer` directive](directives/basic-directives/withMaterializer.md):
 
 @@snip [RouteMaterializerExampleSpec.scala]($root$/src/test/scala/docs/http/scaladsl/RouteMaterializerExampleSpec.scala) { #bind-with-materializer }
 
-Prefer using a materializer from the same actor system as the route conversion and binding
-so that stream stages share their actor-system lifecycle.
-If only an inner route needs a different materializer, use the
-@ref[`withMaterializer` directive](directives/basic-directives/withMaterializer.md).
+Sealing outside the directive instead leaves the handlers outside the materializer scope. Seal the
+whole route after composing any alternatives so that a rejection can still fall through. The
+directive changes the materializer in the scoped route, not its execution context.
 
 @@@
 
 @@@ div { .group-java }
 
 Pass a @javadoc[Route](org.apache.pekko.http.javadsl.server.Route) directly to `ServerBuilder.bind`.
-With this overload, `builder.withMaterializer(materializer).bind(route)` uses the configured
-materializer both for the binding and for the route's initial request context. It does not
-change a handler or flow that has already been created from a route. Use `Route.flow` if you
-need to adapt a route to a stream graph.
+`builder.withMaterializer(materializer).bind(route)` then uses the configured materializer for both
+the binding and the route's initial request context. If you pass `route.handler(system)` instead,
+the route conversion has already selected the system materializer. The builder's override then
+applies only to the binding. For a flow, `route.flow(system, materializer)` selects the route's
+materializer explicitly and expects a classic `ActorSystem` as its first argument.
 
 @@@
 
