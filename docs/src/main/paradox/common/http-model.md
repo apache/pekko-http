@@ -418,7 +418,9 @@ An explicit `Connection: close` on the request also takes precedence over a resp
 The server sends the final response with `Connection: close` and then closes the connection, as described in
 [RFC 9112 §9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6).
 If an HTTP/1.0 request lists both `close` and `keep-alive`, `close` takes precedence.
-This does not change the HTTP/1.0 behavior when the request merely has no keep-alive option and does not explicitly ask to close.
+On a direct HTTP/1.0 connection, the client must send `Connection: keep-alive` to opt in to persistence.
+An application-supplied response header alone cannot keep the connection open
+([RFC 9112 §9.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.3)).
 The actual logic for determining whether to close the connection is quite involved. It takes into account the
 request's method, protocol and potential @apidoc[Connection] header as well as the response's protocol, entity and
 potential @apidoc[Connection] header. The @github[renderer tests](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/rendering/ResponseRendererSpec.scala) { #connection-header-table } cover selected combinations.

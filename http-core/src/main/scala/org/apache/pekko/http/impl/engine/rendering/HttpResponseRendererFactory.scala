@@ -247,13 +247,17 @@ private[http] class HttpResponseRendererFactory(
             if (!dateSeen) r ~~
             DateHeaderRendering.forLastModified(dateHeaderRendering, lastModified).renderHeaderBytes()
 
+            // RFC 9112 section 9.3: a response preference cannot opt in for an HTTP/1.0 peer.
+            val rejectUnnegotiatedKeepAlive = ctx.closeRequested == CloseRequested.RequestAskedForClosing &&
+              ctx.requestProtocol == `HTTP/1.0` && !alwaysClose && (connHeader ne null) && connHeader.hasKeepAlive
+
             // Do we close the connection after this response?
             closeIf {
               // if we are prohibited to keep-alive by the spec
               alwaysClose ||
               // an explicit client close or a forced close from the controller cannot be overridden
               ctx.closeRequested.wasForced ||
-              // an implicit HTTP/1.0 close can still be overridden
+              rejectUnnegotiatedKeepAlive ||
               (ctx.closeRequested.shouldClose && ((connHeader eq null) || !connHeader.hasKeepAlive)) ||
               // if the application wants to close explicitly
               (protocol match {
@@ -267,9 +271,10 @@ private[http] class HttpResponseRendererFactory(
             // Do we render an explicit Connection header?
             val renderConnectionHeader =
               protocol == `HTTP/1.0` &&
-              (!close || ctx.closeRequested == CloseRequested.RequestExplicitlyAskedForClosing) ||
+              (!close || ctx.closeRequested == CloseRequested.RequestExplicitlyAskedForClosing ||
+              rejectUnnegotiatedKeepAlive) ||
               protocol == `HTTP/1.1` && close ||
-              close != ctx.closeRequested.shouldClose || // if we override an implicit HTTP/1.0 close
+              close != ctx.closeRequested.shouldClose || // if the result differs from the request's close decision
               protocol != ctx.requestProtocol // if we reply with a mismatching protocol (let's be very explicit in this case)
 
             if (renderConnectionHeader) {
