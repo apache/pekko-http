@@ -22,7 +22,16 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.apache.pekko
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpEntity, HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{
+  ContentTypes,
+  HttpEntity,
+  HttpProtocols,
+  HttpRequest,
+  HttpResponse,
+  RequestEntity,
+  StatusCode,
+  StatusCodes
+}
 import pekko.http.scaladsl.model.HttpMethods.{ GET, POST }
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
 import pekko.stream.scaladsl.{ Keep, Sink, Source }
@@ -37,18 +46,35 @@ class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
 
   "The HTTP/1.1 host connection pool" should {
     "reuse the connection after an application conflict with a completed upload" in {
+      // A strict upload bypasses the pool's streamed request completion bookkeeping.
+      checkReuseAfterUpload(HttpEntity("draft update"), StatusCodes.Conflict, "version conflict", expectChunked = false)
+    }
+
+    "reuse the connection after fully consuming a chunked upload" in {
+      // The renderer terminates this finite upload when the data source completes.
+      val upload = HttpEntity.Chunked.fromData(
+        ContentTypes.`application/octet-stream`,
+        Source(List(ByteString("draft "), ByteString("update"))))
+      checkReuseAfterUpload(upload, StatusCodes.OK, "draft saved", expectChunked = true)
+    }
+
+    def checkReuseAfterUpload(
+        uploadEntity: RequestEntity,
+        uploadStatus: StatusCode,
+        uploadReply: String,
+        expectChunked: Boolean): Unit = {
       val http = Http()
       val host = "127.0.0.1"
       val timeout = 5.seconds.dilated
       val acceptedConnections = new AtomicInteger
-      val receivedUpload = Promise[ByteString]()
+      val receivedUpload = Promise[(Boolean, ByteString)]()
 
       def handleRequest(request: HttpRequest): Future[HttpResponse] =
         (request.method, request.uri.path.toString) match {
           case (POST, "/draft") =>
             request.entity.toStrict(timeout).map { entity =>
-              receivedUpload.success(entity.data)
-              HttpResponse(StatusCodes.Conflict, entity = "version conflict")
+              receivedUpload.success((request.entity.isChunked, entity.data))
+              HttpResponse(uploadStatus, entity = uploadReply)
             }
           case (GET, "/health") =>
             Future.successful(HttpResponse(entity = "ready"))
@@ -65,8 +91,7 @@ class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
         .awaitResult(timeout)
       try {
         val settings = ConnectionPoolSettings(system).withMaxConnections(1).withMaxRetries(0)
-        // The strict upload isolates completed requests from the pool's separate early-response handling.
-        val upload = HttpRequest(POST, "/draft", entity = HttpEntity("draft update"))
+        val upload = HttpRequest(POST, "/draft", entity = uploadEntity)
         val nextRequest = Promise[HttpRequest]()
         val (pool, results) = Source.single(upload).concat(Source.future(nextRequest.future))
           .map(_ -> ())
@@ -80,8 +105,8 @@ class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
           .run()
         try {
           results.pull().awaitResult(timeout) shouldBe Some(
-            (HttpProtocols.`HTTP/1.1`, StatusCodes.Conflict, ByteString("version conflict")))
-          receivedUpload.future.awaitResult(timeout) shouldBe ByteString("draft update")
+            (HttpProtocols.`HTTP/1.1`, uploadStatus, ByteString(uploadReply)))
+          receivedUpload.future.awaitResult(timeout) shouldBe ((expectChunked, ByteString("draft update")))
 
           nextRequest.success(HttpRequest(GET, "/health"))
           results.pull().awaitResult(timeout) shouldBe Some(
