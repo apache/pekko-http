@@ -19,6 +19,8 @@ import java.util.Arrays.copyOf
 
 import scala.annotation.tailrec
 
+import org.parboiled2.CharPredicate
+
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
@@ -183,8 +185,9 @@ private[engine] final class HttpHeaderParser private (
       parseHeaderLineAt(input, lineStart, cursor, nodeIx)
     } catch {
       case OutOfTrieSpaceException => // if we cannot insert we drop back to simply creating new header instances
-        val (headerValue, endIx) = scanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,
-          log, settings.illegalResponseHeaderValueProcessingMode)()
+        val (headerValue, endIx) =
+          tryFastScanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,
+            log, settings.illegalResponseHeaderValueProcessingMode)
         resultHeader = RawHeader(headerName, headerValue)
         endIx
     }
@@ -585,8 +588,9 @@ private[http] object HttpHeaderParser {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
         : (HttpHeader, Int) = {
       // TODO: optimize by running the header value parser directly on the input ByteString (rather than an extracted String); seems done?
-      val (headerValue, endIx) = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
-        settings.illegalResponseHeaderValueProcessingMode)()
+      val (headerValue, endIx) =
+        tryFastScanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
+          settings.illegalResponseHeaderValueProcessingMode)
       val header = parser(headerValue, hhp.markTimeDependent) match {
         case HeaderParser.Success(h)     => h
         case HeaderParser.Failure(error) =>
@@ -605,10 +609,42 @@ private[http] object HttpHeaderParser {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
         : (HttpHeader, Int) = {
       val (headerValue, endIx) =
-        scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)()
+        tryFastScanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)
       RawHeader(headerName, headerValue) -> endIx
     }
   }
+
+  /**
+   * Tries to read an unfolded, printable ASCII header value by finding its LF or CRLF within the scan limit.
+   * A byte after the line ending is required to rule out a folded continuation. Other inputs fall back to
+   * the general scanner. Returns the trimmed value and the byte offset after the line ending.
+   */
+  private def tryFastScanHeaderValue(hhp: HttpHeaderParser, input: ByteString, start: Int, limit: Int,
+      log: LoggingAdapter, mode: IllegalResponseHeaderValueProcessingMode): (String, Int) = {
+    val searchEnd = if (limit < input.length) limit + 1 else input.length
+    val lf = input.indexOf(LF_BYTE, start, searchEnd)
+    val end = if (lf > start && input(lf - 1) == CR_BYTE) lf - 1 else lf
+    val nextLineStart = lf + 1
+    val hasCompleteUnfoldedLine = lf >= 0 && end < limit && nextLineStart < input.length &&
+      !WSP(byteChar(input, nextLineStart))
+    if (hasCompleteUnfoldedLine && allPlainAscii(input, start, end)) (trimHeaderValue(input, start, end), nextLineStart)
+    else scanHeaderValue(hhp, input, start, limit, log, mode)()
+  }
+
+  /**
+   * Checks whether the byte range contains only printable ASCII.
+   * In JMH, slicing and iterating allocated less for contiguous cache misses than a direct tail-recursive scan,
+   * but allocated more and reduced throughput for fragmented input. A tail-recursive scan or loop over the
+   * original range can avoid creating a composite slice and its iterators.
+   */
+  private def allPlainAscii(input: ByteString, start: Int, end: Int): Boolean =
+    input.slice(start, end).forall(byte => CharPredicate.Printable(byte.toChar))
+
+  @tailrec private def trimHeaderValue(input: ByteString, start: Int, end: Int): String =
+    if (start == end) ""
+    else if (byteChar(input, start) <= ' ') trimHeaderValue(input, start + 1, end)
+    else if (byteChar(input, end - 1) <= ' ') trimHeaderValue(input, start, end - 1)
+    else asciiString(input, start, end)
 
   @tailrec private def scanHeaderValue(hhp: HttpHeaderParser, input: ByteString, start: Int, limit: Int,
       log: LoggingAdapter,
@@ -616,19 +652,13 @@ private[http] object HttpHeaderParser {
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
 
-    @tailrec def trimHeaderValue(start: Int, end: Int): String =
-      if (start == end) ""
-      else if (byteChar(input, start) <= ' ') trimHeaderValue(start + 1, end)
-      else if (byteChar(input, end - 1) <= ' ') trimHeaderValue(start, end - 1)
-      else asciiString(input, start, end)
-
     if (ix < limit)
       byteChar(input, ix) match {
         case '\t'                                                               => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
         case c @ ('\r' | '\n') if c == '\n' || byteAt(input, ix + 1) == LF_BYTE =>
           val next = if (c == '\n') ix + 1 else ix + 2
           val endOfValue = !WSP(byteChar(input, next))
-          val trimmedValue = if (sb != null) sb.toString.trim else trimHeaderValue(start, ix)
+          val trimmedValue = if (sb != null) sb.toString.trim else trimHeaderValue(input, start, ix)
           if (endOfValue) (trimmedValue, next)
           else scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), next + 1)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
