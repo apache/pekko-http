@@ -122,15 +122,20 @@ apply to the request entity, not to the tunnel bytes.
 
 `accept` configures only outgoing bytes; it does not by itself consume the incoming source. For an accepted tunnel,
 the application owns that single-use source: consume it once in the tunnel flow or with a separate consumer.
-For a send-only tunnel, drain it once (for example, with `Sink.ignore`).
+For a send-only tunnel, drain the input once (for example, with `Sink.ignore`) under your application's lifetime policy.
+A peer's end-of-stream signal does not consume bytes that are still buffered.
+
+Completion of the outgoing source closes only the send direction. If the send direction has finished and the
+peer has not ended its send direction, cancelling the incoming source (for example, with `Sink.cancelled`)
+aborts the tunnel. Cancelling input is not an independent receive-side half-close.
 
 After deciding to accept the request, return the response made by calling the attribute value's `accept` method
 with the outgoing byte stream (a response entity in Scala or a Java DSL source in Java). The returned response
 has status 200; you can add response headers. Changing the status to a non-2xx final status sends an ordinary
 rejection response, not a tunnel. Returning a regular 2xx response without explicit acceptance is a handler error:
 the server returns 500 rather than establishing a tunnel. Do not wait for incoming tunnel data before returning
-the response: the peer may wait for the success headers before sending data. Completion of the outgoing source closes that direction of the
-stream. Apply the authentication, target policy, and stream lifetime limits required by your application.
+the response: the peer may wait for the success headers before sending data.
+Apply the authentication, target policy, and stream lifetime limits required by your application.
 
 Pekko HTTP does not open a connection to the specified authority. This setting does not change HTTP/1.1,
 add an HTTP/2 CONNECT client API, or enable extended CONNECT (including WebSocket over HTTP/2).

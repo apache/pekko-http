@@ -31,7 +31,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.OverflowStrategy
-import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Sink, Source, SourceQueueWithComplete }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -150,6 +150,37 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDATA(streamId, endStream = true, ByteString("hello"))
         network.sendDATA(streamId, endStream = true, ByteString("peer"))
         received.futureValue shouldBe ByteString("peer")
+      })
+
+    "cancel a tunnel after the application finishes sending".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withAcceptConnectRequests(true).withMaxConcurrentStreams(1))
+
+        val streamId = 1
+        val headerPairs = Seq(":method" -> "CONNECT", ":authority" -> "example.com:443")
+        network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+        val tunnel = user.expectRequest().attribute(AttributeKeys.http2ConnectData).get
+        user.emitResponse(streamId, tunnel.accept(HttpEntity("hello")))
+
+        network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap should contain(":status" -> "200")
+        network.expectDATA(streamId, endStream = true, ByteString("hello"))
+
+        // The peer's send direction is still open. The application now abandons the tunnel.
+        val _ = tunnel.data.runWith(Sink.cancelled)
+        network.expectRST_STREAM(streamId, ErrorCode.CANCEL)
+
+        // Only one stream can be active. A distinct response proves the slot and connection are reusable.
+        val siblingStreamId = 3
+        val siblingHeaderPairs = Seq(
+          ":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.com", ":path" -> "/sibling")
+        network.sendHEADERS(siblingStreamId, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(siblingHeaderPairs))
+        user.expectRequest().uri.path.toString shouldBe "/sibling"
+        user.emitResponse(siblingStreamId, HttpResponse(entity = HttpEntity("sibling")))
+        val siblingHeaders = network.expectDecodedResponseHEADERSPairs(siblingStreamId, endStream = false).toMap
+        siblingHeaders should contain(":status" -> "200")
+        network.expectDATA(siblingStreamId, endStream = true, ByteString("sibling"))
       })
 
     "emit a tunnel FIN as DATA when the outgoing CONNECT entity is empty".inAssertAllStagesStopped(
