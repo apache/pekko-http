@@ -181,7 +181,8 @@ private[http2] object Http2SubStream {
   }
 }
 
-/** Detached terminal metadata that does not keep the connection stage alive. */
+/** INTERNAL API: Detached terminal metadata that does not keep the connection stage alive. */
+@InternalApi
 private[http2] final class IncomingRequestTrailers extends AtomicReference[Seq[(String, AnyRef)]](Nil) {
   // Only the demux writes pending. The atomic slot is empty (Nil), published, or closed (null).
   private var pending: Seq[(String, AnyRef)] = Nil
