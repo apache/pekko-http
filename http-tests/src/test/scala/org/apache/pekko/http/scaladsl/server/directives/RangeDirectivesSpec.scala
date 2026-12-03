@@ -14,7 +14,7 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -24,6 +24,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
@@ -93,6 +94,31 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     "return a partial response for a ranged request with a overlapping suffix range" in {
       Get() ~> addHeader(Range(ByteRange.suffix(100))) ~> completeWithRangedBytes(10) ~> check {
         responseAs[Array[Byte]] shouldEqual bytes(10)
+      }
+    }
+
+    "ignore an unknown range unit over HTTP/1.1 while still serving a known byte range" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val seenRange = new AtomicReference[Option[String]](None)
+      val route = extractRequest { request =>
+        seenRange.set(request.headers.find(_.is("range")).map(_.value))
+        withRangeSupport { complete("0123456789") }
+      }
+
+      Get().withHeaders(RawHeader("Range", "items=1-3")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some("items=1-3")
+        status shouldEqual OK
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "0123456789"
+      }
+
+      Get().withHeaders(RawHeader("Range", "bytes=1-3")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some("bytes=1-3")
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 1-3/10")
+        responseAs[String] shouldEqual "123"
       }
     }
 
