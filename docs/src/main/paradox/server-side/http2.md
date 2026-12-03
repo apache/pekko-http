@@ -156,8 +156,9 @@ Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.h
 [HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) can carry trailing fields after the message content.
 HTTP/2 sends trailers in a separate field block, not with `Transfer-Encoding: chunked`.
 
-For an incoming request with a chunked entity, consume its @scala[`chunks`]@java[`getChunks()`] stream. The final chunk
-contains any received trailer fields, separately from the initial headers and after the content.
+For an incoming request with a chunked entity, consume its @scala[`chunks`]@java[`getChunks()`] stream.
+On normal completion, if the parser exposes trailer headers, a `LastChunk` carries them after the content,
+separately from the initial headers. If none are exposed, no `LastChunk` is emitted.
 @scala[Read `LastChunk.trailer`.]@java[Check `ChunkStreamPart.isLastChunk()` and call `getTrailerHeaders()` on that part.]
 Consume content and trailers in the same subscription. The byte-only @scala[`dataBytes`]@java[`getDataBytes()`] stream
 does not expose trailers. Strict and known-empty request entities do not expose trailers.
