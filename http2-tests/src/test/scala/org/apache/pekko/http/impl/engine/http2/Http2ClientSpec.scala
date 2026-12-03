@@ -32,6 +32,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.LogByteStringTools
@@ -56,12 +57,15 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
+import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
+import pekko.http.scaladsl.server.Route
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
 import pekko.stream.Attributes
 import pekko.stream.Attributes.LogLevels
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestPublisher
@@ -94,6 +98,43 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
   override def failOnSevereMessages: Boolean = true
 
   "The Http/2 client implementation" should {
+    "retain the caller association on a bodyless 304 from a real conditional HTTP/2 route" in
+    StreamTestKit.assertAllStagesStopped {
+      val tag = headers.ETag("asset-v1")
+      val route = get {
+        conditional(tag.etag) {
+          complete(HttpResponse(entity = HttpEntity("ordinary representation")))
+        }
+      }
+      val server = Http2Blueprint.handleWithStreamIdHeader(1)(Route.toFunction(route)(system))(system.dispatcher)
+        .join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+          telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()(system)))
+      val client = Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry)
+
+      val associationKey = AttributeKey[SimpleRequestResponseAttribute[String]]("conditional-route-caller")
+      val association = SimpleRequestResponseAttribute("ordinary-304")
+      val request = Get("http://cache.example.test/asset")
+        .addHeader(headers.`If-None-Match`(headers.EntityTagRange(tag.etag)))
+        .addAttribute(associationKey, association)
+      // Keep the request source open while awaiting the first response.
+      val (requestCompletion, responseFuture) = Source.single(request)
+        .concatMat(Source.maybe[HttpRequest])(Keep.right)
+        .via(client.join(server))
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      try {
+        val response = responseFuture.futureValue
+        response.status shouldBe StatusCodes.NotModified
+        response.header[headers.ETag] shouldBe Some(headers.ETag("asset-v1"))
+        response.entity.isKnownEmpty shouldBe true
+        response.entity.contentLengthOption shouldBe Some(0L)
+        response.attribute(associationKey) shouldBe Some(association)
+      } finally {
+        requestCompletion.trySuccess(None)
+      }
+    }
+
     for {
       interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103))
       finalBody <- Seq(ByteString.empty, ByteString("final response"))
@@ -139,6 +180,41 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       } finally {
         setup.network.fromNet.sendError(new RuntimeException("test cleanup"))
         setup.network.toNet.cancel()
+      }
+    }
+
+    "round-trip ordinary initial fields through both HTTP/2 stacks" in
+    StreamTestKit.assertAllStagesStopped {
+      import pekko.http.scaladsl.settings.ServerSettings
+
+      val requestSeen = Promise[HttpRequest]()
+      val handler = Http2Blueprint.handleWithStreamIdHeader(1) { request =>
+        requestSeen.success(request)
+        Future.successful(HttpResponse().addHeader(RawHeader("x-end-to-end", "from-server")))
+      }(system.dispatcher)
+      val server = handler.join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+        telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()(system)))
+      val client = Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry)
+
+      val request = Get("http://www.example.com/ordinary").addHeader(RawHeader("x-end-to-end", "from-client"))
+      // Keep the request source open while awaiting the response.
+      val (requestCompletion, responseFuture) = Source.single(request)
+        .concatMat(Source.maybe[HttpRequest])(Keep.right)
+        .via(client.join(server))
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      try {
+        // The stock parsers require the pseudo-header fields to precede these ordinary fields.
+        val response = responseFuture.futureValue
+        response.status shouldBe StatusCodes.OK
+        response.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-server")
+        val receivedRequest = requestSeen.future.futureValue
+        receivedRequest.method shouldBe GET
+        receivedRequest.uri shouldBe Uri("http://www.example.com/ordinary")
+        receivedRequest.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-client")
+      } finally {
+        requestCompletion.trySuccess(None)
       }
     }
 

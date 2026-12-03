@@ -181,6 +181,19 @@ class SecurityDirectivesSpec extends RoutingSpec {
         } shouldEqual Seq(basicChallenge, otherChallenge)
       }
     }
+
+    "preserve Basic and Bearer challenges over HTTP/1.1" in {
+      val bothAuth = dontBasicAuth | dontOAuth2Auth
+
+      Get() ~!> Route.seal(bothAuth { echoComplete }) ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe StatusCodes.Unauthorized
+        val challenges = headers.collect { case `WWW-Authenticate`(values) => values }.flatten
+        challenges.size shouldBe 2
+        challenges.count(c => c.scheme.equalsIgnoreCase("Basic") && c.realm == "MyRealm") shouldBe 1
+        challenges.count(c => c.scheme.equalsIgnoreCase("Bearer") && c.realm == "MyRealm") shouldBe 1
+      }
+    }
   }
 
   "authorization directives" should {
