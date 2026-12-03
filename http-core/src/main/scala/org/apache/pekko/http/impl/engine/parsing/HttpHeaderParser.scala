@@ -139,7 +139,10 @@ private[engine] final class HttpHeaderParser private (
         case _                                        => field
       }
 
-  /** Models Accept-Query once, after all lines of the initial response header section are available. */
+  /**
+   * Models Accept-Query once, after all lines of the initial response header section are available.
+   * If parsing fails, ignore the entire advertisement (RFC 9651 section 4.2) but retain the raw lines for inspection.
+   */
   def parseResponseFields(headers: Seq[HttpHeader]): Seq[HttpHeader] =
     if (!deferAcceptQuery || !settings.modeledHeaderParsing) headers
     else {
@@ -151,12 +154,15 @@ private[engine] final class HttpHeaderParser private (
         val firstValue = fields.next().value
         if (fields.hasNext) {
           val value = (Iterator.single(firstValue) ++ fields.map(_.value)).mkString(", ")
-          // RFC 9651 section 4.2: ignore the entire invalid field rather than returning a partial model.
-          headers.take(first) ++ modelAcceptQuery(value) ++ headers.drop(first + 1).filterNot(_.is(fieldName))
+          modelAcceptQuery(value) match {
+            case modeled @ Some(_) => headers.take(first) ++ modeled ++
+              headers.drop(first + 1).filterNot(_.is(fieldName))
+            case None => headers
+          }
         } else
           modelSingleAcceptQuery(firstValue) match {
             case Some(header) => headers.updated(first, header)
-            case None         => headers.take(first) ++ headers.drop(first + 1)
+            case None         => headers
           }
       }
     }

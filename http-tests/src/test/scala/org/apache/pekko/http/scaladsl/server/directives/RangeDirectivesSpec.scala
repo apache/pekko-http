@@ -21,10 +21,12 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.testkit.TestPublisher
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -161,6 +163,54 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       queryRequest.withHeaders(ranges, `If-Range`(tag)) ~> limited ~> check {
         status shouldEqual OK
         responseAs[String] shouldEqual "abcdef"
+      }
+    }
+
+    "cancel a selected response stream when a QUERY range is rejected" in {
+      val overLimit = Range(ByteRange(0, 0), ByteRange(2, 2))
+      val outside = Range(ByteRange(8, 9))
+      val cases = List(
+        (overLimit, false, None),
+        (outside, true, Some(`Content-Range`(ContentRange.Unsatisfiable(6)))))
+      for ((ranges, knownLength, expectedContentRange) <- cases) {
+        val body = TestPublisher.probe[ByteString]()
+        val data = Source.fromPublisher(body)
+        val contentType = ContentTypes.`text/plain(UTF-8)`
+        val entity =
+          if (knownLength) HttpEntity.Default(contentType, 6, data)
+          else HttpEntity.Chunked.fromData(contentType, data)
+        val limit = mapSettings(_.withRangeCountLimit(1)) & withQueryRangeSupport()
+        val selected = limit { complete(result.withEntity(entity)) }
+
+        val http = Http()
+        val host = "127.0.0.1"
+        val timeout = 5.seconds.dilated
+        val binding = Await.result(http.newServerAt(host, 0).bind(selected), timeout)
+        try {
+          val request = queryRequest.withHeaders(ranges, `If-Range`(tag))
+          val response = Await.result(
+            Source.single(request)
+              .via(http.connectionTo(host).toPort(binding.localAddress.getPort).http())
+              .runWith(Sink.head),
+            timeout)
+          val _ = Await.result(response.entity.discardBytes().future, timeout)
+          response.status shouldEqual RangeNotSatisfiable
+          response.header[`Content-Range`] shouldEqual expectedContentRange
+          body.expectCancellation()
+        } finally {
+          val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
+    "preserve a non-success response before applying the QUERY range count limit" in {
+      val ranges = Range(ByteRange(0, 0), ByteRange(2, 2))
+      val limited = (mapSettings(_.withRangeCountLimit(1)) & withQueryRangeSupport()) {
+        complete(NotFound -> "not selected")
+      }
+      queryRequest.withHeaders(ranges) ~> limited ~> check {
+        status shouldEqual NotFound
+        responseAs[String] shouldEqual "not selected"
       }
     }
 
