@@ -279,10 +279,24 @@ object `Accept-Query` extends ModeledCompanion[`Accept-Query`] {
 
   private def isSfTokenStart(ch: Char): Boolean =
     CharacterClasses.ALPHA(ch) || ch == '*'
+
+  private def isSfKey(key: String): Boolean =
+    key.nonEmpty && isSfTokenStart(key.charAt(0)) && key.forall { ch =>
+      CharacterClasses.ALPHA(ch) ||
+      (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.' || ch == '*'
+    }
+
+  private[headers] def hasRepresentableParameters(mediaRange: MediaRange): Boolean =
+    mediaRange.params.forall { case (key, value) => isSfKey(key) && value.forall(ch => ch >= ' ' && ch <= '~') } &&
+    (mediaRange.params.size < 2 ||
+    mediaRange.params.keysIterator.map(_.toRootLowerCase).toSet.size == mediaRange.params.size)
 }
 final case class `Accept-Query`(mediaRanges: Seq[MediaRange]) extends jm.headers.AcceptQuery
     with ResponseHeader {
-  import `Accept-Query`.mediaRangesRenderer
+  import `Accept-Query`.{ hasRepresentableParameters, mediaRangesRenderer }
+  require(mediaRanges.forall(hasRepresentableParameters),
+    "Accept-Query media parameters must have distinct Structured Field keys and printable ASCII values")
+
   def renderValue[R <: Rendering](r: R): r.type = r ~~ mediaRanges
   protected def companion = `Accept-Query`
 
