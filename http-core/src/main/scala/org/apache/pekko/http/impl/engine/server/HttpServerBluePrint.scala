@@ -522,7 +522,17 @@ private[http] object HttpServerBluePrint {
               val response0 = grab(httpResponseIn)
               val response =
                 if (response0.entity.isStrict) response0 // response stream cannot fail
-                else response0.mapEntity { e =>
+                else if ((response0.status eq StatusCodes.ResetContent) &&
+                  response0.entity.isChunked && response0.entity.isKnownEmpty &&
+                  requestStart.protocol == HttpProtocols.`HTTP/1.1` &&
+                  requestStart.method != HttpMethods.HEAD && requestStart.method != HttpMethods.CONNECT &&
+                  HttpMethods.getForKey(requestStart.method.value).exists(_ eq requestStart.method)) {
+                  // The canonical empty source has nothing to watch. Wrapping it would make the 205 entity
+                  // no longer known empty. Use the normal fixed-length empty response framing instead.
+                  response0.withHeadersAndEntity(
+                    response0.headers.filterNot(_.is("transfer-encoding")),
+                    HttpEntity.empty(response0.entity.contentType))
+                } else response0.mapEntity { e =>
                   val (newEntity, fut) = HttpEntity.captureTermination(e)
                   fut.onComplete {
                     case Failure(ex) =>
