@@ -123,7 +123,8 @@ trait OutgoingConnectionBuilder {
 
   /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
-   * Only applicable for `https()` and `http2()`, overrides `defaultHttpsContext`
+   * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
+   * Cleartext prior-knowledge connections do not use this context.
    */
   def withCustomHttpsConnectionContext(httpsConnectionContext: HttpsConnectionContext): OutgoingConnectionBuilder
 
