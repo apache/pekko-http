@@ -121,8 +121,14 @@ private[http2] object RequestParsing {
         // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
         val attributes =
           if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
+        val requestAttributes =
+          if (subStream.correlationAttributes.isEmpty) attributes
+          else subStream.correlationAttributes.get(EarlyHintsSender.key) match {
+            case Some(sender: EarlyHintsSender) => attributes.updated(EarlyHintsSender.key, sender)
+            case _                              => attributes
+          }
 
-        new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        new HttpRequest(effectiveMethod, uri, headers.result(), requestAttributes, entity, HttpProtocols.`HTTP/2.0`)
       }
 
       @tailrec
