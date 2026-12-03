@@ -164,7 +164,9 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
           val headers = codec.encodeHeaderPairs(Seq(":method" -> "CONNECT", ":authority" -> "example.com:443"))
           queue.offer(FrameRenderer.render(HeadersFrame(
             1, endStream = false, endHeaders = true, headers, None))).futureValue
-          fromServer.expectHeaderBlock(1, endStream = false) should not be empty
+          val responseHeaderBlock = fromServer.expectHeaderBlock(1, endStream = false)
+          val headerProbe = new Http2FrameProbe.IndexedHeaderProbe(Set(":status"))
+          headerProbe.read(responseHeaderBlock).get(":status").map(_._1) shouldBe Some("200")
 
           // Normal tunnel traffic addressed only to this loopback handler, not the request's authority.
           queue.offer(FrameRenderer.render(DataFrame(1, endStream = true, ByteString("hello")))).futureValue
