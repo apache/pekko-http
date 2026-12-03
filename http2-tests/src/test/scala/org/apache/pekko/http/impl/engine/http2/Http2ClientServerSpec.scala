@@ -48,6 +48,7 @@ import pekko.http.scaladsl.model.{
   RequestResponseAssociation,
   StatusCode,
   StatusCodes,
+  TransferEncodings,
   Uri
 }
 import pekko.http.scaladsl.model.headers.HttpEncodings
@@ -382,6 +383,28 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         Unmarshal(response.entity).to[String].futureValue shouldBe "received"
       } finally {
         terminal.trySuccess(last)
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+    "deliver a modeled TE trailers request field over TLS HTTP/2" in new TestSetup {
+      try {
+        val te = headers.TE(TransferEncodings.trailers)
+        sendClientRequest(HttpRequest(uri = "/trailers-support", headers = List(te)))
+
+        val serverRequest = expectServerRequest()
+        val request = serverRequest.request
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.headers.filter(_.is("te")).map(_.value) shouldBe Seq("trailers")
+        request.header[headers.TE].map(_.value) shouldBe Some("trailers")
+        request.headers.exists(_.is("connection")) shouldBe false
+
+        serverRequest.sendResponse(HttpResponse(entity = "received"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "received"
+      } finally {
         try clientRequestsOut.sendComplete()
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
