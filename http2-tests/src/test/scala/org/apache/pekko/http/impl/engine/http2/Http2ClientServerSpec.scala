@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.io.ByteArrayInputStream
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
 import java.util.zip.InflaterInputStream
 import javax.net.ssl.SSLEngine
@@ -27,7 +28,7 @@ import pekko.Done
 import pekko.http.impl.engine.HttpIdleTimeoutException
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
-import pekko.http.scaladsl.{ ConnectionContext, Http }
+import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
 import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   headers,
@@ -75,6 +76,57 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
 
   case class RequestId(id: String) extends RequestResponseAssociation
   val requestIdAttr = AttributeKey[RequestId]("requestId")
+
+  // #sendEarlyHints
+  private def bindWithEarlyHints(
+      interface: String,
+      port: Int,
+      httpsServerContext: HttpsConnectionContext,
+      renderPage: HttpRequest => Future[HttpResponse]): Future[Http.ServerBinding] = {
+    import pekko.http.scaladsl.model.EarlyHintsSender
+    import pekko.http.scaladsl.model.headers.RawHeader
+    import system.dispatcher
+
+    val hintFields = List(RawHeader("Link", "</main.css>; rel=preload; as=style"))
+    Http().newServerAt(interface, port)
+      .enableHttps(httpsServerContext)
+      .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(_.withEarlyHintsEnabled(true)))
+      .bind { request =>
+        val finalResponse = renderPage(request)
+        EarlyHintsSender.from(request).foreach { sender =>
+          sender.send(hintFields).failed.foreach(_ => system.log.debug("Early Hints were not sent"))
+        }
+        finalResponse
+      }
+  }
+  // #sendEarlyHints
+
+  private def withTestPeer[M](
+      connection: Flow[ByteString, ByteString, M],
+      target: Uri)(observe: Http2FrameHpackSupport => Unit): Unit = {
+    val fromPeer = TestPublisher.probe[ByteString]()
+    val wire = Http2FrameProbe()
+    val peer = new Http2FrameHpackSupport {
+      override def frameProbeDelegate: Http2FrameProbe = wire
+      override def sendBytes(bytes: ByteString): Unit = fromPeer.sendNext(bytes)
+    }
+    val _ = Source.fromPublisher(fromPeer)
+      .via(connection)
+      .runWith(wire.sink)
+
+    try {
+      peer.sendBytes(Http2Protocol.ClientConnectionPreface)
+      peer.sendFrame(FrameEvent.SettingsFrame(Nil))
+      peer.expectSETTINGS()
+      peer.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+      peer.expectSettingsAck()
+      peer.sendRequest(1, HttpRequest(uri = target))
+      observe(peer)
+    } finally {
+      try fromPeer.sendComplete()
+      finally wire.plainDataProbe.cancel()
+    }
+  }
 
   "HTTP 2 implementation" should {
     "serve both explicitly negotiated ALPN protocols on the same HTTPS binding" in {
@@ -177,6 +229,130 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         request.uri.path.toString shouldBe "/alpn-priority"
         result shouldBe ((HttpProtocols.`HTTP/2.0`, StatusCodes.OK, "negotiated response"))
       } finally binding.terminate(1.second).futureValue
+    }
+
+    "deliver Java Early Hints only on the opted-in HTTP/2 binding" in {
+      import java.util.concurrent.{ CompletableFuture, CompletionStage }
+
+      import scala.jdk.FutureConverters._
+
+      import pekko.http.javadsl
+      import pekko.http.scaladsl.model.EarlyHintsSender
+      import pekko.japi.function.Function
+      import pekko.stream.scaladsl.Tcp
+
+      def withPeer(port: Int)(observe: Http2FrameHpackSupport => Unit): Unit =
+        withTestPeer(Tcp().outgoingConnection("127.0.0.1", port), Uri(s"http://127.0.0.1:$port/index"))(observe)
+
+      val releaseJavaFinal = new CompletableFuture[Done]()
+      val javaHandler: Function[javadsl.model.HttpRequest, CompletionStage[javadsl.model.HttpResponse]] =
+        request => {
+          val finalResponse = javadsl.model.HttpResponse.create().withEntity("java response")
+          val link = javadsl.model.headers.RawHeader.create("Link", "</app.css>; rel=preload; as=style")
+          val _ = javadsl.model.EarlyHintsSender.get(request).orElseThrow().send(java.util.List.of(link))
+          // The test controls when the prepared response is released; its creation does not await send.
+          releaseJavaFinal.thenApply(_ => finalResponse)
+        }
+
+      val enabled = javadsl.Http.get(system).newServerAt("127.0.0.1", 0)
+        .adaptSettings { settings =>
+          settings.withEnableHttp2(true)
+            .withHttp2Settings(settings.getHttp2Settings.withEarlyHintsEnabled(true))
+        }
+        .bind(javaHandler).asScala.futureValue
+
+      try {
+        val hasSenderOnDisabled = Promise[Boolean]()
+        val disabled = Http().newServerAt("127.0.0.1", 0)
+          .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(_.withEarlyHintsEnabled(false)))
+          .bindSync { request =>
+            val _ = hasSenderOnDisabled.trySuccess(EarlyHintsSender.from(request).isDefined)
+            HttpResponse(entity = "scala response")
+          }
+          .futureValue
+        try {
+          withPeer(enabled.localAddress.getPort) { peer =>
+            peer.decodeHeaders(peer.expectHeaderBlock(1, endStream = false)) shouldBe
+            Seq(":status" -> "103", "link" -> "</app.css>; rel=preload; as=style")
+            val _ = releaseJavaFinal.complete(Done)
+            peer.expectDecodedResponseHEADERSPairs(1, endStream = false).head shouldBe (":status" -> "200")
+            peer.expectDATA(1, endStream = true, ByteString("java response"))
+          }
+
+          withPeer(disabled.localAddress.getPort) { peer =>
+            peer.expectDecodedResponseHEADERSPairs(1, endStream = false).head shouldBe (":status" -> "200")
+            hasSenderOnDisabled.future.futureValue shouldBe false
+            peer.expectDATA(1, endStream = true, ByteString("scala response"))
+          }
+        } finally disabled.terminate(1.second).futureValue
+      } finally {
+        val _ = releaseJavaFinal.complete(Done)
+        enabled.terminate(java.time.Duration.ofSeconds(1)).asScala.futureValue
+      }
+    }
+
+    "deliver Early Hints over TLS from the documented Scala and Java bindings" in {
+      import java.util.concurrent.CompletableFuture
+
+      import scala.jdk.FutureConverters._
+
+      import pekko.http.javadsl
+
+      val expectedBody = ByteString("Page for /index")
+
+      def verify(address: InetSocketAddress)(releaseFinal: => Unit): Unit = {
+        val host = "pekko.example.org"
+        val port = address.getPort
+        val settings = ClientConnectionSettings(system).withTransport(ExampleHttpContexts.proxyTransport(address))
+        val clientEngine = Promise[SSLEngine]()
+        val tls = TLS(
+          () => {
+            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array("h2"))
+            engine.setSSLParameters(parameters)
+            val _ = clientEngine.trySuccess(engine)
+            engine
+          },
+          closing = TLSClosing.eagerClose)
+        val connection = Http2Blueprint.unwrapTls.atop(tls).join(settings.transport.connectTo(host, port, settings))
+
+        withTestPeer(connection, Uri(s"https://$host:$port/index")) { peer =>
+          clientEngine.future.futureValue.getApplicationProtocol shouldBe "h2"
+          peer.expectDecodedResponseHEADERSPairs(1, endStream = false) shouldBe
+          Seq(":status" -> "103", "link" -> "</main.css>; rel=preload; as=style")
+          releaseFinal
+          peer.expectDecodedResponseHEADERSPairs(1, endStream = false).head shouldBe (":status" -> "200")
+          peer.expectDATA(1, endStream = true, expectedBody)
+        }
+      }
+
+      val scalaFinal = Promise[HttpResponse]()
+      val scalaResponse = HttpResponse(entity = "Page for /index")
+      val scalaBinding =
+        bindWithEarlyHints("127.0.0.1", 0, ExampleHttpContexts.exampleServerContext, _ => scalaFinal.future).futureValue
+      try {
+        verify(scalaBinding.localAddress) {
+          val _ = scalaFinal.trySuccess(scalaResponse)
+        }
+      } finally {
+        val _ = scalaFinal.trySuccess(scalaResponse)
+        scalaBinding.terminate(1.second).futureValue
+      }
+
+      val javaFinal = new CompletableFuture[javadsl.model.HttpResponse]()
+      val javaResponse = javadsl.model.HttpResponse.create().withEntity("Page for /index")
+      val javaBinding = javadsl.Http2EarlyHintsSenderTest
+        .bindWithEarlyHints(system, "127.0.0.1", 0, ExampleHttpContexts.getExampleServerContext(), _ => javaFinal)
+        .asScala.futureValue
+      try {
+        verify(javaBinding.localAddress) {
+          val _ = javaFinal.complete(javaResponse)
+        }
+      } finally {
+        val _ = javaFinal.complete(javaResponse)
+        javaBinding.terminate(java.time.Duration.ofSeconds(1)).asScala.futureValue
+      }
     }
 
     "support simple round-trips" in new TestSetup {

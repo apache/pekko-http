@@ -34,6 +34,39 @@ would return ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.htm
 As with HTTP/1.1, Pekko HTTP omits a synthesized zero `Content-Length` for `HEAD`, even if the empty entity has a
 content type. A positive representation length is still sent when the response status permits it.
 
+## Sending 103 Early Hints
+
+An HTTP/2 server can send header-only [103 Early Hints](https://www.rfc-editor.org/rfc/rfc8297.html#section-2)
+while it prepares the final response, for example to suggest preloading a stylesheet. This is off by default.
+To opt in for one binding, set its HTTP/2 server settings as shown below. To change the default for bindings
+that use your configuration, set `pekko.http.server.http2.early-hints-enabled = on`.
+This setting does not enable HTTP/2 itself or send any hints automatically.
+
+Supply the listening address, TLS context, and asynchronous function that renders the final page.
+
+Scala
+:   @@snip[Http2ClientServerSpec.scala](/http2-tests/src/test/scala/org/apache/pekko/http/impl/engine/http2/Http2ClientServerSpec.scala) { #sendEarlyHints }
+
+Java
+:   @@snip[Http2EarlyHintsSenderTest.java](/http2-tests/src/test/java/org/apache/pekko/http/javadsl/Http2EarlyHintsSenderTest.java) { #sendEarlyHints }
+
+Start computing the final response immediately and offer the hint independently. In these examples the final
+response does not wait for the hint. If the final response reaches the HTTP/2 stack before the hint can be sent,
+the hint can be dropped and its send fails. A full output queue can also reject the hint. If you offer multiple
+hints, wait for each send to succeed before offering the next one.
+
+A successful send means the HTTP/2 stack handed the frame to the connection output. It does not mean the
+frame was written to the socket or that the peer received or acted on it. If your application chooses to wait
+for that handoff to order a hint before the final response, start computing the final response first and wait
+only before submitting it.
+
+The sender is absent for HTTP/1.1 and for the initial request of a legacy `h2c` upgrade. Subsequent HTTP/2
+requests on that connection can use it when enabled. Automatic `100 Continue` is unaffected.
+
+Existing Play applications and other integrations do not need to migrate. A framework can opt in through
+its existing Pekko HTTP binding settings. If it exposes its own request type, it must explicitly pass along
+the optional sender to make it available to application handlers.
+
 ## Use `newServerAt(...).bind()` and HTTPS
 
 HTTP/2 is primarily used over a secure HTTPS connection which takes care of protocol negotiation and falling back to HTTP/1.1 over TLS when the client does not support HTTP/2.

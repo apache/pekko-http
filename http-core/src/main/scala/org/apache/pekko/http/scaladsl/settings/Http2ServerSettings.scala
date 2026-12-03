@@ -243,6 +243,23 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
     if (enabled == acceptAsteriskOptions) this
     else copy(asteriskOptionsEnabled = enabled)
 
+  /**
+   * Whether this HTTP/2 server binding allows applications to send 103 Early Hints.
+   *
+   * @since 2.1.0
+   */
+  def earlyHintsEnabled: Boolean = self.earlyHintsEnabledSetting
+
+  /**
+   * Enables or disables application-generated 103 Early Hints for this HTTP/2 server binding.
+   * Disabled by default. This setting does not enable automatic hints.
+   *
+   * @since 2.1.0
+   */
+  override def withEarlyHintsEnabled(enabled: Boolean): Http2ServerSettings =
+    if (enabled == earlyHintsEnabled) this
+    else copy(earlyHintsEnabledSetting = enabled)
+
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalServerSettings]
 
@@ -289,7 +306,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalServerSettings],
       asteriskOptionsEnabled: Boolean,
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      earlyHintsEnabledSetting: Boolean)
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -316,7 +334,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     Http2CommonSettings.validate(this)
 
     // Some public Scala withers infer this implementation as their result. Keep the published constructor
-    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    // and copy descriptors; a copy using the released descriptor must retain newer settings on the receiver.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -342,7 +360,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None, false)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -371,7 +389,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
         asteriskOptionsEnabled = this.asteriskOptionsEnabled,
-        outboundHpackPolicy = this.outboundHpackPolicy)
+        outboundHpackPolicy = this.outboundHpackPolicy,
+        earlyHintsEnabledSetting = this.earlyHintsEnabledSetting)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -395,14 +414,15 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
         asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+          this.outboundHpackPolicy,
+        earlyHintsEnabledSetting: Boolean = this.earlyHintsEnabledSetting): Http2ServerSettingsImpl =
       new Http2ServerSettingsImpl(
         maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
-        outboundHpackPolicy)
+        outboundHpackPolicy, earlyHintsEnabledSetting)
   }
 
   private[http] object Http2ServerSettingsImpl
@@ -456,7 +476,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      earlyHintsEnabledSetting = c.hasPathOrNull("early-hints-enabled") && c.getBoolean("early-hints-enabled")
     )
   }
 }
