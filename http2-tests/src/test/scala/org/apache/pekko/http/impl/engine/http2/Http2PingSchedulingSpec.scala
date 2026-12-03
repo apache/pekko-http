@@ -27,13 +27,14 @@ import com.typesafe.config.Config
 import org.apache.pekko
 import pekko.actor.Cancellable
 import pekko.event.LoggingAdapter
-import FrameEvent.{ GoAwayFrame, PingFrame, SettingsAckFrame }
-import Http2Protocol.{ ErrorCode, FrameType }
-import pekko.http.impl.engine.http2.framing.Http2FrameParsing
+import FrameEvent.{ GoAwayFrame, HeadersFrame, PingFrame, Setting, SettingsAckFrame, SettingsFrame }
+import Http2Protocol.{ ErrorCode, FrameType, SettingIdentifier }
+import pekko.http.impl.engine.http2.framing.{ FrameRenderer, Http2FrameParsing }
 import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocols, HttpRequest, HttpResponse, Uri }
 import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.impl.io.ByteStringParser.ByteReader
+import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.testkit.ExplicitlyTriggeredScheduler
 import pekko.util.ByteString
 
@@ -236,6 +237,65 @@ class Http2PingSchedulingSpec extends Http2SpecWithMaterializer("""
         network.expectComplete()
         terminated.futureValue
       })
+
+    "exclude a capacity-refused request from the final boundary" in {
+      StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetupWithoutHandshake with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val defaults = super.settings
+            defaults.withHttp2Settings(defaults.http2Settings
+              .withMaxConcurrentStreams(1)
+              .withGracefulShutdownAdvisoryTimeout(2.seconds))
+          }
+        }
+        import setup._
+
+        def requestFrame(streamId: Int, path: String): ByteString = {
+          val headerBlock = network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "http",
+            ":authority" -> "example.test",
+            ":path" -> path))
+          FrameRenderer.render(HeadersFrame(streamId, endStream = true, endHeaders = true, headerBlock, None))
+        }
+
+        try {
+          // A client can send requests with its preface before it learns the server's limit (RFC 9113 section 3.4).
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)) ++
+            requestFrame(1, "/admitted") ++ requestFrame(3, "/in-flight"))
+          val serverSettings = network.expectSETTINGS()
+          serverSettings.settings should contain(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1))
+          network.expectSettingsAck()
+          network.sendFrame(SettingsAckFrame(Nil))
+
+          val request = user.expectRequest()
+          request.method shouldBe HttpMethods.GET
+          request.uri shouldBe Uri("http://example.test/admitted")
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          user.requestIn.request(1)
+
+          val terminated = serverTerminator.terminate(1.minute)
+          network.expectGOAWAY(Int.MaxValue)._2 shouldBe ErrorCode.NO_ERROR
+          val ping = network.expect[PingFrame]()
+          ping.ack shouldBe false
+          network.sendFrame(ping.copy(ack = true))
+
+          val finalGoAway = new ByteReader(network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0))
+          finalGoAway.readIntBE() shouldBe 1
+          finalGoAway.readIntBE() shouldBe ErrorCode.NO_ERROR.id
+          terminated.isCompleted shouldBe false
+
+          user.emitResponse(1, HttpResponse(entity = "finished"))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "200")
+          network.expectDATA(1, endStream = true, ByteString("finished"))
+          expectGracefulCompletion()
+          terminated.futureValue
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
+    }
 
     "leave an idle connection open until the shutdown PING is acknowledged, using only one advisory timer"
       .inAssertAllStagesStopped(new AdvisorySetup {
