@@ -14,7 +14,7 @@
 package org.apache.pekko.http.impl.engine.ws
 
 import scala.concurrent.{ Await, Promise }
-import scala.concurrent.duration.{ DurationInt, FiniteDuration }
+import scala.concurrent.duration.{ Duration, DurationInt, FiniteDuration }
 import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
 import org.apache.pekko
@@ -26,6 +26,7 @@ import pekko.http.scaladsl.model.StatusCodes
 import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Extensions`
 import pekko.http.scaladsl.model.ws._
 import pekko.stream._
+import pekko.stream.TLSProtocol.{ SendBytes, SessionBytes, SessionTruncated, SslTlsInbound, SslTlsOutbound }
 import pekko.stream.scaladsl._
 import pekko.stream.testkit._
 import pekko.stream.scaladsl.GraphDSL.Implicits._
@@ -281,6 +282,72 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
 
           // The client's write side is still open, so EOF must come from the server.
           input.read() shouldBe -1
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "finish TLS orderly after a normal Close on an HTTP/2-enabled listener" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val host = "pekko.example.org"
+      val defaults = ServerSettings(system).withEnableHttp2(true)
+      val settings = defaults.withTimeouts(defaults.timeouts.withIdleTimeout(Duration.Inf))
+        .mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val binding = Await.result(
+        Http().newServerAt("127.0.0.1", 0).withSettings(settings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext)
+          .bindSync(_.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])),
+        timeout)
+
+      try {
+        val port = binding.localAddress.getPort
+        val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+        val params = engine.getSSLParameters
+        params.setApplicationProtocols(Array("http/1.1"))
+        engine.setSSLParameters(params)
+        val clientTls = TLS(() => engine, TLSClosing.eagerClose)
+        val request = ByteString(
+          s"GET /close HTTP/1.1\r\nHost: $host:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", US_ASCII)
+        val sendClose = Promise[SslTlsOutbound]()
+        val peer = Source.single[SslTlsOutbound](SendBytes(request))
+          .concat(Source.future(sendClose.future))
+          // Keep the client plaintext input open so only the server can initiate TLS closure.
+          .concat(Source.maybe[SslTlsOutbound])
+          .via(clientTls.join(Tcp(system).outgoingConnection(binding.localAddress)))
+          .runWith(TestSink[SslTlsInbound]())
+
+        try peer.within(timeout) {
+            val _ = peer.request(Long.MaxValue)
+            def nextTlsData(): Option[ByteString] = peer.expectNextOrComplete() match {
+              case Right(SessionBytes(_, data)) => Some(data)
+              case Right(SessionTruncated)      => fail("Peer TLS ended without a close notification")
+              case Left(_)                      => None
+            }
+
+            val headerEnd = ByteString("\r\n\r\n")
+            var opening = ByteString.empty
+            while (!opening.endsWith(headerEnd)) {
+              opening ++= nextTlsData().getOrElse(fail("TLS closed before the WebSocket upgrade"))
+              opening.size should be <= 4096
+            }
+            opening.utf8String should startWith("HTTP/1.1 101 ")
+            opening.utf8String.linesIterator.map(_.span(_ != ':')).collectFirst {
+              case (name, value) if name.equalsIgnoreCase("Sec-WebSocket-Accept") => value.drop(1).trim
+            } shouldBe Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            engine.getApplicationProtocol shouldBe "http/1.1"
+
+            sendClose.success(SendBytes(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true)))
+            val expectedClose = ByteString(0x88, 0x02, 0x03, 0xE8)
+            var reply = ByteString.empty
+            while (reply.size < expectedClose.size)
+              reply ++= nextTlsData().getOrElse(fail("TLS closed before the complete WebSocket Close reply"))
+            reply shouldBe expectedClose
+            nextTlsData() shouldBe None
+          }
+        finally {
+          val _ = peer.cancel()
         }
       } finally {
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
