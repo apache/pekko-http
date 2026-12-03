@@ -123,6 +123,7 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
   override def withAcceptConnectRequests(value: Boolean): Http2ServerSettings =
     withAcceptConnectRequestsImpl(value)
 
+  @InternalApi
   private[http] def withAcceptConnectRequestsImpl(value: Boolean): Http2ServerSettings =
     if (value == acceptConnectRequests) this
     else copy(connectRequestsEnabled = value)
@@ -286,6 +287,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
   def apply(config: Config): Http2ServerSettings = Http2ServerSettingsImpl(config)
   def apply(configOverrides: String): Http2ServerSettings = Http2ServerSettingsImpl(configOverrides)
 
+  @InternalApi
   private[http] case class Http2ServerSettingsImpl(
       maxConcurrentStreams: Int,
       maxHeaderListSize: Int,
