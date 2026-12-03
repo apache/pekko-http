@@ -211,7 +211,11 @@ private[http] final class HttpRequestParser(
           clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
           expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
           sslSession: SSLSession): StateResult =
-        if (hostHeaderPresent || protocol == HttpProtocols.`HTTP/1.0`) {
+        if (!hostHeaderPresent && protocol != HttpProtocols.`HTTP/1.0`)
+          failMessageStart("Request is missing required `Host` header")
+        else if (method == HttpMethods.QUERY && cth.forall(_.contentType == ContentTypes.NoContentType))
+          failMessageStart("QUERY request requires a valid Content-Type header")
+        else {
           // RFC 9110 section 10.1.1: ignore the expectation on HTTP/1.0, without dropping the parsed header.
           val continueExpectationActive = expect100continue && protocol == HttpProtocols.`HTTP/1.1`
 
@@ -285,7 +289,7 @@ private[http] final class HttpRequestParser(
               } else failMessageStart("A chunked request must not contain a Content-Length header")
             }
           }
-        } else failMessageStart("Request is missing required `Host` header")
+        }
 
       override protected def illegalRequestContext: IllegalRequestContext =
         IllegalRequestContext(

@@ -89,7 +89,8 @@ private[engine] final class HttpHeaderParser private (
     private var branchDataCount: Int = 0,
     private var values: Array[AnyRef] = new Array(255), // fixed size of 255
     private var valueCount: Int = 0,
-    private var trieIsPrivate: Boolean = false) { // signals the trie data can be mutated w/o having to copy first
+    private var trieIsPrivate: Boolean = false, // allows trie mutation without copying first
+    private val deferAcceptQuery: Boolean = false) {
 
   // TODO: evaluate whether switching to a value-class-based approach allows us to improve code readability without sacrificing performance
 
@@ -105,6 +106,67 @@ private[engine] final class HttpHeaderParser private (
 
   private[engine] def resultCanBeCached: Boolean = !resultTimeDependent
 
+  private def modelAcceptQuery(value: String): Option[HttpHeader] =
+    HeaderParser.parseFull("accept-query", value, settings) match {
+      case HeaderParser.Success(header) => Some(header)
+      case HeaderParser.Failure(error)  =>
+        onIllegalHeader(error.withSummaryPrepended("Illegal 'accept-query' header").withErrorHeaderName("accept-query"))
+        None
+      case HeaderParser.RuleNotFound =>
+        throw new IllegalStateException("Missing parser for modeled [accept-query].")
+    }
+
+  private var recentAcceptQuery: (String, HttpHeader) = null
+
+  private def modelSingleAcceptQuery(value: String): Option[HttpHeader] =
+    if ((recentAcceptQuery ne null) && recentAcceptQuery._1 == value) Some(recentAcceptQuery._2)
+    else {
+      val modeled = modelAcceptQuery(value)
+      if (settings.headerValueCacheLimit("accept-query") > 0)
+        modeled.foreach(header => recentAcceptQuery = value -> header)
+      modeled
+    }
+
+  /**
+   * Preserves the old per-line model and raw fallback for received trailers.
+   * RFC 10008 defines Accept-Query for the response header section, not for trailers.
+   */
+  def preserveLegacyResponseTrailerField(field: HttpHeader): HttpHeader =
+    if (!deferAcceptQuery || !settings.modeledHeaderParsing) field
+    else
+      field match {
+        case raw: RawHeader if raw.is("accept-query") => modelAcceptQuery(raw.value).getOrElse(raw)
+        case _                                        => field
+      }
+
+  /**
+   * Models Accept-Query once, after all lines of the initial response header section are available.
+   * If parsing fails, ignore the entire advertisement (RFC 9651 section 4.2) but retain the raw lines for inspection.
+   */
+  def parseResponseFields(headers: Seq[HttpHeader]): Seq[HttpHeader] =
+    if (!deferAcceptQuery || !settings.modeledHeaderParsing) headers
+    else {
+      val fieldName = "accept-query"
+      val first = headers.indexWhere(_.is(fieldName))
+      if (first < 0) headers
+      else {
+        val fields = headers.iterator.drop(first).filter(_.is(fieldName))
+        val firstValue = fields.next().value
+        if (fields.hasNext) {
+          val value = (Iterator.single(firstValue) ++ fields.map(_.value)).mkString(", ")
+          modelAcceptQuery(value) match {
+            case modeled @ Some(_) => headers.take(first) ++ modeled ++
+              headers.drop(first + 1).filterNot(_.is(fieldName))
+            case None => headers
+          }
+        } else
+          modelSingleAcceptQuery(firstValue) match {
+            case Some(header) => headers.updated(first, header)
+            case None         => headers
+          }
+      }
+    }
+
   def isEmpty = nodeCount == 0
 
   /**
@@ -112,7 +174,7 @@ private[engine] final class HttpHeaderParser private (
    */
   def createShallowCopy(): HttpHeaderParser =
     new HttpHeaderParser(settings, log, onIllegalHeader, nodes, nodeCount, branchData, branchDataCount, values,
-      valueCount)
+      valueCount, deferAcceptQuery = deferAcceptQuery)
 
   /**
    * Parses a header line and returns the line start index of the subsequent line.
@@ -512,8 +574,16 @@ private[http] object HttpHeaderParser {
     "transfer-encoding",
     "upgrade")
 
+  /**
+   * Builds a header parser that models fields individually. Response parser entry points must use
+   * [[forResponse]] so that Accept-Query field lines in the initial header section can be combined before modeling.
+   */
   def apply(settings: HttpHeaderParser.Settings, log: LoggingAdapter) =
     prime(unprimed(settings, log, defaultIllegalHeaderHandler(settings, log)))
+
+  /** Defers modeling Accept-Query until RFC 9651 list parsing at the initial response header boundary. */
+  def forResponse(settings: HttpHeaderParser.Settings, log: LoggingAdapter): HttpHeaderParser =
+    prime(new HttpHeaderParser(settings, log, defaultIllegalHeaderHandler(settings, log), deferAcceptQuery = true))
 
   def defaultIllegalHeaderHandler(settings: HttpHeaderParser.Settings, log: LoggingAdapter): ErrorInfo => Unit =
     if (settings.illegalHeaderWarnings)
@@ -535,8 +605,13 @@ private[http] object HttpHeaderParser {
       HeaderParser.ruleNames
         .filter(headerParserFilter).iterator
         .map { name =>
-          new ModeledHeaderValueParser(name, parser.settings.maxHeaderValueLength,
-            parser.settings.headerValueCacheLimit(name), parser.log, parser.settings)
+          val maxValueLength = parser.settings.maxHeaderValueLength
+          val cacheLimit = parser.settings.headerValueCacheLimit(name)
+          if (parser.deferAcceptQuery && name == "accept-query")
+            new RawHeaderValueParser(name, maxValueLength, cacheLimit, parser.log,
+              parser.settings.illegalResponseHeaderValueProcessingMode)
+          else
+            new ModeledHeaderValueParser(name, maxValueLength, cacheLimit, parser.log, parser.settings)
         }.to(scala.collection.immutable.IndexedSeq)
 
     def insertInGoodOrder(items: Seq[Any])(startIx: Int = 0, endIx: Int = items.size): Unit =
