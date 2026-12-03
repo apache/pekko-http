@@ -125,8 +125,13 @@ pekko.http.server.http2.incoming-flow-control-isolated-streams = 1
 With a positive value `N`, Pekko HTTP divides `incoming-connection-level-buffer-size` into `N + 1` shares.
 The effective stream budget is the smaller of one share (rounded down) and
 `incoming-stream-level-buffer-size`. A paused stream's received bytes and outstanding stream credit together
-cannot use more than this effective stream budget. Connection credit is replenished from free space in the
-shared connection budget, not from bytes still buffered there.
+cannot use more than this effective stream budget.
+
+For either receive window, a refill grants the applicable budget minus buffered bytes and outstanding credit.
+The default policy refills when buffered bytes plus outstanding credit are strictly below half the configured budget
+(rounded down). With the opt-in policy, a refill is due when outstanding credit is at most half the space not
+occupied by buffered bytes (rounded down) and there is credit left to grant.
+
 [RFC 9113 section 6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2) defines a default initial
 stream window of 65,535 bytes. Endpoints can advertise a different initial stream window using
 `SETTINGS_INITIAL_WINDOW_SIZE`. Pekko HTTP starts receiving streams with the default and requires the effective
