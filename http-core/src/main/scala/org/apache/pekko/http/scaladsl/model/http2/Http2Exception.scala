@@ -13,6 +13,8 @@
 
 package org.apache.pekko.http.scaladsl.model.http2
 
+import scala.concurrent.duration.FiniteDuration
+import scala.jdk.DurationConverters._
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -34,4 +36,16 @@ class PeerClosedStreamException(val streamId: Int, val errorCode: String, val nu
       f"Stream with ID [$streamId%d] was closed by peer with code $errorCode%s(0x$numericErrorCode%02x)")
     with NoStackTrace {
   private[http] def this(streamId: Int, errorCode: ErrorCode) = this(streamId, errorCode.toString, errorCode.id)
+}
+
+/**
+ * An HTTP/2 client connection could not finish draining before its completion timeout.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+final class Http2RetirementTimeoutException(val timeout: FiniteDuration)
+    extends Http2Exception(s"HTTP/2 client connection retirement did not finish within [$timeout]")
+    with NoStackTrace {
+  def getTimeout: java.time.Duration = timeout.toJava
 }

@@ -1,0 +1,55 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.pekko.http.impl.engine.http2
+
+import scala.concurrent.{ Future, Promise }
+import scala.concurrent.duration.Deadline
+
+import org.apache.pekko
+import pekko.annotation.InternalApi
+import pekko.http.impl.engine.server.ServerTerminator
+import pekko.http.scaladsl.Http2ClientConnection
+import pekko.stream.Attributes
+
+/** INTERNAL API */
+@InternalApi
+private[http2] trait Http2ConnectionControl extends ServerTerminator {
+  def retirement: Future[Http2ClientConnection.Retirement]
+}
+
+/** INTERNAL API: shared only by the lanes of one physical connection. The codec owns the decision. */
+@InternalApi
+private[http2] final class ClientRetirement extends Attributes.Attribute {
+  private val signal = Promise[Http2ClientConnection.Retirement]()
+  @volatile private var exhaustionDeadline: Option[Deadline] = None
+
+  def result: Future[Http2ClientConnection.Retirement] = signal.future
+
+  def exhausted(deadline: Deadline): Unit = {
+    exhaustionDeadline = Some(deadline)
+    val _ = signal.trySuccess(Http2ClientConnection.StreamIdsExhausted)
+  }
+
+  def stopped(): Unit = {
+    val _ = signal.trySuccess(Http2ClientConnection.NotRetired)
+  }
+
+  def deadline: Option[Deadline] = exhaustionDeadline
+
+  def isExhausted: Boolean = deadline.isDefined
+}

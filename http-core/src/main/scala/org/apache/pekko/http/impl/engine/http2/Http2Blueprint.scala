@@ -178,7 +178,14 @@ private[http] object Http2Blueprint {
    */
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] =
+    clientStackWithControl(settings, log, telemetry, connectionScheme, connectionAuthority, observeRetirement = false)
+      .mapMaterializedValue(_ => NotUsed)
+
+  private[http2] def clientStackWithControl(
+      settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
+      connectionScheme: String, connectionAuthority: Uri.Authority, observeRetirement: Boolean)
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, Http2ConnectionControl] = {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
@@ -191,8 +198,8 @@ private[http] object Http2Blueprint {
           http2Settings.frameTypeThrottleInterval, http2Settings.frameTypeThrottleBurst)
       else BidiFlow.identity[FrameEvent, FrameEvent]
     telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(http2Settings, masterHttpHeaderParser)).atop(
+      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atopKeepRight(
+      BidiFlow.fromGraph(new Http2ClientDemux(http2Settings, masterHttpHeaderParser, observeRetirement))).atop(
       FrameLogger.logFramesIfEnabled(http2Settings.logFrames)).atop( // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
         http2Settings.hpackPolicyOptions)).atop(
@@ -210,17 +217,8 @@ private[http] object Http2Blueprint {
       connectionScheme: String, connectionAuthority: Uri.Authority)
       : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] = {
     val exposeTrailers = settings.http2Settings.exposeZeroLengthResponseTrailers
-    val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (exposeTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
-
     BidiFlow.fromFlows(
-      Flow[HttpRequest].statefulMap(() =>
-        new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None),
+      Flow.fromGraph(new ClientRequestRendering(settings, log, connectionScheme, connectionAuthority)),
       StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
         val headerParser = masterHttpHeaderParser.createShallowCopy()
         ResponseParsing.parseResponse(headerParser, settings.parserSettings, attrs, exposeTrailers)
