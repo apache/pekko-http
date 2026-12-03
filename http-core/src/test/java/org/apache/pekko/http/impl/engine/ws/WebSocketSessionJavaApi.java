@@ -21,7 +21,10 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Predicate;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.event.LoggingAdapter;
 import org.apache.pekko.http.javadsl.ConnectionContext;
@@ -57,23 +60,32 @@ public final class WebSocketSessionJavaApi {
       List<Message> messages,
       int closeCode,
       String closeReason,
-      Consumer<CompletionStage<Optional<WebSocketPeerClose>>> observePeerClose) {
+      Consumer<CompletionStage<? extends Optional<WebSocketPeerClose>>> observePeerClose,
+      AtomicInteger compressionChecks) {
     List<WebSocketCommand> commands = new ArrayList<>(messages.size() + 1);
     for (Message message : messages) {
       commands.add(WebSocketCommand.message(message));
     }
     commands.add(WebSocketCommand.close(closeCode, closeReason));
 
-    return WebSocket.handleCommandsWith(
-        upgrade,
-        peerClose -> {
-          observePeerClose.accept(peerClose);
-          // Keep the application source open so the explicit command drives closing.
-          Flow<Object, WebSocketCommand, NotUsed> flow =
-              Flow.fromSinkAndSource(
+    Function<
+            CompletionStage<? extends Optional<WebSocketPeerClose>>,
+            Flow<Object, WebSocketCommand, NotUsed>>
+        createHandler =
+            peerClose -> {
+              observePeerClose.accept(peerClose);
+              // Keep the application source open so the explicit command drives closing.
+              return Flow.fromSinkAndSource(
                   Sink.<Object>ignore(),
                   Source.from(commands).concat(Source.<WebSocketCommand>maybe()));
-          return flow;
-        });
+            };
+    Predicate<Object> shouldCompress =
+        message -> {
+          compressionChecks.incrementAndGet();
+          return false;
+        };
+
+    return WebSocket.handleCommandsWith(
+        upgrade, createHandler, Optional.empty(), true, shouldCompress);
   }
 }
