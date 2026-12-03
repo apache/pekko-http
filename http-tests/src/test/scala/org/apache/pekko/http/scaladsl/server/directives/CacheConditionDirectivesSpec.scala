@@ -43,6 +43,47 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "compare If-Unmodified-Since with the selected modification date over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val lastModified = DateTime(2024, 6, 3)
+      val later = DateTime(2099, 1, 1)
+      val earlier = DateTime(2024, 6, 2)
+      val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+      val report: Route = context => {
+        val _ = reads.incrementAndGet()
+        complete("Current report")(context)
+      }
+      val selected = conditional(lastModified) { report }
+      def route(expectedDate: DateTime): Route = extractRequest { parsed =>
+        parsed.header[`If-Unmodified-Since`] shouldBe Some(`If-Unmodified-Since`(expectedDate))
+        selected
+      }
+      def request(date: DateTime): HttpRequest =
+        Get("/report").addHeader(`If-Unmodified-Since`(date))
+
+      request(later) ~!> route(later) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldEqual "Current report"
+      }
+
+      def checkRejected(req: HttpRequest, expectedDate: DateTime) =
+        req ~!> route(expectedDate) ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual PreconditionFailed
+          responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+          reads.get() shouldBe 1
+        }
+
+      withClue("An older date fails the precondition: ") {
+        checkRejected(request(earlier), earlier)
+      }
+      withClue("A concrete If-Match takes precedence over the same later date: ") {
+        checkRejected(request(later).addHeader(`If-Match`(EntityTag("previous"))), later)
+      }
+    }
+
     "ignore If-Modified-Since for a successful POST" in {
       val route = post {
         conditional(timestamp) {

@@ -154,6 +154,9 @@ trait CacheConditionDirectives {
                   // Step 1 handles modeled If-Match. Raw fields can also reach this route, including
                   // application-supplied fields; retain field-presence precedence without reparsing.
                   lastModified.get > ius && !request.headers.exists(_.is("if-match"))
+                else if (isGetOrHead)
+                  // For a read, this condition compares with Last-Modified, not with the current time.
+                  lastModified.get > ius
                 else !unmodified(ius)
               if (preconditionFailed) complete412() else step3()
             case _ => step3()

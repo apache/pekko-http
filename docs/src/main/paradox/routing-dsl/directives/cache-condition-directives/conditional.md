@@ -40,6 +40,10 @@ has an ETag, supply it to `conditional`.
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.
 
+For `GET` and `HEAD`, when evaluating a modeled `If-Unmodified-Since` with a known `Last-Modified`, the
+directive compares those dates without using the current time as an additional cutoff. This does not
+change the handling of `If-Modified-Since` or `If-Range`.
+
 Since this directive requires the @apidoc[EntityTag] and `lastModified` time stamp for the resource as concrete arguments
 it is usually used quite deep down in the route structure (i.e. close to the leaf-level), where the exact resource
 targeted by the request has already been established and the respective ETag/Last-Modified values can be determined.
