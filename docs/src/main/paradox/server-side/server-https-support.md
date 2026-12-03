@@ -210,9 +210,12 @@ Java
  * Create the trust managers with the `TrustManagerFactory` of Conscrypt, as the example does. With the trust
    managers of the JDK's own provider, TLS 1.3 handshakes fail.
  * Like Bouncy Castle, Conscrypt only matches a host name against the subject alternative names of a certificate.
- * This example prefers ML-KEM and does not require it: a peer that only offers classical groups still connects.
-   To change the named groups of an `SSLEngine`, Conscrypt relies on `SSLParameters.setNamedGroups`, which needs
-   JDK 20 or later. On older JDKs you get the default groups of Conscrypt and cannot refuse peers without ML-KEM.
+ * This example uses the default groups of Conscrypt, which prefer ML-KEM and do not require it: a peer that only
+   offers classical groups still connects. The example cannot set a policy for a single `SSLEngine` on JDK 17,
+   because the standard API for that, `SSLParameters.setNamedGroups`, needs JDK 20 or later.
+ * Conscrypt also reads the `jdk.tls.namedGroups` system property when an engine has no groups of its own, on any
+   JDK. That is a setting for the whole process, which the other JSSE providers in it read as well, so it is a
+   deployment decision rather than something an example can set for you.
  * `conscrypt-openjdk-uber` contains native code for several platforms. See the Conscrypt documentation for the
    artifacts of single platforms and for the JVM options that native code needs on recent JDKs.
 
