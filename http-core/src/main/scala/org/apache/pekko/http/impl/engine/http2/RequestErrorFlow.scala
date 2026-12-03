@@ -35,9 +35,9 @@ private[http2] object RequestErrorFlow {
    *
    * It is a `RequestResponseAssociation` only so that `ResponseRendering` passes it on with the rendered response.
    */
-  case object MalformedRequest extends RequestResponseAssociation
+  object MalformedRequest extends RequestResponseAssociation
 
-  val malformedRequest = AttributeKey[MalformedRequest.type]("x-http2-malformed-request")
+  val MalformedRequestKey = AttributeKey[MalformedRequest.type]("x-http2-malformed-request")
 
   private val _bidiFlow = BidiFlow.fromGraph(new RequestErrorFlow)
   def apply(): BidiFlow[HttpResponse, HttpResponse, ParseRequestResult, HttpRequest, NotUsed] = _bidiFlow
@@ -69,7 +69,7 @@ private[http2] final class RequestErrorFlow
               emit(responseOut,
                 HttpResponse(StatusCodes.BadRequest, entity = notOk.info.summary)
                   .addAttribute(Http2.streamId, notOk.streamId)
-                  .addAttribute(RequestErrorFlow.malformedRequest, RequestErrorFlow.MalformedRequest))
+                  .addAttribute(RequestErrorFlow.MalformedRequestKey, RequestErrorFlow.MalformedRequest))
               pull(requestIn)
           }
         }
