@@ -14,10 +14,14 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.testkit._
 
 class CacheConditionDirectivesSpec extends RoutingSpec {
 
@@ -342,6 +346,34 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       request ~> `If-Match`.`*` ~> stale ~> route ~> check {
         status shouldEqual OK
         updates.get() shouldBe 1
+      }
+    }
+
+    "evaluate a concrete If-Match before the date on a date-only GET over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val lastModified = DateTime(2024, 6, 3)
+      val request = Get("/report").addHeader(RawHeader("If-Unmodified-Since", "Mon, 03 Jun 2024 00:00:00 GMT"))
+      val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+      val report: Route = context => {
+        val _ = reads.incrementAndGet()
+        complete("Date-only report")(context)
+      }
+      val route = extractRequest { parsed =>
+        parsed.header[`If-Unmodified-Since`] shouldBe Some(`If-Unmodified-Since`(lastModified))
+        conditional(lastModified) { report }
+      }
+
+      request ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        header[ETag] shouldBe None
+        responseAs[String] shouldEqual "Date-only report"
+      }
+      request.addHeader(RawHeader("If-Match", "\"previous\"")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PreconditionFailed
+        reads.get() shouldBe 1
       }
     }
 

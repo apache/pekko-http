@@ -140,6 +140,9 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 (isQuery && matchesAdditionalQueryTags("if-match", tag, weakComparison = false))
               if (matched) step3() else complete412()
+            case Some(`If-Match`(_: EntityTagRange.Default)) if isGetOrHead && lastModified.isDefined =>
+              // The route supplied a date for the selected representation, but no ETag for a strong match.
+              complete412()
             case Some(_) if isQuery && lastModified.isDefined => complete412()
             case _                                            => step2()
           }
