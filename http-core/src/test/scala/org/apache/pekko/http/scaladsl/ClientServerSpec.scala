@@ -13,8 +13,9 @@
 
 package org.apache.pekko.http.scaladsl
 
-import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter }
+import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter, StringWriter }
 import java.net.{ BindException, Socket }
+import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.{ KeyStore, SecureRandom }
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -24,7 +25,7 @@ import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future, Promise }
 import scala.jdk.CollectionConverters._
-import scala.util.{ Success, Try }
+import scala.util.{ Success, Try, Using }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -56,6 +57,58 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
   import system.dispatcher
 
   "The HTTP/1.1 connection" should {
+    "coordinate Expect: 100-continue before an HTTP/1.1 upload sends its body" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bind { request =>
+        if (request.headers.exists(h => h.is("x-upload-mode") && h.value == "allow"))
+          request.entity.toStrict(timeout).map(entity => HttpResponse(entity = entity))
+        else Future.successful(HttpResponse(StatusCodes.Forbidden, entity = "upload denied"))
+      }.awaitResult(timeout)
+
+      def withUpload(mode: String)(verify: (BufferedReader, BufferedWriter) => Unit): Unit =
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val reader = new BufferedReader(new InputStreamReader(socket.getInputStream, US_ASCII))
+          val writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream, US_ASCII))
+          writer.write(
+            s"POST /upload HTTP/1.1\r\nHost: $host\r\nExpect: 100-continue\r\nX-Upload-Mode: $mode\r\n" +
+            "Content-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\n")
+          writer.flush()
+          verify(reader, writer)
+        }
+
+      def expectHead(reader: BufferedReader, status: Int): Unit = {
+        reader.readLine() should startWith(s"HTTP/1.1 $status ")
+        val headerEnd = Iterator.continually(reader.readLine()).find(line => line == null || line.isEmpty)
+        headerEnd shouldBe Some("")
+      }
+
+      def readToClose(reader: BufferedReader): String = {
+        val body = new StringWriter()
+        val _ = reader.transferTo(body)
+        body.toString
+      }
+
+      try {
+        // No request body or client EOF is needed for a final response determined by the headers.
+        withUpload("deny") { (reader, _) =>
+          expectHead(reader, 403)
+          readToClose(reader) shouldBe "upload denied"
+        }
+        withUpload("allow") { (reader, writer) =>
+          expectHead(reader, 100)
+          writer.write("report")
+          writer.flush()
+          expectHead(reader, 200)
+          readToClose(reader) shouldBe "report"
+        }
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val etag = headers.ETag("edition-1")
