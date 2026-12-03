@@ -167,8 +167,8 @@ private[http] object HttpServerBluePrint {
 
         override def onPush(): Unit = grab(in) match {
           case RequestStart(method, uri, protocol, attrs, hdrs, entityCreator, _, _) =>
-            val effectiveMethod = if (method == HttpMethods.HEAD && settings.transparentHeadRequests) HttpMethods.GET
-            else method
+            val rewriteHead = settings.transparentHeadRequests && method == HttpMethods.HEAD
+            val effectiveMethod = if (rewriteHead) HttpMethods.GET else method
 
             val entity = createEntity(entityCreator).withSizeLimit(settings.parserSettings.maxContentLength)
             val requestAttributes =
@@ -176,8 +176,10 @@ private[http] object HttpServerBluePrint {
               ExplicitHttp10Close
               else attrs
             val bindingAttributes =
-              if (settings.transparentHeadRequests) HttpAttributes.withTransparentHeadRequests(requestAttributes)
-              else requestAttributes
+              if (settings.transparentHeadRequests) {
+                val marked = HttpAttributes.withTransparentHeadRequests(requestAttributes)
+                if (rewriteHead) HttpAttributes.withRewrittenHeadRequest(marked) else marked
+              } else requestAttributes
             val httpRequest = new HttpRequest(effectiveMethod, uri, hdrs, bindingAttributes, entity, protocol)
 
             val effectiveHttpRequest = if (settings.remoteAddressAttribute) {

@@ -14,10 +14,18 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
+import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.settings.ServerSettings
+import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.testkit._
+import pekko.util.ByteString
 
 class CacheConditionDirectivesSpec extends RoutingSpec {
 
@@ -299,6 +307,60 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         header[`Content-Range`] shouldBe None
         responseAs[String] shouldBe "ABCDEFGHIJ"
       }
+    }
+
+    "ignore Range and If-Range for transparent HEAD without removing either request header" in {
+      val observed = TestProbe()
+      val range = Range(ByteRange(2, 4))
+      val stale = `If-Range`(EntityTag("old"))
+      val route = get {
+        conditional(tag) {
+          withRangeSupport {
+            extractRequest { request =>
+              observed.ref ! ((request.method, request.header[Range], request.header[`If-Range`]))
+              complete("ABCDEFGHIJ")
+            }
+          }
+        }
+      }
+
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val settings = ServerSettings(system).withEnableHttp2(false).withTransparentHeadRequests(true)
+      val binding = Http().newServerAt(host, 0).withSettings(settings)
+        .bind(Route.toFunction(route)).awaitResult(timeout)
+      val path = "/revision"
+
+      try {
+        val requests = List(
+          HttpRequest(HttpMethods.HEAD, path, headers = List(range)),
+          HttpRequest(HttpMethods.HEAD, path, headers = List(range, stale)),
+          HttpRequest(HttpMethods.GET, path, headers = List(range)),
+          HttpRequest(HttpMethods.GET, path, headers = List(range, stale)))
+
+        val responses = Source(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map { body =>
+              (response.status, response.entity.contentLengthOption, response.header[`Content-Range`].map(_.value),
+                body.utf8String)
+            }
+          }
+          .runWith(Sink.seq)
+
+        responses.awaitResult(timeout) shouldBe Seq(
+          (OK, Some(10L), None, ""),
+          (OK, Some(10L), None, ""),
+          (PartialContent, Some(3L), Some("bytes 2-4/10"), "CDE"),
+          (OK, Some(10L), None, "ABCDEFGHIJ"))
+
+        observed.expectMsg((HttpMethods.GET, Some(range), None))
+        observed.expectMsg((HttpMethods.GET, Some(range), Some(stale)))
+        observed.expectMsg((HttpMethods.GET, Some(range), None))
+        observed.expectMsg((HttpMethods.GET, None, Some(stale)))
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
     "not filter out a `Range` header if `If-Range` does match the ETag" in {

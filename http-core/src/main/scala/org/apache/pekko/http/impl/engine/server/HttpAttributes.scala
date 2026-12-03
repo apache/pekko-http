@@ -34,10 +34,19 @@ private[pekko] object HttpAttributes {
   private[http] val TransparentHeadRequests: AttributeKey[Unit] =
     AttributeKey[Unit]("pekko.http.internal.transparent-head-requests")
 
+  // Only present when this request arrived as HEAD and was dispatched as GET.
+  private[http] val RewrittenHeadRequest: AttributeKey[Unit] =
+    AttributeKey[Unit]("pekko.http.internal.rewritten-head-request")
+
   private val transparentHeadAttributes = Map.empty[AttributeKey[?], Any].updated(TransparentHeadRequests, ())
+  private val rewrittenHeadAttributes = transparentHeadAttributes.updated(RewrittenHeadRequest, ())
 
   private[http] def withTransparentHeadRequests(attributes: Map[AttributeKey[?], Any]): Map[AttributeKey[?], Any] =
     if (attributes.isEmpty) transparentHeadAttributes else attributes.updated(TransparentHeadRequests, ())
+
+  private[http] def withRewrittenHeadRequest(attributes: Map[AttributeKey[?], Any]): Map[AttributeKey[?], Any] =
+    if (attributes eq transparentHeadAttributes) rewrittenHeadAttributes
+    else attributes.updated(RewrittenHeadRequest, ())
 
   private[pekko] final case class RemoteAddress(address: InetSocketAddress) extends Attribute
 
