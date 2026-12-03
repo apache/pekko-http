@@ -2230,7 +2230,35 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
     }
 
     "respect settings" should {
-      "initial MAX_FRAME_SIZE" in pending
+      "limit DATA frames to the initial maximum before the peer advertises a larger size".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val streamId = 1
+          val maxFramePayload = 16 * 1024 // RFC 9113 Sections 4.1 and 6.5.2
+          val body = bytes(maxFramePayload, 'a'.toByte) ++ ByteString("final bytes")
+
+          val request = HttpRequest(uri = "http://www.example.com/frame-size", protocol = HttpProtocols.`HTTP/2.0`)
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.sendHEADERS(streamId, endStream = true,
+            Seq(
+              RawHeader(":method", "GET"),
+              RawHeader(":scheme", "http"),
+              RawHeader(":authority", "www.example.com"),
+              RawHeader(":path", "/frame-size")))
+          user.expectRequest() shouldBe request
+          user.emitResponse(streamId, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, body)))
+          val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap
+          responseHeaders should contain(":status" -> "200")
+
+          val received = ByteString.newBuilder
+          var endStream = false
+          while (!endStream) {
+            val (last, payload) = network.expectDATAFrame(streamId)
+            payload.size should be <= maxFramePayload
+            received ++= payload
+            endStream = last
+          }
+          received.result() shouldBe body
+        })
 
       "received non-zero length payload Settings with ACK flag (invalid 6.5)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
