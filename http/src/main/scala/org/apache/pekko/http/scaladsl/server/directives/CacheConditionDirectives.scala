@@ -104,19 +104,32 @@ trait CacheConditionDirectives {
           addResponseHeaders)(route)
 
         def isGetOrHead = method == HEAD || method == GET
+        val isQuery = method == QUERY
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
         def step1(): Route =
           header[`If-Match`] match {
+            case Some(`If-Match`(EntityTagRange.`*`)) if isQuery && (eTag.isDefined || lastModified.isDefined) =>
+              // The wildcard asks whether a result exists, not whether its tag is strong.
+              step3()
             case Some(`If-Match`(im)) if eTag.isDefined =>
               if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
+            case Some(`If-Match`(_: EntityTagRange.Default)) if isQuery && lastModified.isDefined =>
+              // The result is known to exist, but has no entity tag to compare.
+              complete412()
             case _ => step2()
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && !unmodified(ius) => complete412()
-            case _                                                                              => step3()
+            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined =>
+              val modified =
+                if (isQuery)
+                  // Respect field presence even if If-Match reached the route unmodeled.
+                  lastModified.get > ius && !request.headers.exists(_.is("if-match"))
+                else !unmodified(ius)
+              if (modified) complete412() else step3()
+            case _ => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {
@@ -124,7 +137,7 @@ trait CacheConditionDirectives {
               if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
               else if (isGetOrHead) complete304()
               else complete412()
-            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead || isQuery =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
               step5()
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
@@ -134,10 +147,16 @@ trait CacheConditionDirectives {
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
+          if (isGetOrHead || isQuery) {
             header[`If-Modified-Since`] match {
-              case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
-              case _                                                                           => step5()
+              case Some(`If-Modified-Since`(ims)) if lastModified.isDefined =>
+                val unchanged =
+                  if (isQuery)
+                    // Date revalidation of the selected QUERY result follows RFC 10008, Appendix A.5.
+                    lastModified.get <= ims && !request.headers.exists(_.is("if-none-match"))
+                  else unmodified(ims)
+                if (unchanged) complete304() else step5()
+              case _ => step5()
             }
           } else step5()
         def step5(): Route =

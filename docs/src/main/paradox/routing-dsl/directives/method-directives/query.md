@@ -44,6 +44,17 @@ do not run the server parser. For a local client/server exchange, use `~!>` in S
 (see @ref[Integration Testing Routes](../../testkit.md#integration-testing-routes)) or `TestRoute.runClientServer`
 in Java.
 
+## Conditional QUERY requests
+
+Use @ref[conditional](../cache-condition-directives/conditional.md) with the validators of the result selected
+for the query payload and negotiated representation. The directive does not select the result or compute its
+`ETag` or last modification date.
+
+When a last modification date is available, `If-Modified-Since` can produce a `304 Not Modified` response
+for `QUERY` when `If-None-Match` is absent, as illustrated in [RFC 10008 Appendix A.5](https://www.rfc-editor.org/rfc/rfc10008.html#appendix-A.5).
+A matching `If-None-Match` instead produces `412 Precondition Failed` for `QUERY`, in contrast to
+`304 Not Modified` for `GET` and `HEAD`.
+
 ## Example
 
 Scala
