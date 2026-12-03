@@ -527,8 +527,10 @@ private[http] object HttpServerBluePrint {
                   requestStart.protocol == HttpProtocols.`HTTP/1.1` &&
                   requestStart.method != HttpMethods.HEAD && requestStart.method != HttpMethods.CONNECT &&
                   HttpMethods.getForKey(requestStart.method.value).exists(_ eq requestStart.method)) {
-                  // The canonical empty source has nothing to watch. Wrapping it would make the 205 entity
-                  // no longer known empty. Use the normal fixed-length empty response framing instead.
+                  // Wrapping the empty source would lose isKnownEmpty, but leaving it chunked would not
+                  // select the renderer's Content-Length path. Use strict-empty framing only for built-in
+                  // HTTP/1.1 methods that get an ordinary zero-length response. Drop application-supplied
+                  // transfer coding because this response is now fixed-length.
                   response0.withHeadersAndEntity(
                     response0.headers.filterNot(_.is("transfer-encoding")),
                     HttpEntity.empty(response0.entity.contentType))

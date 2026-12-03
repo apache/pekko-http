@@ -28,7 +28,8 @@ import scala.util.Using
 import org.apache.pekko
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpResponse, StatusCodes, TransferEncodings }
+import pekko.http.scaladsl.model.headers.`Transfer-Encoding`
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.Utils.assertAllStagesStopped
@@ -43,8 +44,11 @@ class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
       val binding = Await.result(
         Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync { request =>
           request.uri.path.toString match {
-            case "/reset" =>
+            case path @ ("/reset" | "/reset-with-chunking") =>
+              val headers =
+                if (path == "/reset-with-chunking") List(`Transfer-Encoding`(TransferEncodings.chunked)) else Nil
               HttpResponse(StatusCodes.ResetContent,
+                headers = headers,
                 entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source.empty))
             case "/next" => HttpResponse(entity = "ready\n")
             case _       => HttpResponse(StatusCodes.NotFound)
@@ -83,15 +87,19 @@ class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
             }
           }
 
-          val resetFields = request("/reset", "HTTP/1.1 205 Reset Content")
-          fieldValues(resetFields, "Content-Length") shouldBe List("0")
-          fieldValues(resetFields, "Content-Type") shouldBe List("application/octet-stream")
-          fieldValues(resetFields, "Transfer-Encoding") shouldBe empty
+          for (path <- List("/reset", "/reset-with-chunking")) {
+            withClue(s"$path: ") {
+              val resetFields = request(path, "HTTP/1.1 205 Reset Content")
+              fieldValues(resetFields, "Content-Length") shouldBe List("0")
+              fieldValues(resetFields, "Content-Type") shouldBe List("application/octet-stream")
+              fieldValues(resetFields, "Transfer-Encoding") shouldBe empty
 
-          // On the same socket the next status line follows directly, without a 205 body or chunk marker.
-          val nextFields = request("/next", "HTTP/1.1 200 OK")
-          fieldValues(nextFields, "Content-Length") shouldBe List("6")
-          in.readLine() shouldBe "ready"
+              // On the same socket the next status follows directly, without a 205 body or chunk marker.
+              val nextFields = request("/next", "HTTP/1.1 200 OK")
+              fieldValues(nextFields, "Content-Length") shouldBe List("6")
+              List.fill(6)(in.read()) shouldBe "ready\n".map(_.toInt).toList
+            }
+          }
         }
       } finally {
         Await.result(binding.terminate(1.second), timeout)
