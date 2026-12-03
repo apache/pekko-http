@@ -25,6 +25,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, Flags, FrameType,
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
@@ -382,6 +383,46 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           response = HPackSpecExamples.ThirdResponse,
           expectedResponseHeaderBlock = HPackSpecExamples.C63ThirdResponseWithHuffman)
       })
+      "keep outbound HPACK tables separate when reusing a server graph" in StreamTestKit.assertAllStagesStopped {
+        import HPackSpecExamples._
+        val settings = ServerSettings(system).withServerHeader(None)
+        val sharedServer = Http2Blueprint.serverStack(settings, system.log, telemetry = NoOpTelemetry,
+          dateHeaderRendering = Http().dateHeaderRendering)
+
+        def withPeer(run: SimpleRequestResponseRoundtripSetup => Unit): Unit = {
+          val peer = new SimpleRequestResponseRoundtripSetup {
+            override def modifyServer(
+                _server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) =
+              sharedServer
+          }
+          try run(peer)
+          finally {
+            try peer.network.fromNet.sendComplete()
+            finally peer.network.toNet.cancel()
+          }
+        }
+
+        val request = HttpRequest(HttpMethods.GET, "http://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`)
+        val otherResponse = FirstResponse.withHeaders(FirstResponse.headers :+ RawHeader("k", "x"))
+        // The golden octets pin Pekko's default encoder choices, not the RFC's only valid encoding.
+        // A literal with incremental indexing for k: x, following the RFC example's fields.
+        val otherFirstBlock = C61FirstResponseWithHuffman ++ hex"40 01 6b 01 78"
+
+        withPeer { first =>
+          first.requestResponseRoundtrip(1, C41FirstRequestWithHuffman, request, FirstResponse,
+            C61FirstResponseWithHuffman)
+
+          // Keep both materializations live. The second needs a fresh table and learns a distinct entry.
+          withPeer { second =>
+            second.requestResponseRoundtrip(1, C41FirstRequestWithHuffman, request, otherResponse, otherFirstBlock)
+
+            val nextRequest = request.withHeaders(headers.`Cache-Control`(CacheDirectives.`no-cache`))
+            first.requestResponseRoundtrip(3, C42SecondRequestWithHuffman, nextRequest, SecondResponse,
+              C52SecondResponseWithoutHuffman)
+          }
+        }
+      }
+
       "GET request in one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
