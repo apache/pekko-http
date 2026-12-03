@@ -72,8 +72,15 @@ class Marshal[A](val value: A) {
         }.to(scala.collection.immutable.List)
       val bestMarshal = {
         if (supportedAlternatives.nonEmpty) {
-          ctn.pickContentType(supportedAlternatives)
-            .flatMap(selectMarshallingForContentType(marshallings, _))
+          ctn.pickContentType(supportedAlternatives).flatMap {
+            case selected @ ContentType.Binary(_: MediaType.Multipart) =>
+              // Negotiation returns the winning fixed content type instance unchanged. Do not select
+              // a different multipart alternative through the model's case-insensitive equality.
+              marshallings.collectFirst {
+                case Marshalling.WithFixedContentType(ct, marshal) if ct eq selected => marshal
+              }
+            case selected => selectMarshallingForContentType(marshallings, selected)
+          }
         } else None
       }.orElse {
         marshallings.collectFirst { case Marshalling.Opaque(marshal) => marshal }
