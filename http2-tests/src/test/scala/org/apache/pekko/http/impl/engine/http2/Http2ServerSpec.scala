@@ -134,7 +134,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         val streamId = 1
         val headerPairs = Seq(":method" -> "CONNECT", ":authority" -> "example.com:443")
         network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
-        val tunnel = user.expectRequest().attribute(AttributeKeys.http2ConnectData).get
+        val request = user.expectRequest()
+        // Generic request middleware may discard or strictify the ordinary entity before the handler accepts.
+        request.discardEntityBytes().future.futureValue shouldBe pekko.Done
+        val strictRequest = request.toStrict(3.seconds, maxBytes = 1).futureValue
+        strictRequest.entity shouldBe HttpEntity.Empty
+        val tunnel = strictRequest.attribute(AttributeKeys.http2ConnectData).get
         val received = tunnel.getData().asScala.runFold(ByteString.empty)(_ ++ _)
         user.emitResponse(streamId, tunnel.accept(HttpEntity("hello")))
 
