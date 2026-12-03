@@ -133,9 +133,9 @@ already dispatched on the old one: a request left without a response receives th
 The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
 connection completion deadline applies.
 
-On a direct connection, a graceful `GOAWAY` stops new request admission. While accepted work drains,
-the client can keep the request input open so that stopping admission alone does not cut off a coupled
-response consumer. If a dispatched request is left without a final response, the direct connection
+On a direct connection using the ordinary response-only API, a graceful `GOAWAY` stops new request admission.
+While accepted work drains, the client can keep the request input open so that stopping admission alone does
+not cut off a coupled response consumer. If a dispatched request is left without a final response, the direct connection
 still reports a connection-level failure. An application that couples entity consumption to that
 response stream can have its body processing interrupted by the failure. The drain deadline and
 explicit cancellation of the response stream or entity still apply.
@@ -259,6 +259,13 @@ Before the client receives final response headers, a peer reset produces a failu
 admitted request's upload source fails, the result carries the source's original exception without converting it
 to a peer-reset exception. Both failures carry the original request context. An actual HTTP response, including a
 non-success status such as `429`, is still a response result.
+
+On graceful peer retirement, an admitted request excluded by the connection's processing boundary produces
+one failure with its original context, never a synthetic HTTP status. A real server response, including a
+`502 Bad Gateway`, is still a successful response result and carries the server's headers and entity.
+If a clean read EOF follows retirement before final headers arrive for an admitted request inside that
+boundary, the failure does **not** mean the peer did not process the request. Neither case replays a request.
+These rules do not promise a result for an element for which no stream was ever admitted.
 
 After a final response, the client does not emit a second result for that request. Read the response entity
 separately to observe body completion or failure. A connection-level failure can still fail the flow itself.

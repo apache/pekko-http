@@ -22,7 +22,7 @@ import scala.concurrent.duration.DurationLong
 import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.jdk.CollectionConverters._
-import scala.util.control.NonFatal
+import scala.util.control.{ NoStackTrace, NonFatal }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -341,6 +341,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var clientReadClosed = false // logical read drain; the physical transport may still be closing
       private var closingClientStreams = false
       private var unansweredAtRetirement = false
+      private var waitForRetirementResultConsumer = false
       private var clientResponseAwaitingPull = false
       override def isClientReadClosed: Boolean = clientReadClosed
       override def isPeerRetiring: Boolean = peerLastStreamId >= 0
@@ -553,7 +554,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 peerLastStreamId = boundary
                 setKeepGoing(true)
                 // Managed connections use the private cancellation signal to park the next request.
-                // Direct connections defer it only while no dispatched request is known to be unanswered.
+                // Direct connections defer it while every dispatched request can still be accounted for.
                 val deferCancellation = deferDirectRequestCancellation
                 if (!deferCancellation) cancelRequestAdmission()
                 if (firstGoAway) discardPendingSubstream()
@@ -624,6 +625,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         override def onDownstreamFinish(cause: Throwable): Unit =
           if (!clientReadClosed) super.onDownstreamFinish(cause)
           else {
+            waitForRetirementResultConsumer = false // no terminal result can still be delivered to a cancelled outlet
             // Only close streams that are still queued here; a pushed response may already have reached the application.
             val discardedIds = buffer.iterator().asScala.map(_.streamId).toVector
             buffer.clear()
@@ -658,6 +660,20 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         failureOutput match {
           case Some(output) =>
             enqueueClientFailure(output(Http2LocalUploadFailure(streamId, cause, correlationAttributes)))
+          case None => false
+        }
+
+      override def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
+          excluded: Boolean): Boolean =
+        failureOutput match {
+          case Some(output) =>
+            val message =
+              if (excluded) "HTTP/2 connection retired before the peer processed this request"
+              else "HTTP/2 connection closed before a final response; the peer may have processed this request"
+            // Each caller owns its Throwable, including its mutable cause and suppressed exceptions.
+            val cause = new IllegalStateException(message) with NoStackTrace
+            waitForRetirementResultConsumer = true
+            enqueueClientFailure(output(Http2RetiredRequest(streamId, cause, correlationAttributes)))
           case None => false
         }
 
@@ -734,7 +750,13 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (clientReadClosed) {
           if (!closingClientStreams) {
             finishClientResponses()
-            if (activeStreamCount() == 0 && isClosed(substreamOut)) completeStage()
+            // Completing the stage also cancels the still-open request side. In a coupled application that
+            // cancellation can overtake the last per-request result on the response side. Let ordered response
+            // completion close the coupled application first. The existing read-drain deadline bounds an
+            // independent request source that stays open.
+            if (activeStreamCount() == 0 && isClosed(substreamOut) &&
+              (!waitForRetirementResultConsumer || isClosed(substreamIn)))
+              completeStage()
           }
           return
         }
