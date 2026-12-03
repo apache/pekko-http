@@ -120,9 +120,9 @@ incoming tunnel data separate without changing ordinary request-entity handling.
 Discarding or strictifying the request entity does not consume that source. Ordinary request-entity size limits
 apply to the request entity, not to the tunnel bytes.
 
-`accept` configures only outgoing bytes; it does not by itself consume the incoming source. The application owns
-that single-use source: consume it once in the tunnel flow or with a separate consumer. For a send-only tunnel,
-drain it once (for example, with `Sink.ignore`).
+`accept` configures only outgoing bytes; it does not by itself consume the incoming source. For an accepted tunnel,
+the application owns that single-use source: consume it once in the tunnel flow or with a separate consumer.
+For a send-only tunnel, drain it once (for example, with `Sink.ignore`).
 
 After deciding to accept the request, return the response made by calling the attribute value's `accept` method
 with the outgoing byte stream (a response entity in Scala or a Java DSL source in Java). The returned response

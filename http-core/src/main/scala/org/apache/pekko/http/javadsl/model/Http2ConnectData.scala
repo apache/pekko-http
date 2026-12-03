@@ -39,9 +39,9 @@ trait Http2ConnectData {
    * Response headers can be added. Changing the final status to a non-2xx response rejects the tunnel.
    *
    * This only configures outgoing tunnel bytes; it does not by itself consume incoming bytes.
-   * The application owns the single-use incoming source `getData()`. Consume it once in the tunnel flow
-   * or with a separate consumer. For a send-only tunnel, drain it once. Discarding or strictifying
-   * the ordinary request entity does not consume this source.
+   * For an accepted tunnel, the application owns the single-use incoming source `getData()`.
+   * Consume it once in the tunnel flow or with a separate consumer. For a send-only tunnel, drain it
+   * once. Discarding or strictifying the ordinary request entity does not consume this source.
    */
   def accept(outgoing: Source[ByteString, ?]): HttpResponse
 }
