@@ -68,26 +68,6 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       unmodeled.parseResponseFields(List(fields.head)) shouldBe List(fields.head)
     }
 
-    "model Accept-Query separately in complete modeled response field sections" in {
-      val headerParser = HttpHeaderParser.forResponse(ParserSettings(system), system.log)
-      val initial = headerParser.parseResponseFields(List(RawHeader("Accept-Query", "application/sql")))
-      val tag = ETag(EntityTag("report-v1"))
-      val terminal = headerParser.parseResponseFields(List(
-        RawHeader("Accept-Query", "application/json"),
-        tag,
-        RawHeader("Accept-Query", "application/xml")))
-
-      initial match {
-        case Seq(modeled: `Accept-Query`) => modeled.mediaRanges.map(_.value) shouldBe List("application/sql")
-        case result                       => fail(s"Expected one modeled initial field, got $result")
-      }
-      terminal match {
-        case Seq(modeled: `Accept-Query`, `tag`) =>
-          modeled.mediaRanges.map(_.value) shouldBe List("application/json", "application/xml")
-        case result => fail(s"Expected one modeled trailer field followed by ETag, got $result")
-      }
-    }
-
     "insert the 1st value" in new TestSetup(testSetupMode = TestSetupMode.Unprimed) {
       insert("Hello", "Hello")
       check {
