@@ -65,7 +65,7 @@ private[http2] class RequestRendering(
     val headerPairs = new VectorBuilder[(String, String)]()
     headerPairs += ":method" -> request.method.value
     headerPairs += ":scheme" -> request.uri.scheme
-    headerPairs += ":authority" -> request.uri.authority.toString
+    headerPairs += ":authority" -> HttpMessageRendering.renderRequestAuthority(request.uri.authority)
     headerPairs += ":path" -> request.uri.toHttpRequestTargetOriginForm.toString
     headerPairs
   }
@@ -110,6 +110,11 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
 /** INTERNAL API */
 @InternalApi
 private[http2] object HttpMessageRendering {
+
+  // RFC 9113 Section 8.3.1 excludes userinfo from the HTTP(S) :authority field.
+  def renderRequestAuthority(authority: Uri.Authority): String =
+    if (authority.userinfo.isEmpty) authority.toString
+    else authority.copy(userinfo = "").toString
 
   /**
    * Mutates `headerPairs` adding headers related to content (type and length).
