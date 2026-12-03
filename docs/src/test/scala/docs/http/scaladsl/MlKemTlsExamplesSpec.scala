@@ -17,8 +17,10 @@
 
 package docs.http.scaladsl
 
+import java.net.InetSocketAddress
 import java.security.KeyStore
-import javax.net.ssl.{ KeyManagerFactory, SSLContext, SSLEngine, TrustManagerFactory }
+import java.security.cert.CertificateException
+import javax.net.ssl.{ KeyManagerFactory, SSLContext, SSLEngine, SSLException, TrustManagerFactory }
 
 import scala.collection.immutable
 import scala.concurrent.{ Future, Promise }
@@ -30,10 +32,12 @@ import docs.http.MlKemTestCertificates
 import docs.http.javadsl
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
+import pekko.http.scaladsl.{ ClientTransport, ConnectionContext, Http, HttpsConnectionContext }
 import pekko.http.scaladsl.model.{ AttributeKeys, HttpRequest, HttpResponse }
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit.TestKit
+import pekko.util.ByteString
 import org.conscrypt.Conscrypt
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.concurrent.ScalaFutures
@@ -63,17 +67,32 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
 
   private val ClassicalGroups = List("x25519", "secp256r1")
 
-  /** Sends a request and reports what the server saw. */
-  private def exchange(
-      server: HttpsConnectionContext, client: HttpsConnectionContext, http2: Boolean = false): Future[Exchange] = {
-    val binding = Http().newServerAt("localhost", 0).enableHttps(server)
+  /**
+   * Connects to the given address whatever the host name of the request is, so that a test can change the name
+   * that the server's certificate is checked against without changing where the TCP connection goes.
+   */
+  private def connectingTo(address: InetSocketAddress): ClientConnectionSettings =
+    ClientConnectionSettings(system).withTransport(new ClientTransport {
+      override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+          implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+        ClientTransport.TCP.connectTo(address.getHostString, address.getPort, settings)
+    })
+
+  private def bind(server: HttpsConnectionContext): Http.ServerBinding =
+    Http().newServerAt("127.0.0.1", 0).enableHttps(server)
       .bind { request =>
         val tlsProtocol = request.attribute(AttributeKeys.sslSession).get.session.getProtocol
         Future.successful(HttpResponse(entity = s"${request.protocol.value} $tlsProtocol"))
       }.futureValue
-    val builder = Http().connectionTo("localhost").toPort(binding.localAddress.getPort)
+
+  /** Sends a request over a new connection to the server, checking its certificate against `hostName`. */
+  private def request(
+      binding: Http.ServerBinding, client: HttpsConnectionContext, http2: Boolean = false,
+      hostName: String = "localhost"): Future[Exchange] = {
+    val builder = Http().connectionTo(hostName).toPort(binding.localAddress.getPort)
       .withCustomHttpsConnectionContext(client)
-    val result = Source.single(HttpRequest(uri = "/"))
+      .withClientConnectionSettings(connectingTo(binding.localAddress))
+    Source.single(HttpRequest(uri = "/"))
       .via(if (http2) builder.http2() else builder.https())
       .runWith(Sink.head)
       .flatMap(_.entity.toStrict(5.seconds))
@@ -81,8 +100,58 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
         val Array(httpProtocol, tlsProtocol) = entity.data.utf8String.split(' ')
         Exchange(httpProtocol, tlsProtocol)
       }
+  }
+
+  /** Sends a request to a new server and reports what the server saw. */
+  private def exchange(
+      server: HttpsConnectionContext, client: HttpsConnectionContext, http2: Boolean = false): Future[Exchange] = {
+    val binding = bind(server)
+    val result = request(binding, client, http2)
     result.onComplete(_ => binding.unbind())
     result
+  }
+
+  private def causes(failure: Throwable): List[Throwable] =
+    Iterator.iterate(failure)(_.getCause).takeWhile(_ ne null).toList
+
+  /** Asserts that the TCP connection was made and the TLS handshake then failed, and returns the failures. */
+  private def tlsFailure(result: Future[Exchange]): List[Throwable] = {
+    val failure = result.failed.futureValue
+    val chain = causes(failure)
+    if (!chain.exists(_.isInstanceOf[SSLException])) fail(s"Expected a TLS failure but got $failure", failure)
+    chain
+  }
+
+  /**
+   * Asserts that the TLS handshake was refused with the given alert. The providers word their messages
+   * differently, but all of them name the alert.
+   */
+  private def refused(alert: String)(result: Future[Exchange]): Unit = {
+    val messages = tlsFailure(result).map(failure => String.valueOf(failure.getMessage).toLowerCase)
+    if (!messages.exists(_.contains(alert))) fail(s"Expected a $alert alert but got $messages")
+  }
+
+  /** The alert when the two sides have no key exchange group in common. */
+  private val noCommonGroup = refused("handshake_failure") _
+
+  /** The alert when the two sides have no TLS version in common. */
+  private val noCommonTlsVersion = refused("protocol_version") _
+
+  /** Asserts that the TLS handshake failed because the server's certificate does not match the host name. */
+  private def hostNameMismatch(result: Future[Exchange]): Unit = {
+    val certificateFailures = tlsFailure(result).collect { case failure: CertificateException => failure.getMessage }
+    certificateFailures should not be empty
+    (all(certificateFailures.map(_.toLowerCase)) should include).regex("subject ?alt(ernative )?name")
+  }
+
+  /** Checks host name verification on one listener: only the name that the certificate is checked against varies. */
+  private def verifiesHostName(server: HttpsConnectionContext, client: HttpsConnectionContext): Unit = {
+    val binding = bind(server)
+    try {
+      // the certificate is issued for localhost only
+      request(binding, client, hostName = "localhost").futureValue.tlsProtocol shouldEqual "TLSv1.3"
+      hostNameMismatch(request(binding, client, hostName = "other.example"))
+    } finally binding.unbind()
   }
 
   /** A client of the JDK's own TLS provider that only speaks TLS 1.2. */
@@ -201,13 +270,13 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
       }
 
       "fail the connection when the server only accepts ML-KEM groups and the client does not offer one" in {
-        exchange(server(mlKemGroups), client(ClassicalGroups)).failed.futureValue
-        exchange(requiringServer, client(ClassicalGroups)).failed.futureValue
+        noCommonGroup(exchange(server(mlKemGroups), client(ClassicalGroups)))
+        noCommonGroup(exchange(requiringServer, client(ClassicalGroups)))
       }
 
       "fail the connection when the client only offers ML-KEM groups and the server does not accept one" in {
-        exchange(server(ClassicalGroups), client(mlKemGroups)).failed.futureValue
-        exchange(server(ClassicalGroups), requiringClient).failed.futureValue
+        noCommonGroup(exchange(server(ClassicalGroups), client(mlKemGroups)))
+        noCommonGroup(exchange(server(ClassicalGroups), requiringClient))
       }
 
       "complete a request without ML-KEM when the preferring server meets a client that does not offer it" in {
@@ -219,13 +288,13 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
       }
 
       "refuse a TLS 1.2 client when requiring ML-KEM" in {
-        exchange(requiringServer, jdkTls12Client).failed.futureValue
+        noCommonTlsVersion(exchange(requiringServer, jdkTls12Client))
       }
 
       "refuse a TLS 1.2 server when requiring ML-KEM" in {
         // the server accepts a client that only prefers ML-KEM
         exchange(jdkTls12Server, client(preferMlKemGroups)).futureValue.tlsProtocol shouldEqual "TLSv1.2"
-        exchange(jdkTls12Server, requiringClient).failed.futureValue
+        noCommonTlsVersion(exchange(jdkTls12Server, requiringClient))
       }
 
       "complete an HTTP/2 request over an ML-KEM key exchange" in {
@@ -233,18 +302,17 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
       }
 
       "keep the named groups when HTTP/2 configures the engines for ALPN" in {
-        exchange(server(mlKemGroups), client(ClassicalGroups), http2 = true).failed.futureValue
-        exchange(server(ClassicalGroups), client(mlKemGroups), http2 = true).failed.futureValue
+        // the control: the same contexts complete an HTTP/2 request when their groups match
+        exchange(server(mlKemGroups), client(mlKemGroups), http2 = true).futureValue shouldEqual
+        Exchange("HTTP/2.0", "TLSv1.3")
+        exchange(server(ClassicalGroups), client(ClassicalGroups), http2 = true).futureValue shouldEqual
+        Exchange("HTTP/2.0", "TLSv1.3")
+        noCommonGroup(exchange(server(mlKemGroups), client(ClassicalGroups), http2 = true))
+        noCommonGroup(exchange(server(ClassicalGroups), client(mlKemGroups), http2 = true))
       }
 
       "verify the server's host name" in {
-        val binding = Http().newServerAt("localhost", 0).enableHttps(preferringServer)
-          .bind(_ => Future.successful(HttpResponse())).futureValue
-        try
-          // the certificate is issued for localhost only
-          Http().singleRequest(HttpRequest(uri = s"https://127.0.0.1:${binding.localAddress.getPort}/"),
-            connectionContext = requiringClient).failed.futureValue
-        finally binding.unbind()
+        verifiesHostName(preferringServer, requiringClient)
       }
     }
   }
@@ -316,12 +384,7 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
       }
 
       "verify the server's host name" in {
-        val binding = Http().newServerAt("localhost", 0).enableHttps(server)
-          .bind(_ => Future.successful(HttpResponse())).futureValue
-        try
-          Http().singleRequest(HttpRequest(uri = s"https://127.0.0.1:${binding.localAddress.getPort}/"),
-            connectionContext = client).failed.futureValue
-        finally binding.unbind()
+        verifiesHostName(server, client)
       }
     }
 
