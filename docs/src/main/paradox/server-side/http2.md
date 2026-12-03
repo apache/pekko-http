@@ -112,6 +112,47 @@ connection with `FLOW_CONTROL_ERROR`, as required by [RFC 9113 section 6.9.2](ht
 An overflow caused by a stream-specific `WINDOW_UPDATE` still affects only that stream. These rules also
 apply to the HTTP/2 client and do not change HTTP/1.1 fallback behavior.
 
+## Receive credit for independent streams
+
+An application may pause reading one request body while it handles another on the same HTTP/2 connection.
+To leave enough receive space for the other stream in that situation, set the number of paused streams to
+account for. The default is `0`, which keeps the existing flow-control policy.
+
+```hocon
+pekko.http.server.http2.incoming-flow-control-isolated-streams = 1
+```
+
+With a positive value `N`, Pekko HTTP divides `incoming-connection-level-buffer-size` into `N + 1` shares.
+The effective stream budget is the smaller of one share (rounded down) and
+`incoming-stream-level-buffer-size`. A paused stream's received bytes and outstanding stream credit together
+cannot use more than this effective stream budget.
+
+For either receive window, a refill grants the applicable budget minus buffered bytes and outstanding credit.
+The default policy refills when buffered bytes plus outstanding credit are strictly below half the configured budget
+(rounded down). With the opt-in policy, a refill is due when outstanding credit is at most half the space not
+occupied by buffered bytes (rounded down) and there is credit left to grant.
+
+[RFC 9113 section 6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2) defines a default initial
+stream window of 65,535 bytes. Endpoints can advertise a different initial stream window using
+`SETTINGS_INITIAL_WINDOW_SIZE`. Pekko HTTP starts receiving streams with the default and requires the effective
+budget to cover it with this policy. This is a Pekko HTTP sizing constraint, not a lower bound on an advertised
+stream window. On a server, `min-collect-strict-entity-size` must also be no greater than 65,535 so a request can
+reach the application using its initial credit. With the default connection buffer of 10 MB and stream buffer of
+512 kB, `N = 1` leaves the effective stream budget at 512 kB, but selects a different credit refill rule.
+
+Receive-credit headroom does not reserve stream slots or change the concurrency limit
+([RFC 9113 section 5.1.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.2)). When `N` active request
+streams have paused reads, another request on the same server connection still needs an available slot under
+`pekko.http.server.http2.max-concurrent-streams`. This requires a limit of at least `N + 1`, plus room for any
+other streams counting toward the limit.
+
+This bounds the receive buffers tracked by HTTP/2 flow control plus credit already advertised to the peer.
+It does not bound entity data after dispatch, including complete strict entities still queued for delivery,
+or framing buffers, TLS buffers, and other connection memory. A smaller effective stream
+budget may reduce per-stream throughput. HTTP/2 connection credit is shared: this option does not guarantee
+progress if more streams are paused, if application logic has a dependency cycle, or if the peer does not
+schedule the independent stream. It also does not change HTTP/1.1 behavior.
+
 ## Limiting the lifetime of connections
 
 Long-lived HTTP/2 connections, for example those used by gRPC, can lead to an uneven load distribution across

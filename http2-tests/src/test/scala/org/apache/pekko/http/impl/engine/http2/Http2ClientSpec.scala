@@ -1015,6 +1015,54 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "update receive credit and deliver another response while a response body is paused".inAssertAllStagesStopped(
+      new TestSetup {
+        override def settings: ClientConnectionSettings = ClientConnectionSettings("""
+          pekko.http.client.http2 {
+            incoming-connection-level-buffer-size = 131070
+            incoming-stream-level-buffer-size = 131070
+            incoming-flow-control-isolated-streams = 1
+          }
+          """)
+
+        user.emitRequest(Get("/stream"))
+        val first = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(first, endStream = false, Seq(RawHeader(":status", "200")))
+        val paused = user.expectResponse()
+        val chunk = ByteString("record " * 2048)
+        network.sendDATA(first, endStream = false, chunk)
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe (131070 - chunk.length)
+        network.remainingWindowForIncomingData(first) shouldBe (65535 - chunk.length)
+        network.sendDATA(first, endStream = false, chunk)
+        network.sendDATA(first, endStream = false, chunk)
+
+        user.emitRequest(Get("/independent"))
+        val second = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(second, endStream = false, Seq(RawHeader(":status", "200")))
+        val independent = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        // This ordinary entity needs more credit than is left on the paused stream.
+        val partOne = ByteString("a" * 12288)
+        val partTwo = ByteString("b" * 12288)
+        val bodySize = partOne.length + partTwo.length
+        network.remainingWindowForIncomingData(first) should be < bodySize
+        network.remainingWindowForIncomingData(second) should be >= bodySize
+        network.sendDATA(second, endStream = false, partOne)
+        network.sendDATA(second, endStream = true, partTwo)
+        independent.expectBytes(partOne ++ partTwo)
+        independent.expectComplete()
+
+        val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+        resumed.expectBytes(chunk ++ chunk ++ chunk)
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe 131070
+        network.remainingWindowForIncomingData(first) shouldBe 65535
+        network.sendDATA(first, endStream = true, ByteString("done"))
+        resumed.expectUtf8EncodedString("done")
+        resumed.expectComplete()
+      })
+
     "respect flow-control" should {
       "accept window updates when done sending the request".inAssertAllStagesStopped(new TestSetup {
         user.emitRequest(Get("/"))

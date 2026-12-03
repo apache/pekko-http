@@ -2222,6 +2222,90 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         }))
     }
 
+    "update receive credit and deliver another request while a request body is paused".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = ServerSettings("""
+          pekko.http.server.http2 {
+            incoming-connection-level-buffer-size = 131070
+            incoming-stream-level-buffer-size = 131070
+            incoming-flow-control-isolated-streams = 1
+          }
+          """).withServerHeader(None)
+
+        val upload = HttpRequest(HttpMethods.POST, "https://example.org/upload")
+        network.sendRequestHEADERS(1, upload, endStream = false)
+        val paused = user.expectRequest()
+        val chunk = ByteString("record " * 2048)
+        network.sendDATA(1, endStream = false, chunk)
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe (131070 - chunk.length)
+        network.remainingWindowForIncomingData(1) shouldBe (65535 - chunk.length)
+        network.sendDATA(1, endStream = false, chunk)
+        network.sendDATA(1, endStream = false, chunk)
+
+        network.sendRequestHEADERS(3, upload.withUri("https://example.org/independent"), endStream = false)
+        val independent = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+        // This ordinary entity needs more credit than is left on the paused stream.
+        val partOne = ByteString("a" * 12288)
+        val partTwo = ByteString("b" * 12288)
+        val bodySize = partOne.length + partTwo.length
+        network.remainingWindowForIncomingData(1) should be < bodySize
+        network.remainingWindowForIncomingData(3) should be >= bodySize
+        network.sendDATA(3, endStream = false, partOne)
+        network.sendDATA(3, endStream = true, partTwo)
+        independent.expectBytes(partOne ++ partTwo)
+        independent.expectComplete()
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+
+        val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+        resumed.expectBytes(chunk ++ chunk ++ chunk)
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe 131070
+        network.remainingWindowForIncomingData(1) shouldBe 65535
+        network.sendDATA(1, endStream = true, ByteString("done"))
+        resumed.expectUtf8EncodedString("done")
+        resumed.expectComplete()
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+      })
+
+    for ((policy, isolatedStreams, expectedStreamCredit) <- Seq(
+        ("without receive isolation", 0, 256 * 1024),
+        ("with receive isolation", 1, 192 * 1024))) {
+      s"replenish the advertised stream credit $policy" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(384 * 1024)
+              .withIncomingStreamLevelBufferSize(256 * 1024)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val request = HttpRequest(HttpMethods.POST, "https://example.org/receive-credit")
+          network.sendRequestHEADERS(1, request, endStream = false)
+          val received = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          network.sendDATA(1, endStream = false, ByteString("sample"))
+          received.expectUtf8EncodedString("sample")
+
+          network.expectWindowUpdate()
+          network.expectWindowUpdate()
+          // The probe returns the smaller of stream and connection credit.
+          network.remainingWindowForIncomingDataOnConnection should be > expectedStreamCredit
+          network.remainingWindowForIncomingData(1) shouldBe expectedStreamCredit
+
+          network.sendDATA(1, endStream = true, ByteString("done"))
+          received.expectUtf8EncodedString("done")
+          received.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
     "respect flow-control" should {
       "not exceed connection-level window while sending" in pending
       "not exceed stream-level window while sending" in pending
