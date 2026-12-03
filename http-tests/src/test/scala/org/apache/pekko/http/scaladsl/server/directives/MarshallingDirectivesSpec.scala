@@ -31,6 +31,7 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.unmarshalling._
 import pekko.testkit.EventFilter
+import pekko.util.ByteString
 
 import org.scalatest.Inside
 
@@ -185,6 +186,112 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           contentType shouldEqual json
           responseAs[String] shouldEqual """{"value":42}"""
         }
+      }
+    }
+
+    "negotiate declared character sets in Accept media ranges over HTTP/1.1" in {
+      val flowed = `text/plain`.withParams(Map("format" -> "flowed"))
+      val utf8 = flowed.withCharset(`UTF-8`)
+      val latin1 = flowed.withCharset(`ISO-8859-1`)
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)),
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+
+      val utf8Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      val latin1Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      for (range <- List("Text/Plain", "text/*")) {
+        val accept = RawHeader("Accept", s"""$range; ChArSeT="LaTiN1";q=0.8, $range;q=0.4""")
+        Get().addHeader(accept) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual latin1
+          responseAs[ByteString] shouldEqual latin1Bytes
+        }
+      }
+
+      val format = RawHeader("Accept",
+        "text/*;charset=ISO-8859-1;format=fixed;q=0.9, text/*;charset=ISO-8859-1;format=flowed;q=0.3, text/*;q=0.7")
+      val charset = RawHeader("Accept", "text/plain;charset=ISO-8859-1;q=0.8, text/plain;q=0.4")
+      val acceptCharset = RawHeader("Accept-Charset", "UTF-8, ISO-8859-1;q=0")
+      val controlHeaders = List(
+        List(format),
+        List(charset, acceptCharset),
+        List(RawHeader("Accept", "text/plain")))
+      for (fields <- controlHeaders) {
+        Get().withHeaders(fields) ~!> route ~> check {
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual utf8
+          responseAs[ByteString] shouldEqual utf8Bytes
+        }
+      }
+    }
+
+    "compare open and declared character sets without changing the existing open fallback over HTTP/1.1" in {
+      val plain = `text/plain`.withCharset(`ISO-8859-1`)
+      val html = `text/html`.withCharset(`UTF-8`)
+      val open = Marshaller.withOpenCharset(`text/html`)((value: String, charset) =>
+        HttpEntity(`text/html`.withCharset(charset), value))
+      val fixed = Marshaller.withFixedContentType(plain)((value: String) => HttpEntity(plain, value))
+      val route = complete(StatusCodes.OK, "café")(Marshaller.oneOf(open, fixed))
+      val onlyOpen = complete(StatusCodes.OK, "café")(open)
+
+      val accept = RawHeader("Accept",
+        "text/html;charset=ISO-8859-1;q=0.9, text/html;q=0.4, text/plain;charset=ISO-8859-1;q=0.8, text/plain;q=0.4")
+      Get().addHeader(accept) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual plain
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+      Get().withHeaders(List(accept, RawHeader("Accept-Charset", "ISO-8859-1"))) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual `text/html`.withCharset(`ISO-8859-1`)
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+
+      Get().addHeader(RawHeader("Accept", "text/html;charset=ISO-8859-1")) ~!> onlyOpen ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual html
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      }
+    }
+
+    "keep a zero-quality Accept exclusion ahead of a generic open-charset fallback over HTTP/1.1" in {
+      val marshaller = Marshaller.withOpenCharset(`text/html`)((value: String, charset) =>
+        HttpEntity(`text/html`.withCharset(charset), value))
+      val route = complete(StatusCodes.OK, "café")(marshaller)
+
+      Get().addHeader(RawHeader("Accept", "text/*;charset=UTF-8;q=0, text/*;q=0.5")) ~!> route ~> check {
+        status shouldEqual StatusCodes.NotAcceptable
+      }
+    }
+
+    "negotiate an explicitly rendered custom fixed charset over HTTP/1.1" in {
+      val utf8 = ContentType(MediaType.customWithFixedCharset(
+        "text", "plain", `UTF-8`, params = Map("charset" -> "UTF-8")))
+      val latin1 = ContentType(MediaType.customWithFixedCharset(
+        "text", "plain", `ISO-8859-1`, params = Map("Charset" -> "LaTiN1")))
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)),
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+
+      Get().addHeader(RawHeader("Accept", "text/plain;charset=ISO-8859-1;q=0.8, text/plain;q=0.4")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual `text/plain`.withCharset(`ISO-8859-1`)
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+    }
+
+    "retain unparameterized JSON representation behavior when Accept names a charset over HTTP/1.1" in {
+      val json = ContentTypes.`application/json`
+      val marshaller = Marshaller.withFixedContentType(json)((value: String) => HttpEntity(json, value))
+      val route = complete(StatusCodes.OK, """{"version":1}""")(marshaller)
+
+      Get().addHeader(RawHeader("Accept", "application/json;charset=UTF-8")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual json
+        responseAs[String] shouldEqual """{"version":1}"""
       }
     }
 
