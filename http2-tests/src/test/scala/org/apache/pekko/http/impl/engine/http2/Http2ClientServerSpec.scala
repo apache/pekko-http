@@ -59,16 +59,19 @@ import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.{ Attributes, Inlet, SinkShape, StreamTcpException, TLSClosing }
+import pekko.stream.{ Attributes, Inlet, SinkShape, StreamTcpException, SystemMaterializer, TLSClosing }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS }
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
 import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.EventFilter
+import pekko.testkit.ExplicitlyTriggeredScheduler
+import pekko.testkit.TestKit
 import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
+import com.typesafe.config.ConfigFactory
 import org.scalatest.concurrent.ScalaFutures
 
 class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
@@ -1135,35 +1138,55 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
     }
 
     "fail the entity rather than an already delivered response at the retirement deadline" in {
-      val http = Http()
-      val tail = Promise[ByteString]()
-      val seen = Promise[HttpResponse]()
-      val binding = http.newServerAt("127.0.0.1", 0).bindSync { _ =>
-        HttpResponse(StatusCodes.Accepted,
-          entity = HttpEntity(ContentTypes.`application/octet-stream`,
-            Source.single(ByteString("prefix")).concat(Source.future(tail.future))))
-      }.futureValue
+      val clientConfig = ConfigFactory.parseString(s"""
+        pekko.actor.provider = local
+        pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}"
+        pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+        pekko.coordinated-shutdown.run-by-jvm-shutdown-hook = off
+        """).withFallback(system.settings.config)
+      val clientSystem = ActorSystem("http2-retirement-entity-clock", clientConfig)
       try {
-        val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(1.second))
-        val flow = http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
-          .withClientConnectionSettings(settings)
-          .http2WithPriorKnowledgeAndRetirement()
-          .addAttributes(Attributes(ClientStreamIds.Limit(1)))
-        val (control, responsesDone) = Source.single(HttpRequest(uri = "/wait-for-body"))
-          .viaMat(flow)(Keep.right)
-          .toMat(Sink.foreach[HttpResponse] { response =>
-            val _ = seen.trySuccess(response)
-          })(Keep.both)
-          .run()
-        val response = seen.future.futureValue
-        response.status shouldBe StatusCodes.Accepted
-        control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
-        response.entity.toStrict(5.seconds).failed.futureValue shouldBe a[Http2RetirementTimeoutException]
-        responsesDone.futureValue shouldBe Done
-      } finally {
-        tail.trySuccess(ByteString.empty)
-        binding.terminate(1.second).futureValue
-      }
+        val clientMaterializer = SystemMaterializer(clientSystem).materializer
+        val scheduler = clientSystem.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler]
+        val completionTimeout = 1.second
+        val tail = Promise[ByteString]()
+        val seen = Promise[HttpResponse]()
+        val binding = Http().newServerAt("127.0.0.1", 0).bindSync { _ =>
+          HttpResponse(StatusCodes.Accepted,
+            entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              Source.single(ByteString("prefix")).concat(Source.future(tail.future))))
+        }.futureValue
+        try {
+          val settings =
+            ClientConnectionSettings(clientSystem).mapHttp2Settings(_.withCompletionTimeout(completionTimeout))
+          val flow = Http()(clientSystem).connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(settings)
+            .http2WithPriorKnowledgeAndRetirement()
+            .addAttributes(Attributes(ClientStreamIds.Limit(1)))
+          val (control, responsesDone) = Source.single(HttpRequest(uri = "/wait-for-body"))
+            .viaMat(flow)(Keep.right)
+            .toMat(Sink.foreach[HttpResponse] { response =>
+              val _ = seen.trySuccess(response)
+            })(Keep.both)
+            .run()(clientMaterializer)
+
+          val response = seen.future.futureValue
+          response.status shouldBe StatusCodes.Accepted
+          control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+          val consumed = ByteStringSinkProbe()(clientSystem)
+          val observed = response.entity.transformDataBytes(Flow[ByteString].alsoTo(consumed.sink))
+          val strictEntity = observed.toStrict(5.seconds)(clientMaterializer)
+          consumed.expectUtf8EncodedString("prefix")
+          strictEntity.value shouldBe None
+          // The actual retirement signal follows timer registration. Advance only after seeing the response.
+          scheduler.timePasses(completionTimeout)
+          strictEntity.failed.futureValue shouldBe a[Http2RetirementTimeoutException]
+          responsesDone.futureValue shouldBe Done
+        } finally {
+          tail.trySuccess(ByteString.empty)
+          binding.terminate(1.second).futureValue
+        }
+      } finally TestKit.shutdownActorSystem(clientSystem, verifySystemShutdown = true)
     }
   }
 
