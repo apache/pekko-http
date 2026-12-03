@@ -562,6 +562,9 @@ If a code is not predefined, both use the configured reason and entity semantics
 HTTP/2 applies custom registrations only within 100–599; a registration outside that range does not make it a valid HTTP/2 status.
 For compatibility, the HTTP/1.1 parser still honors explicitly registered three-digit status values outside that range.
 
+The Scala and Java examples below use `777` and therefore demonstrate HTTP/1.1 compatibility only.
+To register a custom final status for HTTP/2, use a non-predefined code in the 200–599 range.
+
 You can register custom status codes by configuring @apidoc[ParserSettings] like this:
 
 Scala
