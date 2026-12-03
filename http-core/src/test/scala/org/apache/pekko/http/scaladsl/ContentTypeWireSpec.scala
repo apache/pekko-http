@@ -44,7 +44,8 @@ class ContentTypeWireSpec extends PekkoSpecWithMaterializer {
       val binding = Await.result(
         Http().newServerAt(host, 0).withSettings(ServerSettings(system).withEnableHttp2(false)).bind { request =>
           request.entity.toStrict(timeout).map { entity =>
-            val rawLabel = request.headers.collectFirst { case header: RawHeader if header.is("x-label") => header.value }
+            val rawLabel =
+              request.headers.collectFirst { case header: RawHeader if header.is("x-label") => header.value }
             requests.ref ! ((entity.contentType, entity.data, rawLabel))
             HttpResponse(StatusCodes.NoContent)
           }
