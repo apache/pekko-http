@@ -300,9 +300,10 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       if (errorInfo eq null) {
         headerParser.resultHeader match {
           case EmptyHeader =>
+            val trailers = if (headers.isEmpty) Nil else headerParser.parseResponseFields(headers.reverse)
             val lastChunk =
-              if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk
-              else HttpEntity.LastChunk(extension, headers.reverse)
+              if (extension.isEmpty && trailers.isEmpty) HttpEntity.LastChunk
+              else HttpEntity.LastChunk(extension, trailers)
             emit(EntityChunk(lastChunk))
             emit(MessageEnd)
             setCompletionHandling(CompletionOk)

@@ -35,7 +35,9 @@ Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.o
 Preconditions that need an unavailable validator are skipped.
 
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
-it produces and on responses from the inner route.
+it produces and on responses from the inner route, except for successful `PUT` responses.
+On a successful `PUT`, the inner route may supply a validator only if the submitted representation data was saved unchanged
+and the validator describes the new representation. See [RFC 9110, Section 9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
 
 Since this directive requires the @apidoc[EntityTag] and `lastModified` time stamp for the resource as concrete arguments
 it is usually used quite deep down in the route structure (i.e. close to the leaf-level), where the exact resource

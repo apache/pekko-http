@@ -18,9 +18,15 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import org.apache.pekko
+import pekko.event.NoLogging
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
+import pekko.http.impl.engine.parsing.HttpHeaderParser
+import pekko.http.scaladsl.model.HttpEntity
+import pekko.http.scaladsl.model.headers.{ `Accept-Query`, ETag, EntityTag, RawHeader }
+import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.util.ByteString
+import com.typesafe.config.ConfigFactory
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -105,6 +111,30 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
         Set(Http2Blueprint.EmptyDataFrameThrottleName, Http2Blueprint.EmptyDataFrameNoEndStreamThrottleName)
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = false)) shouldEqual 1
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = true)) shouldEqual 1
+    }
+  }
+
+  "Http2ClientDemux" should {
+    "model repeated Accept-Query values once in a terminal field section" in {
+      val settings = ClientConnectionSettings(ConfigFactory.load())
+      val headerParser = HttpHeaderParser.forResponse(settings.parserSettings, NoLogging)
+      val demux = new Http2ClientDemux(settings.http2Settings, headerParser)
+      val tag = ETag(EntityTag("report-v1"))
+      val terminal = ParsedHeadersFrame(
+        streamId = 1,
+        endStream = true,
+        keyValuePairs = List(
+          "accept-query" -> RawHeader("accept-query", "application/json"),
+          "etag" -> tag,
+          "accept-query" -> RawHeader("accept-query", "application/xml")),
+        priorityInfo = None,
+        headerParseErrorDetails = None)
+
+      demux.wrapTrailingHeaders(terminal) match {
+        case Some(HttpEntity.LastChunk("", Seq(modeled: `Accept-Query`, `tag`))) =>
+          modeled.mediaRanges.map(_.value) shouldBe List("application/json", "application/xml")
+        case result => fail(s"Expected one modeled Accept-Query and ETag in LastChunk, got $result")
+      }
     }
   }
 

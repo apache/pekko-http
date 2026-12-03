@@ -67,11 +67,11 @@ private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, master
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
-    Some(LastChunk(extension = "",
-      headers.keyValuePairs.map {
-        case (name, value: HttpHeader) => value
-        case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
-      }.toList))
+    val fields = headers.keyValuePairs.map {
+      case (_, value: HttpHeader) => value
+      case (name, value)          => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
+    }.toList
+    Some(LastChunk(trailer = headerParser.parseResponseFields(fields)))
   }
 
   override def completionTimeout: FiniteDuration = http2Settings.completionTimeout
