@@ -17,14 +17,13 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
-import java.net.URI
-import java.net.http.{ HttpClient => JdkHttpClient, WebSocket => JdkWebSocket }
-import java.nio.ByteBuffer
-import java.util.concurrent.{ CompletableFuture, CompletionStage }
+import java.io.{ BufferedInputStream, InputStream }
+import java.net.Socket
+import java.nio.charset.StandardCharsets.US_ASCII
 
 import scala.concurrent.Promise
 import scala.concurrent.duration._
-import scala.jdk.FutureConverters._
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.http.impl.util.{ AddFutureAwaitResult, PekkoSpecWithMaterializer }
@@ -53,57 +52,74 @@ class WebSocketPongDuringStreamSpec extends PekkoSpecWithMaterializer(
       }.awaitResult(timeout)
 
       try {
-        val firstText = Promise[(String, Boolean)]()
-        val fullText = Promise[String]()
-        val pong = Promise[ByteString]()
-        val received = CompletableFuture.completedFuture[Void](null)
-        val listener = new JdkWebSocket.Listener {
-          private val text = new java.lang.StringBuilder
+        Using.resource(new Socket) { peer =>
+          peer.connect(binding.localAddress, timeout.toMillis.toInt)
+          peer.setSoTimeout(timeout.toMillis.toInt)
+          val input = new BufferedInputStream(peer.getInputStream)
+          val output = peer.getOutputStream
+          val opening =
+            s"GET / HTTP/1.1\r\nHost: 127.0.0.1:${binding.localAddress.getPort}\r\n" +
+            "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+          output.write(opening.getBytes(US_ASCII))
+          expectOpeningResponse(input)
 
-          override def onOpen(peer: JdkWebSocket): Unit = peer.request(1)
-
-          override def onText(peer: JdkWebSocket, data: CharSequence, last: Boolean): CompletionStage[Void] = {
-            val _ = text.append(data)
-            if (last || text.length() >= prefix.length) {
-              val _ = firstText.trySuccess(text.toString -> last)
-            }
-            if (last) {
-              val _ = fullText.trySuccess(text.toString)
-            }
-            peer.request(1)
-            received
-          }
-
-          override def onPong(peer: JdkWebSocket, data: ByteBuffer): CompletionStage[Void] = {
-            val _ = pong.trySuccess(ByteString.fromByteBuffer(data))
-            peer.request(1)
-            received
-          }
-
-          override def onError(peer: JdkWebSocket, error: Throwable): Unit = {
-            val _ = firstText.tryFailure(error)
-            val _ = fullText.tryFailure(error)
-            val _ = pong.tryFailure(error)
-          }
-        }
-
-        val uri = URI.create(s"ws://127.0.0.1:${binding.localAddress.getPort}/")
-        val peer = JdkHttpClient.newBuilder().version(JdkHttpClient.Version.HTTP_1_1).build().newWebSocketBuilder()
-          .connectTimeout(java.time.Duration.ofNanos(timeout.toNanos))
-          .buildAsync(uri, listener).asScala.awaitResult(timeout)
-        try {
-          firstText.future.awaitResult(timeout) shouldBe (prefix -> false)
-          val _ = peer.sendPing(ping.asByteBuffer).asScala.awaitResult(timeout)
-          pong.future.awaitResult(timeout) shouldBe ping
+          expectTextPart(input, ByteString(prefix), starts = true, ends = false)
+          output.write(WSTestUtils.frame(Protocol.Opcode.Ping, ping, fin = true, mask = true).toArray)
+          val expectedPong = ByteString(0x8A, 0x03, 0x31, 0x00, 0x7F)
+          ByteString(input.readNBytes(expectedPong.length)) shouldBe expectedPong
 
           // The data continuation cannot reach the server renderer before the peer has observed the Pong.
           val _ = tail.success(suffix)
-          fullText.future.awaitResult(timeout) shouldBe "hello world"
-        } finally peer.abort()
+          expectTextPart(input, ByteString(suffix), starts = false, ends = true)
+        }
       } finally {
         val _ = tail.trySuccess(suffix)
         val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
       }
     }
+  }
+
+  private def expectOpeningResponse(input: InputStream): Unit = {
+    val headers = new java.lang.StringBuilder
+    var lastBytes = 0
+    while (lastBytes != 0x0D0A0D0A && headers.length() < 4096) {
+      val octet = input.read()
+      octet should be >= 0
+      val _ = headers.append(octet.toChar)
+      lastBytes = (lastBytes << 8) | octet
+    }
+    lastBytes shouldBe 0x0D0A0D0A
+    val lines = headers.toString.linesIterator
+    lines.next() should startWith("HTTP/1.1 101 ")
+    val acceptName = "Sec-WebSocket-Accept:"
+    lines.filter(_.regionMatches(true, 0, acceptName, 0, acceptName.length))
+      .map(_.substring(acceptName.length).trim).toList shouldBe List("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+  }
+
+  // Observe only the small, unmasked text pieces in this scenario, without fixing their frame boundaries.
+  private def expectTextPart(input: InputStream, expected: ByteString, starts: Boolean, ends: Boolean): Unit = {
+    val bytes = ByteString.newBuilder
+    var remaining = expected.length
+    var expectedOpcode = if (starts) 0x01 else 0x00
+    var finished = false
+    var fragmentsLeft = 16
+    while (if (ends) !finished else remaining > 0) {
+      fragmentsLeft should be > 0
+      fragmentsLeft -= 1
+      val header = ByteString(input.readNBytes(2))
+      header.length shouldBe 2
+      (header(0) & 0x7F) shouldBe expectedOpcode
+      val size = header(1) & 0xFF
+      size should be <= remaining
+      val fragment = ByteString(input.readNBytes(size))
+      fragment.length shouldBe size
+      bytes ++= fragment
+      remaining -= size
+      finished = (header(0) & 0x80) != 0
+      if (!ends) finished shouldBe false
+      expectedOpcode = 0x00
+    }
+    bytes.result() shouldBe expected
   }
 }
