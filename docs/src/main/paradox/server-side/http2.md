@@ -135,6 +135,12 @@ stream window. On a server, `min-collect-strict-entity-size` must also be no gre
 reach the application using its initial credit. With the default connection buffer of 10 MB and stream buffer of
 512 kB, `N = 1` leaves the effective stream budget at 512 kB, but selects a different credit refill rule.
 
+Receive-credit headroom does not reserve stream slots or change the concurrency limit
+([RFC 9113 section 5.1.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.2)). When `N` active request
+streams have paused reads, another request on the same server connection still needs an available slot under
+`pekko.http.server.http2.max-concurrent-streams`. This requires a limit of at least `N + 1`, plus room for any
+other streams counting toward the limit.
+
 This bounds the receive buffers tracked by HTTP/2 flow control plus credit already advertised to the peer.
 It does not bound entity data after dispatch, including complete strict entities still queued for delivery,
 or framing buffers, TLS buffers, and other connection memory. A smaller effective stream
