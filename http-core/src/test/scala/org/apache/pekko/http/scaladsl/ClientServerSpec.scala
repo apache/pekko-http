@@ -13,8 +13,9 @@
 
 package org.apache.pekko.http.scaladsl
 
-import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter }
+import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter, StringWriter }
 import java.net.{ BindException, Socket }
+import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.{ KeyStore, SecureRandom }
 import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicLong
@@ -23,7 +24,8 @@ import javax.net.ssl.{ SNIMatcher, SNIServerName, SSLContext, SSLEngine, TrustMa
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future, Promise }
-import scala.util.{ Success, Try }
+import scala.jdk.CollectionConverters._
+import scala.util.{ Success, Try, Using }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -55,6 +57,58 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
   import system.dispatcher
 
   "The HTTP/1.1 connection" should {
+    "coordinate Expect: 100-continue before an HTTP/1.1 upload sends its body" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bind { request =>
+        if (request.headers.exists(h => h.is("x-upload-mode") && h.value == "allow"))
+          request.entity.toStrict(timeout).map(entity => HttpResponse(entity = entity))
+        else Future.successful(HttpResponse(StatusCodes.Forbidden, entity = "upload denied"))
+      }.awaitResult(timeout)
+
+      def withUpload(mode: String)(verify: (BufferedReader, BufferedWriter) => Unit): Unit =
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val reader = new BufferedReader(new InputStreamReader(socket.getInputStream, US_ASCII))
+          val writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream, US_ASCII))
+          writer.write(
+            s"POST /upload HTTP/1.1\r\nHost: $host\r\nExpect: 100-continue\r\nX-Upload-Mode: $mode\r\n" +
+            "Content-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\n")
+          writer.flush()
+          verify(reader, writer)
+        }
+
+      def expectHead(reader: BufferedReader, status: Int): Unit = {
+        reader.readLine() should startWith(s"HTTP/1.1 $status ")
+        val headerEnd = Iterator.continually(reader.readLine()).find(line => line == null || line.isEmpty)
+        headerEnd shouldBe Some("")
+      }
+
+      def readToClose(reader: BufferedReader): String = {
+        val body = new StringWriter()
+        val _ = reader.transferTo(body)
+        body.toString
+      }
+
+      try {
+        // No request body or client EOF is needed for a final response determined by the headers.
+        withUpload("deny") { (reader, _) =>
+          expectHead(reader, 403)
+          readToClose(reader) shouldBe "upload denied"
+        }
+        withUpload("allow") { (reader, writer) =>
+          expectHead(reader, 100)
+          writer.write("report")
+          writer.flush()
+          expectHead(reader, 200)
+          readToClose(reader) shouldBe "report"
+        }
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val etag = headers.ETag("edition-1")
@@ -98,6 +152,99 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         requests.sendComplete()
         responses.pull().awaitResult(timeout) shouldBe None
       } finally responses.cancel()
+    }
+
+    "preserve cache metadata and the entity on ordinary responses" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val expiresAt = DateTime(2030, 8, 25, 9, 12, 29)
+      val freshness: List[HttpHeader] = List(
+        headers.`Cache-Control`(headers.CacheDirectives.`max-age`(120)), headers.Expires(expiresAt))
+
+      val handler = Flow[HttpRequest].map { request =>
+        val responseHeaders = if (request.uri.path == Uri.Path("/cached")) Age(0L) :: freshness else freshness
+        HttpResponse(headers = responseHeaders, entity = "current edition")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        for ((uri, expectedAge) <- List("/cached" -> Some(0L), "/direct" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[Age].map(_.deltaSeconds) shouldBe expectedAge
+          response.headers.count(_.is("age")) shouldBe expectedAge.size
+          response.header[headers.`Cache-Control`].map(_.directives) shouldBe
+          Some(Seq(headers.CacheDirectives.`max-age`(120)))
+          response.header[headers.Expires].map(_.date) shouldBe Some(expiresAt)
+          body shouldBe ByteString("current edition")
+        }
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
+    }
+
+    "expose repeated Accept-Query field lines on a bound HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val host = "127.0.0.1"
+      val advertised = List(
+        headers.`Accept-Query`(MediaTypes.`text/xml`),
+        Age(0),
+        headers.`Accept-Query`(MediaTypes.`application/json`))
+      val binding = Http().newServerAt(host, 0)
+        .withSettings(ServerSettings(system).withEnableHttp2(false))
+        .bindSync(_ => HttpResponse(headers = advertised, entity = "query ready"))
+        .awaitResult(timeout)
+      try {
+        val defaultSettings = ClientConnectionSettings(system)
+        val connection = Http().connectionTo(host).toPort(binding.localAddress.getPort)
+        def receive(settings: ClientConnectionSettings): (HttpResponse, ByteString) =
+          Source.single(HttpRequest(GET, "/reports"))
+            .via(connection.withClientConnectionSettings(settings).http())
+            .mapAsync(1) { response =>
+              response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+            }
+            .runWith(Sink.head)
+            .awaitResult(timeout)
+
+        val (response, body) = receive(defaultSettings)
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.status shouldBe StatusCodes.OK
+        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some("text/xml")
+        val formats = response.headers[headers.`Accept-Query`].flatMap(_.mediaRanges).map(_.value)
+        formats shouldBe List("text/xml", "application/json")
+        val javaHeaders = response.getHeaders(classOf[pekko.http.javadsl.model.headers.AcceptQuery]).asScala
+        javaHeaders.map(_.value()).toList shouldBe List("text/xml", "application/json")
+        val relevantHeaders = response.headers
+          .filter(h => h.is("accept-query") || h.is("age"))
+          .map(h => h.lowercaseName -> h.value)
+        relevantHeaders shouldBe List("accept-query" -> "text/xml", "age" -> "0", "accept-query" -> "application/json")
+        body shouldBe ByteString("query ready")
+
+        val unmodeledParser = defaultSettings.parserSettings.withModeledHeaderParsing(false)
+        val (unmodeled, unmodeledBody) = receive(defaultSettings.withParserSettings(unmodeledParser))
+        unmodeled.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        unmodeled.status shouldBe StatusCodes.OK
+        unmodeled.headers[headers.`Accept-Query`] shouldBe empty
+        val rawValues = unmodeled.headers.filter(_.is("accept-query")).map {
+          case h: headers.RawHeader => h.value
+          case other                => fail(s"Expected a raw Accept-Query header, got $other")
+        }
+        rawValues shouldBe List("text/xml", "application/json")
+        unmodeledBody shouldBe ByteString("query ready")
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
     }
 
     "preserve request data chunk extensions over HTTP/1.1" in Utils.assertAllStagesStopped {
@@ -196,6 +343,42 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
           (StatusCodes.OK, HttpProtocols.`HTTP/1.1`, name)
         }
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
+    "preserve application-selected Accept-Ranges advice over HTTP/1.1" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val advice = Map(
+        Uri.Path("/bytes") -> headers.`Accept-Ranges`(headers.RangeUnits.Bytes),
+        Uri.Path("/none") -> headers.`Accept-Ranges`())
+
+      val handler = Flow[HttpRequest].map { request =>
+        HttpResponse(headers = advice.get(request.uri.path).toList, entity = "Report ready")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        for ((uri, expected) <- List("/bytes" -> Some("bytes"), "/none" -> Some("none"), "/omitted" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[headers.`Accept-Ranges`].map(_.value) shouldBe expected
+          response.headers.filter(_.is("accept-ranges")).map(_.value) shouldBe expected.toList
+          body shouldBe ByteString("Report ready")
+        }
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
     }
 
     "preserve GET response bodies on a connection reused for HEAD" in Utils.assertAllStagesStopped {
