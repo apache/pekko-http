@@ -156,8 +156,14 @@ Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.h
 [HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) can carry trailing fields after the message content.
 HTTP/2 sends trailers in a separate field block, not with `Transfer-Encoding: chunked`.
 
-Apache Pekko HTTP currently doesn't expose the trailing headers of the request. For the response, you can either
-model the trailing headers as the @scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
+For an incoming request with a chunked entity, consume its @scala[`chunks`]@java[`getChunks()`] stream. The final chunk
+contains any received trailer fields, separately from the initial headers and after the content.
+@scala[Read `LastChunk.trailer`.]@java[Check `ChunkStreamPart.isLastChunk()` and call `getTrailerHeaders()` on that part.]
+Consume content and trailers in the same subscription. The byte-only @scala[`dataBytes`]@java[`getDataBytes()`] stream
+does not expose trailers. Strict and known-empty request entities do not expose trailers.
+
+For a response, you can either model the trailing headers as the
+@scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
 of a @scala[@scaladoc[HttpEntity.Chunked](org.apache.pekko.http.scaladsl.model.HttpEntity.Chunked)]@java[chunked] response entity, or use the
 @apidoc[trailer](AttributeKeys$) attribute:
 

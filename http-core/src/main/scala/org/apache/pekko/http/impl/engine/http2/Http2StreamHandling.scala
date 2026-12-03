@@ -48,6 +48,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit
   def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
       correlationAttributes: Map[AttributeKey[?], ?]): Unit
+
+  def dispatchSubstream(subStream: Http2SubStream): Unit =
+    dispatchSubstream(subStream.initialHeaders, subStream.data, subStream.correlationAttributes)
+
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -507,9 +511,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         correlationAttributes: Map[AttributeKey[?], ?],
         nextStateStream: IncomingStreamBuffer => StreamState): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource)
+      val requestTrailers = if (isServer) OptionVal.Some(new IncomingRequestTrailers) else OptionVal.None
+      val buffer = new IncomingStreamBuffer(streamId, subSource, requestTrailers)
       if (initialData.nonEmpty) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData)) // fabricate frame
-      dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
+      dispatchSubstream(Http2SubStream(
+        headers, OptionVal.None, Right(Source.fromGraph(subSource.source)), correlationAttributes, requestTrailers))
       nextStateStream(buffer)
     }
 
@@ -884,7 +890,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
+  class IncomingStreamBuffer(
+      streamId: Int,
+      outlet: SubSourceOutlet[Any],
+      requestTrailers: OptionVal[IncomingRequestTrailers]) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
@@ -912,6 +921,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * connection window and every stream on the connection eventually stalls.
      */
     private def discardBuffer(): Unit = {
+      if (requestTrailers.isDefined) requestTrailers.get.discardPending()
       totalBufferedData -= buffer.length
       buffer = ByteString.empty
     }
@@ -943,10 +953,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
       trailingHeaders = wrapTrailingHeaders(headers)
-      if (headers.endStream)
+      if (headers.endStream) {
+        if (requestTrailers.isDefined) requestTrailers.get.record(headers)
         // simulate end stream by empty dataframe
         onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty))
-      else
+      } else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
     def onRstStreamFrame(rst: RstStreamFrame): Unit = {
@@ -977,6 +988,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               outlet.complete()
             }
           case None =>
+            if (requestTrailers.isDefined) requestTrailers.get.publish()
             outlet.complete()
         }
 

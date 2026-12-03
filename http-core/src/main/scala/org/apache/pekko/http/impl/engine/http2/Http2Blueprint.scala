@@ -13,6 +13,8 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import java.util.concurrent.atomic.AtomicReference
+
 import scala.concurrent.duration.{ Duration, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.util.Success
@@ -43,7 +45,18 @@ import pekko.http.scaladsl.settings.{
 }
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source }
-import pekko.stream.{ BidiShape, Graph, RateExceededException, StreamTcpException, ThrottleMode }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
+import pekko.stream.{
+  Attributes,
+  BidiShape,
+  FlowShape,
+  Graph,
+  Inlet,
+  Outlet,
+  RateExceededException,
+  StreamTcpException,
+  ThrottleMode
+}
 import pekko.util.Helpers.toRootLowerCase
 import pekko.util.{ ByteString, OptionVal }
 
@@ -57,7 +70,15 @@ private[http2] case class Http2SubStream(
     // or streaming as the LastChunk of a chunked data stream
     trailingHeaders: OptionVal[ParsedHeadersFrame],
     data: Either[ByteString, Source[Any /* ByteString | HttpEntity.ChunkStreamPart */, Any]],
-    correlationAttributes: Map[AttributeKey[?], ?]) {
+    correlationAttributes: Map[AttributeKey[?], ?],
+    private val requestTrailers: OptionVal[IncomingRequestTrailers]) {
+  def this(
+      initialHeaders: ParsedHeadersFrame,
+      trailingHeaders: OptionVal[ParsedHeadersFrame],
+      data: Either[ByteString, Source[Any, Any]],
+      correlationAttributes: Map[AttributeKey[?], ?]) =
+    this(initialHeaders, trailingHeaders, data, correlationAttributes, OptionVal.None)
+
   def streamId: Int = initialHeaders.streamId
   def hasEntity: Boolean = !initialHeaders.endStream
 
@@ -75,7 +96,8 @@ private[http2] case class Http2SubStream(
     copy(
       initialHeaders = initialHeaders.copy(endStream = true),
       trailingHeaders = OptionVal.None,
-      data = Left(ByteString.empty))
+      data = Left(ByteString.empty),
+      requestTrailers = OptionVal.None)
 
   /**
    * Create the request entity (when we're the server) or response entity (when we're the client) for this substream
@@ -95,10 +117,9 @@ private[http2] case class Http2SubStream(
           if (contentTypeOption.isEmpty) HttpEntity.Empty
           else HttpEntity.Strict(contentType, ByteString.empty)
         } else {
-          val chunkSource: Source[HttpEntity.ChunkStreamPart, Any] = data.map {
-            case b: ByteString                 => HttpEntity.Chunk(b)
-            case p: HttpEntity.ChunkStreamPart => p
-            case x                             => throw new IllegalStateException(s"Only ByteString or ChunkStreamPart expected but got $x")
+          val chunkSource = requestTrailers match {
+            case OptionVal.Some(trailers) => data.via(new Http2SubStream.RequestChunks(trailers))
+            case OptionVal.None           => data.map(Http2SubStream.toChunkStreamPart)
           }
           HttpEntity.Chunked(contentType, chunkSource)
         }
@@ -110,6 +131,44 @@ private[http2] case class Http2SubStream(
 }
 @InternalApi
 private[http2] object Http2SubStream {
+  def apply(
+      initialHeaders: ParsedHeadersFrame,
+      trailingHeaders: OptionVal[ParsedHeadersFrame],
+      data: Either[ByteString, Source[Any, Any]],
+      correlationAttributes: Map[AttributeKey[?], ?]): Http2SubStream =
+    new Http2SubStream(initialHeaders, trailingHeaders, data, correlationAttributes)
+
+  private def toChunkStreamPart(value: Any): HttpEntity.ChunkStreamPart = value match {
+    case b: ByteString                 => HttpEntity.Chunk(b)
+    case p: HttpEntity.ChunkStreamPart => p
+    case x                             => throw new IllegalStateException(s"Only ByteString or ChunkStreamPart expected but got $x")
+  }
+
+  private final class RequestChunks(trailers: IncomingRequestTrailers)
+      extends GraphStage[FlowShape[Any, HttpEntity.ChunkStreamPart]] {
+    private val in = Inlet[Any]("Http2RequestChunks.in")
+    private val out = Outlet[HttpEntity.ChunkStreamPart]("Http2RequestChunks.out")
+    override val shape: FlowShape[Any, HttpEntity.ChunkStreamPart] = FlowShape(in, out)
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) with InHandler with OutHandler {
+        override def onPull(): Unit = pull(in)
+        override def onPush(): Unit = push(out, toChunkStreamPart(grab(in)))
+        override def onUpstreamFinish(): Unit =
+          trailers.takeLastChunk() match {
+            case OptionVal.Some(chunk) => emit(out, chunk, () => completeStage())
+            case OptionVal.None        => completeStage()
+          }
+
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          trailers.abandon()
+          super.onDownstreamFinish(cause)
+        }
+
+        setHandlers(in, out, this)
+      }
+  }
+
   def apply(entity: HttpEntity, headers: ParsedHeadersFrame, trailingHeaders: OptionVal[ParsedHeadersFrame],
       correlationAttributes: Map[AttributeKey[?], ?] = Map.empty): Http2SubStream = {
     val data =
@@ -119,6 +178,40 @@ private[http2] object Http2SubStream {
         case x                             => Right(x.dataBytes)
       }
     Http2SubStream(headers, trailingHeaders, data, correlationAttributes)
+  }
+}
+
+/** Detached terminal metadata that does not keep the connection stage alive. */
+private[http2] final class IncomingRequestTrailers extends AtomicReference[Seq[(String, AnyRef)]](Nil) {
+  // Only the demux writes pending. The atomic slot is empty (Nil), published, or closed (null).
+  private var pending: Seq[(String, AnyRef)] = Nil
+
+  // The HPACK stage has already decoded and modeled these fields.
+  def record(headers: ParsedHeadersFrame): Unit =
+    if (headers.headerParseErrorDetails.isEmpty && headers.keyValuePairs.nonEmpty)
+      pending = headers.keyValuePairs
+
+  def discardPending(): Unit = pending = Nil
+
+  // Do not publish until the raw body is about to complete normally.
+  def publish(): Unit = {
+    val fields = pending
+    pending = Nil
+    if (fields.nonEmpty) {
+      val _ = compareAndSet(Nil, fields) // The application can have abandoned its chunk stream already.
+    }
+  }
+
+  def abandon(): Unit = set(null)
+
+  def takeLastChunk(): OptionVal[HttpEntity.LastChunk] = {
+    val received = getAndSet(null)
+    if ((received eq null) || received.isEmpty) OptionVal.None
+    else {
+      val trailers = received.collect { case (_, header: HttpHeader) => header }
+      if (trailers.isEmpty) OptionVal.None
+      else OptionVal.Some(HttpEntity.LastChunk(trailer = trailers))
+    }
   }
 }
 

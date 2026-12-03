@@ -93,7 +93,7 @@ private[http2] class Http2ServerDemux(
     upgraded: Boolean,
     requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
     extends Http2Demux(http2Settings, initialRemoteSettings, upgraded, isServer = true) {
-  // We don't provide access to incoming trailing request headers on the server side
+  // Request trailers are projected from separate metadata only for a modeled chunk stream.
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
   override def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = requestParser match {
@@ -569,6 +569,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
         bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+
+      override def dispatchSubstream(subStream: Http2SubStream): Unit =
+        bufferedSubStreamOutput.push(subStream)
 
       // -----------------------------------------------------------------
       override def onAllStreamsClosed(): Unit = completeIfDone()
