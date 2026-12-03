@@ -59,7 +59,8 @@ successfully modeled field line as a separate header object. The typed lookup
 Use @scala[`response.headers[T]`]@java[`response.getHeaders(headerClass)`] to read all matching modeled headers in response order.
 
 For a valid [`Accept-Query`](https://www.rfc-editor.org/rfc/rfc10008.html#section-3) field, the HTTP/1.1 client
-combines the lines in the same response field section into one modeled header, preserving media range order. Use
+combines the lines in the initial response header section into one modeled header, preserving media range order.
+Send Accept-Query in that section, not as a trailer. Use
 @scala[the modeled `Accept-Query` type for `T` and read the header's `mediaRanges`]
 @java[`AcceptQuery.class` and read the header's `getMediaRanges()`].
 
