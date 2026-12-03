@@ -199,7 +199,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (stream.initialHeaders.endStream) {
         updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes),
           "handleOutgoingCreatedAndFinished")
-        if (malformedRequest) resetMalformedRequestStream(stream.streamId)
+        if (malformedRequest) retireMalformedRequestStream(stream.streamId)
       } else {
         if (malformedRequest) malformedRequestStreamIds += stream.streamId
         val outStream = OutStream(stream)
@@ -229,20 +229,27 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
   def handleOutgoingEnded(streamId: Int): Unit = {
     updateState(streamId, _.handleOutgoingEnded(), "handleOutgoingEnded")
-    if (malformedRequestStreamIds.remove(streamId)) resetMalformedRequestStream(streamId)
+    if (malformedRequestStreamIds.remove(streamId)) retireMalformedRequestStream(streamId)
   }
 
   /**
-   * Called once the 400 response to a malformed request has been handed to the multiplexer. If the peer has not
-   * finished its request the stream is still open for it, so it is reset with `PROTOCOL_ERROR` (RFC 9113 section
-   * 8.1.1). Nothing is sent if the peer has already ended its request, whether the response closed the stream or
-   * data of the request is still buffered here (see `StreamState.peerEndedStream`).
+   * Called once the 400 response to a malformed request has been handed to the multiplexer. Two things are decided
+   * here, independently of each other:
+   *
+   *  - On the wire: if the peer has not finished its request the stream is still open for it, so it is reset with
+   *    `PROTOCOL_ERROR` (RFC 9113 section 8.1.1). Nothing is sent if the peer has already ended its request (see
+   *    `StreamState.peerEndedStream`).
+   *  - Locally: the request was rejected before it reached the application, so nobody will ever read its entity.
+   *    Whatever is left of the stream is released here in either case, including request data that is still buffered,
+   *    instead of being kept until that data is read.
    */
-  private def resetMalformedRequestStream(streamId: Int): Unit =
-    if (!streamFor(streamId).peerEndedStream) {
-      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
-      updateState(streamId, { state => state.shutdown(); Closed }, "resetMalformedRequestStream")
+  private def retireMalformedRequestStream(streamId: Int): Unit = {
+    val state = streamFor(streamId)
+    if (state != Closed) {
+      if (!state.peerEndedStream) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      updateState(streamId, { state => state.shutdown(); Closed }, "retireMalformedRequestStream")
     }
+  }
 
   def handleOutgoingFailed(streamId: Int, cause: Throwable): Unit =
     updateState(streamId, _.handleOutgoingFailed(cause), "handleOutgoingFailed")
@@ -636,15 +643,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
       res match {
         case PullFrameResult.SendFrame(lastFrame, _)
-            if outStream.isDone && malformedRequestStreamIds.remove(outStream.streamId) &&
-            !nextState.peerEndedStream =>
-          // The 400 response to a malformed request ends with this frame while the peer is still sending its request:
-          // reset the stream right after the frame (see `resetMalformedRequestStream`). This runs while the
-          // multiplexer is pulling the frame, so the RST_STREAM is returned with the frame instead of being pushed.
+            if outStream.isDone && malformedRequestStreamIds.remove(outStream.streamId) && nextState != Closed =>
+          // The 400 response to a malformed request ends with this frame: retire the stream as described on
+          // `retireMalformedRequestStream`. This runs while the multiplexer is pulling the frame, so an RST_STREAM
+          // is returned with the frame instead of being pushed.
           nextState.shutdown()
-          (Closed,
-            PullFrameResult.SendFrameAndTrailer(lastFrame,
-              RstStreamFrame(outStream.streamId, ErrorCode.PROTOCOL_ERROR)))
+          if (nextState.peerEndedStream) (Closed, res)
+          else
+            (Closed,
+              PullFrameResult.SendFrameAndTrailer(lastFrame,
+                RstStreamFrame(outStream.streamId, ErrorCode.PROTOCOL_ERROR)))
         case _ => (nextState, res)
       }
     }

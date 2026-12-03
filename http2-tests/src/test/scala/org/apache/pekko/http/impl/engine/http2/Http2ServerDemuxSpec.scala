@@ -320,6 +320,71 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    Seq("without a body" -> ByteString.empty, "with a body" -> ByteString("bad request")).foreach {
+      case (description, responseData) =>
+        s"release the buffered data of a malformed request the peer has ended, after a 400 $description" in {
+          val initialWindow = Http2Protocol.InitialWindowSize
+          // With this limit the connection-level window is only topped up once less than `initialWindow` bytes are
+          // outstanding or buffered, and the size of the update shows how many bytes are still counted as buffered.
+          val settings = Http2ServerSettings("")
+            .withIncomingConnectionLevelBufferSize(2 * initialWindow)
+            .withMinCollectStrictEntitySize(0)
+          val bidi = BidiFlow.fromGraph(new Http2ServerDemux(settings, Nil, upgraded = false))
+          val ((responses, (outgoing, incoming)), requests) = TestSource[Http2SubStream]()
+            .viaMat(bidi.joinMat(Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(
+              Keep.both))(Keep.right))(Keep.both)
+            .toMat(TestSink[Http2SubStream]())(Keep.both)
+            .run()
+
+          def expectNothingBeforePingAck(marker: String): Unit = {
+            incoming.sendNext(PingFrame(ack = false, ByteString(marker)))
+            outgoing.expectNext() shouldBe PingFrame(ack = true, ByteString(marker))
+          }
+          def requestHeaders(streamId: Int): ParsedHeadersFrame =
+            ParsedHeadersFrame(streamId, endStream = false,
+              Seq(":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> "/upload"),
+              None, None)
+
+          try {
+            outgoing.request(10)
+            requests.request(2)
+            val serverSettings = outgoing.expectNext().asInstanceOf[SettingsFrame]
+            incoming.sendNext(SettingsFrame(Nil))
+            incoming.sendNext(SettingsAckFrame(serverSettings.settings))
+            outgoing.expectNext() shouldBe SettingsAckFrame(Nil)
+
+            // the peer ends the request, whose entity is never read, as for a request that is rejected as malformed
+            val requestData = ByteString("0123456789")
+            incoming.sendNext(requestHeaders(1))
+            requests.expectNext().initialHeaders shouldBe requestHeaders(1)
+            incoming.sendNext(DataFrame(1, endStream = true, requestData))
+            expectNothingBeforePingAck("buffered")
+
+            // the 400 that `RequestErrorFlow` generates for a malformed request
+            val response = ParsedHeadersFrame(1, endStream = responseData.isEmpty, Seq(":status" -> "400"), None, None)
+            responses.sendNext(Http2SubStream(response, OptionVal.None, Left(responseData),
+              Map(RequestErrorFlow.MalformedRequestKey -> RequestErrorFlow.MalformedRequest)))
+            outgoing.expectNext() shouldBe response
+            if (responseData.nonEmpty) outgoing.expectNext() shouldBe DataFrame(1, endStream = true, responseData)
+            // the peer had ended the request, so no RST_STREAM follows the response
+            expectNothingBeforePingAck("answered")
+
+            // One more byte on another stream leaves less than `initialWindow` bytes outstanding or buffered only if
+            // the 10 bytes of the rejected request are not counted any more. The update gives back those 10 bytes
+            // on top of the other half of the limit.
+            incoming.sendNext(requestHeaders(3))
+            requests.expectNext().initialHeaders shouldBe requestHeaders(3)
+            incoming.sendNext(DataFrame(3, endStream = false, ByteString("x")))
+            outgoing.expectNext() shouldBe
+            WindowUpdateFrame(Http2Protocol.NoStreamId, initialWindow + requestData.length)
+            expectNothingBeforePingAck("released")
+          } finally {
+            outgoing.cancel()
+            requests.cancel()
+          }
+        }
+    }
+
     "release only the response on the stream granted more send credit" in {
       val bidi = BidiFlow.fromGraph(new Http2ServerDemux(Http2ServerSettings(""), Nil, upgraded = false))
       val ((responses, (outgoingFrames, incomingFrames)), requests) = TestSource[Http2SubStream]()
