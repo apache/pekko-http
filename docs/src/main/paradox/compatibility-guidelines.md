@@ -79,7 +79,8 @@ Java
 Scala
 :   ```scala
     org.apache.pekko.http.ServerBindingContext
-    org.apache.pekko.http.scaladsl.ServerBuilder#bindWithHandlerFactory (all overloads)
+    org.apache.pekko.http.scaladsl.ContextualServerBuilder
+    org.apache.pekko.http.scaladsl.HttpExt#newContextualServerAt
     org.apache.pekko.http.scaladsl.ClientTransport
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsClient
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
@@ -110,7 +111,8 @@ Scala
 Java
 :   ```java
     org.apache.pekko.http.ServerBindingContext
-    org.apache.pekko.http.javadsl.ServerBuilder#bindWithHandlerFactory (all overloads)
+    org.apache.pekko.http.javadsl.ContextualServerBuilder
+    org.apache.pekko.http.javadsl.Http#newContextualServerAt
     org.apache.pekko.http.javadsl.ClientTransport
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer

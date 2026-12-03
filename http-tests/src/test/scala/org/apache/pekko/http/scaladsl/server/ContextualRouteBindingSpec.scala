@@ -39,6 +39,11 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
       .withSettings(ServerSettings(system).withEnableHttp2(false))
       .withMaterializer(materializer)
 
+  private def contextualBindAddress(materializer: Materializer) =
+    Http().newContextualServerAt("127.0.0.1", 0)
+      .withSettings(ServerSettings(system).withEnableHttp2(false))
+      .withMaterializer(materializer)
+
   private def sendRequest(binding: Http.ServerBinding, path: String = "/"): Future[HttpResponse] =
     Http().singleRequest(HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}$path"))
 
@@ -66,7 +71,8 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
           }(context.executionContext)
         }
         val binding =
-          Await.result(bindAddress(materializer).bindWithHandlerFactory(executor, Route.handlerFactory(route)),
+          Await.result(contextualBindAddress(materializer).bindWithHandlerFactory(executor,
+            Route.handlerFactory(route)),
             waitTimeout)
         try responseBody(sendRequest(binding)) shouldBe s"$threadName/$threadName"
         finally Await.result(binding.terminate(waitTimeout), waitTimeout + 1.second)
@@ -111,7 +117,8 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
           result
         }
         val management = Await.result(
-          bindAddress(materializer).bindWithHandlerFactory(managementExecutor, Route.handlerFactory(managementRoute)),
+          contextualBindAddress(materializer).bindWithHandlerFactory(managementExecutor,
+            Route.handlerFactory(managementRoute)),
           waitTimeout)
         managementBinding = Some(management)
 
@@ -161,7 +168,7 @@ class ContextualRouteBindingSpec extends PekkoSpecWithMaterializer {
           result
         }
         val createHandler = Route.handlerFactory(route)
-        val binding = Await.result(bindAddress(materializer).bindWithHandlerFactory { context =>
+        val binding = Await.result(contextualBindAddress(materializer).bindWithHandlerFactory { context =>
             (context.executionContext should be).theSameInstanceAs(expected)
             handlerCreations.incrementAndGet()
             createHandler(context)

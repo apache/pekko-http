@@ -61,7 +61,7 @@ trait ServerBuilder {
   def enableHttps(context: HttpsConnectionContext): ServerBuilder
 
   /**
-   * Use a custom `Materializer` for the binding and contextual handler factories.
+   * Use custom `Materializer` for the binding
    */
   def withMaterializer(materializer: Materializer): ServerBuilder
 
@@ -76,33 +76,6 @@ trait ServerBuilder {
    * Supports HTTP/2 on the same port if http2 support is enabled.
    */
   def bind(f: HttpRequest => Future[HttpResponse]): Future[ServerBinding]
-
-  /**
-   * Builds an asynchronous handler once using this binding's context, then binds it.
-   *
-   * The factory receives the configured materializer and its execution context. There is
-   * no additional scheduling step per request. Existing handlers or flows are not reconfigured.
-   * This method is supported by builders created by `Http().newServerAt`.
-   *
-   * @since 2.1.0
-   */
-  @ApiMayChange
-  def bindWithHandlerFactory(
-      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
-    throw new UnsupportedOperationException("Contextual binding is not supported by this server builder")
-
-  /**
-   * Builds a handler as in `bindWithHandlerFactory`, using the supplied execution context both in the
-   * factory's context and for invoking the resulting request handler. Each request is submitted
-   * once to this context; transport I/O and any dispatchers chosen inside the handler are unchanged.
-   *
-   * @since 2.1.0
-   */
-  @ApiMayChange
-  def bindWithHandlerFactory(
-      executionContext: ExecutionContext,
-      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
-    throw new UnsupportedOperationException("Contextual binding is not supported by this server builder")
 
   /**
    * Bind a new HTTP server at the given endpoint and uses the given `handler`
@@ -144,6 +117,40 @@ trait ServerBuilder {
 }
 
 /**
+ * A server builder that can construct its request handler from its final binding context.
+ *
+ * Use `Http().newContextualServerAt` to opt into this capability. Ordinary
+ * server builders and existing `ServerBuilder` implementations do not need to support it.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+sealed trait ContextualServerBuilder extends ServerBuilder {
+  override def onInterface(interface: String): ContextualServerBuilder
+  override def onPort(port: Int): ContextualServerBuilder
+  override def logTo(log: LoggingAdapter): ContextualServerBuilder
+  override def withSettings(settings: ServerSettings): ContextualServerBuilder
+  override def adaptSettings(f: ServerSettings => ServerSettings): ContextualServerBuilder
+  override def enableHttps(context: HttpsConnectionContext): ContextualServerBuilder
+  override def withMaterializer(materializer: Materializer): ContextualServerBuilder
+
+  /**
+   * Calls the factory once at bind time with the builder's materializer and its execution context.
+   * Invokes the resulting request handler as `bind` normally does, without an extra executor submission.
+   */
+  def bindWithHandlerFactory(
+      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding]
+
+  /**
+   * Calls the factory once at bind time and submits handler entry to the supplied executor for each request.
+   * This does not move transport I/O or change execution contexts already chosen by the handler.
+   */
+  def bindWithHandlerFactory(
+      executionContext: ExecutionContext,
+      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding]
+}
+
+/**
  * Internal API
  *
  * Use [[HttpExt.newServerAt]] to create a new server builder.
@@ -151,6 +158,10 @@ trait ServerBuilder {
 @InternalApi
 private[http] object ServerBuilder {
   def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
+    contextual(interface, port, system)
+
+  private[http] def contextual(interface: String, port: Int, system: ClassicActorSystemProvider)
+      : ContextualServerBuilder =
     Impl(
       interface,
       port,
@@ -167,16 +178,18 @@ private[http] object ServerBuilder {
       log: LoggingAdapter,
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
-      materializer: Materializer) extends ServerBuilder {
+      materializer: Materializer) extends ContextualServerBuilder {
     private val http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
-    def onInterface(newInterface: String): ServerBuilder = copy(interface = newInterface)
-    def onPort(newPort: Int): ServerBuilder = copy(port = newPort)
-    def logTo(newLog: LoggingAdapter): ServerBuilder = copy(log = newLog)
-    def withSettings(newSettings: ServerSettings): ServerBuilder = copy(settings = newSettings)
-    def adaptSettings(f: ServerSettings => ServerSettings): ServerBuilder = copy(settings = f(settings))
-    def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
-    def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
+    override def onInterface(newInterface: String): ContextualServerBuilder = copy(interface = newInterface)
+    override def onPort(newPort: Int): ContextualServerBuilder = copy(port = newPort)
+    override def logTo(newLog: LoggingAdapter): ContextualServerBuilder = copy(log = newLog)
+    override def withSettings(newSettings: ServerSettings): ContextualServerBuilder = copy(settings = newSettings)
+    override def adaptSettings(f: ServerSettings => ServerSettings): ContextualServerBuilder =
+      copy(settings = f(settings))
+    override def enableHttps(newContext: HttpsConnectionContext): ContextualServerBuilder = copy(context = newContext)
+    override def withMaterializer(newMaterializer: Materializer): ContextualServerBuilder =
+      copy(materializer = newMaterializer)
 
     def connectionSource(): Source[Http.IncomingConnection, Future[ServerBinding]] =
       http.bindImpl(interface, port, context, settings, log)

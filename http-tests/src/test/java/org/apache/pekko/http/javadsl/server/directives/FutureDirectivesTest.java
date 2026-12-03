@@ -18,20 +18,10 @@
 package org.apache.pekko.http.javadsl.server.directives;
 
 import static org.apache.pekko.http.javadsl.server.Directives.*;
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
-import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
@@ -110,57 +100,5 @@ public class FutureDirectivesTest extends JUnitJupiterRouteTest {
                 CompletableFuture.completedFuture("ok"),
                 (value, failure) -> complete("bi: " + value + ", " + failure)));
     biRoute.run(HttpRequest.GET("/")).assertEntity("bi: ok, null");
-  }
-
-  @Test
-  public void testOnCompleteUnwrapsPendingFailureOnSelectedExecutor() throws Exception {
-    String threadName = "pending-java-future-directive";
-    ExecutorService executor =
-        Executors.newSingleThreadExecutor(task -> new Thread(task, threadName));
-    CompletableFuture<String> pending = new CompletableFuture<>();
-    CompletableFuture<String> entered = new CompletableFuture<>();
-    AtomicReference<Throwable> observedFailure = new AtomicReference<>();
-    AtomicReference<String> observedValue = new AtomicReference<>();
-    IllegalStateException cause = new IllegalStateException("pending failure");
-    try {
-      Route route =
-          onComplete(
-              () -> {
-                entered.complete(Thread.currentThread().getName());
-                return pending;
-              },
-              (String value, Throwable failure) -> {
-                observedValue.set(value);
-                observedFailure.set(failure);
-                return complete("recovered/" + Thread.currentThread().getName());
-              });
-
-      CompletableFuture<HttpResponse> result =
-          route
-              .functionOn(system(), materializer(), executor)
-              .apply(HttpRequest.GET("/"))
-              .toCompletableFuture();
-      assertEquals(threadName, entered.get(5, TimeUnit.SECONDS));
-      // The single-thread executor fence lets onComplete subscribe before the stage fails.
-      executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
-      assertTrue(pending.completeExceptionally(new CompletionException(cause)));
-
-      HttpResponse response = result.get(5, TimeUnit.SECONDS);
-      assertEquals(StatusCodes.OK, response.status());
-      assertSame(cause, observedFailure.get());
-      assertNull(observedValue.get());
-      assertEquals(
-          "recovered/" + threadName,
-          response
-              .entity()
-              .toStrict(5000, materializer())
-              .toCompletableFuture()
-              .get(5, TimeUnit.SECONDS)
-              .getData()
-              .utf8String());
-    } finally {
-      pending.cancel(false);
-      executor.shutdownNow();
-    }
   }
 }

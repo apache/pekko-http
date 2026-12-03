@@ -92,7 +92,7 @@ object Route {
   }
 
   /**
-   * Creates a handler factory for `ServerBuilder.bindWithHandlerFactory`. The initial route context,
+   * Creates a handler factory for `ContextualServerBuilder.bindWithHandlerFactory`. The initial route context,
    * including default exception and rejection handling, uses the binding's context.
    * This does not change `toFunction`, `toFlow`, or the corresponding implicit conversions.
    *

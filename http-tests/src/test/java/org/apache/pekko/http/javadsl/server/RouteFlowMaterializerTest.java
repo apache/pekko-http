@@ -32,12 +32,15 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.http.ServerBindingContext;
 import org.apache.pekko.http.javadsl.Http;
 import org.apache.pekko.http.javadsl.ServerBinding;
 import org.apache.pekko.http.javadsl.ServerBuilder;
+import org.apache.pekko.http.javadsl.model.HttpMethods;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
+import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.stream.ActorAttributes;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.SystemMaterializer;
@@ -69,12 +72,10 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
   @Test
   public void flowUsesTheGivenMaterializer() throws Exception {
     Materializer custom = Materializer.createMaterializer(system());
-    try {
+    try (AutoCloseable closeMaterializer = custom::shutdown) {
       assertEquals(
           String.valueOf(System.identityHashCode(custom)),
           runFlow(route.flow(system(), custom), custom));
-    } finally {
-      custom.shutdown();
     }
   }
 
@@ -89,11 +90,9 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
   @Test
   public void boundRouteUsesTheGivenMaterializer() throws Exception {
     Materializer custom = Materializer.createMaterializer(system());
-    try {
+    try (AutoCloseable closeMaterializer = custom::shutdown) {
       assertBoundRouteMaterializer(
           Http.get(system()).newServerAt("127.0.0.1", 0).withMaterializer(custom), custom);
-    } finally {
-      custom.shutdown();
     }
   }
 
@@ -111,7 +110,8 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
     ExecutorService executor =
         Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, threadName));
 
-    try {
+    try (AutoCloseable closeMaterializer = custom::shutdown;
+        AutoCloseable closeExecutor = executor::shutdownNow) {
       AtomicReference<Materializer> observed = new AtomicReference<>();
       CompletableFuture<String> entered = new CompletableFuture<>();
       CompletableFuture<String> pending = new CompletableFuture<>();
@@ -128,7 +128,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               });
       ServerBinding binding =
           Http.get(system())
-              .newServerAt("127.0.0.1", 0)
+              .newContextualServerAt("127.0.0.1", 0)
               .withMaterializer(custom)
               .bindWithHandlerFactory(
                   executor,
@@ -139,7 +139,10 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
                   })
               .toCompletableFuture()
               .get(5, TimeUnit.SECONDS);
-      try {
+      // Finish the pending handler first, then stop the client pool before the listener.
+      try (AutoCloseable closeBinding = () -> terminate(binding);
+          AutoCloseable closePools = this::shutdownClientPools;
+          AutoCloseable completePending = () -> pending.complete("cleanup")) {
         CompletableFuture<HttpResponse> responseFuture =
             Http.get(system())
                 .singleRequest(
@@ -149,24 +152,11 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
         // A no-op queued behind route entry ensures onSuccess has attached to the pending stage.
         executor.submit(() -> {}).get(5, TimeUnit.SECONDS);
         pending.complete("ok");
-        HttpResponse response = responseFuture.get(5, TimeUnit.SECONDS);
-        assertEquals(200, response.status().intValue());
         assertEquals(
             "ok/" + threadName + "/" + threadName,
-            response
-                .entity()
-                .toStrict(5000, materializer())
-                .toCompletableFuture()
-                .get(5, TimeUnit.SECONDS)
-                .getData()
-                .utf8String());
+            responseBody(responseFuture.get(5, TimeUnit.SECONDS)));
         assertSame(custom, observed.get());
-      } finally {
-        binding.terminate(Duration.ofSeconds(3)).toCompletableFuture().get(5, TimeUnit.SECONDS);
       }
-    } finally {
-      custom.shutdown();
-      executor.shutdownNow();
     }
   }
 
@@ -176,7 +166,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
     String dispatcherId = "pekko.actor.default-blocking-io-dispatcher";
     Materializer custom =
         Materializer.createMaterializer(system(), ActorAttributes.dispatcher(dispatcherId));
-    try {
+    try (AutoCloseable closeMaterializer = custom::shutdown) {
       Route inspect =
           extractExecutionContext(
               ec -> {
@@ -185,7 +175,7 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               });
       ServerBinding binding =
           Http.get(system())
-              .newServerAt("127.0.0.1", 0)
+              .newContextualServerAt("127.0.0.1", 0)
               .withMaterializer(custom)
               .bindWithHandlerFactory(
                   context -> {
@@ -194,13 +184,43 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
                   })
               .toCompletableFuture()
               .get(5, TimeUnit.SECONDS);
-      try {
+      try (AutoCloseable closeBinding = () -> unbind(binding);
+          AutoCloseable closePools = this::shutdownClientPools) {
         assertEquals("ok", boundResponseBody(binding));
-      } finally {
-        binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
       }
-    } finally {
-      custom.shutdown();
+    }
+  }
+
+  @Test
+  public void contextualRawBindingAcceptsAPretypedFactory() throws Exception {
+    Materializer custom = Materializer.createMaterializer(system());
+    String threadName = "contextual-java-raw";
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(task -> new Thread(task, threadName));
+    try (AutoCloseable closeMaterializer = custom::shutdown;
+        AutoCloseable closeExecutor = executor::shutdownNow) {
+      Function<Object, Function<Object, CompletableFuture<? extends HttpResponse>>> factory =
+          value -> {
+            ServerBindingContext context = (ServerBindingContext) value;
+            assertSame(custom, context.getMaterializer());
+            assertSame(executor, context.getExecutor());
+            return request -> {
+              assertEquals(HttpMethods.GET, ((HttpRequest) request).method());
+              return CompletableFuture.completedFuture(
+                  HttpResponse.create().withEntity(Thread.currentThread().getName()));
+            };
+          };
+      ServerBinding binding =
+          Http.get(system())
+              .newContextualServerAt("127.0.0.1", 0)
+              .withMaterializer(custom)
+              .bindWithHandlerFactory(executor, factory)
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
+      try (AutoCloseable closeBinding = () -> terminate(binding);
+          AutoCloseable closePools = this::shutdownClientPools) {
+        assertEquals(threadName, boundResponseBody(binding));
+      }
     }
   }
 
@@ -211,7 +231,9 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
     ExecutorService executor =
         Executors.newSingleThreadExecutor(task -> new Thread(task, threadName));
     CompletableFuture<String> pending = new CompletableFuture<>();
-    try {
+    try (AutoCloseable closeMaterializer = custom::shutdown;
+        AutoCloseable closeExecutor = executor::shutdownNow;
+        AutoCloseable completePending = () -> pending.complete("cleanup")) {
       CompletableFuture<String> entered = new CompletableFuture<>();
       Route inspect =
           extractMaterializer(
@@ -229,10 +251,6 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
       pending.complete("ok");
       assertEquals(
           "ok/" + threadName, responseBody(result.toCompletableFuture().get(5, TimeUnit.SECONDS)));
-    } finally {
-      pending.complete("cleanup");
-      executor.shutdownNow();
-      custom.shutdown();
     }
   }
 
@@ -246,14 +264,28 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
   }
 
   private String responseBody(HttpResponse response) throws Exception {
+    String body =
+        response
+            .entity()
+            .toStrict(5000, materializer())
+            .toCompletableFuture()
+            .get(5, TimeUnit.SECONDS)
+            .getData()
+            .utf8String();
     assertEquals(200, response.status().intValue());
-    return response
-        .entity()
-        .toStrict(5000, materializer())
-        .toCompletableFuture()
-        .get(5, TimeUnit.SECONDS)
-        .getData()
-        .utf8String();
+    return body;
+  }
+
+  private void shutdownClientPools() throws Exception {
+    Http.get(system()).shutdownAllConnectionPools().toCompletableFuture().get(5, TimeUnit.SECONDS);
+  }
+
+  private static void unbind(ServerBinding binding) throws Exception {
+    binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
+  }
+
+  private static void terminate(ServerBinding binding) throws Exception {
+    binding.terminate(Duration.ofSeconds(3)).toCompletableFuture().get(5, TimeUnit.SECONDS);
   }
 
   private void assertBoundRouteMaterializer(ServerBuilder builder, Materializer expected)
@@ -266,11 +298,10 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               return complete("ok");
             });
     ServerBinding binding = builder.bind(inspect).toCompletableFuture().get(5, TimeUnit.SECONDS);
-    try {
+    try (AutoCloseable closeBinding = () -> unbind(binding);
+        AutoCloseable closePools = this::shutdownClientPools) {
       assertEquals("ok", boundResponseBody(binding));
       assertSame(expected, observed.get());
-    } finally {
-      binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
   }
 }

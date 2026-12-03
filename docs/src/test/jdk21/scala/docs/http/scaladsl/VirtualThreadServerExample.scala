@@ -34,7 +34,7 @@ object VirtualThreadServerExample {
   def bind(host: String, port: Int, executor: Executor)(
       handleSynchronously: HttpRequest => HttpResponse)(implicit system: ActorSystem): Future[Http.ServerBinding] = {
     val businessEc = ExecutionContext.fromExecutor(executor)
-    Http().newServerAt(host, port).bindWithHandlerFactory(
+    Http().newContextualServerAt(host, port).bindWithHandlerFactory(
       businessEc,
       _ => request => Future.successful(handleSynchronously(request)))
   }

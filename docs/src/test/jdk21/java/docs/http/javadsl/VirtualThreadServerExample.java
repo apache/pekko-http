@@ -37,7 +37,7 @@ public class VirtualThreadServerExample {
       ExecutorService requests,
       Function<HttpRequest, HttpResponse> handleSync) {
     return Http.get(system)
-        .newServerAt("127.0.0.1", port)
+        .newContextualServerAt("127.0.0.1", port)
         .bindWithHandlerFactory(
             requests,
             binding -> request -> CompletableFuture.completedFuture(handleSync.apply(request)));

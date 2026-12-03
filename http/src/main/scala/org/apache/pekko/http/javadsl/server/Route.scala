@@ -71,7 +71,7 @@ trait Route extends HandlerProvider {
     flow(system.classicSystem, SystemMaterializer(system).materializer)
 
   /**
-   * Creates a handler factory for `ServerBuilder.bindWithHandlerFactory`. The initial route context,
+   * Creates a handler factory for `ContextualServerBuilder.bindWithHandlerFactory`. The initial route context,
    * including default exception and rejection handling, uses the binding's context.
    * This does not change standalone `flow` or `function` conversions.
    *

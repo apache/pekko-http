@@ -56,14 +56,15 @@ Note: There is also an implicit conversion from @scala[@scaladoc[Route](org.apac
 
 ## Binding a route with its runtime context
 
-Use `bindWithHandlerFactory` when the route's initial request context should use the builder's materializer.
+Use `newContextualServerAt` and `bindWithHandlerFactory` when the route's initial request context should use the
+builder's materializer. The ordinary `newServerAt` and `ServerBuilder` API are unchanged.
 This includes the outer default exception and rejection handlers, not just the inner route. To also
 choose where the route is invoked, pass a @scala[`ExecutionContext`]@java[`Executor`].
 
 @@@ div { .group-scala }
 
 ```scala
-val builder = Http().newServerAt("127.0.0.1", 8080).withMaterializer(materializer)
+val builder = Http().newContextualServerAt("127.0.0.1", 8080).withMaterializer(materializer)
 builder.bindWithHandlerFactory(Route.handlerFactory(route))
 // Or select the route executor explicitly:
 builder.bindWithHandlerFactory(applicationExecutionContext, Route.handlerFactory(route))
@@ -78,7 +79,7 @@ context chosen by that conversion. Those conversions continue to behave the same
 @@@ div { .group-java }
 
 ```java
-ServerBuilder builder = Http.get(system).newServerAt("127.0.0.1", 8080)
+ContextualServerBuilder builder = Http.get(system).newContextualServerAt("127.0.0.1", 8080)
     .withMaterializer(materializer);
 builder.bindWithHandlerFactory(route.handlerFactory());
 // Or select the route executor explicitly:
