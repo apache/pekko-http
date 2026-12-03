@@ -126,9 +126,14 @@ With a positive value `N`, Pekko HTTP divides `incoming-connection-level-buffer-
 The effective stream budget is the smaller of one share (rounded down) and
 `incoming-stream-level-buffer-size`. A paused stream's received bytes and outstanding stream credit together
 cannot use more than this effective stream budget. Connection credit is replenished from free space in the
-shared connection budget, not from bytes still buffered there. Each effective stream budget must cover the
-initial 65,535 bytes required by HTTP/2. On a server, `min-collect-strict-entity-size` must also be no greater
-than 65,535 with this policy, so a request can reach the application using its initial credit.
+shared connection budget, not from bytes still buffered there.
+[RFC 9113 section 6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2) defines a default initial
+stream window of 65,535 bytes. Endpoints can advertise a different initial stream window using
+`SETTINGS_INITIAL_WINDOW_SIZE`. Pekko HTTP starts receiving streams with the default and requires the effective
+budget to cover it with this policy. This is a Pekko HTTP sizing constraint, not a lower bound on an advertised
+stream window. On a server, `min-collect-strict-entity-size` must also be no greater than 65,535 so a request can
+reach the application using its initial credit. With the default connection buffer of 10 MB and stream buffer of
+512 kB, `N = 1` leaves the effective stream budget at 512 kB, but selects a different credit refill rule.
 
 This bounds the receive buffers tracked by HTTP/2 flow control plus credit already advertised to the peer.
 It does not bound entity data after dispatch, including complete strict entities still queued for delivery,
