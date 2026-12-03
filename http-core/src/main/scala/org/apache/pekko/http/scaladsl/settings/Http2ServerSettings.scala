@@ -89,6 +89,11 @@ private[http] object Http2CommonSettings {
     Option.when(names.nonEmpty)(HpackPolicyOptions(names))
   }
 
+  private val IsolatedStreamsPath = "incoming-flow-control-isolated-streams"
+
+  def readIsolatedStreams(config: Config): Int =
+    if (config.hasPath(IsolatedStreamsPath)) config.getInt(IsolatedStreamsPath) else 0
+
   def validate(settings: Http2CommonSettings): Unit = {
     import settings._
     if (pingInterval > Duration.Zero && pingTimeout > Duration.Zero) {
@@ -96,6 +101,7 @@ private[http] object Http2CommonSettings {
         pingTimeout <= pingInterval && pingInterval.toMillis % pingTimeout.toMillis == 0,
         s"ping-timeout must be less than and evenly divisible by the ping-interval ($pingInterval)")
     }
+    require(incomingFlowControlIsolatedStreams >= 0, s"$IsolatedStreamsPath must be >= 0")
     if (incomingFlowControlIsolatedStreams > 0) {
       require(
         isolatedReceiveStreamBudget(settings) >= Http2Protocol.InitialWindowSize,
@@ -258,12 +264,21 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
     if (enabled == acceptAsteriskOptions) this
     else copy(asteriskOptionsEnabled = enabled)
 
-  @InternalApi
-  private[http] override def incomingFlowControlIsolatedStreams: Int =
-    (self: Http2ServerSettings).internalSettings match {
-      case Some(policy: Http2ReceiveWindowIsolation) => policy.pausedStreams
-      case _                                         => 0
-    }
+  /**
+   * The receive-credit isolation count, or zero to keep the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  override def incomingFlowControlIsolatedStreams: Int = self.isolatedReceiveStreams
+
+  /**
+   * Set the receive-credit isolation count. Zero keeps the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  override def withIncomingFlowControlIsolatedStreams(count: Int): Http2ServerSettings =
+    if (count == incomingFlowControlIsolatedStreams) this
+    else copy(isolatedReceiveStreams = count)
 
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalServerSettings]
@@ -311,7 +326,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalServerSettings],
       asteriskOptionsEnabled: Boolean,
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      isolatedReceiveStreams: Int)
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -338,7 +354,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     Http2CommonSettings.validate(this)
 
     // Some public Scala withers infer this implementation as their result. Keep the published constructor
-    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    // and copy descriptors; a copy compiled before these settings must preserve them on the receiver.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -364,7 +380,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None, 0)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -393,7 +409,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
         asteriskOptionsEnabled = this.asteriskOptionsEnabled,
-        outboundHpackPolicy = this.outboundHpackPolicy)
+        outboundHpackPolicy = this.outboundHpackPolicy,
+        isolatedReceiveStreams = this.isolatedReceiveStreams)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -417,14 +434,15 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
         asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+          this.outboundHpackPolicy,
+        isolatedReceiveStreams: Int = this.isolatedReceiveStreams): Http2ServerSettingsImpl =
       new Http2ServerSettingsImpl(
         maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
-        outboundHpackPolicy)
+        outboundHpackPolicy, isolatedReceiveStreams)
   }
 
   private[http] object Http2ServerSettingsImpl
@@ -476,9 +494,10 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleCost = c.getInt("frame-type-throttle.cost"),
       frameTypeThrottleBurst = c.getInt("frame-type-throttle.burst"),
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
-      internalSettings = Http2ReceiveWindowIsolation.fromConfig(c),
+      internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      isolatedReceiveStreams = Http2CommonSettings.readIsolatedStreams(c)
     )
   }
 }
@@ -489,25 +508,6 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
 @InternalApi
 @DoNotInherit
 private[http] trait Http2InternalClientSettings
-
-/** Keep the optional policy in an existing settings slot, without changing either settings product. */
-@InternalApi
-private[http] final case class Http2ReceiveWindowIsolation(pausedStreams: Int)
-    extends Http2InternalServerSettings
-    with Http2InternalClientSettings {
-  require(pausedStreams > 0, "isolated stream count must be positive")
-}
-
-@InternalApi
-private[http] object Http2ReceiveWindowIsolation {
-  private val ConfigPath = "incoming-flow-control-isolated-streams"
-
-  def fromConfig(config: Config): Option[Http2ReceiveWindowIsolation] = {
-    val count = if (config.hasPath(ConfigPath)) config.getInt(ConfigPath) else 0
-    require(count >= 0, s"$ConfigPath must be >= 0")
-    if (count == 0) None else Some(Http2ReceiveWindowIsolation(count))
-  }
-}
 
 @ApiMayChange
 @DoNotInherit
@@ -693,12 +693,21 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
     if (enabled == sendAsteriskOptions) this
     else copy(sendAsteriskOptionsEnabled = enabled)
 
-  @InternalApi
-  private[http] override def incomingFlowControlIsolatedStreams: Int =
-    (self: Http2ClientSettings).internalSettings match {
-      case Some(policy: Http2ReceiveWindowIsolation) => policy.pausedStreams
-      case _                                         => 0
-    }
+  /**
+   * The receive-credit isolation count, or zero to keep the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  override def incomingFlowControlIsolatedStreams: Int = self.isolatedReceiveStreams
+
+  /**
+   * Set the receive-credit isolation count. Zero keeps the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  override def withIncomingFlowControlIsolatedStreams(count: Int): Http2ClientSettings =
+    if (count == incomingFlowControlIsolatedStreams) this
+    else copy(isolatedReceiveStreams = count)
 
   @InternalApi
   private[http] def internalSettings: Option[Http2InternalClientSettings]
@@ -749,7 +758,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       internalSettings: Option[Http2InternalClientSettings],
       outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
       override val exposeZeroLengthResponseTrailers: Boolean,
-      sendAsteriskOptionsEnabled: Boolean)
+      sendAsteriskOptionsEnabled: Boolean,
+      isolatedReceiveStreams: Int)
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -802,7 +812,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, None, false, false)
+        internalSettings, None, false, false, 0)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -833,7 +843,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
         internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled)
+        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled,
+        isolatedReceiveStreams = this.isolatedReceiveStreams)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -860,14 +871,15 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
           this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled): Http2ClientSettingsImpl =
+        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled,
+        isolatedReceiveStreams: Int = this.isolatedReceiveStreams): Http2ClientSettingsImpl =
       new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
         requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
         persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
         baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled)
+        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled, isolatedReceiveStreams)
   }
 
   private[http] object Http2ClientSettingsImpl
@@ -927,9 +939,10 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleCost = c.getInt("frame-type-throttle.cost"),
       frameTypeThrottleBurst = c.getInt("frame-type-throttle.burst"),
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
-      internalSettings = Http2ReceiveWindowIsolation.fromConfig(c),
+      internalSettings = None,
       outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
-      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options")
+      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options"),
+      isolatedReceiveStreams = Http2CommonSettings.readIsolatedStreams(c)
     )
   }
 }

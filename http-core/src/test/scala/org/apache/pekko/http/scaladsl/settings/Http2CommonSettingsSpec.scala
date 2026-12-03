@@ -87,10 +87,13 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       initial.internalSettings shouldBe Some(marker)
       initial.acceptAsteriskOptions shouldBe false
       initial.hpackPolicyOptions shouldBe empty
+      initial.incomingFlowControlIsolatedStreams shouldBe 0
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
       val configured = initial.withAcceptAsteriskOptions(true)
-        .withHpackIndexingPolicy(policy).asInstanceOf[Http2ServerSettingsImpl]
+        .withHpackIndexingPolicy(policy)
+        .withIncomingFlowControlIsolatedStreams(2)
+        .asInstanceOf[Http2ServerSettingsImpl]
       // A method value of the released arity cannot use the new copy with a default policy argument.
       val releasedCopy: Function19[Int, Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
         FiniteDuration, Duration, Duration, Double, Set[String], Int, Int, FiniteDuration,
@@ -110,6 +113,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       copied.internalSettings shouldBe Some(marker)
       copied.acceptAsteriskOptions shouldBe true
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+      copied.incomingFlowControlIsolatedStreams shouldBe 2
     }
 
     "preserve the released client constructor and positional copy" in {
@@ -130,9 +134,12 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       initial.maxConcurrentStreams shouldBe 37
       initial.internalSettings shouldBe Some(marker)
       initial.hpackPolicyOptions shouldBe empty
+      initial.incomingFlowControlIsolatedStreams shouldBe 0
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
-      val configured = initial.withHpackIndexingPolicy(policy).asInstanceOf[Http2ClientSettingsImpl]
+      val configured = initial.withHpackIndexingPolicy(policy)
+        .withIncomingFlowControlIsolatedStreams(3)
+        .asInstanceOf[Http2ClientSettingsImpl]
       // A method value of the released arity cannot use the new copy with a default policy argument.
       val releasedCopy: Function21[Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
         FiniteDuration, Int, Duration, Double, FiniteDuration, FiniteDuration, FiniteDuration, Set[String],
@@ -152,6 +159,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       copied.maxConcurrentStreams shouldBe 38
       copied.internalSettings shouldBe Some(marker)
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+      copied.incomingFlowControlIsolatedStreams shouldBe 3
     }
 
     "apply a value-dependent policy configured through Java HTTP/2 settings" in {
@@ -183,11 +191,59 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       policy.skipInsertion(":method", "GET") shouldBe false
     }
 
-    "preserve default receive flow control when isolation is explicitly disabled" in {
-      Http2ServerSettings(system) shouldBe
-      Http2ServerSettings("pekko.http.server.http2.incoming-flow-control-isolated-streams = 0")
-      Http2ClientSettings(system) shouldBe
-      Http2ClientSettings("pekko.http.client.http2.incoming-flow-control-isolated-streams = 0")
+    "preserve default receive flow control when isolation is zero or null" in {
+      Http2ServerSettings(system).incomingFlowControlIsolatedStreams shouldBe 0
+      Http2ClientSettings(system).incomingFlowControlIsolatedStreams shouldBe 0
+      for (value <- Seq("0", "null")) {
+        Http2ServerSettings(s"pekko.http.server.http2.incoming-flow-control-isolated-streams = $value") shouldBe
+        Http2ServerSettings(system)
+        Http2ClientSettings(s"pekko.http.client.http2.incoming-flow-control-isolated-streams = $value") shouldBe
+        Http2ClientSettings(system)
+      }
+    }
+
+    "retain configured receive isolation when replacing internal HTTP/2 settings" in {
+      val client = Http2ClientSettings("pekko.http.client.http2.incoming-flow-control-isolated-streams = 2")
+      val server = Http2ServerSettings("pekko.http.server.http2.incoming-flow-control-isolated-streams = 3")
+      val clientMarker = new Http2InternalClientSettings {}
+      val serverMarker = new Http2InternalServerSettings {}
+      client.internalSettings shouldBe empty
+      server.internalSettings shouldBe empty
+
+      val updatedClient = client.withInternalSettings(clientMarker).withLogFrames(true)
+      val updatedServer = server.withInternalSettings(serverMarker).withLogFrames(true)
+
+      updatedClient.incomingFlowControlIsolatedStreams shouldBe 2
+      updatedServer.incomingFlowControlIsolatedStreams shouldBe 3
+      updatedClient.internalSettings.get shouldBe theSameInstanceAs(clientMarker)
+      updatedServer.internalSettings.get shouldBe theSameInstanceAs(serverMarker)
+      updatedClient.logFrames shouldBe true
+      updatedServer.logFrames shouldBe true
+    }
+
+    "set or clear receive isolation through Java while preserving other settings" in {
+      import org.apache.pekko.http.javadsl.{ settings => javaSettings }
+
+      val policy: javaSettings.HpackIndexingPolicy = (_, _) => true
+      val client = javaSettings.ClientConnectionSettings.create(
+        "pekko.http.client.http2.incoming-flow-control-isolated-streams = 2")
+      val server = javaSettings.ServerSettings.create(
+        "pekko.http.server.http2.incoming-flow-control-isolated-streams = 3")
+      val tunedClient = client.getHttp2Settings.withSendAsteriskOptions(true)
+        .withHpackIndexingPolicy(policy).withIncomingFlowControlIsolatedStreams(4)
+      val tunedServer = server.getHttp2Settings.withAcceptAsteriskOptions(true)
+        .withHpackIndexingPolicy(policy).withIncomingFlowControlIsolatedStreams(0)
+
+      val effectiveClient = client.withHttp2Settings(tunedClient).getHttp2Settings
+      val effectiveServer = server.withHttp2Settings(tunedServer).getHttp2Settings
+      client.getHttp2Settings.getIncomingFlowControlIsolatedStreams shouldBe 2
+      server.getHttp2Settings.getIncomingFlowControlIsolatedStreams shouldBe 3
+      effectiveClient.getIncomingFlowControlIsolatedStreams shouldBe 4
+      effectiveServer.getIncomingFlowControlIsolatedStreams shouldBe 0
+      effectiveClient.getSendAsteriskOptions shouldBe true
+      effectiveServer.getAcceptAsteriskOptions shouldBe true
+      effectiveClient.getHpackIndexingPolicy.get() shouldBe theSameInstanceAs(policy)
+      effectiveServer.getHpackIndexingPolicy.get() shouldBe theSameInstanceAs(policy)
     }
 
     "validate startup window capacity for isolated receive flow control" in {
