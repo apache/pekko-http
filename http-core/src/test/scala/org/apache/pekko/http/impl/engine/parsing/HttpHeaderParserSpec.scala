@@ -260,6 +260,14 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       parseLine(blankLine + newLine) shouldEqual (blankLine.length -> RawHeader("X-Label", ""))
     }
 
+    "wait for lookahead before accepting a plain header value" in new TestSetup() {
+      val line = s"X-Label: spring  menu$newLine"
+      a[NotEnoughDataException.type] should be thrownBy parseLine(line)
+      val folded = line + s" continued$newLine"
+      parseLine(folded + newLine) shouldEqual (folded.length -> RawHeader("X-Label", "spring  menu continued"))
+      parseLine(line + newLine) shouldEqual (line.length -> RawHeader("X-Label", "spring  menu"))
+    }
+
     "trim surrounding optional whitespace from modeled WebSocket handshake fields" in new TestSetup() {
       val headers = List[HttpHeader](
         `Sec-WebSocket-Key`("dGhlIHNhbXBsZSBub25jZQ=="),
