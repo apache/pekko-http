@@ -1498,12 +1498,38 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    for ((token, body, advertised) <- List(("HEAD", "", Some(5L)), ("head", "hello", None))) {
+      s"interpret the case-sensitive custom method token '$token' on an HTTP/1.1 response" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(method = HttpMethod.custom(token)))
+        expectWireData(
+          s"""$token / HTTP/1.1
+             |Host: example.com
+             |User-Agent: pekko-http/test
+             |Content-Length: 0
+             |
+             |""")
+        sendWireData(ByteString(s"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n$body"))
+
+        val response = expectResponse()
+        response.status shouldEqual StatusCodes.OK
+        response.attribute(AttributeKeys.representationContentLength) shouldEqual advertised
+        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated) shouldEqual
+        ByteString(body)
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+    }
+
     List(
-      ("without Content-Length", Option.empty[Long]),
-      ("with zero Content-Length", Some(0L)),
-      ("with positive Content-Length", Some(6L))).foreach {
-      case (description, declaredLength) =>
-        s"receive an HTTP/1.1 HEAD 200 response $description" in new TestSetup {
+      ("without Content-Length", StatusCodes.OK, Option.empty[Long]),
+      ("with zero Content-Length", StatusCodes.OK, Some(0L)),
+      ("with positive Content-Length", StatusCodes.OK, Some(6L)),
+      ("with positive Content-Length", StatusCodes.NotFound, Some(27L))).foreach {
+      case (description, status, declaredLength) =>
+        s"receive an HTTP/1.1 HEAD ${status.intValue} response $description" in new TestSetup {
           requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD))
           expectWireData(
             """HEAD / HTTP/1.1
@@ -1513,11 +1539,12 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
               |""")
 
           val header = declaredLength.fold("")(length => s"Content-Length: $length\r\n")
-          sendWireData(ByteString(s"HTTP/1.1 200 OK\r\n$header\r\n"))
+          sendWireData(ByteString(s"HTTP/1.1 ${status.intValue} ${status.reason}\r\n$header\r\n"))
 
           val response = expectResponse()
-          response.status shouldEqual StatusCodes.OK
+          response.status shouldEqual status
           response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.attribute(AttributeKeys.representationContentLength) shouldEqual declaredLength
           response.entity.contentLengthOption shouldEqual Some(declaredLength.getOrElse(0L))
           val chunks = response.entity.dataBytes.runWith(Sink.seq).awaitResult(3.seconds.dilated)
           if (declaredLength.exists(_ > 0L)) {

@@ -158,18 +158,26 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
       clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
       expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
       sslSession: SSLSession): StateResult = {
+    val context = contextForCurrentResponse.get
+    // RFC 9110 §9.1: method semantics follow the case-sensitive token, not the local method object's flags.
+    val isHeadResponse = context.requestMethod.value == HttpMethods.HEAD.value
 
     def emitResponseStart(
         createEntity: EntityCreator[ResponseOutput, ResponseEntity],
         headers: List[HttpHeader] = headers,
         defer: Boolean = false) = {
 
-      val attributes: Map[AttributeKey[?], Any] =
+      val baseAttributes: Map[AttributeKey[?], Any] =
         if (settings.includeSslSessionAttribute) Map(AttributeKeys.sslSession -> SslSessionInfo(sslSession))
         else Map.empty
 
+      val attributes =
+        if (isHeadResponse && clh.isDefined)
+          AttributeKeys.withHeadRepresentationLength(baseAttributes, statusCode, clh.get.length)
+        else baseAttributes
+
       val close =
-        contextForCurrentResponse.get.oneHundredContinueTrigger match {
+        context.oneHundredContinueTrigger match {
           case None                                  => closeAfterResponseCompletion
           case Some(trigger) if statusCode.isSuccess =>
             trigger.trySuccess(())
@@ -187,7 +195,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
       statusCode match {
         case _: StatusCodes.Informational if handleInformationalResponses =>
           if (statusCode == StatusCodes.Continue)
-            contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+            context.oneHundredContinueTrigger.foreach(_.trySuccess(()))
 
           // RFC 9110 sections 15.2 and 15.2.1: the client must parse interim responses before the final response.
           // In this mode, the parser consumes the interim response and proceeds with the current request.
@@ -203,9 +211,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
     // Keep its public entity known-empty. An empty chunked body is consumed before the response is published.
     // Without Content-Length or Transfer-Encoding it is strictly close-delimited, but since it can't carry content
     // it is delivered immediately, as before, so a server that keeps the connection open doesn't stall the client.
-    if (statusCode == StatusCodes.ResetContent &&
-      contextForCurrentResponse.get.requestMethod != HttpMethods.HEAD &&
-      contextForCurrentResponse.get.requestMethod != HttpMethods.CONNECT) {
+    if (statusCode == StatusCodes.ResetContent && !isHeadResponse && context.requestMethod != HttpMethods.CONNECT) {
       if (isChunked) {
         if (clh.isEmpty) {
           emitResponseStart(emptyEntity(cth), defer = true)
@@ -217,8 +223,9 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
         case None                      => finishEmptyResponse()
       }
     } else if (statusCode.allowsEntity) {
-      contextForCurrentResponse.get.requestMethod match {
-        case HttpMethods.HEAD => clh match {
+      context.requestMethod match {
+        case _ if isHeadResponse =>
+          clh match {
             case Some(`Content-Length`(contentLength)) if contentLength > 0 =>
               emitResponseStart {
                 StrictEntityCreator(HttpEntity.Default(contentType(cth), contentLength, Source.empty))

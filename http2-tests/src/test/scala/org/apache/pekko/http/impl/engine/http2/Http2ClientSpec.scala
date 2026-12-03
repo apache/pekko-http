@@ -1492,6 +1492,128 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           response.entity.contentLengthOption shouldBe Some(0L)
         })
 
+      for ((token, body, advertised) <- Seq(("HEAD", "", Some(5L)), ("head", "hello", None))) {
+        s"interpret the case-sensitive custom method token '$token' on an HTTP/2 response".inAssertAllStagesStopped(
+          new TestSetup {
+            val streamId = 1
+            user.emitRequest(HttpRequest(HttpMethod.custom(token), uri = "https://www.example.com/"))
+            network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) should contain(":method" -> token)
+            network.sendHEADERS(streamId, endStream = body.isEmpty,
+              Seq(RawHeader(":status", "200"), `Content-Length`(5)))
+            if (body.nonEmpty) network.sendDATA(streamId, endStream = true, ByteString(body))
+
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.attribute(AttributeKeys.representationContentLength) shouldBe advertised
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString(body)
+          })
+      }
+
+      for ((status, declaredLength, exposeTrailers) <- Seq(
+          (StatusCodes.OK, Option.empty[Long], false),
+          (StatusCodes.OK, Some(0L), false),
+          (StatusCodes.OK, Some(42L), false),
+          (StatusCodes.OK, Some(42L), true),
+          (StatusCodes.NonAuthoritativeInformation, Some(19L), false),
+          (StatusCodes.NotFound, Some(27L), false),
+          (StatusCodes.NotModified, Some(0L), true),
+          (StatusCodes.NotModified, Some(31L), false))) {
+        val suffix = if (exposeTrailers) " with zero-length response trailers enabled" else ""
+        s"expose HEAD representation length $declaredLength on ${status.intValue}$suffix" in
+        StreamTestKit.assertAllStagesStopped {
+          val setup = new TestSetup with NetProbes {
+            override def settings: ClientConnectionSettings =
+              if (exposeTrailers) super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+              else super.settings
+          }
+          import setup._
+          try {
+            val streamId = 1
+            val callerKey = AttributeKey[SimpleRequestResponseAttribute[String]]("head-representation-length-caller")
+            val caller = SimpleRequestResponseAttribute("head")
+            val head =
+              HttpRequest(HttpMethods.HEAD, uri = "https://www.example.com/head").addAttribute(callerKey, caller)
+            user.emitRequest(if (status == StatusCodes.NotModified) head.addHeader(ifNoneMatch) else head)
+            val sent = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+            sent should contain(":method" -> "HEAD")
+            if (status == StatusCodes.NotModified) sent should contain("if-none-match" -> "\"cached\"")
+
+            val fields = Seq[HttpHeader](RawHeader(":status", status.intValue.toString)) ++
+              declaredLength.map(length => `Content-Length`(length))
+            network.sendHEADERS(streamId, endStream = true,
+              if (status == StatusCodes.NotModified) fields :+ cachedTag else fields)
+            val response = user.expectResponse()
+            val key = AttributeKeys.representationContentLength
+            val expectedAttributes = Map[AttributeKey[?], Any](callerKey -> caller) ++
+              declaredLength.map(value => key -> value)
+            response.status shouldBe status
+            val actual: Option[Long] = response.attribute(key)
+            actual shouldBe declaredLength
+            response.attributes shouldBe expectedAttributes
+            response.header("content-length") shouldBe None
+            response.entity shouldBe HttpEntity.Empty
+
+            val javaResponse: pekko.http.javadsl.model.HttpResponse = response
+            val javaKey = pekko.http.javadsl.model.AttributeKeys.representationContentLength
+            (javaKey eq key) shouldBe true
+            javaResponse.getAttribute(javaKey) shouldBe
+            java.util.Optional.ofNullable(declaredLength.map(Long.box).orNull)
+
+            // The strictification limit applies to the actual zero-byte entity, not the representation length.
+            val strict = response.toStrict(1.second, maxBytes = 1L).futureValue
+            strict.entity shouldBe HttpEntity.Empty
+            strict.attribute(key) shouldBe declaredLength
+
+            user.requestOut.sendComplete()
+            expectGracefulCompletion()
+          } finally {
+            network.fromNet.sendComplete()
+            network.toNet.cancel()
+          }
+        }
+      }
+
+      "expose HEAD representation length only on its own stream when a GET finishes first" in
+      StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with NetProbes
+        import setup._
+        val associationKey = AttributeKey[SimpleRequestResponseAttribute[String]]("head-get-association")
+        val headTag = SimpleRequestResponseAttribute("head")
+        val getTag = SimpleRequestResponseAttribute("get")
+        val representationLength = AttributeKeys.representationContentLength
+        val headLength = 42L
+        val getBody = ByteString("GET response")
+        try {
+          user.emitRequest(HttpRequest(HttpMethods.HEAD, uri = "https://www.example.com/head")
+            .addAttribute(associationKey, headTag))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":method" -> "HEAD")
+          user.emitRequest(Get("https://www.example.com/get").addAttribute(associationKey, getTag))
+          network.expectDecodedResponseHEADERSPairs(3, endStream = true) should contain(":method" -> "GET")
+
+          network.sendHEADERS(3, endStream = false,
+            Seq(RawHeader(":status", "200"), `Content-Length`(getBody.length.toLong)))
+          network.sendDATA(3, endStream = true, getBody)
+          val getResponse = user.expectResponse()
+          getResponse.status shouldBe StatusCodes.OK
+          getResponse.attribute(associationKey) shouldBe Some(getTag)
+          getResponse.attribute(representationLength) shouldBe None
+          getResponse.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe getBody
+
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200"), `Content-Length`(headLength)))
+          val headResponse = user.expectResponse()
+          headResponse.status shouldBe StatusCodes.OK
+          headResponse.attribute(associationKey) shouldBe Some(headTag)
+          headResponse.attribute(representationLength) shouldBe Some(headLength)
+          headResponse.entity shouldBe HttpEntity.Empty
+
+          user.requestOut.sendComplete()
+          user.responseIn.expectComplete()
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
+
       "support trailing headers for responses".inAssertAllStagesStopped(new WaitingForResponseSetup {
         network.sendHEADERS(streamId, endStream = false,
           Seq(
