@@ -66,6 +66,42 @@ class MediaTypesSpec extends AnyWordSpec with Matchers {
     }
   }
 
+  "Media type equality" should {
+    "distinguish multipart boundary values by case in the Scala and Java models" in {
+      val parsed = MediaType.parse("multipart/mixed; boundary=Example").toOption.get
+      val mixedCaseName = MediaType.customMultipart("mixed", Map("BoUnDaRy" -> "Example"))
+      val quoted = jm.ContentTypes.parse("Multipart/Mixed; BOUNDARY=\"Example\"").mediaType
+      val different = `multipart/mixed`.withBoundary("example")
+
+      for (same <- Seq(mixedCaseName, quoted)) {
+        same shouldEqual parsed
+        parsed shouldEqual same
+        same.hashCode() shouldBe parsed.hashCode()
+      }
+      parsed.equals(different) shouldBe false
+      different.equals(parsed) shouldBe false
+
+      val types = new java.util.HashSet[jm.MediaType]()
+      types.add(parsed) shouldBe true
+      types.add(mixedCaseName) shouldBe false
+      types.add(quoted) shouldBe false
+      types.add(different) shouldBe true
+      types.size() shouldBe 2
+    }
+
+    "keep the existing comparison for other parameters" in {
+      val pairs = Seq(
+        "multipart/mixed; boundary=Example; label=Name" -> "MULTIPART/MIXED; BOUNDARY=Example; LABEL=name",
+        "application/x-example; label=Name" -> "APPLICATION/X-EXAMPLE; LABEL=name")
+      for ((original, alternate) <- pairs) {
+        val left = MediaType.parse(original).toOption.get
+        val right = MediaType.parse(alternate).toOption.get
+        left shouldEqual right
+        left.hashCode() shouldBe right.hashCode()
+      }
+    }
+  }
+
   "The web app manifest media type" should {
     "use a fixed UTF-8 charset without rendering a charset parameter" in {
       val manifest: MediaType.WithFixedCharset = `application/manifest+json`

@@ -43,6 +43,9 @@ import pekko.util.Helpers.toRootLowerCase
  *    `ContentType`. The most prominent example is probably `application/json` which must always be UTF-8 encoded.
  *    Like binary MediaTypes `WithFixedCharset` types can be implicitly converted to a `ContentType`.
  *
+ * Equality compares multipart boundary parameter values case-sensitively, regardless of the ASCII
+ * letter case of the parameter name.
+ *
  * Not for user extension.
  */
 @DoNotInherit
@@ -71,10 +74,26 @@ sealed abstract class MediaType(_mainType: String, _subType: String) extends jm.
 
   override def equals(that: Any): Boolean =
     that match {
-      case x: MediaType => value.equalsIgnoreCase(x.value)
-      case _            => false
+      case x: MediaType =>
+        (this eq x) ||
+        (value.equalsIgnoreCase(x.value) &&
+        ((mainType != "multipart" && x.mainType != "multipart") || multipartBoundary == x.multipartBoundary))
+      case _ => false
     }
 
+  private def multipartBoundary: Option[String] =
+    if (mainType == "multipart") {
+      val parameters = params
+      parameters.get("boundary") match {
+        case None if parameters.nonEmpty =>
+          parameters.iterator.collectFirst {
+            case (name, boundary) if CharUtils.equalsAsciiCaseInsensitive(name, "boundary") => boundary
+          }
+        case boundary => boundary
+      }
+    } else None
+
+  // The legacy hash is still valid when unequal boundary values share it.
   override def hashCode(): Int = toRootLowerCase(value).hashCode
 
   /**

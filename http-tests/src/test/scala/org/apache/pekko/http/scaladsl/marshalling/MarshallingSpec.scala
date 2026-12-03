@@ -137,6 +137,24 @@ class MarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll w
   }
 
   "The MultipartMarshallers" - {
+    "select the second multipart alternative when only its exact boundary is accepted" in {
+      val multipart = Multipart.General(`multipart/mixed`, Multipart.General.BodyPart.Strict(HttpEntity("report")))
+      def alternative(boundary: String): ToResponseMarshaller[Unit] = {
+        val entity = multipart.toEntity(boundary)
+        Marshaller.withFixedContentType[Unit, HttpResponse](entity.contentType)(_ => HttpResponse(entity = entity))
+      }
+
+      implicit val marshaller: ToResponseMarshaller[Unit] =
+        Marshaller.oneOf(alternative("Example"), alternative("example"))
+
+      val accepted = MediaRange(`multipart/mixed`.withBoundary("example"))
+      val response = marshalToResponseForRequestAccepting((), accepted)
+      val entity = response.entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.toString shouldBe "multipart/mixed; boundary=example"
+      entity.data shouldBe
+      ByteString("--example\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nreport\r\n--example--")
+    }
+
     "multipartMarshaller should correctly marshal multipart content with" - {
       "no parts" in {
         marshal(Multipart.General(`multipart/mixed`)) shouldEqual HttpEntity(
