@@ -80,10 +80,10 @@ private[pekko] object OutgoingConnectionBuilderImpl {
       case Right(response) =>
         val context = response.attribute(contextKey).get.value
         (Success(response.removeAttribute(contextKey)), context)
-      case Left(reset) =>
+      case Left(failure) =>
         // This is the same typed key populated above and carried by this request's stream state.
-        val context = reset.correlationAttributes(contextKey).asInstanceOf[ResultContext[T]].value
-        (Failure(reset.cause), context)
+        val context = failure.correlationAttributes(contextKey).asInstanceOf[ResultContext[T]].value
+        (Failure(failure.cause), context)
     }
   }
 

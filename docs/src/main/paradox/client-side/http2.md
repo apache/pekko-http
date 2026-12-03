@@ -221,10 +221,13 @@ When using these methods, send each request together with a caller-defined conte
 same context, even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
 Java uses a `Pair` with an `HttpResponseResult` result.
 
-If the peer resets one stream before the client receives final response headers, the result reports a failure for
-that request. An actual HTTP response, including a non-success status such as `429`, is still a response result.
-Once the client receives final response headers, it does not emit a second result for that request. A failure
-while reading the response body surfaces on its entity. A connection-level failure can still fail the flow itself.
+Before the client receives final response headers, a peer reset produces a failure for that request. If an
+admitted request's upload source fails, the result carries the source's original exception without converting it
+to a peer-reset exception. Both failures carry the original request context. An actual HTTP response, including a
+non-success status such as `429`, is still a response result.
+
+After a final response, the client does not emit a second result for that request. Read the response entity
+separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
 
 These methods do not retry requests. A caller that implements retries must decide whether a request can be
 safely sent again, including whether its entity can be replayed. The result-aware methods do not currently

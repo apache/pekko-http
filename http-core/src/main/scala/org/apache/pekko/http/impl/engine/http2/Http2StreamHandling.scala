@@ -50,6 +50,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?]): Unit
   def dispatchClientStreamFailure(frame: RstStreamFrame, correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
     false
+  def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
+      correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
+  def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -1018,6 +1021,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       trailingHeaders = None
       if (!outlet.isClosed) outlet.fail(cause)
     }
+
+    def failFromLocalUpload(cause: Throwable): Unit = {
+      val discardedData = buffer.nonEmpty
+      fail(cause)
+      // A live connection can advertise the freed connection credit to its other streams.
+      if (discardedData && !isClientReadClosed) reconcileConnectionReceiveCredit()
+    }
   }
 
   trait OutStream {
@@ -1191,8 +1201,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def onUpstreamFailure(ex: Throwable): Unit = {
       log.error(ex, "Substream {} failed with {}", streamId, ex)
       multiplexer.pushControlFrame(RstStreamFrame(streamId, Http2Protocol.ErrorCode.INTERNAL_ERROR))
+      // Retire the exact sender before closing its state and admitting another request.
+      val senderRetired = streamStates.getOrNull(streamId) match {
+        case waiting: OpenSendingData if waiting.outStream eq this =>
+          val reported = dispatchClientUploadFailure(streamId, ex, waiting.correlationAttributes)
+          if (reported) cancelStream()
+          reported
+        case receiving: Open
+            if isClientResultAware && (receiving.outStream eq this) &&
+            !receiving.buffer.receivedEndStream && !receiving.buffer.isDone =>
+          cancelStream()
+          // Final headers already created the request's result. Only its unfinished entity can fail.
+          receiving.buffer.failFromLocalUpload(ex)
+          true
+        case _ => false
+      }
       handleOutgoingFailed(streamId, ex)
-      cleanupStream()
+      if (!senderRetired) cleanupStream()
     }
   }
   // needed once PUSH_PROMISE support was added
