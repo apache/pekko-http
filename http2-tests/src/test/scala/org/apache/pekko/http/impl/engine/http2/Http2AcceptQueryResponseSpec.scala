@@ -110,5 +110,63 @@ class Http2AcceptQueryResponseSpec extends PekkoSpecWithMaterializer("") with Sc
         val _ = binding.terminate(1.second).futureValue(timeout(5.seconds))
       }
     }
+
+    "keep unmodeled Accept-Query lines in their original positions without a typed advertisement" in
+    assertAllStagesStopped {
+      import system.dispatcher
+
+      // An Integer is a Structured Fields value, but Accept-Query parameters must be Strings or Tokens.
+      val single = List(
+        headers.RawHeader("X-Report-Phase", "ready"),
+        headers.RawHeader("Accept-Query", "application/json;v=1"))
+      val repeated = headers.`Accept-Query`(MediaTypes.`text/xml`) :: single
+      val binding = Http().newServerAt("localhost", 0)
+        .withSettings(ServerSettings(system).withEnableHttp2(true))
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .bindSync { request =>
+          val advertised = if (request.uri.path.toString == "/single") single else repeated
+          HttpResponse(headers = advertised, entity = "query ready")
+        }
+        .futureValue(timeout(5.seconds))
+
+      try {
+        val settings = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val connection = Http().connectionTo("pekko.example.org").toPort(binding.localAddress.getPort)
+          .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+          .withClientConnectionSettings(settings)
+
+        val cases = List(
+          "/single" -> List("x-report-phase" -> "ready", "accept-query" -> "application/json;v=1"),
+          "/repeated" -> List(
+            "accept-query" -> "text/xml", "x-report-phase" -> "ready", "accept-query" -> "application/json;v=1"))
+        for {
+          protocol <- List(HttpProtocols.`HTTP/1.1`, HttpProtocols.`HTTP/2.0`)
+          (path, expected) <- cases
+        } withClue(s"$protocol $path: ") {
+          val client = if (protocol == HttpProtocols.`HTTP/2.0`) connection.http2() else connection.https()
+          val (response, data) = Source.single(HttpRequest(uri = path))
+            .via(client)
+            .mapAsync(1) { response =>
+              response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => response -> data)
+            }
+            .runWith(Sink.head)
+            .futureValue(timeout(5.seconds))
+
+          response.protocol shouldBe protocol
+          response.status shouldBe StatusCodes.OK
+          data shouldBe ByteString("query ready")
+          response.header[headers.`Accept-Query`] shouldBe None
+          val observed = response.headers.collect {
+            case field if field.is("accept-query") || field.is("x-report-phase") =>
+              field shouldBe a[headers.RawHeader]
+              field.lowercaseName -> field.value
+          }
+          observed shouldBe expected
+        }
+      } finally {
+        val _ = binding.terminate(1.second).futureValue(timeout(5.seconds))
+      }
+    }
   }
 }

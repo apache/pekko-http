@@ -174,17 +174,26 @@ trait RangeDirectives {
 
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
+          def cancelSupersededQueryEntity(entity: HttpEntity): Unit =
+            if (forQuery && !entity.isStrict) {
+              val _ = entity.dataBytes.runWith(Sink.cancelled)(ctx.materializer)
+            }
+
           mapRouteResultWithPF {
             case Complete(response @ HttpResponse(OK, headers, entity, _))
                 if !forQuery || queryRangeAllowed(ctx.request, response) =>
-              if (forQuery && ranges.size > rangeCountLimit)
+              if (forQuery && ranges.size > rangeCountLimit) {
+                // Range is evaluated only if the selected response would otherwise be 200.
+                cancelSupersededQueryEntity(entity)
                 ctx.reject(TooManyRangesRejection(rangeCountLimit))
-              else universal(entity) match {
+              } else universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
                   val supportedRanges = ranges.filter(satisfiable(length))
                   supportedRanges match {
-                    case Nil                          => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case Nil =>
+                      cancelSupersededQueryEntity(entity)
+                      ctx.reject(UnsatisfiableRangeRejection(ranges, length))
                     case _ if forQuery && length == 0 =>
                       // A satisfiable suffix against an empty result cannot produce a byte interval.
                       ctx.complete(response)
