@@ -26,7 +26,13 @@ import pekko.annotation.InternalApi
 import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse }
 import pekko.stream.scaladsl.{ BidiFlow, GraphDSL }
-import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler, TimerGraphStageLogic }
+import pekko.stream.stage.{
+  GraphStageLogic,
+  GraphStageWithMaterializedValue,
+  InHandler,
+  OutHandler,
+  TimerGraphStageLogic
+}
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 
 /** Bounds the response lane of an observed direct connection with custom telemetry. */
@@ -48,7 +54,7 @@ private[http2] object DirectRetirementGuard {
       import GraphDSL.Implicits._
 
       val provider = builder.add(telemetry)
-      guard.out1 ~> provider.in2
+      guard.out1    ~> provider.in2
       provider.out2 ~> guard.in2
       BidiShape(provider.in1, provider.out1, guard.in1, guard.out2)
     })
@@ -103,59 +109,63 @@ private[http2] object DirectRetirementGuard {
         override protected def onTimer(timerKey: Any): Unit =
           if (timerKey == Cutoff) checkCutoff()
 
-        setHandler(preIn, new InHandler {
-          override def onPush(): Unit = {
-            val response = grab(preIn)
-            // A final response can arrive before the timer callback, but after the absolute cutoff.
-            if (isClosed(postOut)) push(preOut, response)
-            else if (deadlineReached) expire()
-            else {
-              undelivered += 1
-              push(preOut, response.addAttribute(receiptKey, new Receipt(owner)))
-            }
-          }
-          override def onUpstreamFinish(): Unit = complete(preOut)
-          override def onUpstreamFailure(ex: Throwable): Unit =
-            if (!isClosed(postOut) && (retirement ne null) && retirement.prefinalResponseFailure.exists(_ eq ex)) {
-              // A failure sent through e.g. mapAsync would drop successful responses still held there.
-              orderedFailure = ex
-              if (deadlineReached) expire()
+        setHandler(preIn,
+          new InHandler {
+            override def onPush(): Unit = {
+              val response = grab(preIn)
+              // A final response can arrive before the timer callback, but after the absolute cutoff.
+              if (isClosed(postOut)) push(preOut, response)
+              else if (deadlineReached) expire()
               else {
-                complete(preOut)
-                checkCutoff()
+                undelivered += 1
+                push(preOut, response.addAttribute(receiptKey, new Receipt(owner)))
               }
-            } else fail(preOut, ex)
-        })
-        setHandler(preOut, new OutHandler {
-          override def onPull(): Unit = if (retirement ne null) tryPull(preIn)
-          override def onDownstreamFinish(cause: Throwable): Unit = cancel(preIn, cause)
-        })
+            }
+            override def onUpstreamFinish(): Unit = complete(preOut)
+            override def onUpstreamFailure(ex: Throwable): Unit =
+              if (!isClosed(postOut) && (retirement ne null) && retirement.prefinalResponseFailure.exists(_ eq ex)) {
+                // A failure sent through e.g. mapAsync would drop successful responses still held there.
+                orderedFailure = ex
+                if (deadlineReached) expire()
+                else {
+                  complete(preOut)
+                  checkCutoff()
+                }
+              } else fail(preOut, ex)
+          })
+        setHandler(preOut,
+          new OutHandler {
+            override def onPull(): Unit = if (retirement ne null) tryPull(preIn)
+            override def onDownstreamFinish(cause: Throwable): Unit = cancel(preIn, cause)
+          })
 
-        setHandler(postIn, new InHandler {
-          override def onPush(): Unit = {
-            val response = grab(postIn)
-            if (undelivered != 0 && deadlineReached) expire()
-            else
-              response.attribute(receiptKey) match {
-                case Some(receipt) =>
-                  if ((receipt.owner eq owner) && !receipt.delivered) {
-                    receipt.delivered = true
-                    undelivered -= 1
-                  }
-                  push(postOut, response.removeAttribute(receiptKey))
-                case None => push(postOut, response)
-              }
-          }
-          override def onUpstreamFinish(): Unit =
-            if (undelivered != 0 && retirement.isExhausted) checkCutoff()
-            else if (orderedFailure ne null) fail(postOut, orderedFailure)
-            else complete(postOut)
-          override def onUpstreamFailure(ex: Throwable): Unit = fail(postOut, ex)
-        })
-        setHandler(postOut, new OutHandler {
-          override def onPull(): Unit = if (retirement ne null) tryPull(postIn)
-          override def onDownstreamFinish(cause: Throwable): Unit = cancel(postIn, cause)
-        })
+        setHandler(postIn,
+          new InHandler {
+            override def onPush(): Unit = {
+              val response = grab(postIn)
+              if (undelivered != 0 && deadlineReached) expire()
+              else
+                response.attribute(receiptKey) match {
+                  case Some(receipt) =>
+                    if ((receipt.owner eq owner) && !receipt.delivered) {
+                      receipt.delivered = true
+                      undelivered -= 1
+                    }
+                    push(postOut, response.removeAttribute(receiptKey))
+                  case None => push(postOut, response)
+                }
+            }
+            override def onUpstreamFinish(): Unit =
+              if (undelivered != 0 && retirement.isExhausted) checkCutoff()
+              else if (orderedFailure ne null) fail(postOut, orderedFailure)
+              else complete(postOut)
+            override def onUpstreamFailure(ex: Throwable): Unit = fail(postOut, ex)
+          })
+        setHandler(postOut,
+          new OutHandler {
+            override def onPull(): Unit = if (retirement ne null) tryPull(postIn)
+            override def onDownstreamFinish(cause: Throwable): Unit = cancel(postIn, cause)
+          })
       }
       val logic = new Logic
       (logic, control => logic.bind.invoke(control))
