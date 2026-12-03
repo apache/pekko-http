@@ -32,6 +32,7 @@ import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   headers,
   AttributeKey,
+  AttributeKeys,
   ContentType,
   ContentTypes,
   HttpCharsets,
@@ -50,6 +51,7 @@ import pekko.http.scaladsl.model.{
   Uri
 }
 import pekko.http.scaladsl.model.headers.HttpEncodings
+import pekko.http.scaladsl.model.ws.{ Message, TextMessage, ValidUpgrade, WebSocketRequest }
 import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
@@ -77,33 +79,46 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
   val requestIdAttr = AttributeKey[RequestId]("requestId")
 
   "HTTP 2 implementation" should {
-    "serve both explicitly negotiated ALPN protocols on the same HTTPS binding" in {
+    "serve both explicitly negotiated ALPN protocols and a WebSocket on the same HTTPS binding" in {
       import system.dispatcher
 
+      def capturingClientContext(offer: Option[String]) = {
+        val clientEngine = Promise[SSLEngine]()
+        val context = ConnectionContext.httpsClient { (host, port) =>
+          val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+          offer.foreach { alpn =>
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array(alpn))
+            engine.setSSLParameters(parameters)
+          }
+          clientEngine.success(engine)
+          engine
+        }
+        (context, clientEngine.future)
+      }
+
       val http = Http()
+      val hostname = "pekko.example.org"
       val binding = http.newServerAt("localhost", 0)
         .enableHttps(ExampleHttpContexts.exampleServerContext)
         .withSettings(ServerSettings(system).withEnableHttp2(true))
-        .bindSync(request => HttpResponse(entity = request.protocol.value))
+        .bindSync { request =>
+          request.attribute(AttributeKeys.webSocketUpgrade) match {
+            case Some(upgrade) => upgrade.handleMessages(Flow[Message], None)
+            case None          => HttpResponse(entity = request.protocol.value)
+          }
+        }
         .futureValue
 
+      val port = binding.localAddress.getPort
       val settings = ClientConnectionSettings(system)
         .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
       try {
         for ((protocol, alpn) <- Seq(HttpProtocols.`HTTP/2.0` -> "h2", HttpProtocols.`HTTP/1.1` -> "http/1.1")) {
-          val clientEngine = Promise[SSLEngine]()
-          val context = ConnectionContext.httpsClient { (host, port) =>
-            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
-            if (protocol == HttpProtocols.`HTTP/1.1`) {
-              val parameters = engine.getSSLParameters
-              parameters.setApplicationProtocols(Array(alpn))
-              engine.setSSLParameters(parameters)
-            }
-            clientEngine.success(engine)
-            engine
-          }
-          val builder = http.connectionTo("pekko.example.org")
-            .toPort(binding.localAddress.getPort)
+          val offer = if (protocol == HttpProtocols.`HTTP/1.1`) Some(alpn) else None
+          val (context, clientEngine) = capturingClientContext(offer)
+          val builder = http.connectionTo(hostname)
+            .toPort(port)
             .withCustomHttpsConnectionContext(context)
             .withClientConnectionSettings(settings)
           val connection = if (protocol == HttpProtocols.`HTTP/2.0`) builder.http2() else builder.https()
@@ -116,10 +131,33 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
             .runWith(Sink.head)
             .futureValue
 
-          clientEngine.future.futureValue.getApplicationProtocol shouldBe alpn
+          clientEngine.futureValue.getApplicationProtocol shouldBe alpn
           result shouldBe ((protocol, StatusCodes.OK, protocol.value))
         }
-      } finally binding.terminate(1.second).futureValue
+
+        // Use a separate TLS connection that offers only HTTP/1.1 for the classic WebSocket upgrade.
+        val (context, clientEngine) = capturingClientContext(Some("http/1.1"))
+        val greeting = "hello over WebSocket"
+        val outgoing = Source.single[Message](TextMessage(greeting)).concatMat(Source.maybe[Message])(Keep.right)
+        val incoming = Flow[Message]
+          .mapAsync(1)(_.asTextMessage.asScala.toStrict(3.seconds))
+          .toMat(Sink.head[TextMessage.Strict])(Keep.right)
+        val (upgrade, (echo, finish)) = http.singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:$port/"),
+          Flow.fromSinkAndSourceMat(incoming, outgoing)(Keep.both),
+          connectionContext = context,
+          settings = settings)
+        try {
+          val result = upgrade.futureValue
+          clientEngine.futureValue.getApplicationProtocol shouldBe "http/1.1"
+          result shouldBe a[ValidUpgrade]
+          result.response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          result.response.status shouldBe StatusCodes.SwitchingProtocols
+          echo.futureValue.text shouldBe greeting
+        } finally {
+          finish.trySuccess(None)
+        }
+      } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
     }
 
     "prefer h2 when a TLS client offers HTTP/1.1 before h2" in {
