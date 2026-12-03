@@ -99,10 +99,14 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
 
       val http = Http()
       val hostname = "pekko.example.org"
+      val receivedHttp2Uri = Promise[Uri]()
       val binding = http.newServerAt("localhost", 0)
         .enableHttps(ExampleHttpContexts.exampleServerContext)
         .withSettings(ServerSettings(system).withEnableHttp2(true))
         .bindSync { request =>
+          if (request.protocol == HttpProtocols.`HTTP/2.0`) {
+            val _ = receivedHttp2Uri.trySuccess(request.uri)
+          }
           request.attribute(AttributeKeys.webSocketUpgrade) match {
             case Some(upgrade) => upgrade.handleMessages(Flow[Message], None)
             case None          => HttpResponse(entity = request.protocol.value)
@@ -134,6 +138,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           clientEngine.futureValue.getApplicationProtocol shouldBe alpn
           result shouldBe ((protocol, StatusCodes.OK, protocol.value))
         }
+        receivedHttp2Uri.future.futureValue shouldBe Uri(s"https://$hostname:$port/")
 
         // Use a separate TLS connection that offers only HTTP/1.1 for the classic WebSocket upgrade.
         val (context, clientEngine) = capturingClientContext(Some("http/1.1"))
