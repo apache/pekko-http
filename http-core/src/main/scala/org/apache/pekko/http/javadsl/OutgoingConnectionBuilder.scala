@@ -110,6 +110,7 @@ trait OutgoingConnectionBuilder {
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def http2WithResult[T]()
       : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], CompletionStage[OutgoingConnection]] =
     OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = false)
@@ -120,6 +121,7 @@ trait OutgoingConnectionBuilder {
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def http2WithPriorKnowledgeAndResult[T]()
       : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], CompletionStage[OutgoingConnection]] =
     OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = true)

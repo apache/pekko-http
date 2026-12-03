@@ -111,6 +111,7 @@ trait OutgoingConnectionBuilder {
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def http2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
     OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = false)
 
@@ -120,6 +121,7 @@ trait OutgoingConnectionBuilder {
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def http2WithPriorKnowledgeAndResult[T]()
       : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
     OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = true)

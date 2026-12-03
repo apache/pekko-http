@@ -220,7 +220,9 @@ private[http] object Http2Blueprint {
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
       : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
-    // The master parser is not thread-safe; the response layer creates a shallow copy per use.
+    // This is master header parser, every other usage should do .createShallowCopy()
+    // HttpHeaderParser is not thread safe and should not be called concurrently,
+    // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     telemetry.client.atop(
       httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(

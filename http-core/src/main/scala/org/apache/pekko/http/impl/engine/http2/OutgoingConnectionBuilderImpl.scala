@@ -146,6 +146,14 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         http2WithPriorKnowledge(),
         clientConnectionSettings.http2Settings)
 
+    // Explicitly override the annotated trait defaults to keep the API markers on the public declarations.
+    override def http2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+      super.http2WithResult[T]()
+
+    override def http2WithPriorKnowledgeAndResult[T]()
+        : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+      super.http2WithPriorKnowledgeAndResult[T]()
+
     def directResult[T](priorKnowledge: Boolean)
         : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] = {
       val http2 = Http2(system.classicSystem)
@@ -207,6 +215,21 @@ private[pekko] object OutgoingConnectionBuilderImpl {
 
     override def logTo(logger: LoggingAdapter): JOutgoingConnectionBuilder =
       new JavaAdapter(actual.logTo(logger).asInstanceOf[Impl])
+
+    // As in Impl, keep the API markers on the public trait rather than its private implementation.
+    override def http2WithResult[T]()
+        : JFlow[
+          Pair[javadsl.model.HttpRequest, T],
+          Pair[javadsl.HttpResponseResult, T],
+          CompletionStage[javadsl.OutgoingConnection]] =
+      super.http2WithResult[T]()
+
+    override def http2WithPriorKnowledgeAndResult[T]()
+        : JFlow[
+          Pair[javadsl.model.HttpRequest, T],
+          Pair[javadsl.HttpResponseResult, T],
+          CompletionStage[javadsl.OutgoingConnection]] =
+      super.http2WithPriorKnowledgeAndResult[T]()
 
     def directResult[T](priorKnowledge: Boolean)
         : JFlow[
