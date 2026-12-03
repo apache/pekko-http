@@ -105,12 +105,13 @@ For the optional response compression policy, see
 
 ## Requests with both `:authority` and `Host`
 
-The URI of an HTTP/2 request is built from the `:authority` pseudo-header. A request that also has a `Host`
-header is rejected with a `400 Bad Request` response if that header names a different host or port than
-`:authority`, as recommended by [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1),
-so that `request.uri` and the `Host` header never disagree. Host names are compared ignoring case, IP addresses by
-value, and a port equal to the default port of the scheme is the same as no port. A `Host` header whose value cannot
-be parsed is rejected as well. A request without `:authority` is not affected.
+The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty
+`:authority` and a `Host` header, the two are compared before the request is dispatched, and the request is rejected
+with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
+[RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
+case, IP addresses by value, and a port equal to the default port of the scheme is the same as no port. A `Host`
+header whose value cannot be parsed is rejected as well. A `Host` header that passes the comparison is kept as it was
+sent; it is not rewritten. A request without `:authority`, or with an empty one, is not compared.
 
 ## Flow-control window updates
 
