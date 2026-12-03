@@ -66,10 +66,10 @@ public class ServerSentEventTest {
   public void encode() {
     final ServerSentEvent event =
         ServerSentEvent.create(
-            "first\rsecond", Optional.empty(), Optional.of(""), OptionalInt.of(0));
+            "first\r\n second", Optional.empty(), Optional.of(""), OptionalInt.of(42));
     final ByteString encoded = event.encode();
     Assertions.assertEquals(
-        ByteString.fromString("data:first\ndata:second\nid:\nretry:0\n\n"), encoded);
+        ByteString.fromString("data:first\r\ndata: second\nid:\nretry:42\n\n"), encoded);
   }
 
   @Test

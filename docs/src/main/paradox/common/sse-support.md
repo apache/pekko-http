@@ -41,11 +41,10 @@ Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
 - @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds
 
-For direct use, @scala[`event.encode`]@java[`event.encode()`] returns a `ByteString` containing one
-complete UTF-8 record, including the terminating blank line. It preserves leading spaces and encodes
-CR, LF, and CRLF in the payload as logical line breaks. Concatenate records or map a source of events
-to bytes when integrating with another streaming API. To serve an HTTP response, prefer the marshaller
-below; it uses the same encoder and sets the media type.
+For direct use, @scala[`event.encode`]@java[`event.encode()`] returns the UTF-8 `ByteString` that the
+SSE marshaller would write for this event, including the terminating blank line. You can concatenate
+the bytes or map a source of events to bytes when integrating with another streaming API. To serve an
+HTTP response, prefer the marshaller below; it uses the same encoder and sets the media type.
 
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.

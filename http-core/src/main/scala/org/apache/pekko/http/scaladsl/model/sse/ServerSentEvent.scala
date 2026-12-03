@@ -56,7 +56,7 @@ object ServerSentEvent {
    * Creates a `ServerSentEvent`.
    *
    * @param data data, may span multiple lines
-   * @param retry non-negative reconnection delay in milliseconds
+   * @param retry positive reconnection delay in milliseconds
    */
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
@@ -66,7 +66,6 @@ object ServerSentEvent {
 
     def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
       out.write(prefix)
-      if (start < end && bytes(start) == ' ') out.write(' ') // EventSource consumes one optional space.
       out.write(bytes, start, end - start)
       out.write('\n')
     }
@@ -92,7 +91,7 @@ object ServerSentEvent {
  * @param data data, may span multiple lines
  * @param eventType optional type, must not contain \n or \r
  * @param id optional id, must not contain \n or \r
- * @param retry optional non-negative reconnection delay in milliseconds
+ * @param retry optional reconnection delay in milliseconds
  */
 final case class ServerSentEvent(
     data: String,
@@ -104,18 +103,17 @@ final case class ServerSentEvent(
 
   require(eventType.forall(noNewLine), "eventType must not contain \\n or \\r!")
   require(id.forall(noNewLine), "id must not contain \\n or \\r!")
-  require(retry.forall(_ >= 0), "retry must be a non-negative number!")
+  require(retry.forall(_ > 0), "retry must be a positive number!")
 
   /**
-   * Encodes this event as one UTF-8 `text/event-stream` record, including its terminating blank line.
-   * CRLF, CR and LF in the data are encoded as logical line breaks.
+   * Returns this event's UTF-8 `text/event-stream` bytes as used by the SSE marshaller,
+   * including the terminating blank line.
    *
    * @since 2.1.0
    */
   override def encode: ByteString = {
-    // Keep the JDK's bulk string searches for the common single-line payload.
-    if (eventType.isEmpty && id.isEmpty && retry.isEmpty &&
-      !data.startsWith(" ") && data.indexOf('\n') < 0 && data.indexOf('\r') < 0) {
+    // Reuse the JDK's search for the common single-line payload.
+    if (eventType.isEmpty && id.isEmpty && retry.isEmpty && data.indexOf('\n') < 0) {
       ByteString(s"data:$data\n\n", UTF_8)
     } else {
       // Estimate one data line and the optional fields without a separate sizing pass.
@@ -132,9 +130,8 @@ final case class ServerSentEvent(
       var i = 0
       while (i < bytes.length) {
         val b = bytes(i)
-        if (b == '\r' || b == '\n') {
+        if (b == '\n') {
           DataField.write(out, bytes, start, i)
-          if (b == '\r' && i + 1 < bytes.length && bytes(i + 1) == '\n') i += 1
           start = i + 1
         }
         i += 1

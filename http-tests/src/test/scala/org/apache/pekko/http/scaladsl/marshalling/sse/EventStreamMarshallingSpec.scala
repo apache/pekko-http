@@ -25,7 +25,6 @@ import pekko.http.scaladsl.model.sse.ServerSentEvent
 import pekko.http.scaladsl.server.Directives
 import pekko.http.scaladsl.testkit.RouteTest
 import pekko.http.scaladsl.testkit.TestFrameworkInterface.Scalatest
-import pekko.http.scaladsl.unmarshalling.sse.EventStreamParser
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.util.ByteString
 
@@ -38,20 +37,13 @@ final class EventStreamMarshallingSpec extends AnyWordSpec with Matchers with Ro
   import pekko.http.scaladsl.marshalling.sse.EventStreamMarshalling._
 
   "A source of ServerSentEvents" should {
-    "preserve one space as an event's data through the production SSE parser" in {
-      Get() ~> complete(Source.single(ServerSentEvent(" "))) ~> check {
-        val parsed = responseEntity.dataBytes.via(EventStreamParser(4096, 8192, emitEmptyEvents = false))
-        Await.result(parsed.runWith(Sink.seq), 3.seconds).map(_.data) shouldBe Seq(" ")
-      }
-    }
-
     "be marshallable to a HTTP response" in {
       val events = List(ServerSentEvent("1"), ServerSentEvent("2\r\n 3"))
       val route = complete(Source(events))
       Get() ~> route ~> check {
         mediaType shouldBe `text/event-stream`
         Await.result(responseEntity.dataBytes.runWith(Sink.seq), 3.seconds) shouldBe
-        Seq(ByteString("data:1\n\n"), ByteString("data:2\ndata:  3\n\n"))
+        Seq(ByteString("data:1\n\n"), ByteString("data:2\r\ndata: 3\n\n"))
       }
     }
   }

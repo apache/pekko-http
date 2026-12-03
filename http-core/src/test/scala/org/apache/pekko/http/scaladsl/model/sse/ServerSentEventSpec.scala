@@ -16,6 +16,11 @@ package scaladsl
 package model
 package sse
 
+import java.io.{ ByteArrayInputStream, ObjectInputStream, ObjectStreamClass }
+import java.util.Base64
+
+import scala.util.Using
+
 import org.apache.pekko.util.ByteString
 import org.scalatestplus.scalacheck.ScalaCheckDrivenPropertyChecks
 import org.scalatest.matchers.should.Matchers
@@ -34,12 +39,30 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
       an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", id = Some("id\rid"))
     }
 
-    "throw an IllegalArgumentException if retry is negative" in {
+    "throw an IllegalArgumentException if retry is not positive" in {
       forAll("retry") { (n: Int) =>
-        whenever(n < 0) {
+        whenever(n <= 0) {
           an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", n)
         }
       }
+    }
+  }
+
+  "A serialized ServerSentEvent" should {
+    "be readable from the 2.0.0 release for the same Scala binary version" in {
+      val loader = classOf[ServerSentEvent].getClassLoader
+      val bytes = Base64.getDecoder.decode(ServerSentEvent20Fixture.base64)
+      val restored = Using.resource(new ObjectInputStream(new ByteArrayInputStream(bytes)) {
+        override protected def resolveClass(desc: ObjectStreamClass): Class[?] =
+          Class.forName(desc.getName, false, loader)
+      })(_.readObject())
+
+      restored.getClass shouldBe classOf[ServerSentEvent]
+      val event = restored.asInstanceOf[ServerSentEvent]
+      event.data shouldBe "inventory updated"
+      event.eventType shouldBe Some("notice")
+      event.id shouldBe Some("cursor-17")
+      event.retry shouldBe Some(42)
     }
   }
 
@@ -51,24 +74,24 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
   }
 
   "Calling encode" should {
-    "preserve a one-space payload after EventSource removes the optional separator space" in {
+    "retain the existing one-space encoding" in {
       val event = ServerSentEvent(" ")
-      event.encode shouldBe ByteString.fromString("data:  \n\n")
+      event.encode shouldBe ByteString.fromString("data: \n\n")
     }
 
     "preserve tabs that are not SSE line endings" in {
       ServerSentEvent("one\ttwo").encode shouldBe ByteString("data:one\ttwo\n\n")
-      ServerSentEvent("one\ttwo\r\n\tthree").encode shouldBe ByteString("data:one\ttwo\ndata:\tthree\n\n")
+      ServerSentEvent("one\ttwo\r\n\tthree").encode shouldBe ByteString("data:one\ttwo\r\ndata:\tthree\n\n")
     }
 
-    "normalize CR, LF and CRLF without losing empty or indented data lines" in {
+    "split data on LF without changing existing CR bytes" in {
       val event = ServerSentEvent("\r\n one\r\rtwo\n\r\n")
-      event.encode shouldBe ByteString("data:\ndata:  one\ndata:\ndata:two\ndata:\ndata:\n\n")
+      event.encode shouldBe ByteString("data:\r\ndata: one\r\rtwo\ndata:\r\ndata:\n\n")
     }
 
-    "preserve leading spaces, Unicode content and zero retry" in {
-      val event = ServerSentEvent("  é🚀\u0085\u2028\u2029", Some(" message"), Some(" cursor"), Some(0))
-      event.encode shouldBe ByteString("data:   é🚀\u0085\u2028\u2029\nevent:  message\nid:  cursor\nretry:0\n\n")
+    "retain the existing bytes for Unicode content and options" in {
+      val event = ServerSentEvent("  é🚀\u0085\u2028\u2029", Some(" message"), Some(" cursor"), Some(42))
+      event.encode shouldBe ByteString("data:  é🚀\u0085\u2028\u2029\nevent: message\nid: cursor\nretry:42\n\n")
     }
 
     "preserve an explicit empty id and the existing empty-data heartbeat encoding" in {

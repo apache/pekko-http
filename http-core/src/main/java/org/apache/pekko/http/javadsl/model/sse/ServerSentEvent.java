@@ -73,7 +73,7 @@ public abstract class ServerSentEvent {
    * Creates a {@link ServerSentEvent}.
    *
    * @param data data, may span multiple lines
-   * @param retry non-negative reconnection delay in milliseconds
+   * @param retry positive reconnection delay in milliseconds
    */
   public static ServerSentEvent create(String data, int retry) {
     return org.apache.pekko.http.scaladsl.model.sse.ServerSentEvent.apply(data, retry);
@@ -85,7 +85,7 @@ public abstract class ServerSentEvent {
    * @param data data, may span multiple lines
    * @param type optional type, must not contain \n or \r
    * @param id optional id, must not contain \n or \r
-   * @param retry optional non-negative reconnection delay in milliseconds
+   * @param retry optional reconnection delay in milliseconds
    */
   public static ServerSentEvent create(
       String data, Optional<String> type, Optional<String> id, OptionalInt retry) {
@@ -97,8 +97,8 @@ public abstract class ServerSentEvent {
   }
 
   /**
-   * Encodes this event as one UTF-8 {@code text/event-stream} record, including its terminating
-   * blank line. CRLF, CR and LF in the data are encoded as logical line breaks.
+   * Returns this event's UTF-8 {@code text/event-stream} bytes as used by the SSE marshaller,
+   * including the terminating blank line.
    *
    * @since 2.1.0
    */
