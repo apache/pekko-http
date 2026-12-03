@@ -163,6 +163,27 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "leave an empty representation intact for a satisfiable suffix range over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange.suffix(2)))
+      val emptyResponse = HttpResponse(headers = List(ETag("empty")))
+
+      request ~!> withRangeSupport(complete(emptyResponse)) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[ETag] shouldEqual Some(ETag("empty"))
+        headers.exists(_.is("content-range")) shouldBe false
+        responseEntity.isKnownEmpty shouldBe true
+      }
+
+      request ~!> withRangeSupport(complete("abcd")) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 2-3/4")
+        responseAs[String] shouldEqual "cd"
+      }
+    }
+
     "reject an unsatisfiable single range" in {
       Get() ~> addHeader(Range(ByteRange(100, 200))) ~> completeWithRangedBytes(10) ~> check {
         rejection shouldEqual UnsatisfiableRangeRejection(ByteRange(100, 200) :: Nil, 10)
