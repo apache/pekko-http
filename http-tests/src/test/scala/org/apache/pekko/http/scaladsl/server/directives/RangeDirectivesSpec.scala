@@ -23,6 +23,7 @@ import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.impl.util._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.util.ByteString
 import pekko.testkit._
@@ -34,6 +35,22 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     withRangeSupport
 
   def bytes(length: Byte) = Array.tabulate[Byte](length)(_.toByte)
+
+  "Closed byte range endpoint conversion" should {
+    "match unbounded arithmetic at the representation and Long boundaries" in {
+      val lengths = Seq(1L, 2L, Long.MaxValue)
+      val ends = Seq(0L, 1L, Long.MaxValue - 1L, Long.MaxValue)
+      for {
+        length <- lengths
+        end <- ends
+      } {
+        val expected = (BigInt(end) + 1).min(BigInt(length))
+        withClue(s"end=$end, length=$length: ") {
+          BigInt(ByteRangeEnd.exclusiveOffset(end, length)) shouldBe expected
+        }
+      }
+    }
+  }
 
   "The `withRangeSupport` directive" should {
     def completeWithRangedBytes(length: Byte) =
@@ -57,6 +74,18 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
         headers should contain(`Content-Range`(ContentRange(0, 1, 10)))
         status shouldEqual PartialContent
         responseAs[Array[Byte]] shouldEqual bytes(2)
+      }
+    }
+
+    "clamp a closed range to the representation length over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange(7, 12)))
+      request ~!> completeWithRangedBytes(10) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 7-9/10")
+        responseEntity.contentLengthOption shouldEqual Some(3L)
+        responseAs[Array[Byte]] shouldEqual Array[Byte](7, 8, 9)
       }
     }
 
