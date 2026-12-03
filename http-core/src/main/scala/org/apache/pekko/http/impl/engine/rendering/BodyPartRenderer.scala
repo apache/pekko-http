@@ -36,6 +36,9 @@ import pekko.util.ByteString
 @InternalApi
 private[http] object BodyPartRenderer {
 
+  private final class PartRendering(sizeHint: Int)
+      extends ByteStringRendering(sizeHint) with Rendering.MultipartHeaders
+
   type FilenameEncoding = Multipart.FormData.FilenameEncoding
   val ExtendedFilename = Multipart.FormData.FilenameEncoding.Extended
   val AsciiFilename = Multipart.FormData.FilenameEncoding.Ascii
@@ -64,7 +67,7 @@ private[http] object BodyPartRenderer {
           override def logOverride: LoggingAdapter = _log
 
           override def onPush(): Unit = {
-            val r = new ByteStringRendering(partHeadersSizeHint)
+            val r = new PartRendering(partHeadersSizeHint)
 
             def bodyPartChunks(data: Source[ByteString, Any]): Source[ChunkStreamPart, Any] = {
               val entityChunks = data.map[ChunkStreamPart](Chunk(_))
@@ -119,7 +122,7 @@ private[http] object BodyPartRenderer {
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter, filenameEncoding: FilenameEncoding): ByteString = {
-    val r = new ByteStringRendering(partHeadersSizeHint)
+    val r = new PartRendering(partHeadersSizeHint)
     if (parts.nonEmpty) {
       var first = true
       for (part <- parts) {
