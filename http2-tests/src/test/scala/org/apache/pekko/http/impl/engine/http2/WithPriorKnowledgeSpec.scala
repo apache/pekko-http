@@ -23,7 +23,7 @@ import scala.concurrent.duration._
 import scala.jdk.FutureConverters._
 
 import org.apache.pekko
-import pekko.http.impl.engine.http2.FrameEvent.{ DataFrame, HeadersFrame, SettingsAckFrame, SettingsFrame }
+import pekko.http.impl.engine.http2.FrameEvent.{ SettingsAckFrame, SettingsFrame }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
 import pekko.http.javadsl
@@ -154,22 +154,28 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
           .toMat(fromServer.sink)(Keep.left)
           .run()
         try {
-          val codec = new HPackEncodingSupport {}
-          queue.offer(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil))).futureValue
+          def enqueue(bytes: ByteString): Unit = {
+            val _ = queue.offer(bytes).futureValue
+          }
+          val codec = new Http2FrameHpackSupport {
+            override def frameProbeDelegate: Http2FrameProbe = fromServer
+            override def sendBytes(bytes: ByteString): Unit = enqueue(bytes)
+          }
+          codec.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
           fromServer.expectSETTINGS()
           fromServer.expectSettingsAck()
           if (https) clientEngine.future.futureValue.getApplicationProtocol shouldBe "h2"
-          queue.offer(FrameRenderer.render(SettingsAckFrame(Nil))).futureValue
+          codec.sendFrame(SettingsAckFrame(Nil))
 
           val headers = codec.encodeHeaderPairs(Seq(":method" -> "CONNECT", ":authority" -> "example.com:443"))
-          queue.offer(FrameRenderer.render(HeadersFrame(
-            1, endStream = false, endHeaders = true, headers, None))).futureValue
-          val responseHeaderBlock = fromServer.expectHeaderBlock(1, endStream = false)
-          val headerProbe = new Http2FrameProbe.IndexedHeaderProbe(Set(":status"))
-          headerProbe.read(responseHeaderBlock).get(":status").map(_._1) shouldBe Some("200")
+          codec.sendHEADERS(1, endStream = false, endHeaders = true, headers)
+          // Inspect the wire status without replacing the decoder's cached representation.
+          val responseHeaders = codec.expectDecodedResponseHEADERSPairs(1, endStream = false)
+          codec.decoder.endHeaderBlock() shouldBe false
+          responseHeaders.collect { case (":status", code) => code } shouldBe Seq("200")
 
           // Normal tunnel traffic addressed only to this loopback handler, not the request's authority.
-          queue.offer(FrameRenderer.render(DataFrame(1, endStream = true, ByteString("hello")))).futureValue
+          codec.sendDATA(1, endStream = true, ByteString("hello"))
           fromServer.expectDATA(1, endStream = true, ByteString("local:hello"))
         } finally {
           queue.complete()
