@@ -143,7 +143,9 @@ private[coding] class DeflateDecompressor(
             if (wrapped) failStage(new ZipException("Truncated DEFLATE stream"))
             else super.onTruncation()
         }
-        ParseResult(None, inflate, acceptUpstreamFinish = !wrapped)
+        // No data is consumed and nothing is emitted here, so `inflate` always parses the same buffer next and
+        // decides whether the upstream may finish.
+        ParseResult(None, inflate)
       }
     }
 
