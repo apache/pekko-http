@@ -113,11 +113,16 @@ pekko.http.server.http2.accept-connect-requests = true
 ```
 
 An enabled server delivers the CONNECT request to the application before waiting for tunnel bytes. The target
-host and port are in the URI authority. The request entity is empty; read the incoming bytes once from the
-Scala `AttributeKeys.http2ConnectData` attribute's `data` source, or from the Java attribute's `getData()` source.
-The bytes belong to the tunnel, not to the HTTP request entity. Calling `discardEntityBytes` on the request does
-not consume them. If an accepted tunnel needs only the outgoing direction, drain the incoming source separately
-(for example, with `Sink.ignore`) and apply the lifetime limits appropriate for the application.
+host and port are in the URI authority. The request entity is empty. Incoming tunnel bytes are separate: use the
+Scala `AttributeKeys.http2ConnectData` attribute's `data` source or the Java attribute's `getData()` source.
+Exposing the source in a request attribute is a Pekko HTTP API choice, not a protocol requirement. It keeps
+incoming tunnel data separate without changing ordinary request-entity handling.
+Discarding or strictifying the request entity does not consume that source. Ordinary request-entity size limits
+apply to the request entity, not to the tunnel bytes.
+
+`accept` configures only outgoing bytes; it does not by itself consume the incoming source. The application owns
+that single-use source: consume it once in the tunnel flow or with a separate consumer. For a send-only tunnel,
+drain it once (for example, with `Sink.ignore`).
 
 After deciding to accept the request, return the response made by calling the attribute value's `accept` method
 with the outgoing byte stream (a response entity in Scala or a Java DSL source in Java). The returned response
