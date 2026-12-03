@@ -138,12 +138,15 @@ trait RangeDirectives {
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
           mapRouteResultWithPF {
-            case Complete(HttpResponse(OK, headers, entity, protocol)) =>
+            case Complete(response @ HttpResponse(OK, headers, entity, _)) =>
               universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
                   ranges.filter(satisfiable(length)) match {
-                    case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case Nil              => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case _ if length == 0 =>
+                      // An empty representation has no byte interval to send.
+                      ctx.complete(response)
                     case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
                     case satisfiableRanges     =>
                       ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))

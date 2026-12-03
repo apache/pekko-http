@@ -24,6 +24,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
@@ -106,6 +107,27 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       Get() ~> addHeader(Range(ByteRange(1, 2))) ~> Route.seal(wrs(reject())) ~> check {
         status == NotFound
         headers.exists { case `Content-Range`(_, _) => true; case _ => false } shouldEqual false
+      }
+    }
+
+    "leave an empty representation intact for a satisfiable suffix range over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange.suffix(2)))
+      val emptyResponse = HttpResponse(headers = List(ETag("empty")))
+
+      request ~!> withRangeSupport(complete(emptyResponse)) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[ETag] shouldEqual Some(ETag("empty"))
+        headers.exists(_.is("content-range")) shouldBe false
+        responseEntity.isKnownEmpty shouldBe true
+      }
+
+      request ~!> withRangeSupport(complete("abcd")) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 2-3/4")
+        responseAs[String] shouldEqual "cd"
       }
     }
 
