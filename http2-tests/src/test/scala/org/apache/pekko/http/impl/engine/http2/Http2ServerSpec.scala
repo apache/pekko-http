@@ -2262,6 +2262,41 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
       })
 
+    for ((policy, isolatedStreams, expectedStreamCredit) <- Seq(
+        ("without receive isolation", 0, 256 * 1024),
+        ("with receive isolation", 1, 192 * 1024))) {
+      s"replenish the advertised stream credit $policy" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(384 * 1024)
+              .withIncomingStreamLevelBufferSize(256 * 1024)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val request = HttpRequest(HttpMethods.POST, "https://example.org/receive-credit")
+          network.sendRequestHEADERS(1, request, endStream = false)
+          val received = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          network.sendDATA(1, endStream = false, ByteString("sample"))
+          received.expectUtf8EncodedString("sample")
+
+          network.expectWindowUpdate()
+          network.expectWindowUpdate()
+          // The probe returns the smaller of stream and connection credit.
+          network.remainingWindowForIncomingDataOnConnection should be > expectedStreamCredit
+          network.remainingWindowForIncomingData(1) shouldBe expectedStreamCredit
+
+          network.sendDATA(1, endStream = true, ByteString("done"))
+          received.expectUtf8EncodedString("done")
+          received.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
     "respect flow-control" should {
       "not exceed connection-level window while sending" in pending
       "not exceed stream-level window while sending" in pending
