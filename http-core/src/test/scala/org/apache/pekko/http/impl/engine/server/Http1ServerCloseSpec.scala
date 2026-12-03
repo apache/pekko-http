@@ -25,13 +25,16 @@ import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.http.impl.util.PekkoSpecWithMaterializer
+import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.Connection
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.stream.scaladsl.Source
+import pekko.stream.TLSClosing
+import pekko.stream.TLSProtocol.{ SendBytes, SessionBytes, SessionTruncated, SslTlsInbound, SslTlsOutbound }
+import pekko.stream.scaladsl.{ Source, TLS, Tcp }
 import pekko.stream.testkit.Utils.assertAllStagesStopped
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.TestDuration
 import pekko.util.ByteString
 
@@ -120,6 +123,61 @@ class Http1ServerCloseSpec extends PekkoSpecWithMaterializer {
           // Do not send another request or close the client write side before observing server EOF.
           in.read() shouldBe -1
         } finally peer.close()
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "close TLS orderly after sending the final response" in assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val body = ByteString("secure final response")
+      val defaults = ServerSettings(system).withEnableHttp2(false)
+      val settings = defaults.withTimeouts(defaults.timeouts.withIdleTimeout(Duration.Inf))
+      val binding = Await.result(
+        Http().newServerAt("127.0.0.1", 0)
+          .withSettings(settings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext)
+          .bindSync(_ =>
+            HttpResponse(
+              headers = List(Connection("close")),
+              entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, body))),
+        timeout)
+
+      try {
+        val certHost = "pekko.example.org"
+        val port = binding.localAddress.getPort
+        val clientTls = TLS(
+          () => ExampleHttpContexts.exampleClientContext.engineCreator(Some((certHost, port))),
+          TLSClosing.eagerClose)
+        val request = ByteString(s"GET /close HTTP/1.1\r\nHost: $certHost:$port\r\n\r\n")
+        val peer = Source.single[SslTlsOutbound](SendBytes(request))
+          // Only the server initiates the close; keep the client plaintext input open.
+          .concat(Source.maybe[SslTlsOutbound])
+          .via(clientTls.join(Tcp(system).outgoingConnection(binding.localAddress)))
+          .runWith(TestSink[SslTlsInbound]())
+
+        try peer.within(timeout) {
+            val _ = peer.request(Long.MaxValue)
+
+            def nextTlsData(): Option[ByteString] = peer.expectNextOrComplete() match {
+              case Right(SessionBytes(_, data)) => Some(data)
+              case Right(SessionTruncated)      => fail("The server closed TCP without a TLS close notification")
+              case Left(_)                      => None
+            }
+
+            val headerEnd = ByteString("\r\n\r\n")
+            val responseEnd = headerEnd ++ body
+            var response = ByteString.empty
+            while (!response.endsWith(responseEnd))
+              response ++= nextTlsData().getOrElse(fail("TLS closed before the complete response was received"))
+
+            response.utf8String should startWith("HTTP/1.1 200 OK\r\n")
+            response.drop(response.indexOfSlice(headerEnd) + headerEnd.size) shouldBe body
+            nextTlsData() shouldBe None
+          }
+        finally {
+          val _ = peer.cancel()
+        }
       } finally {
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
       }
