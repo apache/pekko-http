@@ -14,8 +14,11 @@
 package org.apache.pekko.http.impl.engine.ws
 
 import scala.concurrent.{ Await, Promise }
-import scala.concurrent.duration.DurationInt
+import scala.concurrent.duration.{ DurationInt, FiniteDuration }
+import scala.jdk.CollectionConverters._
+import scala.jdk.FutureConverters._
 import org.apache.pekko
+import pekko.http.{ javadsl => jhttp }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.Uri.apply
 import pekko.http.scaladsl.model.AttributeKeys.{ sslSession, webSocketUpgrade }
@@ -47,8 +50,23 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
        stream.materializer.debug.fuzzing-mode=off
        http.server.websocket.log-frames = on
        http.client.websocket.log-frames = on
+       http.client.websocket.compression.enabled = off
      }
   """) with Eventually {
+
+  private def withManagedCompressionEchoServer[T](test: (String, FiniteDuration) => T): T = {
+    val timeout = 3.seconds.dilated
+    val host = "127.0.0.1"
+    val settings = ServerSettings("pekko.http.server.websocket.compression.enabled = on")
+    val bindingFuture = Http().newServerAt(host, 0).withSettings(settings).bindSync {
+      _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
+    }
+    val binding = Await.result(bindingFuture, timeout)
+    try test(s"ws://$host:${binding.localAddress.getPort}/echo", timeout)
+    finally {
+      val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+    }
+  }
 
   "A WebSocket server" must {
 
@@ -213,18 +231,53 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       binding.unbind()
     }
 
-    "negotiate managed compression and echo a text message over a loopback connection" in Utils.assertAllStagesStopped {
+    "negotiate the second offered subprotocol over a loopback WebSocket connection" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val host = "127.0.0.1"
-      val serverSettings = ServerSettings("pekko.http.server.websocket.compression.enabled = on")
+      val offered = Promise[Seq[String]]()
+      val bindingFuture = Http().newServerAt(host, 0).bindSync { request =>
+        val upgrade = request.attribute(webSocketUpgrade).get
+        val protocols = upgrade.requestedProtocols
+        val _ = offered.trySuccess(protocols)
+        upgrade.handleMessages(Flow[Message], protocols.find(_ == "echo"))
+      }
+      val binding = Await.result(bindingFuture, timeout)
+
+      try {
+        val outgoing =
+          Source.single[Message](TextMessage("subprotocol echo")).concatMat(Source.maybe[Message])(Keep.right)
+        val client = Flow.fromSinkAndSourceMat(TestSink[Message](), outgoing)(Keep.both)
+        val request = WebSocketRequest(
+          s"ws://$host:${binding.localAddress.getPort}/echo",
+          extraHeaders = Nil,
+          subprotocols = Seq("chat", "echo"))
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(request, client)
+
+        try {
+          Await.result(upgrade, timeout) match {
+            case ValidUpgrade(response, chosenSubprotocol) =>
+              response.status shouldBe StatusCodes.SwitchingProtocols
+              response.headers.filter(_.is("sec-websocket-protocol")).map(_.value) shouldBe Seq("echo")
+              chosenSubprotocol shouldBe Some("echo")
+            case other => fail(s"Expected a WebSocket upgrade, got $other")
+          }
+          Await.result(offered.future, timeout) shouldBe Seq("chat", "echo")
+          val echoed = incoming.requestNext().asTextMessage.asScala.toStrict(timeout)
+          Await.result(echoed, timeout).text shouldBe "subprotocol echo"
+
+          finish.trySuccess(None) shouldBe true
+          incoming.request(1).expectComplete()
+        } finally {
+          val _ = finish.trySuccess(None)
+        }
+      } finally Await.result(binding.terminate(1.second.dilated), timeout)
+    }
+
+    "negotiate managed compression and echo a text message over a loopback connection" in Utils.assertAllStagesStopped {
       val clientSettings = ClientConnectionSettings("pekko.http.client.websocket.compression.max-allocation = 64")
       val managedClient = clientSettings.withWebsocketSettings(
         clientSettings.websocketSettings.withClientCompressionEnabled(true))
-      val bindingFuture = Http().newServerAt(host, 0).withSettings(serverSettings).bindSync {
-        _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None)
-      }
-      val binding = Await.result(bindingFuture, timeout)
-      try {
+      withManagedCompressionEchoServer { (uri, timeout) =>
         val message = TextMessage("loopback echo")
         val incoming = Flow[Message]
           .mapAsync(1) {
@@ -236,7 +289,7 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         val outgoing = Source.single[Message](message).concat(Source.maybe[Message])
         val client = Flow.fromSinkAndSourceCoupledMat(incoming, outgoing)(Keep.left)
         val (upgrade, echo) = Http().singleWebSocketRequest(
-          WebSocketRequest(s"ws://$host:${binding.localAddress.getPort}/echo"),
+          WebSocketRequest(uri),
           client,
           settings = managedClient)
 
@@ -245,7 +298,39 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         val extensions = result.response.header[`Sec-WebSocket-Extensions`]
         extensions.map(_.extensions.map(_.name)) shouldBe Some(Seq("permessage-deflate"))
         Await.result(echo, timeout) shouldBe message
-      } finally Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "negotiate managed compression through the Java client settings" in Utils.assertAllStagesStopped {
+      withManagedCompressionEchoServer { (uri, timeout) =>
+        val greeting = "Java loopback echo"
+        val settings = jhttp.settings.ClientConnectionSettings.create(system)
+        val managedClient = settings.withWebsocketSettings(
+          settings.getWebsocketSettings.withClientCompressionEnabled(true))
+        val incoming = Flow[jhttp.model.ws.Message]
+          .mapAsync(1)(_.asTextMessage.toStrict(timeout.toMillis, materializer).asScala)
+          .toMat(Sink.head[TextMessage.Strict])(Keep.right)
+        val outgoing = Source.single[jhttp.model.ws.Message](jhttp.model.ws.TextMessage.create(greeting))
+          .concat(Source.maybe[jhttp.model.ws.Message])
+        val client = Flow.fromSinkAndSourceCoupledMat(incoming, outgoing)(Keep.left).asJava[jhttp.model.ws.Message]
+        val opened = jhttp.Http.get(system).singleWebSocketRequest(
+          jhttp.model.ws.WebSocketRequest.create(uri),
+          client,
+          jhttp.ConnectionContext.noEncryption(),
+          java.util.Optional.empty[InetSocketAddress](),
+          managedClient,
+          system.log,
+          materializer)
+
+        val result = Await.result(opened.first.asScala, timeout)
+        result.isValid shouldBe true
+        result.response.status().intValue() shouldBe 101
+        result.response.protocol() shouldBe jhttp.model.HttpProtocols.HTTP_1_1
+        val extensions = result.response.getHeaders().asScala.iterator
+          .filter(_.is("sec-websocket-extensions")).map(_.value()).toVector
+        extensions shouldBe Vector("permessage-deflate")
+        Await.result(opened.second, timeout).getStrictText shouldBe greeting
+      }
     }
 
     "send back 100 elements and then terminate without error even when not ordinarily closed" in

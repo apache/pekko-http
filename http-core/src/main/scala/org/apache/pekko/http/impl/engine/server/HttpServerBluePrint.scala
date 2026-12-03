@@ -628,8 +628,9 @@ private[http] object HttpServerBluePrint {
          * - a final response (like a 4xx to signal some client-side error
          * (e.g. if the request entity length is beyond the configured limit) or a 3xx redirect)
          *
-         * Only if the client receives a `100 Continue` response from the server is it allowed to continue sending the request
-         * entity. In this case it will receive another response after having completed request sending.
+         * A client may send the request content before receiving `100 Continue` (RFC 9110, section 10.1.1).
+         * A server that sends `100 Continue` must ultimately send a final response after receiving and processing
+         * the request content, unless the connection closes prematurely.
          * So this special feature breaks the normal "one request - one response" logic of HTTP!
          * It therefore requires special handling in all HTTP stacks (client- and server-side).
          *
@@ -641,12 +642,12 @@ private[http] object HttpServerBluePrint {
          * send out a `100 Continue` response and continue reading the request entity.
          * The application can therefore determine itself whether it wants the client to send the request entity
          * by deciding whether to look at the request entity data stream or not.
-         * If the application sends a response *without* having looked at the request entity the client receives this
-         * response *instead of* the `100 Continue` response and the server closes the connection afterwards.
+         * If the application returns a final response while `100 Continue` is still pending, Pekko sends that
+         * response instead and closes the connection afterwards.
          *
          * - on the client-side:
-         * If the user adds a `Expect: 100-continue` header to the request we need to hold back sending the entity until
-         * we've received a `100 Continue` response.
+         * With a modeled `Expect: 100-continue` header, Pekko's HTTP/1.1 client holds back a nonempty request entity.
+         * The entity gate opens on `100 Continue` or a final response classified as successful.
          */
         val emit100ContinueResponse =
           getAsyncCallback[Unit] { _ =>
