@@ -355,8 +355,18 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     "Content-Length" in {
       "Content-Length: 42" =!= `Content-Length`(42)
-      "Content-Length: 12345678901234567890123456789" =!= `Content-Length`(999999999999999999L)
-        .renderedTo("999999999999999999")
+      val maximum = Long.MaxValue.toString
+      s"Content-Length: $maximum" =!= `Content-Length`(Long.MaxValue)
+      s"Content-Length: 000$maximum" =!= `Content-Length`(Long.MaxValue).renderedTo(maximum)
+      org.apache.pekko.http.javadsl.model.HttpHeader.parse("Content-Length", maximum) shouldBe
+      `Content-Length`(Long.MaxValue)
+
+      val beyondMaximum = (BigInt(Long.MaxValue) + 1).toString
+      HttpHeader.parse("Content-Length", beyondMaximum) match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected a modeled-header parsing failure, got $other")
+      }
+      org.apache.pekko.http.javadsl.model.HttpHeader.parse("Content-Length", beyondMaximum) shouldBe a[RawHeader]
     }
 
     "Content-Location" in {
