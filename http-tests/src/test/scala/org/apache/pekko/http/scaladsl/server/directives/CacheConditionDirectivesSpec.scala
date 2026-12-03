@@ -227,6 +227,53 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "give repeated If-None-Match priority over If-Modified-Since on HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+
+      val lastModified = DateTime(2024, 6, 3)
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(tag, lastModified) { inner }
+
+      // Put the date first: field order must not change precondition precedence.
+      def request(laterTags: String, date: DateTime): HttpRequest =
+        Get("/revision").withHeaders(
+          `If-Modified-Since`(date),
+          RawHeader("If-None-Match", "\"previous\", \"older\""),
+          RawHeader("If-None-Match", laterTags))
+
+      def checkParsedFields(laterTag: EntityTag, date: DateTime): Route = extractRequest { request =>
+        val tagLists = request.headers.collect { case `If-None-Match`(EntityTagRange.Default(tags)) => tags }
+        tagLists shouldBe List(
+          List(EntityTag("previous"), EntityTag("older")),
+          List(EntityTag("another"), laterTag))
+        request.header[`If-Modified-Since`] shouldBe Some(`If-Modified-Since`(date))
+        route
+      }
+
+      val earlier = lastModified - 1000
+      val matched = checkParsedFields(EntityTag("fresh", weak = true), earlier)
+      request("\"another\", W/\"fresh\"", earlier) ~!> matched ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NotModified
+        header[ETag] shouldBe Some(ETag("fresh"))
+        responseEntity.isKnownEmpty shouldBe true
+        invoked.get() shouldBe false
+      }
+
+      val mismatched = checkParsedFields(EntityTag("different"), lastModified)
+      request("\"another\", \"different\"", lastModified) ~!> mismatched ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
     "return NotModified for matching weak resources" in {
       val weakTag = tag.copy(weak = true)
       Get() ~> `If-None-Match`(tag) ~> weak ~> check {
