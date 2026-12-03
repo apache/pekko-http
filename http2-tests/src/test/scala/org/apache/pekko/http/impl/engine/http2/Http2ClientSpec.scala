@@ -1665,12 +1665,17 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
       val configured = `User-Agent`("configured-client/1.0")
       val explicit = `User-Agent`("explicit-client/2.0")
-      val cases: Seq[(String, Option[`User-Agent`], Option[`User-Agent`], List[String])] = Seq(
+      val raw = RawHeader("User-Agent", "reports-client/3.1  (report viewer)")
+      val cases: Seq[(String, Option[`User-Agent`], Option[HttpHeader], List[String])] = Seq(
         ("omit an explicitly disabled default", None, None, List.empty[String]),
         ("use the configured value without a request header", Some(configured), None, List("configured-client/1.0")),
         ("keep an explicit request value with no default", None, Some(explicit), List("explicit-client/2.0")),
         ("send exactly one explicit value instead of a configured default", Some(configured), Some(explicit),
-          List("explicit-client/2.0")))
+          List("explicit-client/2.0")),
+        ("preserve an explicit raw value with no default", None, Some(raw),
+          List("reports-client/3.1  (report viewer)")),
+        ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
+          List("reports-client/3.1  (report viewer)")))
 
       cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
         name in StreamTestKit.assertAllStagesStopped {
