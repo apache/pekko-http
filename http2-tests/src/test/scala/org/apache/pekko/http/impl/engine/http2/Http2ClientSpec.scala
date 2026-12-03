@@ -32,6 +32,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
@@ -39,6 +40,7 @@ import pekko.http.impl.util.LogByteStringTools
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.ClientTransport
 import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.client.RequestBuilding.Post
 import pekko.http.scaladsl.model._
@@ -1054,6 +1056,66 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             setup.network.toNet.cancel()
           }
         }
+      }
+    }
+
+    "publish local retirement only after admitting the final rendered stream" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val retirement = new ClientRetirement
+      val rendered = Promise[Int]()
+      val admit = Promise[Unit]()
+      val gate = Flow[Http2SubStream].mapAsync(1) { stream =>
+        rendered.success(stream.streamId)
+        admit.future.map(_ => stream)(ExecutionContext.parasitic)
+      }
+
+      val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+        .atop(BidiFlow.fromFlows(gate, Flow[Http2SubStream]))
+        .atopMat(BidiFlow.fromGraph(new Http2ClientDemux(settings.http2Settings, parser)))(Keep.right)
+        .addAttributes(Attributes(ClientStreamIds.Limit(1)).and(Attributes(retirement)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val framesIn = TestPublisher.probe[FrameEvent]()
+      val framesOut = TestSubscriber.probe[FrameEvent]()
+      val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+      val control = Source.fromPublisher(requests)
+        .viaMat(client.join(peer))(Keep.right)
+        .to(Sink.fromSubscriber(responses))
+        .run()
+
+      try {
+        (control.retirement eq retirement.result) shouldBe true
+        framesOut.requestNext() shouldBe a[SettingsFrame]
+        framesIn.sendNext(SettingsFrame(Nil))
+        framesIn.sendNext(SettingsAckFrame(Nil))
+        framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+        requests.sendNext(Get("https://www.example.com/retire"))
+        rendered.future.futureValue shouldBe 1
+        // The final substream has been rendered, but cannot have entered the demux yet.
+        control.retirement.isCompleted shouldBe false
+
+        admit.success(())
+        val sent = framesOut.requestNext() match {
+          case headers: ParsedHeadersFrame => headers
+          case frame                       => fail(s"Expected request HEADERS, got $frame")
+        }
+        sent.streamId shouldBe 1
+        sent.endStream shouldBe true
+        sent.keyValuePairs should contain(":path" -> "/retire")
+        control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+
+        framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
+          priorityInfo = None, headerParseErrorDetails = None))
+        responses.requestNext().status shouldBe StatusCodes.OK
+      } finally {
+        admit.trySuccess(())
+        requests.sendComplete()
+        framesIn.sendComplete()
+        framesOut.cancel()
+        responses.cancel()
       }
     }
 

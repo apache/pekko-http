@@ -197,9 +197,16 @@ private[http] object Http2Blueprint {
         frameTypeThrottle(frameTypesForThrottle, http2Settings.frameTypeThrottleCost,
           http2Settings.frameTypeThrottleInterval, http2Settings.frameTypeThrottleBurst)
       else BidiFlow.identity[FrameEvent, FrameEvent]
-    telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atopKeepRight(
-      BidiFlow.fromGraph(new Http2ClientDemux(http2Settings, masterHttpHeaderParser, observeRetirement))).atop(
+    val httpLayer = httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+    val demux = BidiFlow.fromGraph(new Http2ClientDemux(http2Settings, masterHttpHeaderParser, observeRetirement))
+    val applicationLayer =
+      if (observeRetirement && (telemetry ne NoOpTelemetry)) {
+        DirectRetirementGuard.wrap(telemetry.client).atop(httpLayer).atopMat(demux) { (bind, control) =>
+          bind(control.retirementState)
+          control
+        }
+      } else telemetry.client.atop(httpLayer).atopKeepRight(demux)
+    applicationLayer.atop(
       FrameLogger.logFramesIfEnabled(http2Settings.logFrames)).atop( // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
         http2Settings.hpackPolicyOptions)).atop(

@@ -17,14 +17,16 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.{ ThreadFactory, TimeUnit }
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.{ Done, NotUsed }
-import pekko.actor.{ ActorRef, ActorSystem }
+import pekko.actor.{ ActorRef, ActorSystem, Cancellable, LightArrayRevolverScheduler }
+import pekko.event.LoggingAdapter
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.{ ClientTransport, Http, Http2ClientConnection }
 import pekko.http.scaladsl.model.{
@@ -32,28 +34,63 @@ import pekko.http.scaladsl.model.{
   ContentTypes,
   HttpEntity,
   HttpMethods,
+  HttpProtocols,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
   StatusCodes
 }
+import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet, OverflowStrategy, QueueOfferResult, SystemMaterializer }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, Tcp }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
-import pekko.testkit.TestProbe
+import pekko.testkit.{ TestKit, TestProbe }
 import pekko.util.ByteString
+
+import com.typesafe.config.{ Config, ConfigFactory }
 
 object Http2ManagedRetirementSpec {
   val consumed = AttributeKey[Promise[ByteString]]("retirement-input-consumed")
   val requestGate = AttributeKey[Future[Done]]("retirement-input-gate")
   val admitted = AttributeKey[Promise[Http2ClientConnection.Retirement]]("retirement-admission-observed")
+  private[http2] val physicalRetirement = AttributeKey[Promise[ClientRetirement]]("retirement-physical-state")
   val requestLaneObserver = AttributeKey[ActorRef]("retirement-request-lane-observer")
   val keepResponseLaneOnRequestCompletion = AttributeKey[Boolean]("retirement-keep-response-lane")
+  val keepRequestLaneOnResponseCompletion = AttributeKey[Boolean]("retirement-keep-request-lane")
   val responseGate = AttributeKey[ResponseGate]("retirement-response-gate")
   final case class ResponseGate(entered: Promise[Done], permit: Future[Done]) extends RequestResponseAssociation
   case object RequestLaneCompleted
+  final case class RequestLaneFailed(cause: Throwable)
+  case object ResponseLaneCompleted
+
+  private[http2] final class CodecDeadlineGate(val marker: FiniteDuration) {
+    val registered = Promise[Done]()
+    val release = Promise[Done]()
+  }
+
+  final class ManagedFirstScheduler(config: Config, log: LoggingAdapter, threadFactory: ThreadFactory)
+      extends LightArrayRevolverScheduler(config, log, threadFactory) {
+    private val gate = new AtomicReference[CodecDeadlineGate]()
+
+    private[http2] def holdCodecDeadline(marker: FiniteDuration): CodecDeadlineGate = {
+      val next = new CodecDeadlineGate(marker)
+      require(gate.compareAndSet(null, next), "one codec deadline gate per test scheduler")
+      next
+    }
+
+    override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(
+        implicit executor: ExecutionContext): Cancellable = {
+      val current = gate.get()
+      // The codec schedules with the settings object; the managed timer uses a new timeLeft duration.
+      if ((current ne null) && (delay eq current.marker)) {
+        val scheduled = super.scheduleOnce(delay, () => current.release.future.foreach(_ => runnable.run()))
+        val _ = current.registered.trySuccess(Done)
+        scheduled
+      } else super.scheduleOnce(delay, runnable)
+    }
+  }
 }
 
 /** Test provider with real coupling, buffering, and optional request inspection and response delay. */
@@ -106,6 +143,7 @@ private final class CoupledRetirementTelemetry
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
     private var requestObserver: Option[ActorRef] = None
     private var coupleRequestCompletion = true
+    private var coupleResponseCompletion = true
 
     setHandler(requestIn,
       new InHandler {
@@ -113,9 +151,15 @@ private final class CoupledRetirementTelemetry
           val request = grab(requestIn)
           request.attribute(requestLaneObserver).foreach(ref => requestObserver = Some(ref))
           if (request.attribute(keepResponseLaneOnRequestCompletion).contains(true)) coupleRequestCompletion = false
+          if (request.attribute(keepRequestLaneOnResponseCompletion).contains(true)) coupleResponseCompletion = false
           request.attribute(admitted).foreach { observation =>
             inheritedAttributes.get[ClientRetirement].foreach { physical =>
               val _ = observation.completeWith(physical.result)
+            }
+          }
+          request.attribute(physicalRetirement).foreach { observation =>
+            inheritedAttributes.get[ClientRetirement].foreach { physical =>
+              val _ = observation.trySuccess(physical)
             }
           }
           push(requestOut, request)
@@ -124,6 +168,10 @@ private final class CoupledRetirementTelemetry
           requestObserver.foreach(_ ! RequestLaneCompleted)
           if (coupleRequestCompletion) super.onUpstreamFinish()
           else complete(requestOut)
+        }
+        override def onUpstreamFailure(cause: Throwable): Unit = {
+          requestObserver.foreach(_ ! RequestLaneFailed(cause))
+          super.onUpstreamFailure(cause)
         }
       })
     setHandler(requestOut,
@@ -135,6 +183,12 @@ private final class CoupledRetirementTelemetry
     setHandler(responseIn,
       new InHandler {
         override def onPush(): Unit = push(responseOut, grab(responseIn))
+        override def onUpstreamFinish(): Unit =
+          if (coupleResponseCompletion) super.onUpstreamFinish()
+          else {
+            requestObserver.foreach(_ ! ResponseLaneCompleted)
+            complete(responseOut)
+          }
       })
     setHandler(responseOut,
       new OutHandler {
@@ -268,6 +322,182 @@ class Http2ManagedTelemetryRetirementSpec extends Http2ManagedRetirementSpecBase
         allowAdmission.trySuccess(Done)
         firstResponse.trySuccess(HttpResponse(StatusCodes.NoContent))
         binding.terminate(1.second).futureValue
+      }
+    }
+
+    "retain a delivered entity after clean EOF with uncoupled telemetry" in {
+      Http2(system).telemetry shouldBe a[RetirementTestTelemetry]
+      val handled = TestProbe()
+      val lane = TestProbe()
+      val lastAdmission = Promise[Http2ClientConnection.Retirement]()
+      val tail = Promise[ByteString]()
+      val physicalConnections = new AtomicInteger(0)
+      val prefix = ByteString("first part ")
+      val suffix = ByteString("last part")
+      val binding = Http().newServerAt("127.0.0.1", 0).bindSync { request =>
+        handled.ref ! (request.uri.path.toString, request.attribute(Http2.streamId))
+        HttpResponse(StatusCodes.Accepted,
+          entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`,
+            Source.single(prefix).concat(Source.future(tail.future))))
+      }.futureValue
+
+      val (requests, responses) = TestSource[HttpRequest]()
+        .via(managed(binding, physicalConnections, 30.seconds))
+        .toMat(TestSink[HttpResponse]())(Keep.both).run()
+      try {
+        responses.request(2)
+        requests.sendNext(HttpRequest(uri = "/drain")
+          .addAttribute(admitted, lastAdmission)
+          .addAttribute(requestLaneObserver, lane.ref)
+          .addAttribute(keepResponseLaneOnRequestCompletion, true)
+          .addAttribute(keepRequestLaneOnResponseCompletion, true))
+        handled.expectMsg(("/drain", Some(1)))
+        lastAdmission.future.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+
+        val response = responses.expectNext()
+        response.status shouldBe StatusCodes.Accepted
+        response.entity.isChunked shouldBe true
+        tail.success(suffix)
+        binding.terminate(3.seconds).futureValue(timeout(5.seconds))
+        lane.expectMsg(5.seconds, ResponseLaneCompleted)
+        lane.expectMsg(5.seconds, RequestLaneCompleted)
+
+        // Keep the request producer open and wait for response-lane EOF before subscribing to the original body.
+        response.entity.toStrict(3.seconds).futureValue(timeout(5.seconds)).data shouldBe (prefix ++ suffix)
+        physicalConnections.get shouldBe 1
+        requests.sendComplete()
+        responses.expectComplete()
+      } finally {
+        responses.cancel()
+        tail.trySuccess(suffix)
+        if (!binding.whenTerminated.isCompleted)
+          binding.terminate(1.second).futureValue(timeout(5.seconds))
+      }
+    }
+
+    "fail a delivered entity with the retirement cause when managed telemetry times out first" in {
+      val marker = new FiniteDuration(4L, TimeUnit.SECONDS)
+      val prefix = ByteString("prefix")
+      val tail = Promise[ByteString]()
+      val retired = Promise[ClientRetirement]()
+      val handled = TestProbe()
+      val binding = Http().newServerAt("127.0.0.1", 0).bindSync { request =>
+        handled.ref ! (request.uri.path.toString, request.attribute(Http2.streamId))
+        HttpResponse(StatusCodes.Accepted,
+          entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`,
+            Source.single(prefix).concat(Source.future(tail.future))))
+      }.futureValue
+
+      try {
+        val clientConfig = ConfigFactory.parseString(s"""
+          pekko.actor.provider = local
+          pekko.scheduler.implementation = "${classOf[ManagedFirstScheduler].getName}"
+          pekko.coordinated-shutdown.run-by-actor-system-terminate = off
+          pekko.coordinated-shutdown.run-by-jvm-shutdown-hook = off
+        """).withFallback(system.settings.config)
+        val clientSystem = ActorSystem("http2-managed-first-deadline", clientConfig)
+        try {
+          val clientMaterializer = SystemMaterializer(clientSystem).materializer
+          val scheduler = clientSystem.scheduler.asInstanceOf[ManagedFirstScheduler]
+          val codecGate = scheduler.holdCodecDeadline(marker)
+          try {
+            Http2(clientSystem).telemetry shouldBe a[RetirementTestTelemetry]
+            val settings = ClientConnectionSettings(clientSystem).mapHttp2Settings(_.withCompletionTimeout(marker))
+            (settings.http2Settings.completionTimeout eq marker) shouldBe true
+            val flow = Http()(clientSystem).connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+              .withClientConnectionSettings(settings)
+              .managedPersistentHttp2WithPriorKnowledge()
+              .addAttributes(Attributes(ClientStreamIds.Limit(1)))
+            val (requests, responses) = TestSource[HttpRequest]()(clientSystem)
+              .via(flow)
+              .toMat(TestSink[HttpResponse]()(clientSystem))(Keep.both)
+              .run()(clientMaterializer)
+            try {
+              responses.request(1)
+              requests.sendNext(HttpRequest(uri = "/managed-deadline").addAttribute(physicalRetirement, retired))
+              handled.expectMsg(("/managed-deadline", Some(1)))
+
+              val response = responses.expectNext()
+              response.status shouldBe StatusCodes.Accepted
+              response.entity.isChunked shouldBe true
+              val physical = retired.future.futureValue
+              physical.result.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+              val deadline = physical.deadline.getOrElse(fail("No deadline for the final admitted request"))
+              codecGate.registered.future.futureValue shouldBe Done
+
+              val body = response.entity.dataBytes.runWith(TestSink[ByteString]()(clientSystem))(clientMaterializer)
+              try {
+                body.request(2).expectNext(prefix)
+                val cause = body.within(10.seconds) { body.expectError() }
+                cause shouldBe a[Http2RetirementTimeoutException]
+                val registered = physical.deadlineExpiryCause.getOrElse(fail("Managed cutoff did not record its cause"))
+                (registered eq cause) shouldBe true
+                deadline.isOverdue() shouldBe true
+                codecGate.release.isCompleted shouldBe false
+                tail.isCompleted shouldBe false
+              } finally {
+                body.cancel()
+              }
+            } finally {
+              responses.cancel()
+            }
+          } finally {
+            val _ = codecGate.release.trySuccess(Done)
+          }
+        } finally {
+          TestKit.shutdownActorSystem(clientSystem, verifySystemShutdown = true)
+        }
+      } finally {
+        val _ = tail.trySuccess(ByteString.empty)
+        binding.terminate(1.second).futureValue(timeout(5.seconds))
+      }
+    }
+
+    for (holdBeyondCutoff <- Seq(false, true)) {
+      s"bound the direct telemetry response at the codec deadline with held response $holdBeyondCutoff" in {
+        Http2(system).telemetry shouldBe a[RetirementTestTelemetry]
+        val observed = TestProbe()
+        val entered = Promise[Done]()
+        val release = Promise[Done]()
+        val token = ResponseGate(entered, release.future)
+        val binding = Http().newServerAt("127.0.0.1", 0).bindSync { request =>
+          observed.ref ! (request.protocol, request.uri.path.toString, request.attribute(Http2.streamId))
+          if (holdBeyondCutoff) HttpResponse(StatusCodes.NoContent)
+          else HttpResponse(StatusCodes.Accepted, entity = "original")
+        }.futureValue
+
+        try {
+          val settings = ClientConnectionSettings(system)
+            .mapHttp2Settings(_.withCompletionTimeout(if (holdBeyondCutoff) 2.seconds else 10.seconds))
+          val connect = Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(settings)
+            .http2WithPriorKnowledgeAndRetirement()
+            .addAttributes(Attributes(ClientStreamIds.Limit(1)))
+          val ((requests, control), responses) = TestSource[HttpRequest]()
+            .viaMat(connect)(Keep.both)
+            .toMat(TestSink[HttpResponse]())(Keep.both).run()
+          try {
+            responses.request(1)
+            requests.sendNext(HttpRequest(uri = "/direct-telemetry").addAttribute(responseGate, token))
+            observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/direct-telemetry", Some(1)))
+            control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+            entered.future.futureValue shouldBe Done
+            if (holdBeyondCutoff) {
+              // The actual codec finished this ordinary 204; telemetry still owns its modeled response.
+              responses.within(10.seconds) { responses.expectError() } shouldBe a[Http2RetirementTimeoutException]
+              release.success(Done)
+            } else {
+              release.success(Done)
+              val delivered = responses.expectNext()
+              delivered.status shouldBe StatusCodes.Accepted
+              (delivered.attribute(responseGate).get eq token) shouldBe true
+              delivered.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString("original")
+            }
+          } finally responses.cancel()
+        } finally {
+          val _ = release.trySuccess(Done)
+          binding.terminate(1.second).futureValue(timeout(5.seconds))
+        }
       }
     }
 

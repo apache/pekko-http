@@ -126,11 +126,20 @@ existing direct builders keep their original materialized types.
 
 At the retirement deadline the direct connection's codec fails the response stream with
 `Http2RetirementTimeoutException` if a final response is still outstanding or queued for downstream demand.
-A response already delivered remains successful as a response: an entity that has not drained can report the
-failure separately. Managed connections report their usual `502 Bad Gateway` for requests dispatched to the
-retiring connection for which no final response was delivered. A request still waiting to be dispatched can
-use the replacement connection. Requests already handed to the connection flow are not replayed: for example,
-a custom telemetry provider might have consumed the request entity before it reached the HTTP/2 codec.
+With the retirement-aware direct builders, the same deadline also bounds delivery of final responses held by
+custom telemetry that forwards the responses with their attributes. Delivery here means the response leaving
+the connection's response outlet, not completion of any subsequent application callback. This adds no response
+stage to the existing direct builders or to connections with no custom telemetry.
+
+If a retiring connection has not received final headers for a stream and its upload fails or the peer resets it,
+the retirement-aware direct connection reports that failure after delivering any already-queued successful
+responses that can drain within the deadline. A response already delivered remains successful as a response:
+an entity that has not drained can report failure separately.
+
+Managed connections report their usual `502 Bad Gateway` for requests dispatched to the retiring connection
+for which no final response was delivered. A request still waiting to be dispatched can use the replacement
+connection. Requests already handed to the connection flow are not replayed: for example, a custom telemetry
+provider might have consumed the request entity before it reached the HTTP/2 codec.
 
 ## Peer stream concurrency
 

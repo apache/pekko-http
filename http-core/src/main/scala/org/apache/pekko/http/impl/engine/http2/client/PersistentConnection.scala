@@ -25,6 +25,7 @@ import pekko.http.impl.engine.http2.{ ClientRetirement, ClientStreamIds, Http2De
 import pekko.http.scaladsl.Http.OutgoingConnection
 import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.TimerGraphStageLogic
@@ -280,17 +281,30 @@ private[http2] object PersistentConnection {
               push(responseOut, response.removeAttribute(associationTagKey))
             }
 
-            override def onUpstreamFinish(): Unit = onDisconnected()
+            override def onUpstreamFinish(): Unit = onDisconnected(cleanResponseCompletion = true)
             override def onUpstreamFailure(ex: Throwable): Unit = onDisconnected() // FIXME: log error
           })
-          def onDisconnected(): Unit = if (!disconnected) {
+          def onDisconnected(
+              cleanResponseCompletion: Boolean = false,
+              retirementTimeout: Option[Http2RetirementTimeoutException] = None): Unit = if (!disconnected) {
             disconnected = true
             cancelTimer(MaxConnectionAgeReached)
             if (!closeRequestLaneOnExhaustion && exhaustionObserved) cancelTimer(TelemetryDrainDeadline(retirement))
             currentConnection = None
 
-            responseIn.cancel()
-            if (!requestOut.isClosed) requestOut.fail(new RuntimeException("connection broken"))
+            retirementTimeout.orElse(retirement.deadlineExpiryCause) match {
+              case Some(cause) =>
+                if (!responseIn.isClosed) responseIn.cancel(cause)
+                if (!requestOut.isClosed) requestOut.fail(cause)
+              case None =>
+                responseIn.cancel()
+                if (!requestOut.isClosed) {
+                  // A response entity already delivered to the application may still be draining in the codec.
+                  if (cleanResponseCompletion && !closeRequestLaneOnExhaustion && retirement.isExhausted)
+                    requestOut.complete()
+                  else requestOut.fail(new RuntimeException("connection broken"))
+                }
+            }
 
             val failures = ongoingRequests.valuesIterator.map(errorResponse.withAttributes(_)).toVector
             if (retirement.isExhausted) {
@@ -326,16 +340,24 @@ private[http2] object PersistentConnection {
                 // Do not complete a custom provider's request lane: it may couple the two directions.
                 // Even if ageing already completed it, telemetry can still admit a buffered final request
                 // and retain its response after the codec has shut down.
-                retirement.deadline.foreach { deadline =>
-                  val remaining = deadline.timeLeft
-                  if (remaining > Duration.Zero) scheduleOnce(TelemetryDrainDeadline(retirement), remaining)
-                  else onDisconnected()
-                }
+                checkTelemetryDrainDeadline()
               }
             }
 
+          private def checkTelemetryDrainDeadline(): Unit =
+            if (!disconnected)
+              retirement.deadline.foreach { deadline =>
+                val remaining = deadline.timeLeft
+                if (remaining > Duration.Zero) scheduleOnce(TelemetryDrainDeadline(retirement), remaining)
+                else {
+                  // Set the cause before either telemetry lane can tear down the codec.
+                  val cause = retirement.markDeadlineExpired()
+                  onDisconnected(retirementTimeout = Some(cause))
+                }
+              }
+
           def onTelemetryDrainDeadline(connection: ClientRetirement): Unit =
-            if (retirement eq connection) onDisconnected()
+            if (retirement eq connection) checkTelemetryDrainDeadline()
 
           def retire(): Unit =
             if (retirement.isExhausted) retireForExhaustion()

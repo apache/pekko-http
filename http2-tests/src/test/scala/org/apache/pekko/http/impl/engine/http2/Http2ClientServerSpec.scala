@@ -14,7 +14,9 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.io.ByteArrayInputStream
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.InflaterInputStream
 import javax.net.ssl.SSLEngine
 
@@ -26,6 +28,7 @@ import org.apache.pekko
 import pekko.Done
 import pekko.actor.ActorSystem
 import pekko.http.impl.engine.HttpIdleTimeoutException
+import pekko.http.impl.engine.http2.FrameEvent.{ PingFrame, SettingsAckFrame, SettingsFrame }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.{ ClientTransport, ConnectionContext, Http, Http2ClientConnection }
@@ -53,18 +56,27 @@ import pekko.http.scaladsl.model.{
   Uri
 }
 import pekko.http.scaladsl.model.headers.HttpEncodings
-import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
+import pekko.http.scaladsl.model.http2.{ Http2RetirementTimeoutException, PeerClosedStreamException }
 import pekko.http.scaladsl.model.ws.{ Message, TextMessage, ValidUpgrade, WebSocketRequest }
 import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.{ Attributes, Inlet, SinkShape, StreamTcpException, SystemMaterializer, TLSClosing }
+import pekko.stream.{
+  ActorAttributes,
+  Attributes,
+  Inlet,
+  SinkShape,
+  StreamTcpException,
+  Supervision,
+  SystemMaterializer,
+  TLSClosing
+}
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS }
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
-import pekko.stream.testkit.scaladsl.TestSource
+import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSource }
 import pekko.testkit.EventFilter
 import pekko.testkit.ExplicitlyTriggeredScheduler
 import pekko.testkit.TestKit
@@ -1087,6 +1099,82 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    for ((mode, directive) <- Seq("Resume" -> Supervision.Resume, "Restart" -> Supervision.Restart)) {
+      s"keep stream IDs and drain admitted responses after a local rendering failure under $mode" in {
+        import system.dispatcher
+
+        val http = Http()
+        val observed = TestProbe()
+        val dropped = Promise[Supervision.Directive]()
+        val firstReply = Promise[HttpResponse]()
+        val finalReply = Promise[HttpResponse]()
+        val failure = new IllegalStateException("application header value unavailable")
+        // This local application callback fails before any bytes from the dropped request can reach the peer.
+        val localHeader = new headers.CustomHeader {
+          override def name: String = "X-Local"
+          override def value: String = throw failure
+          override def renderInRequests: Boolean = true
+          override def renderInResponses: Boolean = false
+        }
+
+        val serverSettings = ServerSettings(system).withEnableHttp2(true)
+        val binding = http.newServerAt("127.0.0.1", 0).withSettings(serverSettings).bind { request =>
+          val path = request.uri.path.toString
+          observed.ref ! ((request.protocol, path, request.attribute(Http2.streamId)))
+          path match {
+            case "/first" => firstReply.future
+            case "/last"  => finalReply.future
+            case _        => Future.successful(HttpResponse(StatusCodes.NotFound))
+          }
+        }.futureValue
+
+        def request(path: String): HttpRequest =
+          HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path))
+
+        try {
+          val supervision = ActorAttributes.supervisionStrategy {
+            case ex if ex eq failure =>
+              val _ = dropped.trySuccess(directive)
+              directive
+            case _ => Supervision.Stop
+          }
+          val connection = http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .http2WithPriorKnowledgeAndRetirement()
+            .addAttributes(Attributes(ClientStreamIds.Limit(3)).and(supervision))
+          val ((requests, control), responses) = TestSource[HttpRequest]()
+            .viaMat(connection)(Keep.both)
+            .mapAsync(1) { response =>
+              response.entity.toStrict(3.seconds).map { entity =>
+                (response.attribute(requestIdAttr), response.status, entity.data)
+              }
+            }
+            .toMat(Sink.seq)(Keep.both).run()
+
+          requests.sendNext(request("/first"))
+          observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/first", Some(1)))
+          requests.sendNext(request("/drop").addHeader(localHeader))
+          dropped.future.futureValue shouldBe directive
+          control.retirement.isCompleted shouldBe false
+
+          requests.sendNext(request("/last"))
+          observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/last", Some(3)))
+          control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+          responses.isCompleted shouldBe false
+          requests.sendComplete()
+
+          firstReply.success(HttpResponse(entity = "first response"))
+          finalReply.success(HttpResponse(StatusCodes.Accepted, entity = "last response"))
+          responses.futureValue should contain theSameElementsAs Seq(
+            (Some(RequestId("/first")), StatusCodes.OK, ByteString("first response")),
+            (Some(RequestId("/last")), StatusCodes.Accepted, ByteString("last response")))
+        } finally {
+          firstReply.trySuccess(HttpResponse(StatusCodes.NoContent))
+          finalReply.trySuccess(HttpResponse(StatusCodes.NoContent))
+          binding.terminate(1.second).futureValue
+        }
+      }
+    }
+
     "complete the opt-in result without retirement on a normally closed connection" in {
       val http = Http()
       val binding = http.newServerAt("127.0.0.1", 0)
@@ -1108,6 +1196,104 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           control.retirement.futureValue shouldBe Http2ClientConnection.NotRetired
         }
       } finally binding.terminate(1.second).futureValue
+    }
+
+    for (termination <- Seq("local upload failure", "peer reset during upload", "peer reset after upload completion")) {
+      s"deliver a queued response before a retiring request's $termination" in StreamTestKit.assertAllStagesStopped {
+        val frames = Http2FrameProbe()
+        val fromPeer = TestPublisher.probe[ByteString]()
+        val peer = new Http2FrameHpackSupport {
+          override def frameProbeDelegate: Http2FrameProbe = frames
+          override def sendBytes(bytes: ByteString): Unit = fromPeer.sendNext(bytes)
+        }
+        val opened = new AtomicInteger()
+        val transport = new ClientTransport {
+          override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+              implicit actorSystem: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+            Flow.fromSinkAndSource(frames.sink, Source.fromPublisher(fromPeer)).mapMaterializedValue { _ =>
+              val _ = opened.incrementAndGet()
+              val local = new InetSocketAddress(0)
+              val remote = InetSocketAddress.createUnresolved(host, port)
+              Future.successful(Http.OutgoingConnection(local, remote))
+            }
+        }
+
+        val settings = ClientConnectionSettings(system).withTransport(transport)
+          .withIdleTimeout(Duration.Inf)
+          .withStreamCancellationDelay(Duration.Zero)
+          .mapHttp2Settings(_.withCompletionTimeout(30.seconds))
+        val client = Http().connectionTo("example.test").withClientConnectionSettings(settings)
+          .http2WithPriorKnowledgeAndRetirement()
+          .addAttributes(Attributes(ClientStreamIds.Limit(3)))
+        val observed = TestProbe()
+        val (((requestOne, stop), requests), control) =
+          Flow.fromSinkAndSourceCoupledMat(retirementResponseSink(observed), TestSource[HttpRequest]())(Keep.both)
+            .joinMat(client)(Keep.both).run()
+        val earlier = RequestId("/healthy")
+        val prefix = ByteString("ordinary upload")
+        val uploadTail = Promise[ByteString]()
+        val failure = new IllegalStateException("application upload stopped")
+        try {
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.sendFrame(SettingsFrame(Nil))
+          peer.sendFrame(SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          requests.sendNext(HttpRequest(uri = "/healthy").addAttribute(requestIdAttr, earlier))
+          (peer.expectDecodedResponseHEADERSPairs(1) should contain).allOf(":method" -> "GET", ":path" -> "/healthy")
+          control.retirement.isCompleted shouldBe false
+          val entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`,
+            Source.single(prefix).concat(Source.future(uploadTail.future)))
+          requests.sendNext(HttpRequest(HttpMethods.POST, "/upload", entity = entity))
+          (peer.expectDecodedResponseHEADERSPairs(3, endStream = false) should contain).allOf(
+            ":method" -> "POST", ":path" -> "/upload")
+          peer.expectDATAFrame(3) shouldBe (false -> prefix)
+          control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+          if (termination == "peer reset after upload completion") {
+            uploadTail.success(ByteString.empty)
+            peer.expectDATA(3, endStream = true, ByteString.empty)
+          }
+
+          // The sink has not requested a response. An ACK proves the codec saw the preceding final headers.
+          peer.sendHEADERS(1, endStream = true,
+            Seq(headers.RawHeader(":status", "200"),
+              headers.RawHeader("x-retirement-result", "healthy")))
+          val ping = ByteString("get-ack!")
+          peer.sendFrame(PingFrame(ack = false, ping))
+          peer.expect[PingFrame]() shouldBe PingFrame(ack = true, ping)
+
+          if (termination == "local upload failure") {
+            EventFilter[IllegalStateException](pattern = "Substream 3 failed with .*", occurrences = 1).intercept {
+              val _ = uploadTail.failure(failure)
+              peer.expectRST_STREAM(3, Http2Protocol.ErrorCode.INTERNAL_ERROR)
+            }
+          } else peer.sendRST_STREAM(3, Http2Protocol.ErrorCode.CANCEL)
+          peer.expectComplete()
+
+          requestOne().futureValue shouldBe Done
+          val response = observed.expectMsgType[HttpResponse]
+          response.status shouldBe StatusCodes.OK
+          response.attribute(requestIdAttr) shouldBe Some(earlier)
+          response.header("x-retirement-result").map(_.value) shouldBe Some("healthy")
+          response.entity.isKnownEmpty shouldBe true
+          val _ = requestOne()
+          val reported = observed.expectMsgType[scala.util.Failure[?]]
+          if (termination == "local upload failure") (reported.exception eq failure) shouldBe true
+          else {
+            val cancelled = reported.exception.asInstanceOf[PeerClosedStreamException]
+            cancelled.streamId shouldBe 3
+            cancelled.numericErrorCode shouldBe Http2Protocol.ErrorCode.CANCEL.id
+          }
+          requests.expectCancellation()
+          opened.get() shouldBe 1
+        } finally {
+          stop()
+          uploadTail.trySuccess(ByteString.empty)
+          fromPeer.sendComplete()
+          frames.plainDataProbe.cancel()
+        }
+      }
     }
 
     "report the retirement deadline instead of successful EOF when a final response is still outstanding" in {
