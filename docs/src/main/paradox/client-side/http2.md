@@ -124,8 +124,9 @@ admitting requests without waiting for the responses to complete. Other causes o
 `NotRetired` (Java: `NOT_RETIRED`). Neither value substitutes for the response or entity outcome. The
 existing direct builders keep their original materialized types.
 
-At the retirement deadline the direct connection's codec fails the response stream with
-`Http2RetirementTimeoutException` if a final response is still outstanding or queued for downstream demand.
+At the retirement deadline the direct connection fails the response stream if a final response is still
+outstanding or queued for downstream demand. The failure is `Http2RetirementTimeoutException` unless an
+earlier failure before final headers was already recorded for the retirement-aware connection.
 With the retirement-aware direct builders, the same deadline also bounds delivery of final responses held by
 custom telemetry that forwards the responses with their attributes. Delivery here means the response leaving
 the connection's response outlet, not completion of any subsequent application callback. This adds no response

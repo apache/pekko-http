@@ -37,7 +37,9 @@ private[http2] trait Http2ConnectionControl extends ServerTerminator {
 /** INTERNAL API: shared only by the lanes of one physical connection. The codec owns the decision. */
 @InternalApi
 private[http2] final class ClientRetirement extends Attributes.Attribute {
-  private final class Exhaustion(val deadline: Deadline, val timeout: FiniteDuration)
+  private final class Exhaustion(val deadline: Deadline, val timeout: FiniteDuration) {
+    @volatile var prefinalResponseFailure: Throwable = null
+  }
 
   private val signal = Promise[Http2ClientConnection.Retirement]()
   @volatile private var exhaustion: Exhaustion = null
@@ -73,4 +75,15 @@ private[http2] final class ClientRetirement extends Attributes.Attribute {
   }
 
   def deadlineExpiryCause: Option[Http2RetirementTimeoutException] = Option(expired)
+
+  // Published only when the codec selects this exact error as the ordered response-lane terminal.
+  def markPrefinalResponseFailure(cause: Throwable): Unit = {
+    val current = exhaustion
+    if (current ne null) current.prefinalResponseFailure = cause
+  }
+
+  def prefinalResponseFailure: Option[Throwable] = {
+    val current = exhaustion
+    if (current eq null) None else Option(current.prefinalResponseFailure)
+  }
 }

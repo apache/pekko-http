@@ -387,6 +387,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       private def clientResponseFailureOr(cause: Throwable): Throwable =
         if (clientPrefinalFailure eq null) cause else clientPrefinalFailure
 
+      private def markOrderedPrefinalResponseFailure(cause: Throwable): Throwable = {
+        if ((cause eq clientPrefinalFailure) && (clientRetirement ne null))
+          clientRetirement.markPrefinalResponseFailure(cause)
+        cause
+      }
+
       def frameOutFinished(): Unit = {
         val cause = connectionShutdownCause
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
@@ -671,7 +677,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         if (!isClosed(substreamOut) &&
           ((clientPrefinalFailure ne null) || hasClientStreamsAwaitingFinalHeaders || unansweredAtReadCompletion ||
           !bufferedSubStreamOutput.buffer.isEmpty))
-          bufferedSubStreamOutput.fail(clientResponseFailureOr(cause))
+          bufferedSubStreamOutput.fail(markOrderedPrefinalResponseFailure(clientResponseFailureOr(cause)))
         shutdownStreamHandling(cause)
         completeStage()
       }
@@ -683,7 +689,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {
               if (clientPrefinalFailure ne null) {
                 // Wait for retained entities and the next pull so a failure cannot overtake a pushed response.
-                if (activeStreamCount() == 0 && !clientResponseAwaitingPull) fail(substreamOut, clientPrefinalFailure)
+                if (activeStreamCount() == 0 && !clientResponseAwaitingPull)
+                  fail(substreamOut, markOrderedPrefinalResponseFailure(clientPrefinalFailure))
               } else if (!unansweredAtReadCompletion) complete(substreamOut)
               // Failing a graph outlet can overtake an element just pushed to it. Let the response advance
               // before failing on more demand; the drain deadline also applies if no further demand arrives.

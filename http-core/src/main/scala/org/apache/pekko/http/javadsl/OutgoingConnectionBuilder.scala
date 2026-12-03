@@ -66,7 +66,7 @@ trait OutgoingConnectionBuilder {
 
   /**
    * Creates a direct HTTP/2 TLS connection with an independent retirement result.
-   * Retirement stops admitting requests but does not terminate already admitted responses.
+   * Retirement stops admitting requests and lets already admitted responses drain until the completion timeout.
    * A request buffered by the caller is not necessarily admitted.
    *
    * This method requires the Pekko-supplied connection builder.
@@ -100,7 +100,7 @@ trait OutgoingConnectionBuilder {
 
   /**
    * Creates a direct HTTP/2 prior-knowledge plaintext connection with an independent retirement result.
-   * Retirement stops admitting requests but does not terminate already admitted responses.
+   * Retirement stops admitting requests and lets already admitted responses drain until the completion timeout.
    * A request buffered by the caller is not necessarily admitted.
    *
    * This method requires the Pekko-supplied connection builder.

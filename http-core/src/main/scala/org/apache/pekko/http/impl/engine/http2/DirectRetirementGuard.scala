@@ -66,6 +66,7 @@ private[http2] object DirectRetirementGuard {
         private val owner = new Object
         private var retirement: ClientRetirement = null
         private var undelivered = 0
+        private var orderedFailure: Throwable = null
 
         private val onRetirement = getAsyncCallback[Unit](_ => checkCutoff())
 
@@ -82,8 +83,13 @@ private[http2] object DirectRetirementGuard {
         private def deadlineReached: Boolean =
           retirement.deadline.exists(_.timeLeft <= Duration.Zero)
 
-        private def expire(): Unit =
-          failStage(retirement.markDeadlineExpired())
+        private def expire(): Unit = {
+          val timeout = retirement.markDeadlineExpired()
+          // The selected application error belongs to the response lane; the codec and its bodies
+          // must still see the retirement timeout when the absolute drain deadline expires.
+          retirement.prefinalResponseFailure.foreach(cause => fail(postOut, cause))
+          failStage(timeout)
+        }
 
         private def checkCutoff(): Unit =
           if (!isClosed(postOut))
@@ -91,7 +97,7 @@ private[http2] object DirectRetirementGuard {
               val remaining = deadline.timeLeft
               if (remaining > Duration.Zero) {
                 if (!isTimerActive(Cutoff)) scheduleOnce(Cutoff, remaining)
-              } else if (undelivered != 0) expire()
+              } else if (undelivered != 0 || retirement.prefinalResponseFailure.isDefined) expire()
             }
 
         override protected def onTimer(timerKey: Any): Unit =
@@ -109,7 +115,16 @@ private[http2] object DirectRetirementGuard {
             }
           }
           override def onUpstreamFinish(): Unit = complete(preOut)
-          override def onUpstreamFailure(ex: Throwable): Unit = fail(preOut, ex)
+          override def onUpstreamFailure(ex: Throwable): Unit =
+            if (!isClosed(postOut) && (retirement ne null) && retirement.prefinalResponseFailure.exists(_ eq ex)) {
+              // A failure sent through e.g. mapAsync would drop successful responses still held there.
+              orderedFailure = ex
+              if (deadlineReached) expire()
+              else {
+                complete(preOut)
+                checkCutoff()
+              }
+            } else fail(preOut, ex)
         })
         setHandler(preOut, new OutHandler {
           override def onPull(): Unit = if (retirement ne null) tryPull(preIn)
@@ -132,8 +147,9 @@ private[http2] object DirectRetirementGuard {
               }
           }
           override def onUpstreamFinish(): Unit =
-            if (undelivered == 0 || !retirement.isExhausted) complete(postOut)
-            else checkCutoff()
+            if (undelivered != 0 && retirement.isExhausted) checkCutoff()
+            else if (orderedFailure ne null) fail(postOut, orderedFailure)
+            else complete(postOut)
           override def onUpstreamFailure(ex: Throwable): Unit = fail(postOut, ex)
         })
         setHandler(postOut, new OutHandler {
