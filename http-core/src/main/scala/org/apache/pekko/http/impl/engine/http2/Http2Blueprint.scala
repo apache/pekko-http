@@ -187,10 +187,9 @@ private[http2] final class IncomingRequestTrailers extends AtomicReference[Seq[(
   // Only the demux writes pending. The atomic slot is empty (Nil), published, or closed (null).
   private var pending: Seq[(String, AnyRef)] = Nil
 
-  // The HPACK stage has already decoded and modeled these fields.
-  def record(headers: ParsedHeadersFrame): Unit =
-    if (headers.headerParseErrorDetails.isEmpty && headers.keyValuePairs.nonEmpty)
-      pending = headers.keyValuePairs
+  // The receive state has already validated the decoded trailer section.
+  def record(fields: Seq[(String, AnyRef)]): Unit =
+    pending = fields
 
   def discardPending(): Unit = pending = Nil
 
@@ -209,10 +208,25 @@ private[http2] final class IncomingRequestTrailers extends AtomicReference[Seq[(
     val received = getAndSet(null)
     if ((received eq null) || received.isEmpty) OptionVal.None
     else {
-      val trailers = received.collect { case (_, header: HttpHeader) => header }
+      val trailers = received.collect {
+        case (name, header: HttpHeader) if exposeAsRequestTrailer(name) => header
+      }
       if (trailers.isEmpty) OptionVal.None
       else OptionVal.Some(HttpEntity.LastChunk(trailer = trailers))
     }
+  }
+
+  // RFC 9110 section 6.5.1: do not expose these known request controls as trailer metadata.
+  // Match the normalized received name for both modeled and raw fields, independently of the transport checks.
+  // This is not a registry of eligible names: extensions and digests are preserved.
+  private def exposeAsRequestTrailer(name: String): Boolean = name match {
+    case "content-length" | "content-type" | "content-encoding" | "content-range" | "content-location"   => false
+    case "te" | "trailer" | "host" | "forwarded" | "max-forwards" | "expect" | "range"                   => false
+    case "x-forwarded-for" | "x-real-ip" | "authorization" | "proxy-authorization" | "cookie" | "origin" => false
+    case "accept" | "accept-charset" | "accept-encoding" | "accept-language"                             => false
+    case "cache-control" | "pragma"                                                                      => false
+    case "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" | "if-range"         => false
+    case _                                                                                               => true
   }
 }
 

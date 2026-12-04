@@ -422,18 +422,23 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         val entity = HttpEntity.Default(contentType, prefix.length.toLong + suffix.length,
           Source.single(prefix).concat(Source.future(remaining.future)))
         val result = headers.RawHeader("x-upload-result", "complete")
+        // This list-valued application field can have more than one line (RFC 9110, Section 6.5.2).
         val receipt = headers.RawHeader("x-upload-note", "receipt")
-        val trailerNames = headers.Trailer(Seq(result.name, receipt.name))
+        val archive = headers.RawHeader("x-upload-note", "archive")
+        // SHA-256 of the literal bytes "monthly summary". Content-Digest allows trailers (RFC 9530, Section 2).
+        val digest = headers.RawHeader("Content-Digest", "sha-256=:ytHqKQtc+qpmoQcCLiYYLPOVM5o8JbjhcpvoWj3PrH0=:")
+        val trailerNames = headers.Trailer(Seq(result.name, receipt.name, digest.name))
 
         try {
           sendClientRequest(
             HttpRequest(HttpMethods.POST, "/report", List(trailerNames), entity)
-              .addAttribute(AttributeKeys.trailer, Trailer(Seq(result, receipt))))
+              .addAttribute(AttributeKeys.trailer, Trailer(Seq(result, receipt, digest, archive))))
           val serverRequest = expectServerRequest()
           serverRequest.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
           serverRequest.request.method shouldBe HttpMethods.POST
           serverRequest.request.entity.contentType shouldBe contentType
-          serverRequest.request.headers.exists(h => h.is("x-upload-result") || h.is("x-upload-note")) shouldBe false
+          val trailerFieldNames = Set("x-upload-result", "x-upload-note", "content-digest")
+          serverRequest.request.headers.exists(h => trailerFieldNames(h.lowercaseName)) shouldBe false
 
           val chunks = serverRequest.request.entity match {
             case HttpEntity.Chunked(_, source) => source.runWith(Sink.seq)
@@ -446,7 +451,11 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           parts.last match {
             case HttpEntity.LastChunk(_, trailers) =>
               trailers.map(h => h.lowercaseName -> h.value) shouldBe
-              Seq("x-upload-result" -> "complete", "x-upload-note" -> "receipt")
+              Seq(
+                "x-upload-result" -> "complete",
+                "x-upload-note" -> "receipt",
+                "content-digest" -> "sha-256=:ytHqKQtc+qpmoQcCLiYYLPOVM5o8JbjhcpvoWj3PrH0=:",
+                "x-upload-note" -> "archive")
             case other => fail(s"Expected the trailer after the body, got $other")
           }
           parts.dropRight(1).map(_.data).foldLeft(ByteString.empty)(_ ++ _) shouldBe ByteString("monthly summary")

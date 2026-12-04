@@ -22,7 +22,7 @@ import pekko.actor.ActorSystem
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.scaladsl.model.HttpEntity
-import pekko.http.scaladsl.model.headers.RawHeader
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncodings, RawHeader }
 import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Source
 import pekko.stream.testkit.TestPublisher
@@ -116,6 +116,16 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = true)) shouldEqual 1
     }
 
+    "project Content-Digest but not initial-only Content-Encoding from decoded request trailer metadata" in {
+      val trailers = new IncomingRequestTrailers
+      // SHA-256 of the literal bytes "hello".
+      val digest = RawHeader("Content-Digest", "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
+      val encoding = `Content-Encoding`(HttpEncodings.gzip)
+      trailers.record(Seq("content-digest" -> digest, "content-encoding" -> encoding))
+      trailers.publish()
+      trailers.takeLastChunk() shouldBe OptionVal.Some(HttpEntity.LastChunk(trailer = Seq(digest)))
+    }
+
     "retire application-owned request trailers when chunk consumption is cancelled" in {
       implicit val system: ActorSystem = ActorSystem("RequestChunksAbandonment", PekkoSpec.testConf)
       implicit val materializer: Materializer = SystemMaterializer(system).materializer
@@ -143,7 +153,7 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
             consumer.expectNext(HttpEntity.Chunk(body))
 
             val published = Seq("x-report-status" -> RawHeader("X-Report-Status", "archived"))
-            trailers.record(initial.copy(endStream = true, keyValuePairs = published))
+            trailers.record(published)
             trailers.publish()
             trailers.get() shouldBe published
 
@@ -154,7 +164,7 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
 
             // Observing the slot via takeLastChunk would close it. Attempt publication first.
             val later = Seq("x-report-status" -> RawHeader("X-Report-Status", "finished"))
-            trailers.record(initial.copy(endStream = true, keyValuePairs = later))
+            trailers.record(later)
             trailers.publish()
             trailers.takeLastChunk() shouldBe OptionVal.None
           } finally {
