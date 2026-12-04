@@ -182,6 +182,30 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "treat wildcard If-Match as an existence check for a weak ETag over HTTP/1.1" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(EntityTag("revision-1", weak = true)) { inner }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "\"revision-1\"")) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "*")) ~!> route ~> check {
+        status shouldBe OK
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        header[ETag].map(_.value) shouldBe Some("W/\"revision-1\"")
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
     "evaluate If-Match before If-None-Match for an HTTP/1.1 range request" in {
       val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
       val read = complete("twelve months")
