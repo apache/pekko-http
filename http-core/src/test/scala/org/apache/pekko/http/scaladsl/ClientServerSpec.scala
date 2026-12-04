@@ -277,6 +277,50 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(3.seconds.dilated).futureValue
     }
 
+    "preserve a quoted HTTP/1.1 request chunk extension before a declared trailer" in {
+      val timeout = 5.seconds.dilated
+      val received = Promise[(HttpRequest, Seq[ChunkStreamPart])]()
+      val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        request.entity match {
+          case entity: Chunked =>
+            entity.chunks.runWith(Sink.seq).map { parts =>
+              received.success((request, parts))
+              HttpResponse(StatusCodes.NoContent)
+            }
+          case _ => Future.failed(new IllegalStateException("Expected a chunked request"))
+        }
+      }.awaitResult(timeout)
+
+      try {
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val wireRequest =
+            "POST /chunk-extensions HTTP/1.1\r\n" +
+            "Host: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: upload-result\r\nConnection: close\r\n\r\n" +
+            "5;label=\"spring; \\\"menu\\\"\";part=first\r\nfresh\r\n" +
+            "0\r\nupload-result: complete\r\n\r\n"
+          val output = socket.getOutputStream
+          output.write(wireRequest.getBytes(US_ASCII))
+          output.flush()
+
+          // The server responds after consuming the complete entity, without a client write EOF.
+          val statusLine = "HTTP/1.1 204 No Content\r\n"
+          new String(socket.getInputStream.readNBytes(statusLine.length), US_ASCII) shouldBe statusLine
+        }
+
+        val (incoming, parts) = received.future.awaitResult(timeout)
+        incoming.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        incoming.header[headers.Trailer].map(_.values) shouldBe Some(Seq("upload-result"))
+        incoming.headers.exists(_.is("upload-result")) shouldBe false
+        parts shouldBe List(
+          Chunk(ByteString("fresh"), """label="spring; \"menu\"";part=first"""),
+          LastChunk(trailer = List(headers.RawHeader("upload-result", "complete"))))
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "preserve the order of repeated list-valued fields in an HTTP/1.1 POST" in Utils.assertAllStagesStopped {
       // X-Menu-Selection is an application list field (#token); its values are processed in order.
       val body = ByteString("spring menu")
