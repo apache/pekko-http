@@ -154,6 +154,92 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
+    "finish a 304 with a selected representation length without consuming the next response" in
+    Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val metadata =
+        "Date: Thu, 25 Aug 2011 09:10:29 GMT\r\n" +
+        "ETag: \"edition-1\"\r\n" +
+        "Vary: Accept-Encoding\r\n" +
+        "Content-Location: /edition\r\n" +
+        "Cache-Control: max-age=120\r\n" +
+        "Expires: Thu, 25 Aug 2011 09:12:29 GMT\r\n"
+      // The first reply has no payload. Its length describes the selected representation in the second reply.
+      val notModifiedWire = ByteString("HTTP/1.1 304 Not Modified\r\nContent-Length: 15\r\n" + metadata + "\r\n")
+      val okWire = ByteString("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n" + metadata + "\r\ncurrent edition")
+
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), 4096))
+        .zipWithIndex
+        .map { case (bytes, index) =>
+          val lines = bytes.utf8String.linesIterator
+          lines.next() shouldBe "GET /edition HTTP/1.1"
+          val validators = lines.collect {
+            case line if line.takeWhile(_ != ':').equalsIgnoreCase("If-None-Match") =>
+              line.drop("If-None-Match:".length).trim
+          }.toList
+          index match {
+            case 0L =>
+              validators shouldBe List("\"edition-1\"")
+              notModifiedWire
+            case 1L =>
+              validators shouldBe Nil
+              okWire
+            case _ => fail("Expected only two requests on this TCP connection")
+          }
+        }
+
+      val expectedMetadata = List(
+        "date" -> "Thu, 25 Aug 2011 09:10:29 GMT",
+        "etag" -> "\"edition-1\"",
+        "vary" -> "Accept-Encoding",
+        "content-location" -> "/edition",
+        "cache-control" -> "max-age=120",
+        "expires" -> "Thu, 25 Aug 2011 09:12:29 GMT")
+      def verifyMetadata(response: HttpResponse): Unit =
+        expectedMetadata.foreach { case (name, value) =>
+          withClue(s"$name on ${response.status}: ") {
+            response.headers.filter(_.is(name)).map(_.value) shouldBe Seq(value)
+          }
+        }
+
+      val binding = Tcp(system).bindAndHandle(peer, host, 0, idleTimeout = timeout).awaitResult(timeout)
+      try {
+        val (requests, responses) = Source.queue[HttpRequest](1)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .toMat(Sink.queue[(HttpResponse, ByteString)]())(Keep.both)
+          .run()
+
+        try {
+          val request = HttpRequest(GET, "/edition")
+          val validator = headers.`If-None-Match`(headers.ETag("edition-1").etag)
+          requests.offer(request.addHeader(validator)) shouldBe QueueOfferResult.Enqueued
+          val (notModified, emptyBody) = responses.pull().awaitResult(timeout).get
+          notModified.status shouldBe StatusCodes.NotModified
+          notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          emptyBody shouldBe ByteString.empty
+          verifyMetadata(notModified)
+
+          // Demand the complete first entity before giving the socket peer a second request to answer.
+          requests.offer(request) shouldBe QueueOfferResult.Enqueued
+          val (ok, body) = responses.pull().awaitResult(timeout).get
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          body shouldBe ByteString("current edition")
+          verifyMetadata(ok)
+
+          requests.complete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally {
+        val _ = binding.unbind().awaitResult(timeout)
+      }
+    }
+
     "preserve cache metadata and the entity on ordinary responses" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val expiresAt = DateTime(2030, 8, 25, 9, 12, 29)
