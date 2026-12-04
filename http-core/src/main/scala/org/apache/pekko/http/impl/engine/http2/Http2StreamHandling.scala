@@ -48,6 +48,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit
   def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
       correlationAttributes: Map[AttributeKey[?], ?]): Unit
+
+  def dispatchSubstream(subStream: Http2SubStream): Unit =
+    dispatchSubstream(subStream.initialHeaders, subStream.data, subStream.correlationAttributes)
+
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -507,9 +511,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         correlationAttributes: Map[AttributeKey[?], ?],
         nextStateStream: IncomingStreamBuffer => StreamState): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource)
+      val requestTrailers = if (isServer) OptionVal.Some(new IncomingRequestTrailers) else OptionVal.None
+      val buffer = new IncomingStreamBuffer(streamId, subSource, requestTrailers)
       if (initialData.nonEmpty) buffer.onDataFrame(DataFrame(streamId, endStream = false, initialData)) // fabricate frame
-      dispatchSubstream(headers, Right(Source.fromGraph(subSource.source)), correlationAttributes)
+      dispatchSubstream(Http2SubStream(
+        headers, OptionVal.None, Right(Source.fromGraph(subSource.source)), correlationAttributes, requestTrailers))
       nextStateStream(buffer)
     }
 
@@ -546,23 +552,53 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       collectedData: ByteString,
       extraInitialWindow: Int) extends ReceivingData {
 
+    private var ignoredHeaderSectionSeen = false
+
+    private def continueCollecting(data: ByteString, window: Int): CollectingIncomingData = {
+      val next = copy(collectedData = data, extraInitialWindow = window)
+      if (ignoredHeaderSectionSeen) next.ignoredHeaderSectionSeen = true
+      next
+    }
+
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
 
-      if (dataFrame.endStream) {
-        totalBufferedData -= newData.length
-        dispatchSubstream(headers, Left(newData), correlationAttributes)
-        HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-      } else if (newData.length >= settings.minCollectStrictEntitySize)
+      if (dataFrame.endStream)
+        finishCollectedData(newData)
+      else if (newData.length >= settings.minCollectStrictEntitySize)
         dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes,
           OpenReceivingDataFirst(_, extraInitialWindow))
       else
-        copy(collectedData = newData)
+        continueCollecting(newData, extraInitialWindow)
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (!ignoredHeaderSectionSeen && parsedHeadersFrame.endStream &&
+        parsedHeadersFrame.headerParseErrorDetails.isEmpty &&
+        !parsedHeadersFrame.keyValuePairs.exists {
+          // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+          case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+          case (name, _)                                                                               => name.startsWith(":")
+        }) {
+        // Trailing HEADERS complete the request but do not become part of its strict entity.
+        val nextState = finishCollectedData(collectedData)
+        // Unlike the final DATA path, the caller does not reconcile connection credit.
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        nextState
+      } else {
+        // Keep ignoring this section, but don't let a later section complete the collected request.
+        ignoredHeaderSectionSeen = true
+        this
+      }
+
+    private def finishCollectedData(data: ByteString): StreamState = {
+      totalBufferedData -= data.length
+      dispatchSubstream(headers, Left(data), correlationAttributes)
+      HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+    }
+
     override protected def incrementWindow(delta: Int): StreamState =
-      copy(extraInitialWindow = extraInitialWindow + delta)
+      continueCollecting(collectedData, extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit =
       totalBufferedData -= collectedData.length
@@ -729,6 +765,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         reconcileConnectionReceiveCredit()
         nextState
 
+      case h: ParsedHeadersFrame if isServer && acceptsRequestTrailers && malformedRequestTrailers(h) =>
+        val nextState =
+          rejectIncomingRequest(h.streamId, ErrorInfo("Malformed HTTP/2 request trailer section"))
+        reconcileConnectionReceiveCredit()
+        nextState
+
       case h: ParsedHeadersFrame =>
         onTrailer(h)
 
@@ -742,15 +784,32 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * The request's DATA does not add up to its `content-length` (RFC 9113 section 8.1.1): fail the entity, stop any
      * response and reset the stream with PROTOCOL_ERROR. The connection and its other streams carry on.
      */
-    private def rejectContentLength(streamId: Int): StreamState = {
-      failIncoming(EntityStreamException(ErrorInfo(
-        "HTTP/2 request content does not match its content-length",
-        s"The DATA frames received on stream $streamId do not add up to the declared content-length.")))
+    private def rejectContentLength(streamId: Int): StreamState =
+      rejectIncomingRequest(streamId,
+        ErrorInfo(
+          "HTTP/2 request content does not match its content-length",
+          s"The DATA frames received on stream $streamId do not add up to the declared content-length."))
+
+    private def rejectIncomingRequest(streamId: Int, info: ErrorInfo): StreamState = {
+      failIncoming(EntityStreamException(info))
       shutdown()
       multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
       multiplexer.dequeueOutStream(streamId)
       Closed
     }
+
+    // RFC 9113 sections 8.1 and 8.2.2. Validate the decoded section here, after HPACK has finished the block.
+    private def malformedRequestTrailers(frame: ParsedHeadersFrame): Boolean =
+      !frame.endStream || frame.headerParseErrorDetails.isDefined ||
+      frame.keyValuePairs.exists { case (name, _) =>
+        name match {
+          case "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true
+          case _                                                                                  => name.startsWith(":")
+        }
+      }
+
+    // A stream which has already received END_STREAM keeps the existing state-specific frame handling.
+    protected def acceptsRequestTrailers: Boolean = true
 
     /** Fails what the application sees of the incoming data with `cause`, and releases what is buffered of it */
     protected def failIncoming(cause: Throwable): Unit = ()
@@ -779,6 +838,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       buffer.onDataFrame(dataFrame)
       afterBufferEvent
     }
+    override protected def acceptsRequestTrailers: Boolean = !buffer.receivedEndStream
+
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       buffer.onTrailingHeaders(parsedHeadersFrame)
       afterBufferEvent
@@ -884,7 +945,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
+  class IncomingStreamBuffer(
+      streamId: Int,
+      outlet: SubSourceOutlet[Any],
+      requestTrailers: OptionVal[IncomingRequestTrailers]) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
@@ -912,6 +976,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * connection window and every stream on the connection eventually stalls.
      */
     private def discardBuffer(): Unit = {
+      if (requestTrailers.isDefined) requestTrailers.get.discardPending()
       totalBufferedData -= buffer.length
       buffer = ByteString.empty
     }
@@ -943,10 +1008,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
       trailingHeaders = wrapTrailingHeaders(headers)
-      if (headers.endStream)
+      if (headers.endStream) {
+        // The server keeps trailer metadata off the raw upload outlet: completion must not await
+        // application demand for LastChunk (#1709).
+        if (!wasClosed && requestTrailers.isDefined) requestTrailers.get.record(headers.keyValuePairs)
         // simulate end stream by empty dataframe
         onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty))
-      else
+      } else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
     def onRstStreamFrame(rst: RstStreamFrame): Unit = {
@@ -977,6 +1045,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               outlet.complete()
             }
           case None =>
+            if (requestTrailers.isDefined) requestTrailers.get.publish()
             outlet.complete()
         }
 

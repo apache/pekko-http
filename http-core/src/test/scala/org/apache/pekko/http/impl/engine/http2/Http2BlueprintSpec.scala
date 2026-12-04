@@ -18,9 +18,18 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import org.apache.pekko
+import pekko.actor.ActorSystem
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
-import pekko.util.ByteString
+import pekko.http.scaladsl.model.HttpEntity
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncodings, RawHeader }
+import pekko.stream.{ Materializer, SystemMaterializer }
+import pekko.stream.scaladsl.Source
+import pekko.stream.testkit.TestPublisher
+import pekko.stream.testkit.Utils.assertAllStagesStopped
+import pekko.stream.testkit.scaladsl.TestSink
+import pekko.testkit.{ PekkoSpec, TestKit }
+import pekko.util.{ ByteString, OptionVal }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -105,6 +114,64 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
         Set(Http2Blueprint.EmptyDataFrameThrottleName, Http2Blueprint.EmptyDataFrameNoEndStreamThrottleName)
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = false)) shouldEqual 1
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = true)) shouldEqual 1
+    }
+
+    "project Content-Digest but not initial-only Content-Encoding from decoded request trailer metadata" in {
+      val trailers = new IncomingRequestTrailers
+      // SHA-256 of the literal bytes "hello".
+      val digest = RawHeader("Content-Digest", "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
+      val encoding = `Content-Encoding`(HttpEncodings.gzip)
+      trailers.record(Seq("content-digest" -> digest, "content-encoding" -> encoding))
+      trailers.publish()
+      trailers.takeLastChunk() shouldBe OptionVal.Some(HttpEntity.LastChunk(trailer = Seq(digest)))
+    }
+
+    "retire application-owned request trailers when chunk consumption is cancelled" in {
+      implicit val system: ActorSystem = ActorSystem("RequestChunksAbandonment", PekkoSpec.testConf)
+      implicit val materializer: Materializer = SystemMaterializer(system).materializer
+
+      try assertAllStagesStopped {
+          val upstream = TestPublisher.probe[ByteString]()
+          val trailers = new IncomingRequestTrailers
+          val initial = ParsedHeadersFrame(1, endStream = false,
+            Seq(":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> "/reports"),
+            priorityInfo = None, headerParseErrorDetails = None)
+          val request = new Http2SubStream(
+            initial, OptionVal.None, Right(Source.fromPublisher(upstream)), Map.empty, OptionVal.Some(trailers))
+          val entity = request.createEntity(-1L, OptionVal.None) match {
+            case chunked: HttpEntity.Chunked => chunked
+            case other                       => fail(s"Expected a chunked request entity, got ${other.getClass.getSimpleName}")
+          }
+
+          val consumer = entity.chunks.runWith(TestSink[HttpEntity.ChunkStreamPart]())
+          var cancelled = false
+          try {
+            consumer.request(1)
+            val _ = upstream.expectRequest()
+            val body = ByteString("report body")
+            upstream.sendNext(body)
+            consumer.expectNext(HttpEntity.Chunk(body))
+
+            val published = Seq("x-report-status" -> RawHeader("X-Report-Status", "archived"))
+            trailers.record(published)
+            trailers.publish()
+            trailers.get() shouldBe published
+
+            consumer.cancel()
+            cancelled = true
+            upstream.expectCancellation()
+            trailers.get() shouldBe null
+
+            // Observing the slot via takeLastChunk would close it. Attempt publication first.
+            val later = Seq("x-report-status" -> RawHeader("X-Report-Status", "finished"))
+            trailers.record(later)
+            trailers.publish()
+            trailers.takeLastChunk() shouldBe OptionVal.None
+          } finally {
+            if (!cancelled) consumer.cancel()
+          }
+        }
+      finally TestKit.shutdownActorSystem(system, verifySystemShutdown = true)
     }
   }
 

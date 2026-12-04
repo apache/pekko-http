@@ -1107,6 +1107,54 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         Await.result(body, 3.seconds.dilated) shouldBe expectedBody
       })
 
+    "complete a collected request on trailing HEADERS and replenish connection credit".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(
+            _.withMaxConcurrentStreams(1)
+              .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize + 1)
+              .withMinCollectStrictEntitySize(Http2Protocol.InitialWindowSize + 1))
+
+        val streamId = 1
+        val contentType = ContentTypes.`application/octet-stream`
+        // Use all initial receive credit, but stay below the threshold for switching to a streamed entity.
+        val body = ByteString("x" * Http2Protocol.InitialWindowSize)
+        val trailer = RawHeader("x-upload-result", "complete")
+        val requestFields = Seq(
+          ":method" -> "POST",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "/upload",
+          "content-type" -> "application/octet-stream",
+          "content-length" -> body.length.toString,
+          "trailer" -> trailer.name)
+        user.requestIn.request(1)
+        network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(requestFields))
+        body.grouped(Http2Protocol.InitialMaxFrameSize).foreach { part =>
+          network.sendDATA(streamId, endStream = false, part)
+        }
+
+        // The peer has sent the entire declared body, but has not sent END_STREAM yet.
+        val pingData = ByteString("received")
+        network.sendFrame(PingFrame(ack = false, pingData))
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+        user.requestIn.expectNoMessage(100.millis)
+        network.remainingWindowForIncomingDataOnConnection shouldBe 0
+
+        network.sendHEADERS(streamId, endStream = true, headers = List(trailer))
+        val received = user.requestIn.expectNext()
+        received.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        received.method shouldBe HttpMethods.POST
+        received.uri shouldBe Uri("https://example.com/upload")
+        received.entity shouldBe HttpEntity.Strict(contentType, body)
+        received.headers.exists(_.is(trailer.lowercaseName)) shouldBe false
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe (Http2Protocol.InitialWindowSize + 1)
+
+        user.emitResponse(streamId, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) should contain(":status" -> "200")
+      })
+
     def requestTests(minCollectStrictEntityBytes: Int) = {
       abstract class RequestEntityTestSetup extends TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
