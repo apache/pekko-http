@@ -37,7 +37,7 @@ import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings }
 import pekko.http.scaladsl.{ ClientTransport, Http }
 import pekko.http.{ ExpectContinuePolicy, ExpectContinueRetryContext }
-import pekko.stream.ClosedShape
+import pekko.stream.{ ClosedShape, InitialTimeoutException }
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl._
 import pekko.stream.testkit._
@@ -1418,6 +1418,27 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         checkRecovery(javaExecutor)
       }
 
+      "expire the first final-response wait after a 100 releases the upload" in
+      new ManagedExpectSetup(5.seconds.dilated) {
+        val policyCalls = new AtomicInteger()
+        val policy: ExpectContinuePolicy = _ => {
+          policyCalls.incrementAndGet()
+          true
+        }
+        val result = scalaExecutor(policy).apply(request)
+        val first = connected()
+        first.expectRequest(expectContinue = true)
+
+        first.fromServer.sendNext(ByteString("HTTP/1.1 100 Continue\r\n\r\n"))
+        first.toServer.requestNext().utf8String shouldBe body
+
+        // Leave the final reply pending. A timeout after the upload is not a reason to replay it.
+        result.failed.awaitResult(10.seconds.dilated) shouldBe a[InitialTimeoutException]
+        first.fromServer.expectCancellation()
+        policyCalls.get() shouldBe 0
+        materialized.get() shouldBe 1
+      }
+
       "give a vetoed streamed 417 to the caller without subscribing to its explanation" in new ManagedExpectSetup {
         val veto: ExpectContinuePolicy = _ => false
         val result = executor(ExpectContinuePolicy.retryIdempotentOnce)
@@ -1624,7 +1645,7 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
     }
   }
 
-  private class ManagedExpectSetup {
+  private class ManagedExpectSetup(budget: FiniteDuration = 15.seconds.dilated) {
     val body = "document"
     val explanation = "This endpoint does not support the expectation."
     val origin = Uri("http://example.com:8080")
@@ -1685,8 +1706,6 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       .withUserAgentHeader(Some(`User-Agent`(List(ProductVersion("pekko-http", "test")))))
       .withTransport(transport)
     private val poolSettings = ConnectionPoolSettings(system).withConnectionSettings(settings)
-    private val budget = 15.seconds.dilated
-
     def executor(policy: ExpectContinuePolicy): HttpRequest => Future[HttpResponse] = {
       val http = Http()
       Http1ExpectContinueExecutor.wrap(ordinary, origin, policy, budget, http,

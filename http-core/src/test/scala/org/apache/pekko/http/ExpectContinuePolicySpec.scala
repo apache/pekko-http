@@ -40,7 +40,8 @@ class ExpectContinuePolicySpec extends AnyWordSpec with Matchers with ScalaFutur
     "consider only explicitly expected nonempty strict content when enabled" in {
       eligibleContentLength(request, protocol, disabled) shouldBe None
       eligibleContentLength(request, protocol, retryIdempotentOnce) shouldBe Some(8L)
-      eligibleContentLength(request, HttpProtocols.`HTTP/2.0`, retryIdempotentOnce) shouldBe Some(8L)
+      val http2Request = request.withProtocol(HttpProtocols.`HTTP/2.0`)
+      eligibleContentLength(http2Request, http2Request.protocol, retryIdempotentOnce) shouldBe None
       eligibleContentLength(request.removeHeader("expect"), protocol, retryIdempotentOnce) shouldBe None
       eligibleContentLength(request.withHeaders(RawHeader("Expect", "example-preference")), protocol,
         retryIdempotentOnce) shouldBe None

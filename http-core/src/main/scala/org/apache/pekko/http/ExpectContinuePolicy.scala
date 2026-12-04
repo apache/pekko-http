@@ -75,7 +75,7 @@ private[http] object ExpectContinuePolicySupport {
       request: HttpRequest,
       protocol: HttpProtocol,
       policy: ExpectContinuePolicy): Option[Long] = {
-    if ((policy eq disabled) || (protocol != HttpProtocols.`HTTP/1.1` && protocol != HttpProtocols.`HTTP/2.0`)) None
+    if ((policy eq disabled) || protocol != HttpProtocols.`HTTP/1.1`) None
     else
       request.entity match {
         case HttpEntity.Strict(_, data) if data.nonEmpty =>
