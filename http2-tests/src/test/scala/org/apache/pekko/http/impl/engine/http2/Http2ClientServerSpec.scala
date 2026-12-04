@@ -66,6 +66,7 @@ import pekko.stream.{
   ActorAttributes,
   Attributes,
   Inlet,
+  Materializer,
   SinkShape,
   StreamTcpException,
   Supervision,
@@ -1199,7 +1200,8 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
     }
 
     for (termination <- Seq("local upload failure", "peer reset during upload", "peer reset after upload completion")) {
-      s"deliver a queued response before a retiring request's $termination" in StreamTestKit.assertAllStagesStopped {
+      s"deliver a queued response before a retiring request's $termination" in
+      withIsolatedRetirementStages { retirementMaterializer =>
         val frames = Http2FrameProbe()
         val fromPeer = TestPublisher.probe[ByteString]()
         val peer = new Http2FrameHpackSupport {
@@ -1228,7 +1230,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         val observed = TestProbe()
         val (((requestOne, stop), requests), control) =
           Flow.fromSinkAndSourceCoupledMat(retirementResponseSink(observed), TestSource[HttpRequest]())(Keep.both)
-            .joinMat(client)(Keep.both).run()
+            .joinMat(client)(Keep.both).run()(retirementMaterializer)
         val earlier = RequestId("/healthy")
         val prefix = ByteString("ordinary upload")
         val uploadTail = Promise[ByteString]()
@@ -1374,6 +1376,13 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }
       } finally TestKit.shutdownActorSystem(clientSystem, verifySystemShutdown = true)
     }
+  }
+
+  private def withIsolatedRetirementStages[T](body: Materializer => T): T = {
+    // assertAllStagesStopped stops existing children first. Do not stop stages from other tests.
+    val retirementMaterializer = Materializer.createMaterializer(system)
+    try StreamTestKit.assertAllStagesStopped(body(retirementMaterializer))(retirementMaterializer)
+    finally retirementMaterializer.shutdown()
   }
 
   private def retirementResponseSink(observer: TestProbe)
