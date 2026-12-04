@@ -546,23 +546,53 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       collectedData: ByteString,
       extraInitialWindow: Int) extends ReceivingData {
 
+    private var ignoredHeaderSectionSeen = false
+
+    private def continueCollecting(data: ByteString, window: Int): CollectingIncomingData = {
+      val next = copy(collectedData = data, extraInitialWindow = window)
+      if (ignoredHeaderSectionSeen) next.ignoredHeaderSectionSeen = true
+      next
+    }
+
     override protected def onDataFrame(dataFrame: DataFrame): StreamState = {
       val newData = collectedData ++ dataFrame.payload
 
-      if (dataFrame.endStream) {
-        totalBufferedData -= newData.length
-        dispatchSubstream(headers, Left(newData), correlationAttributes)
-        HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-      } else if (newData.length >= settings.minCollectStrictEntitySize)
+      if (dataFrame.endStream)
+        finishCollectedData(newData)
+      else if (newData.length >= settings.minCollectStrictEntitySize)
         dispatchStream(dataFrame.streamId, headers, newData, correlationAttributes,
           OpenReceivingDataFirst(_, extraInitialWindow))
       else
-        copy(collectedData = newData)
+        continueCollecting(newData, extraInitialWindow)
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (!ignoredHeaderSectionSeen && parsedHeadersFrame.endStream &&
+        parsedHeadersFrame.headerParseErrorDetails.isEmpty &&
+        !parsedHeadersFrame.keyValuePairs.exists {
+          // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+          case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+          case (name, _)                                                                               => name.startsWith(":")
+        }) {
+        // Trailing HEADERS complete the request but do not become part of its strict entity.
+        val nextState = finishCollectedData(collectedData)
+        // Unlike the final DATA path, the caller does not reconcile connection credit.
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        nextState
+      } else {
+        // Keep ignoring this section, but don't let a later section complete the collected request.
+        ignoredHeaderSectionSeen = true
+        this
+      }
+
+    private def finishCollectedData(data: ByteString): StreamState = {
+      totalBufferedData -= data.length
+      dispatchSubstream(headers, Left(data), correlationAttributes)
+      HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+    }
+
     override protected def incrementWindow(delta: Int): StreamState =
-      copy(extraInitialWindow = extraInitialWindow + delta)
+      continueCollecting(collectedData, extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit =
       totalBufferedData -= collectedData.length
