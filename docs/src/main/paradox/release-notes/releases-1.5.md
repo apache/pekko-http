@@ -57,6 +57,29 @@ It is recommended that you use the latest Pekko 1.x release with this release. P
   names passed as a `String`, for instance to `ClientTransport.connectTo`; an internationalized domain name
   has to be given in its ASCII (Punycode) form. Host names taken from a parsed `Uri` are not affected
   ([PR1843](https://github.com/apache/pekko-http/pull/1843))
+* HTTP/2: a dynamic table size update is only accepted at the start of a header block, as specified in
+  [RFC 7541 section 4.2](https://www.rfc-editor.org/rfc/rfc7541#section-4.2). A header block with a size
+  update after a header field was previously decoded and is now rejected
+  ([PR2084](https://github.com/apache/pekko-http/pull/2084))
+* HTTP/2 client: if the connection is closed while a response entity that has already been handed to the
+  application is still open, consuming that entity now fails with a connection-aborted
+  `IllegalStateException`. Previously the entity could complete normally although not all of its data had
+  been delivered. Server request entities are not affected
+  ([PR2083](https://github.com/apache/pekko-http/pull/2083))
+* HTTP/2 client: the `:authority` pseudo-header is rendered from the host and the optional port only. URI
+  userinfo is no longer sent in it, as required by
+  [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.1). The request URI model is
+  unchanged ([PR2086](https://github.com/apache/pekko-http/pull/2086))
+* HTTP/1.0 server: `Expect: 100-continue` is ignored on an HTTP/1.0 request, as required by
+  [RFC 9110 section 10.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1), so the server no longer
+  sends `100 Continue` for it. The header is still present on the request, and HTTP/1.1 requests are not
+  affected ([PR2091](https://github.com/apache/pekko-http/pull/2091))
+* Reject empty cookie names. Constructing an `HttpCookie` or an `HttpCookiePair` with an empty name now throws
+  `IllegalArgumentException`; such a cookie was previously rendered as `Set-Cookie: =value`
+  ([PR2089](https://github.com/apache/pekko-http/pull/2089))
+* Parsing a `Content-Length` header into the model keeps its exact value. A value of 19 digits or more was
+  previously replaced with a smaller number, even when it fitted in a `Long`. A value above `Long.MaxValue`
+  is now a parsing error ([PR2094](https://github.com/apache/pekko-http/pull/2094))
 
 ### Bug Fixes
 * Client: handle the framing of empty HTTP/1 `205 Reset Content` responses, so that an empty chunked `205` no
@@ -72,6 +95,22 @@ It is recommended that you use the latest Pekko 1.x release with this release. P
 * Generate the default multipart boundary with a `SecureRandom`. The boundary format and length are unchanged,
   and an explicitly supplied boundary or `Random` is still used as given
   ([PR1847](https://github.com/apache/pekko-http/pull/1847))
+* HTTP/2: count the name of a header field with an indexed name towards the header size limit using that
+  name's own length rather than the length of an earlier name
+  ([PR2085](https://github.com/apache/pekko-http/pull/2085))
+* HTTP/2: reject an attempt to reparent the root of the priority tree, leaving the tree unchanged
+  ([PR2087](https://github.com/apache/pekko-http/pull/2087))
+* HTTP/2 server: return connection-level receive window credit when a request entity with buffered data is
+  discarded. The credit was previously only returned when a later DATA frame arrived, so the connection could
+  stay short of it ([PR2090](https://github.com/apache/pekko-http/pull/2090))
+* HTTP/2 client: read the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` as an unsigned 32-bit value. A value of
+  2<sup>31</sup> or more was treated as negative and stopped the client from starting new streams
+  ([PR2092](https://github.com/apache/pekko-http/pull/2092))
+* Release every `Inflater` the Deflate decoder creates, including when decoding stops early or moves on to a
+  further concatenated member ([PR2088](https://github.com/apache/pekko-http/pull/2088))
+* Range requests: resolve the end of a byte range against the entity length before converting it to an
+  exclusive offset, so that a range ending at `Long.MaxValue` no longer overflows
+  ([PR2093](https://github.com/apache/pekko-http/pull/2093))
 
 ### Documentation
 * Warn that `getFromResource` does not filter its resource name, so a name built from untrusted input needs to
