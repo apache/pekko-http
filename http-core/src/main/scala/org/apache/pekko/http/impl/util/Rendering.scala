@@ -259,6 +259,11 @@ private[http] trait Rendering {
 }
 
 private[http] object Rendering {
+
+  /** Marks a sink for fields inside a multipart body rather than the HTTP header section. */
+  @InternalApi
+  trait MultipartHeaders extends Rendering
+
   val floatFormat = new DecimalFormat("0.0##", DecimalFormatSymbols.getInstance(Locale.ROOT))
   val `\"` = CharPredicate('\\', '"')
 

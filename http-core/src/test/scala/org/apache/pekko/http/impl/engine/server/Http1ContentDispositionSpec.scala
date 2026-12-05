@@ -1,0 +1,110 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements. See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License. You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.pekko.http.impl.engine.server
+
+import java.io.{ BufferedReader, InputStreamReader, StringWriter }
+import java.net.Socket
+import java.nio.charset.StandardCharsets.US_ASCII
+import java.util.LinkedHashMap
+
+import scala.concurrent.Future
+import scala.concurrent.duration._
+import scala.util.Using
+
+import org.apache.pekko
+import pekko.http.impl.util._
+import pekko.http.javadsl.model.headers.{
+  ContentDisposition => JavaContentDisposition,
+  ContentDispositionTypes => JavaDispositionTypes
+}
+import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.model.{ HttpEntity, HttpHeader, HttpResponse, MediaTypes, Multipart }
+import pekko.http.scaladsl.model.headers.{ `Content-Disposition`, ContentDispositionTypes }
+import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
+import pekko.testkit._
+
+class Http1ContentDispositionSpec extends PekkoSpecWithMaterializer {
+  "The HTTP/1.1 server" should {
+    "derive an extended filename from a mixed-case Scala filename parameter" in {
+      val automatic = `Content-Disposition`(ContentDispositionTypes.attachment, Map("FiLeNaMe" -> "€ rates.txt"))
+      check(automatic, """attachment; filename="? rates.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt""")
+    }
+
+    "preserve a mixed-case Java extended filename and order its fallback first" in {
+      val pair = new LinkedHashMap[String, String]
+      val _ = pair.put("FiLeNaMe*", "café + rates.txt")
+      val _ = pair.put("FiLeNaMe", "euro-rates.txt")
+      val explicit = JavaContentDisposition.create(JavaDispositionTypes.ATTACHMENT, pair)
+      explicit.getParams shouldBe pair
+      check(explicit, """attachment; filename="euro-rates.txt"; filename*=UTF-8''caf%C3%A9%20+%20rates.txt""")
+    }
+
+    "leave attachment parameter spelling unchanged inside a multipart body" in {
+      val header = `Content-Disposition`(ContentDispositionTypes.attachment, Map("FiLeNaMe" -> "report.txt"))
+      val part = Multipart.General.BodyPart.Strict(HttpEntity("ready"), List(header))
+      val multipart = Multipart.General.Strict(MediaTypes.`multipart/mixed`, List(part)).toEntity("report-boundary")
+
+      withResponse(HttpResponse(entity = multipart)) { (lines, body) =>
+        dispositions(lines) shouldBe empty
+        body shouldBe
+        ("--report-boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
+        "Content-Disposition: attachment; FiLeNaMe=\"report.txt\"\r\n\r\n" +
+        "ready\r\n--report-boundary--")
+      }
+    }
+  }
+
+  private def dispositions(lines: List[String]): List[String] = {
+    val prefix = "Content-Disposition:"
+    lines.filter(_.regionMatches(true, 0, prefix, 0, prefix.length)).map(_.substring(prefix.length).trim)
+  }
+
+  private def check(disposition: HttpHeader, expected: String): Unit =
+    withResponse(HttpResponse(headers = List(disposition), entity = "ready")) { (lines, body) =>
+      dispositions(lines) shouldBe List(expected)
+      body shouldBe "ready"
+    }
+
+  private def withResponse(response: HttpResponse)(verify: (List[String], String) => Unit): Unit =
+    assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bind(_ => Future.successful(response)).awaitResult(timeout)
+
+      try {
+        Using.resource(new Socket()) { peer =>
+          peer.connect(binding.localAddress, timeout.toMillis.toInt)
+          peer.setSoTimeout(timeout.toMillis.toInt)
+          val out = peer.getOutputStream
+          out.write(
+            s"GET /download HTTP/1.1\r\nHost: $host:${binding.localAddress.getPort}\r\nConnection: close\r\n\r\n"
+              .getBytes(US_ASCII))
+          out.flush()
+
+          val reader = new BufferedReader(new InputStreamReader(peer.getInputStream, US_ASCII))
+          reader.readLine() should startWith("HTTP/1.1 200 ")
+          val lines = Iterator.continually(reader.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+          val body = new StringWriter
+          val _ = reader.transferTo(body)
+          verify(lines, body.toString)
+        }
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+}

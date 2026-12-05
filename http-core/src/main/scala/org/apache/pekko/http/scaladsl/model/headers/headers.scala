@@ -518,23 +518,53 @@ final case class `Content-Location`(uri: Uri) extends jm.headers.ContentLocation
  * `ext-value` syntax described in https://www.rfc-editor.org/rfc/rfc8187.html#section-3.2.1.
  *
  * Note: Pekko HTTP uses "filename" key to store filename and handles encoding/decoding automatically.
- * To output customized ASCII fallback version of filename provide "filename*" for unicode and "filename" for ASCII.
+ * To output customized ASCII fallback version of filename provide "filename*" for Unicode and "filename" for ASCII.
+ * These parameter names are matched case-insensitively when rendering an HTTP header, without changing the parameter map.
+ * Multipart body parts retain their existing filename rendering.
  */
-object `Content-Disposition` extends ModeledCompanion[`Content-Disposition`]
+object `Content-Disposition` extends ModeledCompanion[`Content-Disposition`] {
+  private def canonicalFilenameParams(params: Map[String, String]): Map[String, String] = {
+    var result = params
+    val keys = params.keysIterator
+    while (keys.hasNext) {
+      val key = keys.next()
+      val canonicalKey =
+        if (key != "filename" && "filename".equalsIgnoreCase(key)) "filename"
+        else if (key != "filename*" && "filename*".equalsIgnoreCase(key)) "filename*"
+        else null
+      if ((canonicalKey ne null) && CharacterClasses.tchar.matchesAll(key)) {
+        // Do not choose a value for an already ambiguous caller-supplied map.
+        if (result.contains(canonicalKey)) return params
+        result = (result - key).updated(canonicalKey, params(key))
+      }
+    }
+    result
+  }
+}
 final case class `Content-Disposition`(dispositionType: ContentDispositionType, params: Map[String, String] = Map.empty)
     extends jm.headers.ContentDisposition with RequestResponseHeader {
+
   def renderValue[R <: Rendering](r: R): r.type = {
     import Rendering.{ contentDispositionFilenameSafeChars => safeChars }
     r ~~ dispositionType
-    val renderExtFilename =
-      params.get("filename").exists(!safeChars.matchesAll(_))
+    val exactFilename = params.get("filename")
+    val hasExactExtendedFilename = params.contains("filename*")
+    val exactFilenameCount = (if (exactFilename.isDefined) 1 else 0) + (if (hasExactExtendedFilename) 1 else 0)
+    // Skip the alias lookup when there are no missing keys to find, or no other keys to check.
+    val renderedParams =
+      if (exactFilenameCount == 2 || params.size == exactFilenameCount || r.isInstanceOf[Rendering.MultipartHeaders])
+        params
+      else `Content-Disposition`.canonicalFilenameParams(params)
+    val filename = if (renderedParams eq params) exactFilename else renderedParams.get("filename")
+    val hasExtendedFilename =
+      if (renderedParams eq params) hasExactExtendedFilename else renderedParams.contains("filename*")
+    val addExtendedFilename = !hasExtendedFilename && filename.exists(!safeChars.matchesAll(_))
     val withExtParams =
-      if (renderExtFilename && !params.contains("filename*"))
-        params + ("filename*" -> params("filename"))
-      else params
+      if (addExtendedFilename) renderedParams.updated("filename*", filename.get)
+      else renderedParams
     // it is advised that "filename" should occur first - https://tools.ietf.org/html/rfc6266#appendix-D
     val withExtParamsSorted =
-      if (withExtParams.contains("filename") && withExtParams.contains("filename*"))
+      if (filename.isDefined && (hasExtendedFilename || addExtendedFilename))
         TreeMap[String, String]() ++ withExtParams
       else withExtParams
     withExtParamsSorted.foreach {
@@ -548,6 +578,7 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
     }
     r
   }
+
   protected def companion = `Content-Disposition`
 
   /** Java API */
