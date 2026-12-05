@@ -276,3 +276,54 @@ anyway, which is a reasonable default for such problems.
 In order to learn more about handling exceptions in the actual routing layer, which is where your application code
 comes into the picture, refer to @ref[Exception Handling](../routing-dsl/exception-handling.md) which focuses explicitly on explaining how exceptions
 thrown in routes can be handled and transformed into @apidoc[HttpResponse] s with appropriate error codes and human-readable failure descriptions.
+
+
+## Opt in to a custom HTTP/1.1 protocol
+
+By default a custom `Upgrade` offer remains an ordinary HTTP request. Register one or more named protocols on an
+individual binding. A protocol may have an optional version.
+
+Scala
+:   @@snip [HttpServerSpec.scala](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/server/HttpServerSpec.scala) { #typed-custom-http1-upgrade }
+
+Java
+:   @@snip [Http1ProtocolUpgradeTest.java](/http-core/src/test/java/org/apache/pekko/http/javadsl/model/Http1ProtocolUpgradeTest.java) { #typed-custom-http1-upgrade }
+
+The first supported protocol in the client's offer is selected. Names are compared case-insensitively; versions
+must match exactly. Offers containing a built-in protocol are left to the existing HTTP handling.
+
+On that binding, `Http1ProtocolUpgrade.fromRequest(request)` in the Scala or Java model can return an offer for a
+complete, bodyless HTTP/1.1 `OPTIONS` request that includes a registered protocol and the `Connection: Upgrade`
+option. The request is still delivered to the usual handler; use normal routing and authorization before deciding
+whether to accept it. Read @scala[`offer.protocol`]@java[`offer.getProtocol()`] to choose a handler for the
+selected protocol and version. Return an ordinary HTTP response to decline.
+
+To accept, return `offer.accept(handler)` from the request handler. While preparing the acceptance response,
+Pekko HTTP invokes `handler` with the original completed HTTP request to create the selected protocol's
+`Flow[ByteString, ByteString, _]` (a `Flow<ByteString, ByteString, ?>` in Java). Pekko HTTP emits the negotiated
+`101 Switching Protocols` to the connection output before materializing that flow. Emission does not confirm
+that the client has received the response.
+
+Clients using this API should wait until they receive the `101` before sending data in the new protocol. The flow
+must answer the original `OPTIONS` in the new protocol, without requiring the client to repeat the request.
+
+Pass the synchronous handlers below to `bindSync`. With `bind`, supply the acceptance response as the
+asynchronous result. If no acceptable offer is present, return an ordinary HTTP response.
+
+Scala
+:   @@snip [HttpServerSpec.scala](/http-core/src/test/scala/org/apache/pekko/http/impl/engine/server/HttpServerSpec.scala) { #accept-custom-http1-upgrade }
+
+Java
+:   @@snip [Http1ProtocolUpgradeTest.java](/http-core/src/test/java/org/apache/pekko/http/javadsl/model/Http1ProtocolUpgradeTest.java) { #accept-custom-http1-upgrade }
+
+An application may append ordinary headers to the response returned by `offer.accept(handler)`. A framework
+adapter should inspect the offer on the original Pekko HTTP request and preserve the acceptance response's
+local attributes when returning it. Constructing a new `101` response from only status and headers does not
+accept the offer.
+
+Pekko HTTP owns the `Connection`, `Upgrade` and body framing; do not set those fields yourself.
+Returning a different response status declines the offer.
+
+The custom interface is limited to bodyless HTTP/1.1 `OPTIONS`. This does not add automatic
+client support, affect WebSocket or h2c upgrades, or change the existing HTTP/2 selection for that binding. See
+[RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
