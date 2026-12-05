@@ -65,6 +65,19 @@ trait OutgoingConnectionBuilder {
   def http2(): Flow[HttpRequest, HttpResponse, CompletionStage[OutgoingConnection]]
 
   /**
+   * Creates a direct HTTP/2 TLS connection with an independent retirement result.
+   * Retirement stops admitting requests and lets already admitted responses drain until the completion timeout.
+   * A request buffered by the caller is not necessarily admitted.
+   *
+   * This method requires the Pekko-supplied connection builder.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    throw new UnsupportedOperationException("HTTP/2 retirement requires a Pekko HTTP connection builder")
+
+  /**
    * Create a flow that when materialized creates a managed HTTP/2 TLS connection with a default port 443.
    *
    * The connection will be re-established as needed.
@@ -84,6 +97,19 @@ trait OutgoingConnectionBuilder {
    * which Pekko HTTP will carry over to the corresponding response for a request.
    */
   def http2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, CompletionStage[OutgoingConnection]]
+
+  /**
+   * Creates a direct HTTP/2 prior-knowledge plaintext connection with an independent retirement result.
+   * Retirement stops admitting requests and lets already admitted responses drain until the completion timeout.
+   * A request buffered by the caller is not necessarily admitted.
+   *
+   * This method requires the Pekko-supplied connection builder.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithPriorKnowledgeAndRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    throw new UnsupportedOperationException("HTTP/2 retirement requires a Pekko HTTP connection builder")
 
   /**
    * Create a flow that when materialized creates a single HTTP/2 with 'Prior Knowledge' plaintext connection with a default port 80

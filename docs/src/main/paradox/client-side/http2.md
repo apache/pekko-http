@@ -110,6 +110,38 @@ being established or waiting to reconnect leaves a final buffered, not-yet-dispa
 The client can send that request if a connection is established within the configured retry policy.
 This does not replay requests already dispatched to a connection.
 
+## Local stream identifier exhaustion
+
+Local stream identifiers cannot be reused, so a connection stops accepting new requests after opening its last
+local stream. It keeps serving previously admitted responses within the configured `completion-timeout`.
+A request buffered by the application is not necessarily admitted to the connection.
+
+On a direct connection, use `http2WithRetirement()` for TLS or
+`http2WithPriorKnowledgeAndRetirement()` for cleartext if the application needs to observe exhaustion.
+Their `Http2ClientConnection` materialized value exposes separate connection and retirement outcomes.
+The retirement future reports `StreamIdsExhausted` (Java: `STREAM_IDS_EXHAUSTED`) when the connection stops
+admitting requests without waiting for the responses to complete. Other causes of closure report
+`NotRetired` (Java: `NOT_RETIRED`). Neither value substitutes for the response or entity outcome. The
+existing direct builders keep their original materialized types.
+
+At the retirement deadline the direct connection fails the response stream if a final response is still
+outstanding or queued for downstream demand. The failure is `Http2RetirementTimeoutException` unless an
+earlier failure before final headers was already recorded for the retirement-aware connection.
+With the retirement-aware direct builders, the same deadline also bounds delivery of final responses held by
+custom telemetry that forwards the responses with their attributes. Delivery here means the response leaving
+the connection's response outlet, not completion of any subsequent application callback. This adds no response
+stage to the existing direct builders or to connections with no custom telemetry.
+
+If a retiring connection has not received final headers for a stream and its upload fails or the peer resets it,
+the retirement-aware direct connection reports that failure after delivering any already-queued successful
+responses that can drain within the deadline. A response already delivered remains successful as a response:
+an entity that has not drained can report failure separately.
+
+Managed connections report their usual `502 Bad Gateway` for requests dispatched to the retiring connection
+for which no final response was delivered. A request still waiting to be dispatched can use the replacement
+connection. Requests already handed to the connection flow are not replayed: for example, a custom telemetry
+provider might have consumed the request entity before it reached the HTTP/2 codec.
+
 ## Peer stream concurrency
 
 An HTTP/2 connection stops pulling requests for new streams while it is at the peer's stream limit. If the

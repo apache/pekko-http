@@ -14,7 +14,6 @@
 package org.apache.pekko.http.impl.engine.http2.client
 
 import java.util.concurrent.ThreadLocalRandom
-
 import scala.concurrent.duration.{ Duration, DurationLong, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.{ Failure, Success }
@@ -22,9 +21,11 @@ import scala.util.{ Failure, Success }
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
-import pekko.http.impl.engine.http2.Http2Demux
+import pekko.http.impl.engine.http2.{ ClientRetirement, ClientStreamIds, Http2Demux }
 import pekko.http.scaladsl.Http.OutgoingConnection
+import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.TimerGraphStageLogic
@@ -37,6 +38,7 @@ import pekko.util.PrettyDuration
 private[http2] object PersistentConnection {
 
   private case class EmbargoEnded(connectsLeft: Option[Int], embargo: FiniteDuration)
+  private case class TelemetryDrainDeadline(retirement: ClientRetirement)
   private case object MaxConnectionAgeReached
 
   /**
@@ -58,12 +60,17 @@ private[http2] object PersistentConnection {
    */
   def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] =
+    managedConnection(connectionFlow, settings, closeRequestLaneOnExhaustion = false)
+
+  private[http2] def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
+      settings: Http2ClientSettings, closeRequestLaneOnExhaustion: Boolean)
+      : Flow[HttpRequest, HttpResponse, NotUsed] =
     Flow.fromGraph(new Stage(connectionFlow,
       settings.maxPersistentAttempts match {
         case 0 => None
         case n => Some(n)
       }, settings.baseConnectionBackoff, settings.maxConnectionBackoff,
-      settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter))
+      settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter, closeRequestLaneOnExhaustion))
 
   private class AssociationTag extends RequestResponseAssociation
   private val associationTagKey = AttributeKey[AssociationTag]("PersistentConnection.associationTagKey")
@@ -74,7 +81,8 @@ private[http2] object PersistentConnection {
 
   private class Stage(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       maxAttempts: Option[Int], baseEmbargo: FiniteDuration, _maxBackoff: FiniteDuration,
-      persistentConnectionMaxAge: Duration, persistentConnectionMaxAgeJitter: Double)
+      persistentConnectionMaxAge: Duration, persistentConnectionMaxAgeJitter: Double,
+      closeRequestLaneOnExhaustion: Boolean)
       extends GraphStage[FlowShape[HttpRequest, HttpResponse]] {
     val requestIn = Inlet[HttpRequest]("PersistentConnection.requestIn")
     val responseOut = Outlet[HttpResponse]("PersistentConnection.responseOut")
@@ -84,6 +92,8 @@ private[http2] object PersistentConnection {
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new TimerGraphStageLogic(shape) with StageLogging {
         private var currentConnection: Option[Connected] = None
+
+        private val streamLimit = inheritedAttributes.get[ClientStreamIds.Limit]
 
         become(Unconnected)
 
@@ -111,11 +121,14 @@ private[http2] object PersistentConnection {
           val requestOut = new SubSourceOutlet[HttpRequest]("PersistentConnection.requestOut")
           val responseIn = new SubSinkInlet[HttpResponse]("PersistentConnection.responseIn")
           val connection = Promise[OutgoingConnection]()
+          val retirement = new ClientRetirement
+          val attrs = streamLimit.fold(Attributes(retirement))(limit => Attributes(retirement).and(Attributes(limit)))
 
-          become(new Connecting(connection.future, requestOut, responseIn, connectsLeft.map(_ - 1), lastEmbargo))
+          become(new Connecting(connection.future, requestOut, responseIn, retirement, connectsLeft.map(_ - 1),
+            lastEmbargo))
 
           connection.completeWith(Source.fromGraph(requestOut.source)
-            .viaMat(connectionFlow)(Keep.right)
+            .viaMat(connectionFlow.addAttributes(attrs))(Keep.right)
             .toMat(responseIn.sink)(Keep.left)
             .run()(subFusingMaterializer))
         }
@@ -124,6 +137,7 @@ private[http2] object PersistentConnection {
             connected: Future[OutgoingConnection],
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse],
+            retirement: ClientRetirement,
             connectsLeft: Option[Int],
             lastEmbargo: FiniteDuration) extends WaitingForConnection {
           connected.onComplete {
@@ -153,7 +167,7 @@ private[http2] object PersistentConnection {
           }
 
           val onConnected = getAsyncCallback[Unit] { _ =>
-            val newState = new Connected(requestOut, responseIn)
+            val newState = new Connected(requestOut, responseIn, retirement)
             currentConnection = Some(newState)
             become(newState)
             if (requestOutPulled) {
@@ -212,14 +226,18 @@ private[http2] object PersistentConnection {
               connect(connectsLeft, nextEmbargo)
             case MaxConnectionAgeReached =>
               currentConnection.foreach(_.retire())
+            case TelemetryDrainDeadline(retirement) =>
+              currentConnection.foreach(_.onTelemetryDrainDeadline(retirement))
           }
         }
 
         class Connected(
             requestOut: SubSourceOutlet[HttpRequest],
-            responseIn: SubSinkInlet[HttpResponse]) extends State {
+            responseIn: SubSinkInlet[HttpResponse],
+            retirement: ClientRetirement) extends State {
           private var ongoingRequests: Map[AssociationTag, Map[AttributeKey[?], RequestResponseAssociation]] = Map.empty
           private var retiring = false
+          private var exhaustionObserved = false
           private var disconnected = false
 
           persistentConnectionMaxAge match {
@@ -232,16 +250,25 @@ private[http2] object PersistentConnection {
             case _ => // no maximum connection age configured
           }
 
+          // Only this physical generation can stop its request lane.
+          private val onExhaustion = getAsyncCallback[Unit](_ => retireForExhaustion())
+          retirement.result.foreach {
+            case Http2ClientConnection.StreamIdsExhausted => onExhaustion.invoke(())
+            case Http2ClientConnection.NotRetired         =>
+          }(ExecutionContext.parasitic)
+
           responseIn.pull()
 
           requestOut.setHandler(new OutHandler {
             override def onPull(): Unit =
-              if (isAvailable(requestIn)) dispatchBufferedRequest()
+              if (retirement.isExhausted) retireForExhaustion()
+              else if (isAvailable(requestIn)) dispatchBufferedRequest()
               else if (isClosed(requestIn)) requestOut.complete()
               else if (!hasBeenPulled(requestIn)) pull(requestIn)
 
             override def onDownstreamFinish(cause: Throwable): Unit =
-              if (cause eq Http2Demux.IncomingReadComplete) {
+              if (retirement.isExhausted) retireForExhaustion()
+              else if (cause eq Http2Demux.IncomingReadComplete) {
                 if (!disconnected) stopAcceptingRequests()
               } else onDisconnected()
           })
@@ -254,36 +281,87 @@ private[http2] object PersistentConnection {
               push(responseOut, response.removeAttribute(associationTagKey))
             }
 
-            override def onUpstreamFinish(): Unit = onDisconnected()
+            override def onUpstreamFinish(): Unit = onDisconnected(cleanResponseCompletion = true)
             override def onUpstreamFailure(ex: Throwable): Unit = onDisconnected() // FIXME: log error
           })
-          def onDisconnected(): Unit = if (!disconnected) {
+          def onDisconnected(
+              cleanResponseCompletion: Boolean = false,
+              retirementTimeout: Option[Http2RetirementTimeoutException] = None): Unit = if (!disconnected) {
             disconnected = true
             cancelTimer(MaxConnectionAgeReached)
+            if (!closeRequestLaneOnExhaustion && exhaustionObserved) cancelTimer(TelemetryDrainDeadline(retirement))
             currentConnection = None
 
-            emitMultiple[HttpResponse](responseOut,
-              ongoingRequests.values.map(errorResponse.withAttributes(_)).toVector,
-              () => setHandler(responseOut, Unconnected))
-            responseIn.cancel()
-            requestOut.fail(new RuntimeException("connection broken"))
+            retirementTimeout.orElse(retirement.deadlineExpiryCause) match {
+              case Some(cause) =>
+                if (!responseIn.isClosed) responseIn.cancel(cause)
+                if (!requestOut.isClosed) requestOut.fail(cause)
+              case None =>
+                responseIn.cancel()
+                if (!requestOut.isClosed) {
+                  // A response entity already delivered to the application may still be draining in the codec.
+                  if (cleanResponseCompletion && !closeRequestLaneOnExhaustion && retirement.isExhausted)
+                    requestOut.complete()
+                  else requestOut.fail(new RuntimeException("connection broken"))
+                }
+            }
 
-            if (isClosed(requestIn) && !isAvailable(requestIn)) {
-              // user closed PersistentConnection before and there is no buffered request left to dispatch
-              completeStage()
+            val failures = ongoingRequests.valuesIterator.map(errorResponse.withAttributes(_)).toVector
+            if (retirement.isExhausted) {
+              // Anything handed to the connection flow is not safe to replay. Only the
+              // inlet slot can still contain a request that belongs to the next connection.
+              stopAcceptingRequests()
+              emitMultiple[HttpResponse](responseOut, failures,
+                () => {
+                  become(Unconnected)
+                  if (isClosed(requestIn) && !isAvailable(requestIn)) completeStage()
+                  else if (isAvailable(responseOut)) Unconnected.onPull()
+                })
             } else {
-              // become(Unconnected) doesn't work because of using emit
-              // so we need to do it more carefully here
-              setHandler(requestIn, Unconnected)
-              if (isAvailable(responseOut)) {
-                if (isAvailable(requestIn)) connect(maxAttempts, Duration.Zero)
-                else if (!hasBeenPulled(requestIn)) pull(requestIn)
+              emitMultiple[HttpResponse](responseOut, failures, () => setHandler(responseOut, Unconnected))
+              if (isClosed(requestIn) && !isAvailable(requestIn)) completeStage()
+              else {
+                setHandler(requestIn, Unconnected)
+                if (isAvailable(responseOut)) Unconnected.onPull()
               }
             }
+            ongoingRequests = Map.empty
           }
 
+          private def retireForExhaustion(): Unit =
+            if (!disconnected && !exhaustionObserved) {
+              exhaustionObserved = true
+              if (!retiring) {
+                retiring = true
+                stopAcceptingRequests()
+                if (closeRequestLaneOnExhaustion && !requestOut.isClosed) requestOut.complete()
+              }
+              if (!closeRequestLaneOnExhaustion) {
+                // Do not complete a custom provider's request lane: it may couple the two directions.
+                // Even if ageing already completed it, telemetry can still admit a buffered final request
+                // and retain its response after the codec has shut down.
+                checkTelemetryDrainDeadline()
+              }
+            }
+
+          private def checkTelemetryDrainDeadline(): Unit =
+            if (!disconnected)
+              retirement.deadline.foreach { deadline =>
+                val remaining = deadline.timeLeft
+                if (remaining > Duration.Zero) scheduleOnce(TelemetryDrainDeadline(retirement), remaining)
+                else {
+                  // Set the cause before either telemetry lane can tear down the codec.
+                  val cause = retirement.markDeadlineExpired()
+                  onDisconnected(retirementTimeout = Some(cause))
+                }
+              }
+
+          def onTelemetryDrainDeadline(connection: ClientRetirement): Unit =
+            if (retirement eq connection) checkTelemetryDrainDeadline()
+
           def retire(): Unit =
-            if (!retiring) {
+            if (retirement.isExhausted) retireForExhaustion()
+            else if (!retiring) {
               retiring = true
               log.debug("Persistent HTTP/2 connection reached its configured maximum age, retiring it")
               stopAcceptingRequests()
@@ -319,14 +397,18 @@ private[http2] object PersistentConnection {
             requestOut.push(req.addAttribute(associationTagKey, tag))
           }
 
-          override def onPush(): Unit = dispatchRequest(grab(requestIn))
+          override def onPush(): Unit =
+            if (retirement.isExhausted) retireForExhaustion()
+            else if (requestOut.isAvailable) dispatchBufferedRequest()
           override def onPull(): Unit = responseIn.pull()
 
           // onUpstreamFinish expects "reasonable behavior" from downstream stages, i.e. that
           // the downstream stage will eventually close all remaining inputs/outputs. Note
           // that the PersistentConnection is often used in combination with HTTP/2 connections
           // which to timeout if the stage completion stalls.
-          override def onUpstreamFinish(): Unit = requestOut.complete()
+          override def onUpstreamFinish(): Unit =
+            if (retirement.isExhausted) retireForExhaustion()
+            else if (!isAvailable(requestIn)) requestOut.complete()
 
           override def onUpstreamFailure(ex: Throwable): Unit = {
             requestOut.fail(ex)
