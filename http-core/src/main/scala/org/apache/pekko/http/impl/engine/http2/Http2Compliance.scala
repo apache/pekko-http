@@ -62,6 +62,14 @@ private[http2] object Http2Compliance {
     def this(errorCode: ErrorCode, message: String) = this(errorCode, message, 0)
     def this(message: String) = this(ErrorCode.PROTOCOL_ERROR, message)
   }
+
+  /**
+   * A connection error raised while handling the frames of the peer. Its message describes what the peer did wrong and
+   * is sent along as the debug data of the GOAWAY frame.
+   */
+  final class Http2ConnectionErrorException(errorCode: ErrorCode, message: String, lastStreamId: Int)
+      extends Http2ProtocolException(errorCode, message, lastStreamId)
+
   final class InvalidConnectionPreface
       extends Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "Expected initial non-ACK SETTINGS frame")
 
