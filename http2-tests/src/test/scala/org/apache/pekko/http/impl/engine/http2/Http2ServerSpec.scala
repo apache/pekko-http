@@ -575,6 +575,17 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
         })
 
+      "reject a padded DATA frame that is too short to hold its Pad Length field".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString.empty)
+
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
+        })
+
       "advertise SETTINGS_MAX_HEADER_LIST_SIZE to the peer" in
       new TestSetupWithoutHandshake with RequestResponseProbes {
         network.sendBytes(Http2Protocol.ClientConnectionPreface)
