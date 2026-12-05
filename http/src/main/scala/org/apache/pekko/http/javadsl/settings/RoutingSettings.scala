@@ -16,7 +16,7 @@ package org.apache.pekko.http.javadsl.settings
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.annotation.DoNotInherit
-import pekko.http.impl.settings.RoutingSettingsImpl
+import pekko.http.scaladsl
 
 import com.typesafe.config.Config
 
@@ -24,7 +24,9 @@ import com.typesafe.config.Config
  * Public API but not intended for subclassing
  */
 @DoNotInherit
-abstract class RoutingSettings private[pekko] () { self: RoutingSettingsImpl =>
+abstract class RoutingSettings private[pekko] () { self: scaladsl.settings.RoutingSettings =>
+  private def scalaSettings: scaladsl.settings.RoutingSettings = self
+
   def getVerboseErrorMessages: Boolean
   def getFileGetConditional: Boolean
   def getRenderVanityFooter: Boolean
@@ -45,33 +47,50 @@ abstract class RoutingSettings private[pekko] () { self: RoutingSettingsImpl =>
    */
   def getRejectUnsafeResourceNames: Boolean
 
+  /**
+   * Whether to send surviving multipart byte ranges in request order for strict entities.
+   * Disabled by default. Streamed entities still use ascending byte-offset order.
+   *
+   * @since 2.1.0
+   */
+  final def getPreserveRangeRequestOrder: Boolean = scalaSettings.preserveRangeRequestOrder
+
   def withVerboseErrorMessages(verboseErrorMessages: Boolean): RoutingSettings =
-    self.copy(verboseErrorMessages = verboseErrorMessages)
+    scalaSettings.withVerboseErrorMessages(verboseErrorMessages)
   def withFileGetConditional(fileGetConditional: Boolean): RoutingSettings =
-    self.copy(fileGetConditional = fileGetConditional)
+    scalaSettings.withFileGetConditional(fileGetConditional)
   def withRenderVanityFooter(renderVanityFooter: Boolean): RoutingSettings =
-    self.copy(renderVanityFooter = renderVanityFooter)
-  def withRangeCountLimit(rangeCountLimit: Int): RoutingSettings = self.copy(rangeCountLimit = rangeCountLimit)
+    scalaSettings.withRenderVanityFooter(renderVanityFooter)
+  def withRangeCountLimit(rangeCountLimit: Int): RoutingSettings =
+    scalaSettings.withRangeCountLimit(rangeCountLimit)
   def withRangeCoalescingThreshold(rangeCoalescingThreshold: Long): RoutingSettings =
-    self.copy(rangeCoalescingThreshold = rangeCoalescingThreshold)
+    scalaSettings.withRangeCoalescingThreshold(rangeCoalescingThreshold)
   def withDecodeMaxBytesPerChunk(decodeMaxBytesPerChunk: Int): RoutingSettings =
-    self.copy(decodeMaxBytesPerChunk = decodeMaxBytesPerChunk)
-  def withDecodeMaxSize(decodeMaxSize: Long): RoutingSettings = self.copy(decodeMaxSize = decodeMaxSize)
+    scalaSettings.withDecodeMaxBytesPerChunk(decodeMaxBytesPerChunk)
+  def withDecodeMaxSize(decodeMaxSize: Long): RoutingSettings = scalaSettings.withDecodeMaxSize(decodeMaxSize)
 
   /**
    * @since 2.0.0
    */
-  def withUseJarFileCache(useJarFileCache: Boolean): RoutingSettings = self.copy(useJarFileCache = useJarFileCache)
+  def withUseJarFileCache(useJarFileCache: Boolean): RoutingSettings =
+    scalaSettings.withUseJarFileCache(useJarFileCache)
 
   /**
    * @since 2.0.0
    */
   def withRejectUnsafeResourceNames(rejectUnsafeResourceNames: Boolean): RoutingSettings =
-    self.copy(rejectUnsafeResourceNames = rejectUnsafeResourceNames)
+    scalaSettings.withRejectUnsafeResourceNames(rejectUnsafeResourceNames)
+
+  /**
+   * @since 2.1.0
+   */
+  def withPreserveRangeRequestOrder(enabled: Boolean): RoutingSettings =
+    scalaSettings.withPreserveRangeRequestOrder(enabled)
 }
 
 object RoutingSettings extends SettingsCompanion[RoutingSettings] {
-  override def create(config: Config): RoutingSettings = RoutingSettingsImpl(config)
-  override def create(configOverrides: String): RoutingSettings = RoutingSettingsImpl(configOverrides)
+  override def create(config: Config): RoutingSettings = scaladsl.settings.RoutingSettings(config)
+  override def create(configOverrides: String): RoutingSettings =
+    scaladsl.settings.RoutingSettings(configOverrides)
   override def create(system: ActorSystem): RoutingSettings = create(system.settings.config)
 }
