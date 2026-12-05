@@ -35,10 +35,17 @@ The documentation is available at
 
 ### h2spec
 
-Some tests for HTTP/2 compliance use [h2spec](https://github.com/summerwind/h2spec). The sbt build downloads
-pre-built binaries from the GitHub releases page for the h2spec project. These binaries are not available for all
-operating systems. Apple Mac Silicon users may need to install [Rosetta](https://support.apple.com/en-us/HT211861) if
-they do not have it installed already.
+Ordinary tests and benchmarks may compile the [h2spec](https://github.com/summerwind/h2spec) suite's Scala source,
+but they do not run the suite or need its executable. Run the conformance suite with
+`sbt "http2-h2spec / Test / test"`. PR validation still checks it when HTTP/2 tests are affected, and full CI
+runs check it separately.
+
+The conformance task caches the pinned official release archive under `http2-h2spec/target/h2spec`. An offline
+sbt session can reuse it. You can also supply a previously cached official archive with
+`-Dpekko.http.h2spec.archive=/path/to/archive`. The task checks the size and SHA-256 for downloaded, cached, and
+supplied archives before extraction. The official binaries target Linux, macOS and Windows on x86-64. Apple
+Silicon users may need [Rosetta](https://support.apple.com/en-us/HT211861). See the
+[h2spec MIT license](https://github.com/summerwind/h2spec/blob/v2.6.0/LICENSE).
 
 ### Running the Build
 - Open a command window and change directory to your preferred base directory

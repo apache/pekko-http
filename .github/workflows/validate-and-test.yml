@@ -162,6 +162,16 @@ jobs:
       - name: Enable jvm-opts
         run: cp .jvmopts-ci .jvmopts
 
+      - name: Cache the h2spec release archive
+        if: steps.pr_scope.outputs.skip_compile_all != 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            http2-h2spec/target/h2spec/**/*.tar.gz
+            http2-h2spec/target/h2spec/**/*.zip
+          # Dependencies.scala pins the release version and archive checksums.
+          key: h2spec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('project/Dependencies.scala') }}
+
       - name: Compile everything
         if: steps.pr_scope.outputs.skip_compile_all != 'true'
         run: |-
@@ -177,6 +187,7 @@ jobs:
 
       # Full testing for pushes
       - name: Run all tests JDK ${{ matrix.JDK }}, Scala ${{ matrix.SCALA_VERSION }}
+        id: ordinary_tests
         if: ${{ github.event_name == 'push' }}
         run: |-
           scala_version="$(bash .github/scripts/resolve-scala-version.sh "${{ matrix.SCALA_VERSION }}")"
@@ -185,6 +196,12 @@ jobs:
           else
             sbt -Dpekko.http.parallelExecution=false -Dpekko.test.timefactor=2 "++${scala_version}!" mimaReportBinaryIssues test
           fi
+
+      - name: Run HTTP/2 conformance for JDK ${{ matrix.JDK }}, Scala ${{ matrix.SCALA_VERSION }}
+        if: ${{ !cancelled() && (steps.ordinary_tests.outcome == 'success' || steps.ordinary_tests.outcome == 'failure') }}
+        run: |
+          scala_version="$(bash .github/scripts/resolve-scala-version.sh "${{ matrix.SCALA_VERSION }}")"
+          sbt -Dpekko.http.parallelExecution=false -Dpekko.test.timefactor=2 "++${scala_version}!" "http2-h2spec / Test / test"
 
       - name: Upload test results
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
