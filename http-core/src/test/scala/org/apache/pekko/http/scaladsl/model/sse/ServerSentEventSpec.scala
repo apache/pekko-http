@@ -34,9 +34,9 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
       an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", id = Some("id\rid"))
     }
 
-    "throw an IllegalArgumentException if retry is not a positive number" in {
+    "throw an IllegalArgumentException if retry is negative" in {
       forAll("retry") { (n: Int) =>
-        whenever(n <= 0) {
+        whenever(n < 0) {
           an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", n)
         }
       }
@@ -53,7 +53,22 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
   "Calling encode" should {
     "return a single data line" in {
       val event = ServerSentEvent(" ")
-      event.encode shouldBe ByteString.fromString("data: \n\n")
+      event.encode shouldBe ByteString.fromString("data:  \n\n")
+    }
+
+    "normalize CR, LF and CRLF without losing empty or indented data lines" in {
+      val event = ServerSentEvent("\r\n one\r\rtwo\n\r\n")
+      event.encode shouldBe ByteString("data:\ndata:  one\ndata:\ndata:two\ndata:\ndata:\n\n")
+    }
+
+    "preserve leading spaces, Unicode content and zero retry" in {
+      val event = ServerSentEvent("  é🚀\u0085\u2028\u2029", Some(" message"), Some(" cursor"), Some(0))
+      event.encode shouldBe ByteString("data:   é🚀\u0085\u2028\u2029\nevent:  message\nid:  cursor\nretry:0\n\n")
+    }
+
+    "preserve an explicit empty id and the existing empty-data heartbeat encoding" in {
+      ServerSentEvent("update", id = Some("")).encode shouldBe ByteString("data:update\nid:\n\n")
+      ServerSentEvent.heartbeat.encode shouldBe ByteString("data:\n\n")
     }
 
     "return multiple data lines" in {
@@ -81,7 +96,7 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
       event.encode shouldBe ByteString.fromString("data:data\nevent:type\nid:id\nretry:42\n\n")
     }
 
-    "not return and an event line for an empty type" in {
+    "not return an event line for an empty type" in {
       val event = ServerSentEvent("data1\ndata2", "")
       event.encode shouldBe ByteString.fromString("data:data1\ndata:data2\n\n")
     }
