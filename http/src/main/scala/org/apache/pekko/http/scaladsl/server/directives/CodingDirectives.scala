@@ -14,12 +14,13 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.http.scaladsl.coding._
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings }
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
 import pekko.stream.scaladsl.Flow
 import pekko.util.ByteString
 
@@ -80,7 +81,8 @@ trait CodingDirectives {
 
   /**
    * Decodes the incoming request using the given Decoder.
-   * If the request encoding doesn't match the request is rejected with an `UnsupportedRequestEncodingRejection`.
+   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
+   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
    *
    * @group coding
    */
@@ -107,6 +109,15 @@ trait CodingDirectives {
           if (flow.matchesSingleContentEncoding(request)) pass
           else reject(UnsupportedRequestEncodingRejection(flow.encoding))
         }
+      case _ if Decoder.isBuiltIn(decoder) =>
+        val encoding = decoder.encoding
+        val singleModeledContentCoding: Directive0 = extractRequest.flatMap { request =>
+          // Built-in request decoding removes the metadata after one transform. Reject a stack before it can be
+          // decoded only in part. Do not reinterpret raw fields or change direct decoder calls.
+          if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
+          else pass
+        }
+        requestEncodedWith(encoding) & singleModeledContentCoding
       case _ => requestEncodedWith(decoder.encoding)
     }
 
@@ -171,6 +182,29 @@ object CodingDirectives extends CodingDirectives {
 
   import BasicDirectives._
   import RouteDirectives._
+
+  // HTTP/1.1 parsing supplies a List; avoid an iterator or building a combined header on that path.
+  @tailrec
+  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader], seen: Boolean = false): Boolean =
+    headers match {
+      case Nil                                  => false
+      case (header: `Content-Encoding`) :: tail =>
+        if (seen || header.encodings.lengthCompare(1) > 0) true
+        else hasMultipleModeledContentCodings(tail, seen = true)
+      case _ :: tail => hasMultipleModeledContentCodings(tail, seen)
+      case _         =>
+        val iterator = headers.iterator
+        var found = seen
+        while (iterator.hasNext) {
+          iterator.next() match {
+            case header: `Content-Encoding` =>
+              if (found || header.encodings.lengthCompare(1) > 0) return true
+              found = true
+            case _ =>
+          }
+        }
+        false
+    }
 
   private def _encodeResponse(encoders: Seq[Encoder]): Directive0 =
     BasicDirectives.extractRequest.flatMap { request =>
