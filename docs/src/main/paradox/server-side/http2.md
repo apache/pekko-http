@@ -103,6 +103,16 @@ For this reason the approach is known as HTTP/2 with
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
 
+## Requests with both `:authority` and `Host`
+
+The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty
+`:authority` and a `Host` header, the two are compared before the request is dispatched, and the request is rejected
+with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
+[RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
+case, IP addresses by value, and a port equal to the default port of the scheme is the same as no port. A `Host`
+header whose value cannot be parsed is rejected as well. A `Host` header that passes the comparison is kept as it was
+sent; it is not rewritten. A request without `:authority`, or with an empty one, is not compared.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
