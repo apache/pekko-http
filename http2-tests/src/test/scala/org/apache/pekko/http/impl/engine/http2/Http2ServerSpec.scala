@@ -414,6 +414,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
         val (_, errorCode) = network.expectGOAWAY(0) // since we have not processed any stream
         errorCode should ===(ErrorCode.COMPRESSION_ERROR)
+        network.expectComplete()
       })
       "GOAWAY when second request on different stream has invalid headers frame".inAssertAllStagesStopped(
         new SimpleRequestResponseRoundtripSetup {
@@ -431,6 +432,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY(1) // since we have successfully started processing stream `1`
           errorCode should ===(ErrorCode.COMPRESSION_ERROR)
+          network.expectComplete()
         })
       "Three consecutive GET requests".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         import CacheDirectives._
@@ -594,11 +596,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val fragment = ByteString(new Array[Byte](1024))
           (1 to 5).foreach(_ => network.sendCONTINUATION(1, endHeaders = false, fragment))
 
-          user.requestIn.ensureSubscription()
-          user.requestIn.expectNoMessage(100.millis)
-
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.ENHANCE_YOUR_CALM)
+          network.expectComplete()
+
+          // the connection is closed without ever dispatching the request
+          user.requestIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
         })
       "reject an unfinished header block made up of empty CONTINUATION frames".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -612,11 +615,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendBytes((1 to 64).map(_ =>
             FrameRenderer.render(ContinuationFrame(1, endHeaders = false, ByteString.empty))).reduce(_ ++ _))
 
-          user.requestIn.ensureSubscription()
-          user.requestIn.expectNoMessage(100.millis)
-
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.ENHANCE_YOUR_CALM)
+          network.expectComplete()
+
+          // the connection is closed without ever dispatching the request
+          user.requestIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
         })
       "reject a header block that decodes to more than max-header-list-size".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -627,11 +631,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             headers = RawHeader("big-header", "x" * 2000) :: Nil)
           network.sendHEADERS(1, endStream = true, endHeaders = true, network.encodeRequestHeaders(request))
 
-          user.requestIn.ensureSubscription()
-          user.requestIn.expectNoMessage(100.millis)
-
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.ENHANCE_YOUR_CALM)
+          network.expectComplete()
+
+          // the connection is closed without ever dispatching the request
+          user.requestIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
         })
       "accept a header block that stays within max-header-list-size".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -654,6 +659,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
+          network.expectComplete()
         })
 
       "reject a padded DATA frame that is too short to hold its Pad Length field".inAssertAllStagesStopped(
@@ -1277,6 +1283,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
         val (_, errorCode) = network.expectGOAWAY()
         errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+        network.expectComplete()
       })
 
     "reset a stream whose collected DATA exceeds the stream window only through its padding".inAssertAllStagesStopped(
@@ -1828,6 +1835,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 100000)))
             val (_, errorCode) = network.expectGOAWAY()
             errorCode shouldEqual ErrorCode.FLOW_CONTROL_ERROR
+            network.expectComplete()
           })
         "fail if more data is received than stream-level window allows".inAssertAllStagesStopped(
           new WaitingForRequestData {
@@ -1902,6 +1910,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, ByteString("more data"))
             val (_, errorCode) = network.expectGOAWAY()
             errorCode shouldEqual ErrorCode.PROTOCOL_ERROR
+            network.expectComplete()
 
             // we have received all data for the stream, but the substream cannot push it any more because the owning stage is gone
             entityDataIn.expectError().getMessage shouldBe
@@ -2257,6 +2266,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           // The GOAWAY reports the last processed stream, so the peer doesn't retry streams 1 and 3.
           val (_, errorCode) = network.expectGOAWAY(3)
           errorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR
+          network.expectComplete()
           entityDataOut.expectCancellation()
           otherEntityDataOut.expectCancellation()
         })
@@ -2289,6 +2299,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendSETTING(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, Http2Protocol.InitialWindowSize + 1)
           val (_, errorCode) = network.expectGOAWAY(TheStreamId)
           errorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR
+          network.expectComplete()
         })
 
       "dequeue a buffered stream when SETTINGS_INITIAL_WINDOW_SIZE makes its window negative".inAssertAllStagesStopped(
@@ -2453,6 +2464,15 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
         network.expectDATA(TheStreamId, endStream = false, responseDataChunk)
       })
+      "ignore a PING ack that does not answer one of its own pings".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendFrame(PingFrame(ack = true, bytes(8, 0x42)))
+
+          // not a connection error (RFC 9113, section 6.7): the next frame on the wire is the answer to a later ping
+          val pingData = bytes(8, 0x23)
+          network.sendFrame(PingFrame(ack = false, pingData))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+        })
       "support trailing headers for chunked responses".inAssertAllStagesStopped(new WaitingForResponseSetup {
         val response = HttpResponse(entity = HttpEntity.Chunked(
           ContentTypes.`application/octet-stream`,
@@ -2847,6 +2867,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val (_, errorCode) = network.expectGOAWAY()
 
           errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
         })
       "reject WINDOW_UPDATE for stream with zero increment with PROTOCOL_ERROR".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -2867,6 +2888,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendFrame(WindowUpdateFrame(0, 1))
             val (_, errorCode) = network.expectGOAWAY()
             errorCode should ===(ErrorCode.FLOW_CONTROL_ERROR)
+            network.expectComplete()
           })
 
       "backpressure incoming frames when outgoing control frame buffer fills".inAssertAllStagesStopped(
@@ -2929,6 +2951,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, error) = network.expectGOAWAY()
           error should ===(ErrorCode.FRAME_SIZE_ERROR)
+          network.expectComplete()
         })
       "received WINDOW_UPDATE frame with a length other than 4 octets (invalid 6_9)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -2946,6 +2969,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, error) = network.expectGOAWAY()
           error should ===(ErrorCode.FRAME_SIZE_ERROR)
+          network.expectComplete()
         })
 
       "received SETTINGS_MAX_FRAME_SIZE should cause outgoing DATA to be chunked up into at-most-that-size parts ".inAssertAllStagesStopped(
@@ -3147,6 +3171,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, code) = network.expectGOAWAY()
           code should ===(ErrorCode.FLOW_CONTROL_ERROR)
+          network.expectComplete()
         })
     }
 
@@ -3220,6 +3245,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
         })
       "respond to invalid (length smaller than 8) with GOAWAY FRAME_SIZE_ERROR (spec 6_7)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -3227,6 +3253,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
+          network.expectComplete()
         })
       "respond to invalid (length larger than 8) with GOAWAY FRAME_SIZE_ERROR (spec 6_7)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
@@ -3234,6 +3261,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY()
           errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
+          network.expectComplete()
         })
       "respond to PING frames giving precedence over any other kind pending frame" in pending
       "acknowledge SETTINGS frames" in pending
@@ -3246,6 +3274,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         new SimpleRequestResponseRoundtripSetup {
           network.sendDATA(9, endStream = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.expectGOAWAY()
+          network.expectComplete()
         })
       "reject incoming frames on already half-closed substream" in pending
 
@@ -3272,6 +3301,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.sendHEADERS(1, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
         network.sendHEADERS(1, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
         network.expectGOAWAY()
+        network.expectComplete()
       })
 
       "reject mid-stream HEADERS with endStream = false".inAssertAllStagesStopped(
@@ -3279,6 +3309,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.expectGOAWAY()
+          network.expectComplete()
         })
 
       "reject substream creation for streams invalidated by skipped substream IDs".inAssertAllStagesStopped(
@@ -3286,6 +3317,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendHEADERS(9, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.sendHEADERS(1, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
           network.expectGOAWAY()
+          network.expectComplete()
         })
     }
 
@@ -3368,6 +3400,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectNoBytes(200.millis) // timeout is 400ms from client emitting ping, (so not really 400ms here)
           val (_, errorCode) = network.expectGOAWAY(1)
           errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
 
           // FIXME should also verify close of connection, but it isn't implemented yet
           network.toNet.cancel()
