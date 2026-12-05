@@ -112,10 +112,58 @@ class DeflateSpec extends CoderSpec {
       first.endCalls.get() shouldEqual 1
       second.endCalls.get() shouldEqual 1
     }
-    "release the inflater when decoding is truncated" in {
+    "reject a truncated zlib stream and release the inflater" in {
       val inflater = new TrackingInflater
-      // Truncated deflate streams complete without exception (completeStage on truncation)
-      decodeWith(inflater, streamEncode(smallTextBytes).dropRight(5))
+      val compressed = streamEncode(smallTextBytes)
+      val failure = decoderWith(inflater).decode(compressed.dropRight(4)).failed.awaitResult(3.seconds.dilated)
+      failure shouldBe a[ZipException]
+      failure.getMessage shouldBe "Truncated DEFLATE stream"
+      inflater.awaitEnd(3.seconds.dilated)
+      inflater.endCalls.get() shouldEqual 1
+    }
+    "reject a zlib stream that ends before any data could be decoded" in {
+      val inflater = new TrackingInflater
+      // only the two-byte zlib header: the inflater produces no output and asks for more data
+      val failure =
+        decoderWith(inflater).decode(streamEncode(smallTextBytes).take(2)).failed.awaitResult(3.seconds.dilated)
+      failure shouldBe a[ZipException]
+      failure.getMessage shouldBe "Truncated DEFLATE stream"
+      inflater.awaitEnd(3.seconds.dilated)
+      inflater.endCalls.get() shouldEqual 1
+    }
+    "deliver the decoded chunks before failing on a truncated zlib stream" in {
+      val inflater = new TrackingInflater
+      // dropping the Adler-32 trailer leaves all of the compressed data in place
+      val truncated = streamEncode(smallTextBytes).dropRight(4)
+
+      val events = Source.single(truncated)
+        .via(decoderWith(inflater).withMaxBytesPerChunk(1).decoderFlow)
+        .map(Right(_): Either[Throwable, ByteString])
+        .recover { case ex => Left(ex) }
+        .runWith(Sink.seq)
+        .awaitResult(3.seconds.dilated)
+
+      val chunks = events.collect { case Right(chunk) => chunk }
+      chunks.size should be > 1
+      chunks.foldLeft(ByteString.empty)(_ ++ _) should readAs(smallText)
+      events.collect { case Left(ex) => ex } match {
+        case Seq(ex) =>
+          events.last shouldEqual Left(ex)
+          ex shouldBe a[ZipException]
+          ex.getMessage shouldBe "Truncated DEFLATE stream"
+        case other => fail(s"expected exactly one terminal failure but got $other")
+      }
+      inflater.awaitEnd(3.seconds.dilated)
+      inflater.endCalls.get() shouldEqual 1
+    }
+    "complete on a truncated raw DEFLATE stream and release the inflater" in {
+      val inflater = new TrackingInflater(nowrap = true)
+      val compressed = rawDeflate(smallTextBytes)
+      // raw DEFLATE is not held to the completeness check: it completes with the data decoded so far
+      val decoded = decodeWith(inflater, compressed.dropRight(5))
+      decoded.size should be > 0
+      smallTextBytes.startsWith(decoded) shouldBe true
+      inflater.awaitEnd(3.seconds.dilated)
       inflater.endCalls.get() shouldEqual 1
     }
     "release the deflater when encoding completes" in {
@@ -165,7 +213,19 @@ class DeflateSpec extends CoderSpec {
           }
     }
 
-  private class TrackingInflater extends java.util.zip.Inflater(false) {
+  private def rawDeflate(bytes: ByteString): ByteString = {
+    val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
+    try {
+      deflater.setInput(bytes.toArray)
+      deflater.finish()
+      val buffer = new Array[Byte](1024)
+      var result = ByteString.empty
+      while (!deflater.finished()) result ++= ByteString.fromArray(buffer, 0, deflater.deflate(buffer))
+      result
+    } finally deflater.end()
+  }
+
+  private class TrackingInflater(nowrap: Boolean = false) extends java.util.zip.Inflater(nowrap) {
     val endCalls = new AtomicInteger
     private val endLatch = new CountDownLatch(1)
 
