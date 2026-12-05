@@ -15,8 +15,9 @@ package org.apache.pekko.http.impl.model.parser
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import org.parboiled2.CharPredicate.Digit
 import org.parboiled2.Parser
-import pekko.http.scaladsl.model.RemoteAddress
+import pekko.http.scaladsl.model.{ ParsingException, RemoteAddress }
 import pekko.http.scaladsl.model.headers._
 
 /**
@@ -100,7 +101,16 @@ private[parser] trait SimpleHeaders {
 
   // http://tools.ietf.org/html/rfc7230#section-3.3.2
   def `content-length` = rule {
-    longNumberCapped ~> (`Content-Length`(_)) ~ EOI
+    capture(oneOrMore(Digit)) ~ OWS ~ EOI ~> { (digits: String) =>
+      // `toLongOption` is not available on Scala 2.12
+      val length =
+        try digits.toLong
+        catch {
+          case _: NumberFormatException =>
+            throw ParsingException("`Content-Length` header value must not exceed 63-bit integer range")
+        }
+      `Content-Length`(length)
+    }
   }
 
   // https://tools.ietf.org/html/rfc7231#section-3.1.4.2
