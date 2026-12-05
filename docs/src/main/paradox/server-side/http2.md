@@ -110,7 +110,8 @@ because it has more than one `content-length` header, is answered with a `400 Ba
 The connection and its other streams are not affected. If the client has not finished sending the request by the time
 that response has been sent, the server then resets the stream with an `RST_STREAM` frame of type `PROTOCOL_ERROR`, as
 described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1.1), so that the client
-stops sending the rest of the request.
+stops sending the rest of the request. Request data that was received but not read is discarded in either case, and
+it no longer counts against the connection-level flow-control window.
 
 ## Flow-control window updates
 

@@ -125,6 +125,19 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData))
 
   /**
+   * Same accounting as [[reconcileConnectionReceiveCredit]], for a caller that runs while the multiplexer is emitting
+   * a frame and so cannot push a control frame: the credit is recorded as granted here and the caller has to get the
+   * returned frame sent.
+   */
+  private def takeConnectionReceiveCredit(): Option[WindowUpdateFrame] = {
+    val increment = flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData)
+    if (increment > 0) {
+      outstandingConnectionLevelWindow += increment
+      Some(WindowUpdateFrame(Http2Protocol.NoStreamId, increment))
+    } else None
+  }
+
+  /**
    * The "last peer-initiated stream that was or might be processed on the sending endpoint in this connection"
    *
    * @see https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8
@@ -241,13 +254,22 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *    `StreamState.peerEndedStream`).
    *  - Locally: the request was rejected before it reached the application, so nobody will ever read its entity.
    *    Whatever is left of the stream is released here in either case, including request data that is still buffered,
-   *    instead of being kept until that data is read.
+   *    instead of being kept until that data is read. Released data no longer counts against the connection-level
+   *    receive window, so that window is reconciled once, as on the other paths that drop buffered data. The window
+   *    of the stream itself is not replenished: the stream is closed.
    */
   private def retireMalformedRequestStream(streamId: Int): Unit = {
     val state = streamFor(streamId)
     if (state != Closed) {
       if (!state.peerEndedStream) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
-      updateState(streamId, { state => state.shutdown(); Closed }, "retireMalformedRequestStream")
+      updateState(streamId,
+        { state =>
+          val bufferedBeforeRelease = totalBufferedData
+          state.shutdown()
+          // Reconcile before the stream is removed, and only if something was released.
+          if (totalBufferedData < bufferedBeforeRelease) reconcileConnectionReceiveCredit()
+          Closed
+        }, "retireMalformedRequestStream")
     }
   }
 
@@ -645,14 +667,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case PullFrameResult.SendFrame(lastFrame, _)
             if outStream.isDone && malformedRequestStreamIds.remove(outStream.streamId) && nextState != Closed =>
           // The 400 response to a malformed request ends with this frame: retire the stream as described on
-          // `retireMalformedRequestStream`. This runs while the multiplexer is pulling the frame, so an RST_STREAM
-          // is returned with the frame instead of being pushed.
+          // `retireMalformedRequestStream`. This runs while the multiplexer is pulling the frame, so nothing can be
+          // pushed from here: the RST_STREAM and the connection-level WINDOW_UPDATE for the released data are
+          // returned with the frame, and are sent after it in this order.
+          val bufferedBeforeRelease = totalBufferedData
           nextState.shutdown()
-          if (nextState.peerEndedStream) (Closed, res)
-          else
-            (Closed,
-              PullFrameResult.SendFrameAndTrailer(lastFrame,
-                RstStreamFrame(outStream.streamId, ErrorCode.PROTOCOL_ERROR)))
+          val reset =
+            if (nextState.peerEndedStream) Nil
+            else RstStreamFrame(outStream.streamId, ErrorCode.PROTOCOL_ERROR) :: Nil
+          val credit =
+            if (totalBufferedData < bufferedBeforeRelease) takeConnectionReceiveCredit().toList
+            else Nil
+          reset ::: credit match {
+            case Nil           => (Closed, res)
+            case controlFrames => (Closed, PullFrameResult.SendFrameAndControlFrames(lastFrame, controlFrames))
+          }
         case _ => (nextState, res)
       }
     }
