@@ -16,6 +16,7 @@ package org.apache.pekko.http.impl.engine.http2
 import java.util.concurrent.CompletionStage
 
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -23,6 +24,7 @@ import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.http2.client.PersistentConnection
+import pekko.http.impl.util.JavaMapping
 import pekko.http.javadsl
 import pekko.http.javadsl.{ OutgoingConnectionBuilder => JOutgoingConnectionBuilder }
 import pekko.http.scaladsl.ConnectionContext
@@ -30,11 +32,11 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.OutgoingConnection
 import pekko.http.scaladsl.HttpsConnectionContext
 import pekko.http.scaladsl.OutgoingConnectionBuilder
-import pekko.http.scaladsl.model.HttpRequest
-import pekko.http.scaladsl.model.HttpResponse
+import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.japi.Pair
 import pekko.stream.javadsl.{ Flow => JFlow }
-import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.{ Flow, Keep }
 
 /**
  * INTERNAL API
@@ -51,6 +53,39 @@ private[pekko] object OutgoingConnectionBuilderImpl {
       log = system.classicSystem.log,
       system = system,
       usingHttp2 = false)
+
+  private final class ResultContext[T](val value: T) extends RequestResponseAssociation
+
+  def directResult[T](builder: OutgoingConnectionBuilder, priorKnowledge: Boolean)
+      : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] = builder match {
+    case actual: Impl => actual.directResult[T](priorKnowledge)
+    case _            => throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
+  }
+
+  def directResultJava[T](builder: JOutgoingConnectionBuilder, priorKnowledge: Boolean)
+      : JFlow[
+        Pair[javadsl.model.HttpRequest, T],
+        Pair[javadsl.HttpResponseResult, T],
+        CompletionStage[javadsl.OutgoingConnection]] = builder match {
+    case actual: JavaAdapter => actual.directResult[T](priorKnowledge)
+    case _                   => throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
+  }
+
+  private def correlateResult[T, M](flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M])
+      : Flow[(HttpRequest, T), (Try[HttpResponse], T), M] = {
+    val contextKey = AttributeKey[ResultContext[T]]("pekko.http2.client-result-context")
+    Flow[(HttpRequest, T)].map {
+      case (request, context) => request.addAttribute(contextKey, new ResultContext(context))
+    }.viaMat(flow)(Keep.right).map {
+      case Right(response) =>
+        val context = response.attribute(contextKey).get.value
+        (Success(response.removeAttribute(contextKey)), context)
+      case Left(failure) =>
+        // This is the same typed key populated above and carried by this request's stream state.
+        val context = failure.correlationAttributes(contextKey).asInstanceOf[ResultContext[T]].value
+        (Failure(failure.cause), context)
+    }
+  }
 
   private final case class Impl(
       host: String,
@@ -111,6 +146,30 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         http2WithPriorKnowledge(),
         clientConnectionSettings.http2Settings)
 
+    // Explicitly override the annotated trait defaults to keep the API markers on the public declarations.
+    override def http2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+      super.http2WithResult[T]()
+
+    override def http2WithPriorKnowledgeAndResult[T]()
+        : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+      super.http2WithPriorKnowledgeAndResult[T]()
+
+    def directResult[T](priorKnowledge: Boolean)
+        : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] = {
+      val http2 = Http2(system.classicSystem)
+      val flow =
+        if (priorKnowledge)
+          http2.outgoingConnectionPriorKnowledgeWithResult(host, port.getOrElse(80), clientConnectionSettings, log)
+        else
+          http2.outgoingConnectionWithResult(
+            host,
+            port.getOrElse(443),
+            connectionContext.getOrElse(Http(system.classicSystem).defaultClientHttpsContext),
+            clientConnectionSettings,
+            log)
+      correlateResult[T, Future[OutgoingConnection]](flow)
+    }
+
     override private[pekko] def toJava: JOutgoingConnectionBuilder = new JavaAdapter(this)
   }
 
@@ -156,6 +215,34 @@ private[pekko] object OutgoingConnectionBuilderImpl {
 
     override def logTo(logger: LoggingAdapter): JOutgoingConnectionBuilder =
       new JavaAdapter(actual.logTo(logger).asInstanceOf[Impl])
+
+    // As in Impl, keep the API markers on the public trait rather than its private implementation.
+    override def http2WithResult[T]()
+        : JFlow[
+          Pair[javadsl.model.HttpRequest, T],
+          Pair[javadsl.HttpResponseResult, T],
+          CompletionStage[javadsl.OutgoingConnection]] =
+      super.http2WithResult[T]()
+
+    override def http2WithPriorKnowledgeAndResult[T]()
+        : JFlow[
+          Pair[javadsl.model.HttpRequest, T],
+          Pair[javadsl.HttpResponseResult, T],
+          CompletionStage[javadsl.OutgoingConnection]] =
+      super.http2WithPriorKnowledgeAndResult[T]()
+
+    def directResult[T](priorKnowledge: Boolean)
+        : JFlow[
+          Pair[javadsl.model.HttpRequest, T],
+          Pair[javadsl.HttpResponseResult, T],
+          CompletionStage[javadsl.OutgoingConnection]] = {
+      import scala.jdk.FutureConverters._
+      Flow[Pair[javadsl.model.HttpRequest, T]].map(pair => (JavaMapping.HttpRequest.toScala(pair.first), pair.second))
+        .viaMat(actual.directResult[T](priorKnowledge))(Keep.right)
+        .map { case (result, context) => Pair(javadsl.HttpResponseResult.fromTry(result), context) }
+        .mapMaterializedValue(f => f.map(oc => new javadsl.OutgoingConnection(oc))(ExecutionContext.parasitic).asJava)
+        .asJava
+    }
 
     private def javaFlow(flow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]])
         : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, CompletionStage[javadsl.OutgoingConnection]] = {

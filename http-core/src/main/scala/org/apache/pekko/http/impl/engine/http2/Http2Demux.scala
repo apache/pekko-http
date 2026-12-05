@@ -38,6 +38,7 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
+import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
@@ -63,7 +64,23 @@ import pekko.util.OptionVal
  */
 @InternalApi
 private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
-    extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false) {
+    extends Http2ClientDemuxBase[Http2SubStream](http2Settings, masterHttpHeaderParser, None)
+
+@InternalApi
+private[http2] final class Http2ClientResultDemux(
+    http2Settings: Http2ClientSettings,
+    masterHttpHeaderParser: HttpHeaderParser)
+    extends Http2ClientDemuxBase[Http2IncomingStreamEvent](
+      http2Settings,
+      masterHttpHeaderParser,
+      Some(implicitly[Http2ClientStreamFailure <:< Http2IncomingStreamEvent]))
+
+@InternalApi
+private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http2IncomingStreamEvent](
+    http2Settings: Http2ClientSettings,
+    masterHttpHeaderParser: HttpHeaderParser,
+    failureOutput: Option[Http2ClientStreamFailure <:< Out])
+    extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
@@ -92,7 +109,7 @@ private[http2] class Http2ServerDemux(
     initialRemoteSettings: Seq[Setting],
     upgraded: Boolean,
     requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
-    extends Http2Demux(http2Settings, initialRemoteSettings, upgraded, isServer = true) {
+    extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true) {
   // We don't provide access to incoming trailing request headers on the server side
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
@@ -263,15 +280,18 @@ private[http2] object ConfigurablePing {
  *                              on the server end of a connection.
  */
 @InternalApi
-private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
-    initialRemoteSettings: Seq[Setting], upgraded: Boolean, isServer: Boolean)
-    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream],
-      ServerTerminator] {
+private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingStreamEvent](
+    http2Settings: Http2CommonSettings,
+    initialRemoteSettings: Seq[Setting],
+    upgraded: Boolean,
+    isServer: Boolean,
+    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None)
+    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out], ServerTerminator] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
   val frameOut = Outlet[FrameEvent]("Demux.frameOut")
 
-  val substreamOut = Outlet[Http2SubStream]("Demux.substreamOut")
+  val substreamOut = Outlet[Out]("Demux.substreamOut")
   val substreamIn = Inlet[Http2SubStream]("Demux.substreamIn")
 
   override val shape =
@@ -296,6 +316,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         stage.wrapTrailingHeaders(headers)
 
       override def isServer: Boolean = stage.isServer
+
+      override def isClientResultAware: Boolean = failureOutput.isDefined
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
@@ -430,9 +452,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       // The stage owns the pulled request and its unmaterialized entity until admission or shutdown.
       private var pendingSubstream: OptionVal[Http2SubStream] = OptionVal.None
       private var resumingPendingSubstream = false
+
+      // A closed stream can leave a failure result queued for downstream. Pause new admissions
+      // while these results wait for demand; only already-admitted streams can then add failures.
+      private var queuedFailureResults = 0
+      private def canAdmitOutgoingSubstream: Boolean =
+        queuedFailureResults == 0 && hasCapacityToCreateStreams
+
       private lazy val resumePendingSubstream = getAsyncCallback[Unit] { _ =>
         resumingPendingSubstream = false
-        if (!clientReadClosed && pendingSubstream.isDefined && hasCapacityToCreateStreams) {
+        if (!clientReadClosed && pendingSubstream.isDefined && canAdmitOutgoingSubstream) {
           val sub = pendingSubstream.get
           pendingSubstream = OptionVal.None
           admitOutgoingSubstream(sub)
@@ -440,7 +469,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       }
 
       def tryPullSubStreams(): Unit = {
-        if (!clientReadClosed && !hasBeenPulled(substreamIn) && (isServer || hasCapacityToCreateStreams)) {
+        if (!clientReadClosed && !hasBeenPulled(substreamIn) && (isServer || canAdmitOutgoingSubstream)) {
           // Only clients initiate streams. One pulled request may already be waiting for capacity.
           if (pendingSubstream.isDefined) {
             // Capacity can return while another stream is being closed. Do not re-enter its state machine.
@@ -542,16 +571,19 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       // -----------------------------------------------------------------
       // FIXME: What if user handler doesn't pull in new substreams? Should we reject them
       //        after a while or buffer only a limited amount?
-      val bufferedSubStreamOutput = new BufferedOutlet[Http2SubStream](fromOutlet(substreamOut)) {
-        override protected def doPush(subStream: Http2SubStream): Unit = {
+      val bufferedSubStreamOutput = new BufferedOutlet[Out](fromOutlet(substreamOut)) {
+        override protected def doPush(event: Out): Unit = {
           if (!isServer) clientResponseAwaitingPull = true
-          super.doPush(subStream)
+          if (queuedFailureResults > 0 && event.isInstanceOf[Http2ClientStreamFailure]) queuedFailureResults -= 1
+          super.doPush(event)
         }
 
         override def onPull(): Unit = {
           clientResponseAwaitingPull = false
+          val before = queuedFailureResults
           super.onPull()
           if (clientReadClosed) completeIfDone()
+          else if (before > 0 && queuedFailureResults == 0) tryPullSubStreams()
         }
 
         override def onDownstreamFinish(cause: Throwable): Unit =
@@ -569,6 +601,36 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
         bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+
+      override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
+          correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
+        if (isClientResultAware)
+          bufferedSubStreamOutput.push(new Http2ClientResponseSubStream(
+            initialHeaders, Right(source), correlationAttributes, buffer.clientResponseBodyRecipient))
+        else super.dispatchStreamingSubstream(initialHeaders, source, correlationAttributes, buffer)
+
+      override def dispatchClientStreamFailure(frame: RstStreamFrame,
+          correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
+        failureOutput match {
+          case Some(output) =>
+            enqueueClientFailure(output(Http2PeerReset(
+              frame.streamId, new PeerClosedStreamException(frame.streamId, frame.errorCode), correlationAttributes)))
+          case None => false
+        }
+
+      override def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
+          correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
+        failureOutput match {
+          case Some(output) =>
+            enqueueClientFailure(output(Http2LocalUploadFailure(streamId, cause, correlationAttributes)))
+          case None => false
+        }
+
+      private def enqueueClientFailure(failure: Out): Boolean = {
+        queuedFailureResults += 1
+        bufferedSubStreamOutput.push(failure)
+        true
+      }
 
       // -----------------------------------------------------------------
       override def onAllStreamsClosed(): Unit = completeIfDone()
@@ -644,7 +706,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             val sub = grab(substreamIn)
             // SETTINGS can lower the peer's limit after we have pulled. Keep that single request until
             // a SETTINGS update or a closed stream permits opening it.
-            if (isServer || hasCapacityToCreateStreams) admitOutgoingSubstream(sub)
+            if (isServer || canAdmitOutgoingSubstream) admitOutgoingSubstream(sub)
             else pendingSubstream = OptionVal.Some(sub)
           }
 

@@ -26,7 +26,7 @@ import scala.concurrent.duration._
 import com.typesafe.config.Config
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ Done, NotUsed }
 import pekko.actor.Cancellable
 import pekko.event.{ Logging, LoggingAdapter }
 import pekko.http.impl.engine.http2.FrameEvent.{
@@ -44,11 +44,25 @@ import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, HttpResponse, StatusCodes, Uri }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  AttributeKeys,
+  ContentTypes,
+  HttpEntity,
+  HttpMethods,
+  HttpRequest,
+  HttpResponse,
+  SimpleRequestResponseAttribute,
+  StatusCodes,
+  Trailer,
+  Uri
+}
+import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
-import pekko.stream.{ AbruptTerminationException, Attributes, Materializer, Outlet, SourceShape }
-import pekko.stream.scaladsl.{ Flow, Keep, Source }
-import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, OutHandler }
+import pekko.stream.{ AbruptTerminationException, Attributes, Inlet, Materializer, Outlet, SinkShape, SourceShape }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
+import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestProbe }
@@ -181,6 +195,352 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "report one result when an admitted application upload fails before any response" in assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val demux = Http2Blueprint.clientResultDemux(settings.http2Settings, parser)
+      val renderRequest = new RequestRendering(settings, system.log)
+      val upload = TestPublisher.probe[ByteString]()
+      val cause = new IllegalStateException("application upload stopped")
+      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("upload-result-context")
+      val context = SimpleRequestResponseAttribute("local-upload")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("https://witness.invalid/upload"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(contextKey, context)
+
+      // Drain the client's output while keeping its peer-input side open and silent.
+      val silentLink = Flow.fromSinkAndSource[FrameEvent, FrameEvent](Sink.ignore, Source.maybe[FrameEvent])
+      val results = Source.single(request)
+        .map(renderRequest)
+        .via(demux.join(silentLink))
+        .runWith(TestSink[Http2IncomingStreamEvent]())
+
+      try {
+        results.request(2)
+        (upload.expectRequest() > 0L) shouldBe true
+        val _ = upload.sendError(cause)
+
+        results.expectNext() match {
+          case Http2LocalUploadFailure(streamId, failureCause, attributes) =>
+            streamId shouldBe 1
+            (failureCause eq cause) shouldBe true
+            attributes.get(contextKey) match {
+              case Some(returned: SimpleRequestResponseAttribute[?]) => (returned eq context) shouldBe true
+              case _                                                 => fail("expected the original upload context")
+            }
+          case other => fail(s"expected a local upload failure, got $other")
+        }
+        results.expectComplete()
+      } finally {
+        results.cancel()
+      }
+    }
+
+    "resume a parked request only after pulling a queued local upload failure" in assertAllStagesStopped {
+      val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(
+        _.withPingInterval(Duration.Zero).withCompletionTimeout(completionMarker))
+      (settings.http2Settings.completionTimeout eq completionMarker) shouldBe true
+
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val demux = Http2Blueprint.clientResultDemux(settings.http2Settings, parser)
+      val silentLink = Flow.fromSinkAndSource[FrameEvent, FrameEvent](Sink.ignore, Source.maybe[FrameEvent])
+      val upload = TestPublisher.probe[ByteString]()
+      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("queued-upload-context")
+      val context = SimpleRequestResponseAttribute("queued-upload")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("https://witness.invalid/upload"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(contextKey, context)
+      val siblingAdmitted = Promise[Done]()
+      val siblingBody = Source.empty[ByteString].mapMaterializedValue { _ =>
+        val _ = siblingAdmitted.trySuccess(Done)
+        NotUsed
+      }
+      val sibling = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("https://witness.invalid/sibling"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, siblingBody))
+      sibling.entity.isKnownEmpty shouldBe false
+
+      val diagnostics = TestProbe()
+      try {
+        system.eventStream.subscribe(diagnostics.ref, classOf[Logging.Debug]) shouldBe true
+        val (requests, results) = Source.fromGraph(new DemandObservedRequests(settings, system.log))
+          .via(demux.join(silentLink))
+          .toMat(demandGatedResultSink)(Keep.both)
+          .run()
+
+        try {
+          requests.expectPull()
+          awaitWitness(requests.deliver(request, false))
+          (upload.expectRequest() > 0L) shouldBe true
+          requests.expectPull()
+
+          val cause = new IllegalStateException("application upload stopped before result demand")
+          val _ = upload.sendError(cause)
+          awaitClientTransition(diagnostics, 1, "handleOutgoingFailed")
+
+          // Use the outstanding pull; the real completion timer is armed after the demux handles this request.
+          val scheduler = system.scheduler.asInstanceOf[CompletionRegistrationScheduler]
+          scheduler.observingRegistration(completionMarker) { armed =>
+            awaitWitness(requests.deliver(sibling, true))
+            awaitWitness(armed)
+          }
+          results.next.isCompleted shouldBe false
+          siblingAdmitted.isCompleted shouldBe false
+
+          awaitWitness(results.request()) shouldBe Done
+          awaitWitness(results.next) match {
+            case Http2LocalUploadFailure(streamId, failureCause, attributes) =>
+              streamId shouldBe 1
+              (failureCause eq cause) shouldBe true
+              attributes.get(contextKey) match {
+                case Some(returned: SimpleRequestResponseAttribute[?]) => (returned eq context) shouldBe true
+                case _                                                 => fail("expected the original upload context")
+              }
+            case other => fail(s"expected the queued local upload failure, got $other")
+          }
+          awaitWitness(siblingAdmitted.future) shouldBe Done
+        } finally {
+          results.cancel()
+        }
+      } finally {
+        val _ = system.eventStream.unsubscribe(diagnostics.ref, classOf[Logging.Debug])
+        system.stop(diagnostics.ref)
+      }
+    }
+
+    "fail the unfinished response body when the local upload fails after final headers" in assertAllStagesStopped {
+      val clientSettings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
+      val serverSettings = ServerSettings(system)
+      val upload = TestPublisher.probe[ByteString]()
+      val download = TestPublisher.probe[ByteString]()
+      val seenRequest = Promise[HttpRequest]()
+      val server = Http2Blueprint.handleWithStreamIdHeader(1) { request =>
+        val _ = request.discardEntityBytes()
+        val _ = seenRequest.trySuccess(request)
+        val entity =
+          HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(download))
+        Future.successful(HttpResponse(status = StatusCodes.OK, entity = entity))
+      }(system.dispatcher).join(Http2Blueprint.serverStack(
+        serverSettings, system.log, telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()))
+
+      val client = Http2Blueprint.clientResultStack(clientSettings, system.log, "http",
+        Uri.Authority(Uri.Host("witness.invalid")))
+      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("post-final-upload-context")
+      val context = SimpleRequestResponseAttribute("post-final-upload")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("/upload"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(contextKey, context)
+      val (requests, results) = TestSource[HttpRequest]()
+        .via(client.join(server))
+        .toMat(TestSink[Http2Blueprint.ClientResult]())(Keep.both)
+        .run()
+
+      try {
+        results.request(2)
+        requests.sendNext(request)
+        (upload.expectRequest() > 0L) shouldBe true
+        val received = awaitWitness(seenRequest.future)
+        received.method shouldBe HttpMethods.POST
+        received.uri.path.toString shouldBe "/upload"
+
+        val response = results.expectNext() match {
+          case Right(value) => value
+          case Left(other)  => fail(s"expected a final response before the upload failed, got $other")
+        }
+        response.status shouldBe StatusCodes.OK
+        response.attribute(contextKey).exists(_ eq context) shouldBe true
+        response.entity.isKnownEmpty shouldBe false
+
+        val body = response.entity.dataBytes.runWith(TestSink[ByteString]())
+        try {
+          body.request(2)
+          (download.expectRequest() > 0L) shouldBe true
+          val _ = download.sendNext(ByteString("r"))
+          body.expectNext() shouldBe ByteString("r")
+
+          // Both application sources are still open. Fail only the upload, after observing the final response and body.
+          val cause = new IllegalStateException("application upload stopped after the response began")
+          val _ = upload.sendError(cause)
+          (body.expectError() eq cause) shouldBe true
+
+          requests.sendComplete()
+          results.expectComplete()
+        } finally {
+          body.cancel()
+        }
+      } finally {
+        results.cancel()
+      }
+    }
+
+    "preserve a fully received unread response when the local upload fails" in assertAllStagesStopped {
+      val clientSettings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
+      val serverSettings = ServerSettings(system)
+      val upload = TestPublisher.probe[ByteString]()
+      val download = TestPublisher.probe[HttpEntity.ChunkStreamPart]()
+      val seenRequest = Promise[HttpRequest]()
+      val connection = inMemoryResultFlow(clientSettings, serverSettings) { request =>
+        val _ = request.discardEntityBytes()
+        val _ = seenRequest.trySuccess(request)
+        val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source.fromPublisher(download))
+        Future.successful(HttpResponse(status = StatusCodes.OK, entity = entity))
+      }
+      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("complete-response-context")
+      val context = SimpleRequestResponseAttribute("complete-response")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("/upload"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(contextKey, context)
+
+      val diagnostics = TestProbe()
+
+      try {
+        system.eventStream.subscribe(diagnostics.ref, classOf[Logging.Debug]) shouldBe true
+        val (requests, results) = TestSource[HttpRequest]()
+          .via(connection)
+          .toMat(TestSink[Http2Blueprint.ClientResult]())(Keep.both)
+          .run()
+
+        try {
+          results.request(2)
+          requests.sendNext(request)
+          (upload.expectRequest() > 0L) shouldBe true
+          val received = awaitWitness(seenRequest.future)
+          received.method shouldBe HttpMethods.POST
+          received.uri.path.toString shouldBe "/upload"
+          val streamId = received.attribute(Http2.streamId).getOrElse(fail("server request has no stream id"))
+          val response = results.expectNext() match {
+            case Right(value) => value
+            case Left(other)  => fail(s"expected a final response before the upload failed, got $other")
+          }
+          response.status shouldBe StatusCodes.OK
+          response.attribute(contextKey).exists(_ eq context) shouldBe true
+          response.entity.isKnownEmpty shouldBe false
+
+          // Observe the initial headers before asking the server application to send its final trailer.
+          val receivedHeaders = "handleStreamEvent(ParsedHeadersFrame)"
+          awaitClientTransition(diagnostics, streamId, receivedHeaders)
+          (download.expectRequest() > 0L) shouldBe true
+          val _ = download.sendNext(HttpEntity.Chunk(ByteString("r")))
+          val last = HttpEntity.LastChunk(trailer = List(RawHeader("x-completion-marker", "complete")))
+          val _ = download.sendNext(last)
+          val _ = download.sendComplete()
+          awaitClientTransition(diagnostics, streamId, receivedHeaders)
+
+          // Wait for actual client cleanup before creating any demand for the already received response entity.
+          val _ = upload.sendError(new IllegalStateException("application upload stopped after the response ended"))
+          awaitClientTransition(diagnostics, streamId, "handleOutgoingFailed")
+
+          val body = response.entity.dataBytes.runWith(TestSink[ByteString]())
+          try {
+            body.request(2)
+            body.expectNext() shouldBe ByteString("r")
+            body.expectComplete()
+
+            requests.sendComplete()
+            results.expectComplete()
+          } finally {
+            body.cancel()
+          }
+        } finally {
+          results.cancel()
+        }
+      } finally {
+        val _ = system.eventStream.unsubscribe(diagnostics.ref, classOf[Logging.Debug])
+        system.stop(diagnostics.ref)
+      }
+    }
+
+    "admit a sibling after local upload failure with a completed strict response" in assertAllStagesStopped {
+      val clientSettings = ClientConnectionSettings(system).mapHttp2Settings(
+        _.withPingInterval(Duration.Zero).withExposeZeroLengthResponseTrailers(false))
+      val serverSettings = ServerSettings(system).mapHttp2Settings(_.withMaxConcurrentStreams(1))
+      val upload = TestPublisher.probe[ByteString]()
+      val seenUpload = Promise[HttpRequest]()
+      val emptyBody = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString.empty)
+      val reply = HttpResponse(status = StatusCodes.OK, entity = emptyBody)
+        .addAttribute(AttributeKeys.trailer, Trailer(RawHeader("x-completion-marker", "complete")))
+      val connection = inMemoryResultFlow(clientSettings, serverSettings) { request =>
+        (request.method, request.uri.path.toString) match {
+          case (HttpMethods.POST, "/upload") =>
+            val _ = request.discardEntityBytes()
+            val _ = seenUpload.trySuccess(request)
+            Future.successful(reply)
+          case (HttpMethods.GET, "/sibling") =>
+            Future.successful(HttpResponse(status = StatusCodes.NoContent))
+          case _ =>
+            Future.failed(new IllegalStateException(s"unexpected in-memory request: ${request.uri}"))
+        }
+      }
+
+      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("hidden-response-context")
+      val uploadContext = SimpleRequestResponseAttribute("upload")
+      val siblingContext = SimpleRequestResponseAttribute("sibling")
+      val request = HttpRequest(
+        method = HttpMethods.POST,
+        uri = Uri("/upload"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(contextKey, uploadContext)
+      val sibling = HttpRequest(uri = Uri("/sibling")).addAttribute(contextKey, siblingContext)
+
+      val diagnostics = TestProbe()
+      try {
+        system.eventStream.subscribe(diagnostics.ref, classOf[Logging.Debug]) shouldBe true
+        val (requests, results) = TestSource[HttpRequest]()
+          .via(connection)
+          .toMat(TestSink[Http2Blueprint.ClientResult]())(Keep.both)
+          .run()
+
+        try {
+          results.request(3)
+          requests.sendNext(request)
+          (upload.expectRequest() > 0L) shouldBe true
+          val streamId = awaitWitness(seenUpload.future).attribute(Http2.streamId)
+            .getOrElse(fail("server request has no stream id"))
+          val first = results.expectNext() match {
+            case Right(value) => value
+            case Left(other)  => fail(s"expected a final strict response before the upload failed, got $other")
+          }
+          first.status shouldBe StatusCodes.OK
+          first.entity shouldBe HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString.empty)
+          first.attribute(contextKey).exists(_ eq uploadContext) shouldBe true
+
+          // The strict 200 still had an ordinary terminal trailer. Apply both parts before failing the upload.
+          val receivedHeaders = "handleStreamEvent(ParsedHeadersFrame)"
+          awaitClientTransition(diagnostics, streamId, receivedHeaders)
+          awaitClientTransition(diagnostics, streamId, receivedHeaders)
+          val _ = upload.sendError(new IllegalStateException("local upload stopped after the empty response"))
+          awaitClientTransition(diagnostics, streamId, "handleOutgoingFailed")
+
+          // This is a new request after the upload failure, not a previously parked request.
+          requests.sendNext(sibling)
+          val second = results.expectNext() match {
+            case Right(value) => value
+            case Left(other)  => fail(s"expected a successful sibling response, got $other")
+          }
+          second.status shouldBe StatusCodes.NoContent
+          second.attribute(contextKey).exists(_ eq siblingContext) shouldBe true
+
+          requests.sendComplete()
+          results.expectComplete()
+        } finally {
+          results.cancel()
+        }
+      } finally {
+        val _ = system.eventStream.unsubscribe(diagnostics.ref, classOf[Logging.Debug])
+        system.stop(diagnostics.ref)
+      }
+    }
+
     "retire a parked entity after its connection materializer has stopped" in {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
       val settings = ClientConnectionSettings(system).mapHttp2Settings { h2 =>
@@ -251,6 +611,27 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  private def inMemoryResultFlow(clientSettings: ClientConnectionSettings, serverSettings: ServerSettings)(
+      answer: HttpRequest => Future[HttpResponse]): Flow[HttpRequest, Http2Blueprint.ClientResult, NotUsed] = {
+    val server = Http2Blueprint.handleWithStreamIdHeader(1)(answer)(system.dispatcher)
+      .join(Http2Blueprint.serverStack(
+        serverSettings, system.log, telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()))
+    val client = Http2Blueprint.clientResultStack(clientSettings, system.log, "http",
+      Uri.Authority(Uri.Host("witness.invalid")))
+    client.join(server)
+  }
+
+  private def awaitClientTransition(diagnostics: TestProbe, streamId: Int, action: String): Unit = {
+    val prefix = s"Incoming side of stream [$streamId] "
+    val suffix = s" after handling [$action]"
+    val _ = diagnostics.fishForSpecificMessage(waitLimit) {
+      case event: Logging.Debug
+          if event.logClass == classOf[Http2ClientDemux] && event.message.toString.startsWith(prefix) &&
+          event.message.toString.endsWith(suffix) =>
+        event
+    }
+  }
+
   private def expectRequest(event: FrameEvent, path: String): Int = event match {
     case request: ParsedHeadersFrame =>
       request.endStream shouldBe true
@@ -293,6 +674,43 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       (logic, new Driver(demand, (request, finish) => logic.deliver.invokeWithFeedback((request, finish))))
     }
   }
+
+  private final class ResultDemand(
+      val request: () => Future[Done],
+      val next: Future[Http2IncomingStreamEvent],
+      val cancel: () => Unit)
+
+  // Fuse directly to the real result outlet; a subscriber boundary can prefetch without test-side demand.
+  private def demandGatedResultSink: Sink[Http2IncomingStreamEvent, ResultDemand] =
+    Sink.fromGraph(new GraphStageWithMaterializedValue[SinkShape[Http2IncomingStreamEvent], ResultDemand] {
+      private val in = Inlet[Http2IncomingStreamEvent]("PendingAdmission.results")
+      override val shape: SinkShape[Http2IncomingStreamEvent] = SinkShape(in)
+
+      override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, ResultDemand) = {
+        val next = Promise[Http2IncomingStreamEvent]()
+        final class Logic extends GraphStageLogic(shape) with InHandler {
+          val release = getAsyncCallback[Unit](_ => pull(in))
+          val stop = getAsyncCallback[Unit](_ => completeStage())
+          setHandler(in, this)
+
+          override def onPush(): Unit = {
+            val _ = next.trySuccess(grab(in))
+          }
+
+          override def onUpstreamFinish(): Unit = {
+            val _ = next.tryFailure(new IllegalStateException("the demux completed without its queued result"))
+            completeStage()
+          }
+
+          override def onUpstreamFailure(cause: Throwable): Unit = {
+            val _ = next.tryFailure(cause)
+            failStage(cause)
+          }
+        }
+        val logic = new Logic
+        (logic, new ResultDemand(() => logic.release.invokeWithFeedback(()), next.future, () => logic.stop.invoke(())))
+      }
+    })
 
   private def trackedEmptyEntity(materializations: AtomicInteger): HttpEntity.Chunked = {
     val emptyBody = new GraphStage[SourceShape[ByteString]] {
