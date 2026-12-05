@@ -18,6 +18,7 @@ import scala.collection.immutable
 import scala.reflect.ClassTag
 
 import org.apache.pekko
+import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.Handshake
 import pekko.http.scaladsl.marshalling.ToResponseMarshallable
 import pekko.http.scaladsl.model._
@@ -200,10 +201,17 @@ object RejectionHandler {
         val schemes = rejections.map(_.supported).mkString(", ")
         rejectRequestEntityAndComplete((BadRequest, "Uri scheme not allowed, supported schemes: " + schemes))
       }
-      .handleAll[MethodRejection] { rejections =>
-        val (methods, names) = rejections.map(r => r.supported -> r.supported.name).unzip
-        rejectRequestEntityAndComplete((MethodNotAllowed, List(Allow(methods)),
-          "HTTP method not allowed, supported methods: " + names.mkString(", ")))
+      .handleAll[MethodRejection] { rejections => ctx =>
+        {
+          val methods = rejections.map(_.supported)
+          val allowedMethods =
+            if (ctx.request.attributes.contains(HttpAttributes.TransparentHeadRequests) &&
+              methods.contains(HttpMethods.GET) && !methods.exists(_.name == HttpMethods.HEAD.name))
+              methods :+ HttpMethods.HEAD
+            else methods
+          rejectRequestEntityAndComplete((MethodNotAllowed, List(Allow(allowedMethods)),
+            "HTTP method not allowed, supported methods: " + allowedMethods.iterator.map(_.name).mkString(", ")))(ctx)
+        }
       }
       .handle {
         case AuthorizationFailedRejection =>

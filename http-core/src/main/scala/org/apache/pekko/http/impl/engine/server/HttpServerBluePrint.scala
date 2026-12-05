@@ -171,11 +171,14 @@ private[http] object HttpServerBluePrint {
             else method
 
             val entity = createEntity(entityCreator).withSizeLimit(settings.parserSettings.maxContentLength)
-            val httpRequest = HttpRequest(effectiveMethod, uri, hdrs, entity, protocol)
-              .withAttributes(
-                if (protocol == HttpProtocols.`HTTP/1.0` && attrs.contains(ExplicitHttp10Close)) attrs -
-                ExplicitHttp10Close
-                else attrs)
+            val requestAttributes =
+              if (protocol == HttpProtocols.`HTTP/1.0` && attrs.contains(ExplicitHttp10Close)) attrs -
+              ExplicitHttp10Close
+              else attrs
+            val bindingAttributes =
+              if (settings.transparentHeadRequests) HttpAttributes.withTransparentHeadRequests(requestAttributes)
+              else requestAttributes
+            val httpRequest = new HttpRequest(effectiveMethod, uri, hdrs, bindingAttributes, entity, protocol)
 
             val effectiveHttpRequest = if (settings.remoteAddressAttribute) {
               remoteAddressOpt.fold(httpRequest) { remoteAddress =>

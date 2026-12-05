@@ -72,7 +72,8 @@ private[http2] object RequestParsing {
         case Some(remoteAddress) => map.updated(AttributeKeys.remoteAddress, remoteAddress)
         case None                => map
       }
-      map
+      if (serverSettings.transparentHeadRequests) HttpAttributes.withTransparentHeadRequests(map)
+      else map
     }
 
     { subStream =>

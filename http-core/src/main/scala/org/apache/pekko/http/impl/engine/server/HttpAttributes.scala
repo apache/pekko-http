@@ -18,6 +18,7 @@ import javax.net.ssl.SSLSession
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.http.scaladsl.model.AttributeKey
 import pekko.stream.Attributes
 
 /**
@@ -28,6 +29,15 @@ import pekko.stream.Attributes
 @InternalApi
 private[pekko] object HttpAttributes {
   import Attributes._
+
+  // A message attribute, not a streams attribute: the binding dispatches HEAD as GET.
+  private[http] val TransparentHeadRequests: AttributeKey[Unit] =
+    AttributeKey[Unit]("pekko.http.internal.transparent-head-requests")
+
+  private val transparentHeadAttributes = Map.empty[AttributeKey[?], Any].updated(TransparentHeadRequests, ())
+
+  private[http] def withTransparentHeadRequests(attributes: Map[AttributeKey[?], Any]): Map[AttributeKey[?], Any] =
+    if (attributes.isEmpty) transparentHeadAttributes else attributes.updated(TransparentHeadRequests, ())
 
   private[pekko] final case class RemoteAddress(address: InetSocketAddress) extends Attribute
 

@@ -13,11 +13,17 @@
 
 package org.apache.pekko.http.scaladsl.server.directives
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
+import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, StatusCodes }
 import pekko.http.scaladsl.model.headers.Allow
 import pekko.http.scaladsl.server._
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.scaladsl.Source
+import pekko.testkit._
 
 class MethodDirectivesSpec extends RoutingSpec {
 
@@ -42,7 +48,7 @@ class MethodDirectivesSpec extends RoutingSpec {
   }
 
   "a 405 response" should {
-    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols }
+    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols, HttpResponse }
 
     "preserve an explicitly empty Allow on an HTTP/1.1 405 response" in {
       val disabledResource = path("disabled") {
@@ -57,6 +63,59 @@ class MethodDirectivesSpec extends RoutingSpec {
         headers.count(_.is("allow")) shouldEqual 1
         header[Allow].map(_.methods) shouldEqual Some(Seq.empty[HttpMethod])
         responseAs[String] shouldEqual "Resource temporarily disabled"
+      }
+    }
+
+    "advertise HEAD only when the listener handles it transparently" in {
+      val route =
+        path("report") {
+          get { complete("report") }
+        } ~ path("declared") {
+          get { complete("declared report") } ~ head { complete("") }
+        } ~ path("submit") {
+          put { complete("submitted") }
+        } ~ path("disabled") {
+          respondWithHeader(Allow()) { complete(StatusCodes.MethodNotAllowed) }
+        }
+      val handler = Route.toFunction(route)
+      val settings = ServerSettings(system).withEnableHttp2(false)
+      val timeout = 3.seconds.dilated
+      val host = "127.0.0.1"
+
+      def withListener(transparentHead: Boolean)(check: String => Unit): Unit = {
+        val binding = Http().newServerAt(host, 0)
+          .withSettings(settings.withTransparentHeadRequests(transparentHead))
+          .bind(handler)
+          .awaitResult(timeout)
+        try check(s"http://$host:${binding.localAddress.getPort}")
+        finally binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+
+      def request(method: HttpMethod, uri: String): HttpResponse =
+        Http().singleRequest(HttpRequest(method, uri = uri)).awaitResult(timeout)
+
+      def checkAllow(uri: String, methods: Set[HttpMethod]): Unit = {
+        val response = request(HttpMethods.POST, uri)
+        response.entity.discardBytes().future.awaitResult(timeout)
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        response.status shouldEqual StatusCodes.MethodNotAllowed
+        response.headers.count(_.is("allow")) shouldEqual 1
+        val allowed = response.header[Allow].getOrElse(fail("Expected a modeled Allow field")).methods
+        allowed.size shouldEqual methods.size
+        allowed.toSet shouldEqual methods
+      }
+
+      withListener(transparentHead = true) { base =>
+        val response = request(HttpMethods.HEAD, s"$base/report")
+        response.status shouldEqual StatusCodes.OK
+        response.entity.toStrict(timeout).awaitResult(timeout).data.isEmpty shouldBe true
+        checkAllow(s"$base/report", Set(HttpMethods.GET, HttpMethods.HEAD))
+        checkAllow(s"$base/declared", Set(HttpMethods.GET, HttpMethods.HEAD))
+        checkAllow(s"$base/submit", Set(HttpMethods.PUT))
+        checkAllow(s"$base/disabled", Set.empty)
+      }
+      withListener(transparentHead = false) { base =>
+        checkAllow(s"$base/report", Set(HttpMethods.GET))
       }
     }
   }
