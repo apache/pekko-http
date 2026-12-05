@@ -86,6 +86,38 @@ final class EventStreamParserCrlfSpec extends AsyncWordSpec with Matchers with B
           .map(_ shouldBe Vector(ServerSentEvent("line1\nline2\nline3")))
       }
 
+      "preserve empty data lines without emitting an empty payload by default" in {
+        val input = ByteString(
+          "data:\r\n\r\n" +
+          "data: \r\ndata: first\r\ndata:\r\ndata: second\r\ndata:\r\n\r\n" +
+          "data:\r\ndata:\r\n\r\n" +
+          "data: next\r\n\r\n")
+        Source.single(input)
+          .via(EventStreamParser(maxLineSize, maxEventSize))
+          .runWith(Sink.seq)
+          .map(_ shouldBe Vector(
+            ServerSentEvent("\nfirst\n\nsecond\n"),
+            ServerSentEvent("\n"),
+            ServerSentEvent("next")))
+      }
+
+      "parse zero and positive reconnection delays" in {
+        val input = ByteString("data: first\r\nretry:0\r\n\r\ndata: next\r\nretry: 1500\r\n\r\n")
+        Source.single(input)
+          .via(EventStreamParser(maxLineSize, maxEventSize))
+          .runWith(Sink.seq)
+          .map(_ shouldBe Vector(ServerSentEvent("first", 0), ServerSentEvent("next", 1500)))
+      }
+
+      "keep a previous retry value when trailing whitespace follows a later value" in {
+        val input = ByteString("data: first\r\nretry: 1500\r\nretry:2500 \r\n\r\n" +
+          "data: next\r\nretry:2147483647\r\n\r\n")
+        Source.single(input)
+          .via(EventStreamParser(maxLineSize, maxEventSize))
+          .runWith(Sink.seq)
+          .map(_ shouldBe Vector(ServerSentEvent("first", 1500), ServerSentEvent("next", Int.MaxValue)))
+      }
+
       "ignore comment lines with CRLF endings" in {
         val input = ByteString(
           "data: event1\r\n" +
