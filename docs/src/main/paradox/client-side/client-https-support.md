@@ -49,6 +49,12 @@ to rely on the configured default client-side @apidoc[HttpsConnectionContext].
 If no custom `HttpsContext` is defined the default context uses Java's default TLS settings. Customizing the
 `HttpsContext` can make the Https client less secure. Understand what you are doing!
 
+## ML-KEM key exchange
+
+Whether client connections can use a hybrid ML-KEM key exchange depends on the TLS implementation of your Java
+runtime. Where it does not support one, another JSSE provider can be used for the client-side
+@apidoc[HttpsConnectionContext]. See @ref[ML-KEM key exchange](../server-side/server-https-support.md#ml-kem).
+
 ## Detailed configuration and workarounds
 
 @@@ warning
