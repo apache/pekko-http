@@ -47,6 +47,10 @@ trait Decoder {
 object Decoder {
   val MaxBytesPerChunkDefault: Int = 65536
 
+  // Includes configured copies, without inferring a decoder's behavior from its coding name.
+  @InternalApi
+  private[scaladsl] def isBuiltIn(decoder: Decoder): Boolean = decoder.isInstanceOf[BuiltInResponseDecoder]
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader))
       message
@@ -57,6 +61,13 @@ object Decoder {
   // RFC 9110 §8.4.1.3: the legacy name identifies the same coding as gzip.
   private[coding] def isGzipAlias(encoding: HttpEncoding): Boolean =
     encoding.value.equalsIgnoreCase("x-gzip")
+
+  @InternalApi
+  private[scaladsl] def hasSingleModeledGzipAlias(message: HttpMessage): Boolean =
+    Coders.singleContentEncodingHeader(message).exists {
+      case `Content-Encoding`(Seq(encoding)) => isGzipAlias(encoding)
+      case _                                 => false
+    }
 
   private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self =
     message match {
