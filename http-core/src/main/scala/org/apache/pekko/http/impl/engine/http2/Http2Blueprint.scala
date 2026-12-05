@@ -182,7 +182,7 @@ private[http] object Http2Blueprint {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
-    val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
+    val masterHttpHeaderParser = HttpHeaderParser.forResponse(settings.parserSettings, log)
     val http2Settings = settings.http2Settings
     val frameTypesForThrottle = getFrameTypesForThrottle(http2Settings.frameTypeThrottleFrameTypes)
     val possibleThrottle =
