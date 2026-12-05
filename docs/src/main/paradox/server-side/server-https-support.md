@@ -83,6 +83,22 @@ For further (custom) certificate checks, you can access the `javax.net.ssl.SSLSe
 At this point dynamic renegotiation of the certificates to be used is not implemented. For details see [issue #18351](https://github.com/akka/akka/issues/18351)
 and some preliminary work in [PR #19787](https://github.com/akka/akka/pull/19787).
 
+## Post-quantum key exchange
+
+Wherever TLS is terminated, you should strongly consider enabling a hybrid key exchange for TLS 1.3 that combines a classical algorithm with ML-KEM
+([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), such as `X25519MLKEM768`. An attacker can record traffic that is protected by a classical
+key exchange today and decrypt it later, once a sufficiently capable quantum computer exists. A hybrid key exchange is at least
+as strong as its classical part and adds protection against that attack.
+
+ * If a reverse proxy or load balancer terminates TLS, enable ML-KEM there. OpenSSL 3.5 and later include `X25519MLKEM768` in the default
+   list of groups, so a proxy built on it can offer the group as long as its configuration does not set an explicit list that leaves it out.
+ * If Pekko HTTP terminates TLS itself, or uses TLS for the connection from the proxy, the key exchange is the JDK's. Pekko HTTP does not
+   select the named groups. JDK 27 is the first release whose TLS implementation supports the hybrid ML-KEM groups
+   ([JEP 527](https://openjdk.org/jeps/527)) and it prefers `X25519MLKEM768` by default. The groups can be changed with the
+   `jdk.tls.namedGroups` system property or `SSLParameters.setNamedGroups`. On an older JDK, terminate TLS in a proxy that supports ML-KEM instead.
+
+The same applies to @ref[client-side HTTPS](../client-side/client-https-support.md) connections.
+
 ## Further reading
 
 The topic of properly configuring HTTPS for your web server is an always changing one,
