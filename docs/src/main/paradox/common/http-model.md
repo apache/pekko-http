@@ -302,6 +302,27 @@ to close after a HEAD response. This allows a HEAD response without `Content-Len
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`
 case-insensitively. The parameter value is the form field name and retains its original case.
 
+### Link extension attributes
+
+A modeled `Link` preserves extension attributes such as `as=style` on a preload link. Standard attributes
+such as `rel` still use their dedicated types. Extension names are normalized to lowercase, and values retain
+their original case. An attribute with no value is distinct from one with an explicitly empty value.
+
+@scala[Use `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` with `LinkValue`.
+Read an extension's value as an `Option[String]` with `valueOption`.]
+@java[Pass `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` to `LinkValue.create`.
+Call `getExtensionValueOption()` directly on either a created or parsed parameter. Standard attributes also return
+an empty optional; use `param instanceof LinkParam.Extension` to identify an extension.]
+
+The untyped @scala[`value`]@java[`value()`] accessor returns an empty string for a bare extension.
+Use the typed optional accessor to distinguish a bare extension from an explicit empty string.
+
+Ordinary extension values must be representable in an HTTP quoted string, including opaque octets
+`0x80` through `0xFF`. The factory rejects values outside that repertoire. An incoming field accepted by
+the generic header scanner, but with a value the `Link` model cannot represent, can fall back to `RawHeader`.
+The generic model keeps a `name*` extension opaque: it does not encode or decode RFC 8187 values or
+choose between the plain and extended forms.
+
 ### Multipart form-data filenames
 
 The @scala[`filename`]@java[`getFilename`] accessor of a form-data body part returns the `filename` parameter as received.

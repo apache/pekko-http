@@ -125,3 +125,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
   A `415` for an unsupported content type does not add this field. Update clients or tests that expect
   `400` for an unsupported request content coding. Custom rejection handlers still control their own responses.
+
+* A `Link` header with an extension attribute such as `as=style` now parses to the `Link` model instead of a
+  raw header. Scala and Java can also create extension attributes with `LinkParams.extension`.
+  The untyped value accessor is non-null. Use the typed optional accessor to distinguish a bare extension
+  from an explicitly empty value. Scala callers that exhaustively match the original variants should also
+  handle `LinkParams.Extension` when reading modeled headers.
+  In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
+  value follows it. A `type` hint in the last position renders as before.
