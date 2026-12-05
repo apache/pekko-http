@@ -31,6 +31,8 @@ object Dependencies {
     s"https://github.com/summerwind/h2spec/releases/download/v$h2specVersion/$h2specName.$h2specArtifactExtension"
   val classGraphVersion = "5.0.3"
   val zstdJniVersion = "1.6.0-1"
+  val bouncyCastleVersion = "1.87"
+  val conscryptVersion = "2.10.0"
 
   val scalaTestVersion = "3.2.20"
   val scalaCheckVersion = "1.19.0"
@@ -80,6 +82,12 @@ object Dependencies {
       val gson = "com.google.code.gson" % "gson" % "2.15.0" % "test"
       val jacksonXml = "com.fasterxml.jackson.dataformat" % "jackson-dataformat-xml" % jacksonXmlVersion % "test"
       val classGraph = "io.github.classgraph" % "classgraph" % classGraphVersion % "test"
+
+      // for the ML-KEM key exchange examples, which run as tests
+      val bcprov = "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion % "test"
+      val bctls = "org.bouncycastle" % "bctls-jdk18on" % bouncyCastleVersion % "test"
+      val bcpkix = "org.bouncycastle" % "bcpkix-jdk18on" % bouncyCastleVersion % "test"
+      val conscrypt = "org.conscrypt" % "conscrypt-openjdk-uber" % conscryptVersion % "test"
     }
 
     object Test {
@@ -178,7 +186,11 @@ object Dependencies {
       Docs.sprayJson,
       Docs.gson,
       Docs.jacksonXml,
-      Docs.classGraph) ++ junitJupiterTestDeps.value)
+      Docs.classGraph,
+      Docs.bcprov,
+      Docs.bctls,
+      Docs.bcpkix,
+      Docs.conscrypt) ++ junitJupiterTestDeps.value)
 }
 
 object DependencyHelpers {
