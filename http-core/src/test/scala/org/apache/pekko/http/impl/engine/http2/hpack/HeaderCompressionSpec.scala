@@ -17,21 +17,25 @@
 
 package org.apache.pekko.http.impl.engine.http2.hpack
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.Await
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.http.impl.engine.http2.FrameEvent
+import pekko.http.impl.engine.http2.{ FrameEvent, Http2SubStream, RequestParsing }
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.parsing.HttpHeaderParser
+import pekko.http.impl.settings.ParserSettingsImpl
 import pekko.http.scaladsl.model.{ DateTime, HttpHeader }
 import pekko.http.scaladsl.model.headers.{ RawHeader, `Last-Modified` }
 import pekko.http.scaladsl.settings.Http2CommonSettings.HpackPolicyOptions
-import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, ParserSettings }
+import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, ParserSettings, ServerSettings }
+import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
-import pekko.util.ByteString
+import pekko.util.{ ByteString, OptionVal }
 
 class HeaderCompressionSpec extends PekkoSpec {
   private def setting(size: Int): SettingsAckFrame =
@@ -63,6 +67,47 @@ class HeaderCompressionSpec extends PekkoSpec {
       decoded shouldEqual Seq.fill(4)(`Last-Modified`(DateTime(1994, 11, 6, 8, 49, 37)))
       (decoded(0) eq decoded(2)) shouldBe false
       (decoded(1) eq decoded(3)) shouldBe true
+    }
+
+    "look up a well-formed unregistered method again after indexed reuse" in {
+      val first = headers(1,
+        Seq(
+          ":method" -> "SYNC", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/catalog"))
+        .copy(endStream = true)
+      val blocks = compress(first, first.copy(streamId = 3))
+
+      // The first field is :method: a literal with indexing, then a dynamic index in the same HPACK context.
+      val fragments = blocks.map(_.asInstanceOf[HeadersFrame].headerBlockFragment)
+      (fragments.head.head & 0xC0) shouldBe 0x40
+      (fragments(1).head & 0x80) shouldBe 0x80
+
+      val lookupCount = new AtomicInteger()
+      // Observe the real decoder's lookup without changing which methods are registered.
+      val settings = ParserSettings(system).asInstanceOf[ParserSettingsImpl].copy(customMethods = {
+        case "SYNC" =>
+          val _ = lookupCount.incrementAndGet()
+          None
+        case _ => None
+      })
+      val decompression = new HeaderDecompression(
+        HttpHeaderParser(settings, system.log), settings, 8192, acceptUnregisteredRequestMethods = true)
+      val decoded = Await.result(Source(blocks.toList).via(decompression).runWith(Sink.seq), 3.seconds.dilated)
+        .map(_.asInstanceOf[ParsedHeadersFrame])
+      val methods = decoded.map { frame =>
+        frame.streamId -> frame.keyValuePairs.collectFirst { case (":method", method) => method }
+      }
+      methods shouldBe Seq(
+        1 -> Some(Http2HeaderParsing.UnregisteredMethod),
+        3 -> Some(Http2HeaderParsing.UnregisteredMethod))
+      lookupCount.get() shouldBe 2
+
+      val serverSettings = ServerSettings(system).withParserSettings(settings)
+      val parseRequest = RequestParsing.parseRequest(HttpHeaderParser(settings, system.log), serverSettings,
+        Attributes.none)
+      val parsed = decoded.map { frame =>
+        parseRequest(Http2SubStream(frame, OptionVal.None, Left(ByteString.empty), Map.empty))
+      }
+      parsed shouldBe Seq(RequestParsing.MethodNotImplemented(1), RequestParsing.MethodNotImplemented(3))
     }
 
     "replace the configured name list with a value-dependent programmatic policy" in {

@@ -103,6 +103,16 @@ For this reason the approach is known as HTTP/2 with
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
 
+## Request methods
+
+An otherwise valid request whose method is neither built in nor registered in the server's parser settings
+receives `501 Not Implemented`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
+This response is produced before the request is dispatched to the application.
+
+Built-in and registered methods still have to pass HTTP/2 request parsing and request-target validation
+before the request reaches the application. If the selected resource does not support a recognized method,
+the default routing rejection handler can return `405 Method Not Allowed` with an `Allow` header.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
