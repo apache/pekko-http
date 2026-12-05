@@ -119,6 +119,20 @@ opening a stream. No additional requests are pulled while waiting for capacity.
 The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
 or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
 
+## Peer-initiated connection retirement
+
+After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
+or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
+See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+
+After the old connection's response side drains, the managed client can send new requests on a replacement
+connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
+already dispatched on the old one: a request left without a response receives the usual
+`502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
+The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
+connection completion deadline applies.
+
 ## Consuming responses after the peer closes
 
 When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still
