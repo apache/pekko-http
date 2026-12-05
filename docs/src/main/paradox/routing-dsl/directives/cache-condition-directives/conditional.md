@@ -53,3 +53,21 @@ targeted by the request has already been established and the respective ETag/Las
 
 The @ref[FileAndResourceDirectives](../file-and-resource-directives/index.md) internally use the `conditional` directive for ETag and Last-Modified support
 (if the `pekko.http.routing.file-get-conditional` setting is enabled).
+
+### Conditional entity-tag lists
+
+When the selected representation has an ETag, `conditional` combines repeated `If-Match` or
+`If-None-Match` field lines only when all lines for that field are modeled concrete tag lists. Other
+shapes retain the existing decision based on the first modeled line, if any.
+
+`If-Match` uses strong comparison and takes precedence over `If-Unmodified-Since`; `If-None-Match` uses
+weak comparison and takes precedence over `If-Modified-Since`.
+If an `If-None-Match` tag matches, the directive returns `304 Not Modified` for GET and HEAD and
+`412 Precondition Failed` for other methods. An unsatisfied `If-Match` returns `412 Precondition Failed`.
+
+For QUERY, call `conditional` after selecting the query result. Its ETag must describe that result
+after any content negotiation, not the request URI alone. See
+[RFC 10008, Section 2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6).
+
+The directive does not reparse raw conditional headers. Standalone wildcard and unavailable-validator
+handling are unchanged.
