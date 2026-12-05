@@ -18,7 +18,7 @@ import java.net.{ BindException, Socket }
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.{ KeyStore, SecureRandom }
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{ AtomicLong, AtomicReference }
 import javax.net.ssl.{ SNIMatcher, SNIServerName, SSLContext, SSLEngine, TrustManagerFactory }
 
 import scala.annotation.tailrec
@@ -405,6 +405,48 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally {
         val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
       }
+    }
+
+    "round-trip an absolute Retry-After date on a 503 response" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val retryAfter = headers.`Retry-After`(DateTime(2026, 12, 10, 12, 34, 56))
+      val handler = Flow[HttpRequest].map { _ =>
+        HttpResponse(StatusCodes.ServiceUnavailable, headers = List(retryAfter), entity = "scheduled maintenance")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val rendered = new AtomicReference[ByteString](ByteString.empty)
+      val observeResponseBytes = Flow[ByteString].map { bytes =>
+        val _ = rendered.getAndUpdate(previous => previous ++ bytes)
+        bytes
+      }
+
+      val transport = BidiFlow.fromFlows(Flow[ByteString], observeResponseBytes)
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.atop(transport).join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(body => (response, body))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        val next = responses.pull()
+        requests.sendNext(HttpRequest(uri = "/service"))
+        val (response, body) = next.awaitResult(timeout).get
+
+        rendered.get().utf8String should include("\r\nRetry-After: Thu, 10 Dec 2026 12:34:56 GMT\r\n")
+        response.status shouldBe StatusCodes.ServiceUnavailable
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        val date = response.header[headers.`Retry-After`].map(_.delaySecondsOrDateTime).collect {
+          case headers.RetryAfterDateTime(at) => (at.year, at.month, at.day, at.hour, at.minute, at.second)
+        }
+        date shouldBe Some((2026, 12, 10, 12, 34, 56))
+        body.utf8String shouldBe "scheduled maintenance"
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
     }
 
     "preserve the order of repeated list-valued fields in an HTTP/1.1 POST" in Utils.assertAllStagesStopped {
