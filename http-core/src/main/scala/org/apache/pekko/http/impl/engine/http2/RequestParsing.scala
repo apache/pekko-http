@@ -72,8 +72,12 @@ private[http2] object RequestParsing {
         case Some(remoteAddress) => map.updated(AttributeKeys.remoteAddress, remoteAddress)
         case None                => map
       }
-      map
+      if (serverSettings.transparentHeadRequests) HttpAttributes.withTransparentHeadRequests(map)
+      else map
     }
+    val rewrittenHeadBaseAttributes =
+      if (serverSettings.transparentHeadRequests) HttpAttributes.withRewrittenHeadRequest(baseAttributes)
+      else baseAttributes
 
     { subStream =>
       def createRequest(
@@ -101,8 +105,8 @@ private[http2] object RequestParsing {
 
         // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
         // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
-        val effectiveMethod =
-          if (method == HttpMethods.HEAD && serverSettings.transparentHeadRequests) HttpMethods.GET else method
+        val rewriteHead = serverSettings.transparentHeadRequests && method == HttpMethods.HEAD
+        val effectiveMethod = if (rewriteHead) HttpMethods.GET else method
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
@@ -117,7 +121,8 @@ private[http2] object RequestParsing {
         }
         val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
         val uri = Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
-        val streamAttributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
+        val requestAttributes = if (rewriteHead) rewrittenHeadBaseAttributes else baseAttributes
+        val streamAttributes = requestAttributes.updated(Http2.streamId, subStream.streamId)
         // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
         val attributes =
           if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes

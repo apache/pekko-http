@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -163,7 +164,9 @@ trait RangeDirectives {
         if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
 
       extract(rangeHeaderOfGetRequests).flatMap {
-        case Some(Range(RangeUnits.Bytes, ranges)) =>
+        // A wire HEAD can reach the GET route, but only a GET request has range semantics (RFC 9110 section 14.2).
+        case Some(Range(RangeUnits.Bytes, ranges))
+            if !ctx.request.attributes.contains(HttpAttributes.RewrittenHeadRequest) =>
           if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
           else reject(TooManyRangesRejection(rangeCountLimit))
         case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
