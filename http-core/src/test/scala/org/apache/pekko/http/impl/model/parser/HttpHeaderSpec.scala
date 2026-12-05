@@ -390,6 +390,30 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "Accept-Query uses Structured Field list separators" in {
+      val expected = `Accept-Query`(MediaTypes.`application/json`.withParams(Map("profile" -> "stable")),
+        MediaTypes.`text/xml`)
+      """Accept-Query: application/json; profile="stable" , text/xml""" =!=
+        expected.renderedTo("application/json;profile=stable, text/xml")
+      HttpHeader.parse("Accept-Query", "application/json,").errors should not be empty
+    }
+
+    "Accept-Query renders a representable parameter name in lowercase" in {
+      val json = MediaTypes.`application/json`
+      `Accept-Query`(MediaRange(json.withParams(Map("Profile" -> "stable")))).value shouldBe
+      "application/json;profile=stable"
+    }
+
+    "Accept-Query preserves media-range parameters in Scala and Java construction" in {
+      // A generic HTTP parameter name does not have to be a Structured Field key in the model.
+      val params = Map("format+profile" -> "stable")
+      val range = MediaRange(MediaTypes.`application/json`.withParams(params))
+      `Accept-Query`(range).mediaRanges.map(_.params) shouldBe Seq(params)
+      val javaRanges = pekko.http.javadsl.model.headers.AcceptQuery.create(range).getMediaRanges().iterator()
+      javaRanges.next().getParams().get("format+profile") shouldBe "stable"
+      javaRanges.hasNext() shouldBe false
+    }
+
     "Accept-Query" in {
       "Accept-Query: " =!= `Accept-Query`(Seq.empty[MediaRange])
       // basic token form

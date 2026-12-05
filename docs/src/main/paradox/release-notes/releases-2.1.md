@@ -30,6 +30,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 ### Behavior Changes
 
+* HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
+  This happens before routing and does not require a directive or setting. Client request construction is unchanged;
+  supply an entity with the media type of the query instead of using an untyped request. See the
+  @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
+
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.
