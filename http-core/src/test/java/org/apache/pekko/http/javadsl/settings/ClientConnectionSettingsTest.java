@@ -97,6 +97,28 @@ public class ClientConnectionSettingsTest {
   }
 
   @Test
+  public void testLegacyConfigDefaultsHttp1FieldSectionSizeToUnlimited() {
+    String key = "max-http1-field-section-size";
+    String commonPath = "pekko.http.parsing." + key;
+    String serverPath = "pekko.http.server.parsing." + key;
+    String clientPath = "pekko.http.client.parsing." + key;
+    Config legacy =
+        ConfigFactory.defaultReference()
+            .withoutPath(commonPath)
+            .withoutPath(serverPath)
+            .withoutPath(clientPath);
+    assertFalse(legacy.hasPathOrNull(commonPath));
+    assertFalse(legacy.hasPathOrNull(serverPath));
+    assertFalse(legacy.hasPathOrNull(clientPath));
+    assertEquals(
+        Long.MAX_VALUE,
+        ServerSettings.create(legacy).getParserSettings().getMaxHttp1FieldSectionSize());
+    assertEquals(
+        Long.MAX_VALUE,
+        ClientConnectionSettings.create(legacy).getParserSettings().getMaxHttp1FieldSectionSize());
+  }
+
+  @Test
   public void testReadBackManagedWebSocketCompressionSetting() {
     ClientConnectionSettings original = ClientConnectionSettings.create("");
     ClientConnectionSettings enabled =
