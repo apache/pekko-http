@@ -13,12 +13,13 @@
 
 package org.apache.pekko.http.scaladsl
 
-import scala.concurrent.Future
+import scala.concurrent.{ ExecutionContext, Future }
 
 import org.apache.pekko
 import pekko.actor.ClassicActorSystemProvider
-import pekko.annotation.InternalApi
+import pekko.annotation.{ ApiMayChange, InternalApi }
 import pekko.event.LoggingAdapter
+import pekko.http.{ ContextualRequestBinding, ServerBindingContext }
 import pekko.http.scaladsl
 import pekko.http.scaladsl.Http.ServerBinding
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
@@ -116,6 +117,40 @@ trait ServerBuilder {
 }
 
 /**
+ * A server builder that can construct its request handler from its final binding context.
+ *
+ * Use `Http().newContextualServerAt` to opt into this capability. Ordinary
+ * server builders and existing `ServerBuilder` implementations do not need to support it.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+sealed trait ContextualServerBuilder extends ServerBuilder {
+  override def onInterface(interface: String): ContextualServerBuilder
+  override def onPort(port: Int): ContextualServerBuilder
+  override def logTo(log: LoggingAdapter): ContextualServerBuilder
+  override def withSettings(settings: ServerSettings): ContextualServerBuilder
+  override def adaptSettings(f: ServerSettings => ServerSettings): ContextualServerBuilder
+  override def enableHttps(context: HttpsConnectionContext): ContextualServerBuilder
+  override def withMaterializer(materializer: Materializer): ContextualServerBuilder
+
+  /**
+   * Calls the factory once at bind time with the builder's materializer and its execution context.
+   * Invokes the resulting request handler as `bind` normally does, without an extra executor submission.
+   */
+  def bindWithHandlerFactory(
+      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding]
+
+  /**
+   * Calls the factory once at bind time and submits handler entry to the supplied executor for each request.
+   * This does not move transport I/O or change execution contexts already chosen by the handler.
+   */
+  def bindWithHandlerFactory(
+      executionContext: ExecutionContext,
+      createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding]
+}
+
+/**
  * Internal API
  *
  * Use [[HttpExt.newServerAt]] to create a new server builder.
@@ -123,6 +158,10 @@ trait ServerBuilder {
 @InternalApi
 private[http] object ServerBuilder {
   def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
+    contextual(interface, port, system)
+
+  private[http] def contextual(interface: String, port: Int, system: ClassicActorSystemProvider)
+      : ContextualServerBuilder =
     Impl(
       interface,
       port,
@@ -139,16 +178,18 @@ private[http] object ServerBuilder {
       log: LoggingAdapter,
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
-      materializer: Materializer) extends ServerBuilder {
+      materializer: Materializer) extends ContextualServerBuilder {
     private val http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
-    def onInterface(newInterface: String): ServerBuilder = copy(interface = newInterface)
-    def onPort(newPort: Int): ServerBuilder = copy(port = newPort)
-    def logTo(newLog: LoggingAdapter): ServerBuilder = copy(log = newLog)
-    def withSettings(newSettings: ServerSettings): ServerBuilder = copy(settings = newSettings)
-    def adaptSettings(f: ServerSettings => ServerSettings): ServerBuilder = copy(settings = f(settings))
-    def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
-    def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
+    override def onInterface(newInterface: String): ContextualServerBuilder = copy(interface = newInterface)
+    override def onPort(newPort: Int): ContextualServerBuilder = copy(port = newPort)
+    override def logTo(newLog: LoggingAdapter): ContextualServerBuilder = copy(log = newLog)
+    override def withSettings(newSettings: ServerSettings): ContextualServerBuilder = copy(settings = newSettings)
+    override def adaptSettings(f: ServerSettings => ServerSettings): ContextualServerBuilder =
+      copy(settings = f(settings))
+    override def enableHttps(newContext: HttpsConnectionContext): ContextualServerBuilder = copy(context = newContext)
+    override def withMaterializer(newMaterializer: Materializer): ContextualServerBuilder =
+      copy(materializer = newMaterializer)
 
     def connectionSource(): Source[Http.IncomingConnection, Future[ServerBinding]] =
       http.bindImpl(interface, port, context, settings, log)
@@ -158,6 +199,20 @@ private[http] object ServerBuilder {
 
     def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
       http.bindAndHandleAsyncImpl(handler, interface, port, context, settings, parallelism = 0, log)(materializer)
+
+    override def bindWithHandlerFactory(
+        createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
+      val dispatcher = materializer.executionContext
+      bind(createHandler(new ServerBindingContext(system, materializer, dispatcher, dispatcher)))
+    }
+
+    override def bindWithHandlerFactory(
+        executionContext: ExecutionContext,
+        createHandler: ServerBindingContext => HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
+      val selected = ContextualRequestBinding.fromScala(executionContext)
+      val handler = createHandler(new ServerBindingContext(system, materializer, selected, selected))
+      bind(ContextualRequestBinding.schedule(handler, selected))
+    }
 
     def bindSync(handler: HttpRequest => HttpResponse): Future[ServerBinding] =
       bind(req => FastFuture.successful(handler(req)))

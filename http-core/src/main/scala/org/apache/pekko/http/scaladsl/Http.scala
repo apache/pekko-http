@@ -25,7 +25,7 @@ import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.actor._
-import pekko.annotation.{ DoNotInherit, InternalApi, InternalStableApi }
+import pekko.annotation.{ ApiMayChange, DoNotInherit, InternalApi, InternalStableApi }
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import pekko.http.impl.engine.client._
@@ -155,6 +155,16 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
    * @param port The port to bind to or `0` if the port should be automatically assigned.
    */
   def newServerAt(interface: String, port: Int): ServerBuilder = ServerBuilder(interface, port, system)
+
+  /**
+   * Creates a server builder that can construct its handler using the final binding's runtime context.
+   * Use this entry point only when the handler needs the context; ordinary bindings still use `newServerAt`.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def newContextualServerAt(interface: String, port: Int): ContextualServerBuilder =
+    ServerBuilder.contextual(interface, port, system)
 
   /**
    * Creates a [[pekko.stream.scaladsl.Source]] of [[pekko.http.scaladsl.Http.IncomingConnection]] instances which represents a prospective HTTP server binding
