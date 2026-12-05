@@ -81,6 +81,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
+* The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
+  zlib-wrapped member has not finished. This applies when decoding requests or responses.
+  The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
+  and `gzip` decoding are unchanged by this check ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
+
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
