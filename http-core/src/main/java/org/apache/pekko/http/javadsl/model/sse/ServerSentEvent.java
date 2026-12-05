@@ -18,13 +18,14 @@ package org.apache.pekko.http.javadsl.model.sse;
 
 import java.util.Optional;
 import java.util.OptionalInt;
+import org.apache.pekko.util.ByteString;
 import org.apache.pekko.util.OptionalUtil;
 import scala.Option;
 import scala.jdk.javaapi.OptionConverters;
 
 /**
- * Representation of a server-sent event. According to the specification, an empty data field
- * designates an event which is to be ignored which is useful for heartbeats.
+ * Representation of a server-sent event. By default Pekko HTTP ignores events with empty data on
+ * reception. This can be changed with {@code pekko.http.sse.emit-empty-events}.
  */
 public abstract class ServerSentEvent {
 
@@ -72,7 +73,7 @@ public abstract class ServerSentEvent {
    * Creates a {@link ServerSentEvent}.
    *
    * @param data data, may span multiple lines
-   * @param retry reconnection delay in milliseconds
+   * @param retry positive reconnection delay in milliseconds
    */
   public static ServerSentEvent create(String data, int retry) {
     return org.apache.pekko.http.scaladsl.model.sse.ServerSentEvent.apply(data, retry);
@@ -93,6 +94,16 @@ public abstract class ServerSentEvent {
         OptionConverters.toScala(type),
         OptionConverters.toScala(id),
         OptionalUtil.convertOptionalToScala(retry));
+  }
+
+  /**
+   * Returns this event's UTF-8 {@code text/event-stream} bytes as used by the SSE marshaller,
+   * including the terminating blank line.
+   *
+   * @since 2.1.0
+   */
+  public ByteString encode() {
+    return create(getData(), getEventType(), getId(), getRetry()).encode();
   }
 
   /** Data, may span multiple lines. */

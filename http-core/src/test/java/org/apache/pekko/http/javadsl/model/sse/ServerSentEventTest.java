@@ -18,6 +18,7 @@ package org.apache.pekko.http.javadsl.model.sse;
 
 import java.util.Optional;
 import java.util.OptionalInt;
+import org.apache.pekko.util.ByteString;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -59,6 +60,16 @@ public class ServerSentEventTest {
   public void createRetry() {
     final ServerSentEvent event = ServerSentEvent.create("data", 1000);
     Assertions.assertEquals(OptionalInt.of(1000), event.getRetry());
+  }
+
+  @Test
+  public void encode() {
+    final ServerSentEvent event =
+        ServerSentEvent.create(
+            "first\r\n second", Optional.empty(), Optional.of(""), OptionalInt.of(42));
+    final ByteString encoded = event.encode();
+    Assertions.assertEquals(
+        ByteString.fromString("data:first\r\ndata: second\nid:\nretry:42\n\n"), encoded);
   }
 
   @Test

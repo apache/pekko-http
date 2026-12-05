@@ -26,6 +26,7 @@ import pekko.http.scaladsl.server.Directives
 import pekko.http.scaladsl.testkit.RouteTest
 import pekko.http.scaladsl.testkit.TestFrameworkInterface.Scalatest
 import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.util.ByteString
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -37,11 +38,12 @@ final class EventStreamMarshallingSpec extends AnyWordSpec with Matchers with Ro
 
   "A source of ServerSentEvents" should {
     "be marshallable to a HTTP response" in {
-      val events = 1.to(666).map(n => ServerSentEvent(n.toString))
+      val events = List(ServerSentEvent("1"), ServerSentEvent("2\r\n 3"))
       val route = complete(Source(events))
       Get() ~> route ~> check {
         mediaType shouldBe `text/event-stream`
-        Await.result(responseEntity.dataBytes.runWith(Sink.seq), 3.seconds) shouldBe events.map(_.encode)
+        Await.result(responseEntity.dataBytes.runWith(Sink.seq), 3.seconds) shouldBe
+        Seq(ByteString("data:1\n\n"), ByteString("data:2\r\ndata: 3\n\n"))
       }
     }
   }
