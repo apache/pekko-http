@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.scaladsl.coding
 
-import java.util.zip.{ Deflater, Inflater }
+import java.util.zip.{ Deflater, Inflater, ZipException }
 
 import scala.annotation.tailrec
 
@@ -131,9 +131,20 @@ private[coding] class DeflateDecompressor(
 
       override def parse(reader: ByteStringParser.ByteReader): ParseResult[ByteString] = {
         cleanupInflater()
-        val inflater = examineAndBuildInflater(reader.remainingData)
+        val wrapped = isZlibWrapped(reader.remainingData)
+        val inflater = createInflater(!wrapped)
         currentInflater = inflater
-        ParseResult(None, new Inflate(inflater, noPostProcessing = true, ProbeWrapping))
+        val inflate = new Inflate(inflater, noPostProcessing = true, ProbeWrapping) {
+          // Raw DEFLATE is a legacy fallback; the nowrap inflater can require an extra byte at EOF.
+          override protected def requiresCompleteMemberAtEof: Boolean = wrapped
+
+          override def onTruncation(): Unit =
+            if (wrapped) failStage(new ZipException("Truncated DEFLATE stream"))
+            else super.onTruncation()
+        }
+        // No data is consumed and nothing is emitted here, so `inflate` always parses the same buffer next and
+        // decides whether the upstream may finish.
+        ParseResult(None, inflate)
       }
     }
 
@@ -151,10 +162,7 @@ private[coding] class DeflateDecompressor(
      * https://www.ietf.org/rfc/rfc1950.txt (wrap) and
      * https://www.ietf.org/rfc/rfc1951.txt (no-wrap)
      */
-    private def examineAndBuildInflater(bytes: ByteString): Inflater = {
-      val wrapped = (bytes.head & 0x0F) == 0x08
-      createInflater(!wrapped)
-    }
+    private def isZlibWrapped(bytes: ByteString): Boolean = (bytes.head & 0x0F) == 0x08
 
     startWith(ProbeWrapping)
   }
@@ -168,6 +176,7 @@ private[coding] abstract class DeflateDecompressorBase(maxBytesPerChunk: Int = D
   class Inflate(inflater: Inflater, noPostProcessing: Boolean, afterInflate: ParseStep[ByteString])
       extends ParseStep[ByteString] {
     protected def afterBytesRead(buffer: Array[Byte], offset: Int, length: Int): Unit = {}
+    protected def requiresCompleteMemberAtEof: Boolean = false
 
     override def canWorkWithPartialData = true
     override def parse(reader: ByteStringParser.ByteReader): ParseResult[ByteString] = {
@@ -180,8 +189,12 @@ private[coding] abstract class DeflateDecompressorBase(maxBytesPerChunk: Int = D
 
       if (read > 0) {
         afterBytesRead(buffer, 0, read)
-        val next = if (inflater.finished()) afterInflate else this
-        ParseResult(Some(ByteString.fromArray(buffer, 0, read)), next, noPostProcessing)
+        val finished = inflater.finished()
+        val next = if (finished) afterInflate else this
+        ParseResult(
+          Some(ByteString.fromArray(buffer, 0, read)),
+          next,
+          acceptUpstreamFinish = noPostProcessing && (finished || !requiresCompleteMemberAtEof))
       } else {
         if (inflater.finished()) ParseResult(None, afterInflate, noPostProcessing)
         else throw ByteStringParser.NeedMoreData
