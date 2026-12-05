@@ -119,6 +119,40 @@ opening a stream. No additional requests are pulled while waiting for capacity.
 The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
 or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
 
+## Peer-initiated connection retirement
+
+After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
+or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
+See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+
+After the old connection's response side drains, the managed client can send new requests on a replacement
+connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
+already dispatched on the old one: a request left without a response receives the usual
+`502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
+The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
+connection completion deadline applies.
+
+On a direct connection using the ordinary response-only API, a graceful `GOAWAY` stops new request admission.
+While accepted work drains, the client can keep the request input open so that stopping admission alone does
+not cut off a coupled response consumer. If a dispatched request is left without a final response, the direct connection
+still reports a connection-level failure. An application that couples entity consumption to that
+response stream can have its body processing interrupted by the failure. The drain deadline and
+explicit cancellation of the response stream or entity still apply.
+
+### Adapting streaming responses
+
+Use a `RequestResponseAssociation` to match each final response to the caller that submitted its request.
+Complete the adapter's header result once, then hand off its entity as a separate stream. A body
+completion, cancellation, or failure does not deliver a second response. Cancelling an entity stops
+consuming it; discarding it instead reads and drops its bytes.
+
+Connection retirement is not a request outcome. For a direct connection, settle only the callers still
+waiting for final headers when the outer response stream terminates. Keep entity consumption separate
+from that stream if a connection-level failure must not cancel work that already has a response.
+The managed client's `502 Bad Gateway` for a request without a response still carries its request
+association, but does not prove the request was unprocessed.
+
 ## Consuming responses after the peer closes
 
 When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still
@@ -212,6 +246,34 @@ Connection-specific headers set on the model are dropped with a warning when sen
 The `:authority` pseudo-header carries only the selected host and optional port. [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1)
 requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
 requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
+
+## Per-request results on a direct connection
+
+Use `http2WithResult()` for TLS or `http2WithPriorKnowledgeAndResult()` for cleartext HTTP/2
+when the same connection carries multiple requests and the caller needs a separate outcome for each request.
+When using these methods, send each request together with a caller-defined context. The result carries that
+same context, even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
+Java uses a `Pair` with an `HttpResponseResult` result.
+
+Before the client receives final response headers, a peer reset produces a failure for that request. If an
+admitted request's upload source fails, the result carries the source's original exception without converting it
+to a peer-reset exception. Both failures carry the original request context. An actual HTTP response, including a
+non-success status such as `429`, is still a response result.
+
+On graceful peer retirement, an admitted request excluded by the connection's processing boundary produces
+one failure with its original context, never a synthetic HTTP status. A real server response, including a
+`502 Bad Gateway`, is still a successful response result and carries the server's headers and entity.
+If a clean read EOF follows retirement before final headers arrive for an admitted request inside that
+boundary, the failure does **not** mean the peer did not process the request. Neither case replays a request.
+These rules do not promise a result for an element for which no stream was ever admitted.
+
+After a final response, the client does not emit a second result for that request. Read the response entity
+separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
+
+These methods do not retry requests. A caller that implements retries must decide whether a request can be
+safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
+support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
+if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
 
 ## Server-wide OPTIONS requests
 

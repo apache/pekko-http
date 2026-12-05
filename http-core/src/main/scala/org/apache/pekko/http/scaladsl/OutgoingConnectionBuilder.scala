@@ -14,11 +14,13 @@
 package org.apache.pekko.http.scaladsl
 
 import scala.concurrent.Future
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.{ ApiMayChange, DoNotInherit, InternalApi }
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.http2.OutgoingConnectionBuilderImpl
 import pekko.http.javadsl.{ OutgoingConnectionBuilder => JOutgoingConnectionBuilder }
 import pekko.http.scaladsl.Http.OutgoingConnection
 import pekko.http.scaladsl.model.HttpRequest
@@ -99,8 +101,35 @@ trait OutgoingConnectionBuilder {
   def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed]
 
   /**
+   * Opens one TLS HTTP/2 connection and returns each final response or per-request failure with its original context.
+   * Results can arrive out of order. Before final response headers, both a peer reset and an admitted request's
+   * upload-source failure can fail that request. An upload failure retains the source's original exception.
+   * Requests are not automatically retried.
+   * After a final response, no later failure produces a second result for that request. Read the response entity
+   * separately to observe body completion or failure. A connection-level failure can still fail this flow.
+   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = false)
+
+  /**
+   * Opens one cleartext HTTP/2 connection using prior knowledge, with the same result handling, retry behavior
+   * and telemetry restrictions as [[http2WithResult]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithPriorKnowledgeAndResult[T]()
+      : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = true)
+
+  /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
-   * Only applicable for `https()` and `http2()`, overrides `defaultHttpsContext`
+   * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
+   * Cleartext prior-knowledge connections do not use this context.
    */
   def withCustomHttpsConnectionContext(httpsConnectionContext: HttpsConnectionContext): OutgoingConnectionBuilder
 
