@@ -272,6 +272,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   def `delta-seconds` = rule { longNumberCappedAtIntMaxValue }
 
+  // Ignore decimal padding before the bounded number parser, leaving at least one digit.
+  def deltaSecondsWithLeadingZeros: Rule1[Long] = rule {
+    zeroOrMore('0' ~ &(CharacterClasses.DIGIT)) ~ `delta-seconds`
+  }
+
   // ******************************************************************************************
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3
   // ******************************************************************************************

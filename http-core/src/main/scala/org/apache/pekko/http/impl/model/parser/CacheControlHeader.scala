@@ -54,7 +54,7 @@ private[parser] trait CacheControlHeader { this: HeaderParser =>
 
   // The shared number rule also consumes OWS. Inside quotes, require the closing quote directly after the digits.
   private def cacheDeltaSeconds: Rule1[Long] = rule {
-    `delta-seconds` | DQUOTE ~ &(oneOrMore(DIGIT) ~ DQUOTE) ~ `delta-seconds` ~ DQUOTE
+    deltaSecondsWithLeadingZeros | DQUOTE ~ &(oneOrMore(DIGIT) ~ DQUOTE) ~ deltaSecondsWithLeadingZeros ~ DQUOTE
   }
 
   // Keep custom names intact and only treat ASCII case variants of a complete known token as modeled.
