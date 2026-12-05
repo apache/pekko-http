@@ -13,13 +13,18 @@
 
 package org.apache.pekko.http.javadsl.server
 
-import java.util.concurrent.CompletionStage
+import java.util.Objects.requireNonNull
+import java.util.concurrent.{ CompletionStage, Executor }
+
+import scala.concurrent.{ ExecutionContext, Future }
+import scala.jdk.FutureConverters._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ActorSystem
 import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.{ DoNotInherit, InternalApi }
+import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.HandlerProvider
 import pekko.http.javadsl.model.HttpRequest
 import pekko.http.javadsl.model.HttpResponse
@@ -67,6 +72,23 @@ trait Route extends HandlerProvider {
 
   def function(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]] =
     handler(system)
+
+  /**
+   * Converts this route to a handler that schedules route evaluation and supplies the given executor to its
+   * directives. This does not change transport I/O or application futures that use a different executor.
+   * Failures sent to the adapted execution context's `reportFailure` are logged by the actor system.
+   *
+   * @since 2.1.0
+   */
+  def function(system: ClassicActorSystemProvider, executor: Executor)
+      : Function[HttpRequest, CompletionStage[HttpResponse]] = {
+    val ec = ExecutionContext.fromExecutor(
+      requireNonNull(executor, "executor"),
+      cause => system.classicSystem.log.error(cause, "Java route execution context reported a failure"))
+    val adapted = server.Route.toFunction(delegate, ec)(system)
+    request => (adapted(request.asScala): Future[HttpResponse]).asJava
+  }
+
   def handler(system: ClassicActorSystemProvider): Function[HttpRequest, CompletionStage[HttpResponse]]
 
   /**
