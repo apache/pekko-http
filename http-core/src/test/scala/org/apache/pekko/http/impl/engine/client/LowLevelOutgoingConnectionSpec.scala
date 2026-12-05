@@ -1466,6 +1466,78 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    def withPendingStatus(settings: ClientConnectionSettings, allowsEntity: Boolean): ClientConnectionSettings = {
+      val pending = StatusCodes.custom(199, "Pending", "", isSuccess = false, allowsEntity = allowsEntity)
+      settings.withParserSettings(settings.parserSettings.withCustomStatusCodes(pending))
+    }
+
+    "wait for the final HTTP/1.1 response after a registered informational status" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = false)
+
+      val timeout = 3.seconds.dilated
+      requestsSub.sendNext(HttpRequest(method = HEAD, uri = "/report"))
+      expectWireData(
+        """HEAD /report HTTP/1.1
+          |Host: example.com
+          |User-Agent: pekko-http/test
+          |
+          |""")
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |X-Progress: preparing
+          |
+          |HTTP/1.1 200 OK
+          |Content-Length: 8
+          |
+          |""")
+
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.headers.exists(_.is("x-progress")) shouldBe false
+      headResponse.entity.contentLengthOption shouldEqual Some(8L)
+      headResponse.entity.dataBytes.runWith(Sink.seq).awaitResult(timeout) shouldBe empty
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Length: 5
+          |
+          |ready""")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("ready")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    "read the final HTTP/1.1 body after a registered informational status that allows an entity" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = true)
+
+      sendStandardRequest()
+      // The registered entity policy does not change the framing of a 1xx response.
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |
+          |HTTP/1.1 202 Accepted
+          |Content-Length: 4
+          |
+          |done""")
+
+      val response = expectResponse()
+      response.status shouldEqual StatusCodes.Accepted
+      val timeout = 3.seconds.dilated
+      response.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("done")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
     "reuse a connection after a HEAD response with chunked transfer metadata" in new TestSetup {
       val timeout = 3.seconds.dilated
       requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD, uri = "/report"))
