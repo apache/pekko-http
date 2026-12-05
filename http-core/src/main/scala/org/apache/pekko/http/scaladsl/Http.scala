@@ -38,7 +38,13 @@ import pekko.http.impl.settings.{ ConnectionPoolSetup, HostConnectionPoolSetup }
 import pekko.http.impl.util.StreamUtils
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.Host
-import pekko.http.scaladsl.model.ws.{ Message, WebSocketRequest, WebSocketUpgradeResponse }
+import pekko.http.scaladsl.model.ws.{
+  Message,
+  WebSocketClientSession,
+  WebSocketCommand,
+  WebSocketRequest,
+  WebSocketUpgradeResponse
+}
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings, ServerSettings }
 import pekko.http.scaladsl.util.FastFuture
 import pekko.stream.Attributes.CancellationStrategy
@@ -623,6 +629,21 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       .addAttributes(cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
 
   /**
+   * Constructs the command-based WebSocket client layer for a caller-provided transport.
+   *
+   * This layer, like [[webSocketClientLayer]], must only be materialized once. Received messages retain
+   * normal stream backpressure. The materialized session exposes the HTTP upgrade and peer Close separately.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionLayer(
+      request: WebSocketRequest,
+      settings: ClientConnectionSettings = ClientConnectionSettings(system),
+      log: LoggingAdapter = system.log): Http.WebSocketClientSessionLayer =
+    WebSocketClientBlueprint.withCommands(request, settings, log)
+      .addAttributes(cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
+
+  /**
    * Constructs a flow that once materialized establishes a WebSocket connection to the given Uri.
    *
    * The layer is not reusable and must only be materialized once.
@@ -632,7 +653,36 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       connectionContext: ConnectionContext = defaultClientHttpsContext,
       localAddress: Option[InetSocketAddress] = None,
       settings: ClientConnectionSettings = ClientConnectionSettings(system),
-      log: LoggingAdapter = system.log): Flow[Message, Message, Future[WebSocketUpgradeResponse]] = {
+      log: LoggingAdapter = system.log): Flow[Message, Message, Future[WebSocketUpgradeResponse]] =
+    joinWebSocketClientLayer(request, connectionContext, localAddress, settings, log) {
+      webSocketClientLayer(request, settings, log)
+    }
+
+  /**
+   * Connects to a WebSocket endpoint and accepts ordered data and Close commands.
+   *
+   * A local Close follows preceding messages, including streamed data, unless the peer has already closed
+   * or the stream has failed. The returned flow must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionFlow(
+      request: WebSocketRequest,
+      connectionContext: ConnectionContext = defaultClientHttpsContext,
+      localAddress: Option[InetSocketAddress] = None,
+      settings: ClientConnectionSettings = ClientConnectionSettings(system),
+      log: LoggingAdapter = system.log): Flow[WebSocketCommand, Message, WebSocketClientSession] =
+    joinWebSocketClientLayer(request, connectionContext, localAddress, settings, log) {
+      webSocketClientSessionLayer(request, settings, log)
+    }
+
+  private def joinWebSocketClientLayer[Outbound, Mat](
+      request: WebSocketRequest,
+      connectionContext: ConnectionContext,
+      localAddress: Option[InetSocketAddress],
+      settings: ClientConnectionSettings,
+      log: LoggingAdapter)(
+      layer: => BidiFlow[Outbound, SslTlsOutbound, SslTlsInbound, Message, Mat]): Flow[Outbound, Message, Mat] = {
     import request.uri
     require(uri.isAbsolute, s"WebSocket request URI must be absolute but was '$uri'")
 
@@ -648,9 +698,9 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     val host = uri.authority.host.address
     val port = uri.effectivePort
 
-    webSocketClientLayer(request, settings, log)
+    layer
       .join(_outgoingTlsConnectionLayer(host, port, settings.withLocalAddressOverride(localAddress), ctx, log))
-      // also added webSocketClientLayer but we want to make sure it covers the whole stack
+      // Also added to the client layer, but it must cover the whole stack.
       .addAttributes(cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
   }
 
@@ -810,6 +860,14 @@ object Http extends ExtensionId[HttpExt] with ExtensionIdProvider {
    */
   type WebSocketClientLayer =
     BidiFlow[Message, SslTlsOutbound, SslTlsInbound, Message, Future[WebSocketUpgradeResponse]]
+
+  /**
+   * The command-based client layer between the WebSocket session API and a caller-provided TLS layer.
+   *
+   * @since 2.1.0
+   */
+  type WebSocketClientSessionLayer =
+    BidiFlow[WebSocketCommand, SslTlsOutbound, SslTlsInbound, Message, WebSocketClientSession]
 
   /**
    * Represents a prospective HTTP server binding.

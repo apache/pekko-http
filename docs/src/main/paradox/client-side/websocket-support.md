@@ -182,6 +182,24 @@ Use an empty string for no reason. The reason must fit in 123 UTF-8 bytes. Use
 and the close-handshake timeout are unchanged.
 See [RFC 6455 §5.5.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5.1).
 
+## Controlling a client session
+
+The optional `webSocketClientSessionFlow` emits the usual inbound messages and accepts
+`WebSocketCommand.message` and `WebSocketCommand.close` on its outbound input. Use it when an application
+chooses a Close status and reason during the session rather than when building its connection settings.
+A Close command follows any earlier messages on the same stream, including all parts of an earlier streamed
+message. It ends application sending; later commands are not sent. If the command stream completes without
+a Close command, ordinary completion settings still apply. Use `WebSocketCommand.close()` to explicitly
+send a Close without a code or reason. While gracefully waiting for the peer's Close, the client
+replies to incoming Ping frames with Pong within the existing close timeout. Sending a Pong
+does not extend that timeout.
+
+The materialized session exposes the HTTP upgrade result separately from the first valid Close received
+from the peer. An absent peer result means that no valid Close was observed before the receiving side
+terminated. A Close with no status code is still an observed Close. The protocol-failure shutdown
+path does not report a peer Close. This is not a transport-termination signal and does not turn a
+normal message-stream completion into an exception.
+
 ## webSocketClientLayer
 
 Just like the @ref[Stand-Alone HTTP Layer Usage](connection-level.md#http-client-layer) for regular HTTP requests, the WebSocket layer can be used fully detached from the

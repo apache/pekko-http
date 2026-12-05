@@ -1207,6 +1207,45 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         netOut.expectComplete()
         netIn.expectCancellation()
       }
+      for (server <- Seq(false, true)) {
+        val role = if (server) "server" else "client"
+        s"reply to an in-flight Ping after normal application completion ($role)" in new TestSetup {
+          protected def serverSide: Boolean = server
+          override protected def closeTimeout: FiniteDuration = 10.seconds.dilated
+
+          try {
+            messageOut.sendComplete()
+            val close = expectNetworkData(if (server) 4 else 8)
+            if (server) close shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+            else {
+              close.take(2) shouldBe ByteString(0x88, 0x82)
+              ((close(6) ^ close(2)) & 0xFF) shouldBe 0x03
+              ((close(7) ^ close(3)) & 0xFF) shouldBe 0xE8
+            }
+
+            // The probe has captured our Close without delivering it to the peer, whose Ping was already in flight.
+            val ping =
+              if (server) ByteString(0x89, 0x81, 0x01, 0x23, 0x45, 0x67, 0x79)
+              else ByteString(0x89, 0x01, 0x78)
+            pushInput(ping)
+            val pong = expectNetworkData(if (server) 3 else 7)
+            if (server) pong shouldBe ByteString(0x8A, 0x01, 0x78)
+            else {
+              pong.take(2) shouldBe ByteString(0x8A, 0x81)
+              ((pong(6) ^ pong(2)) & 0xFF) shouldBe 0x78
+            }
+
+            pushInput(closeFrame(1000, mask = server))
+            expectComplete(messageIn)
+            if (!server) netIn.sendComplete()
+            netOut.expectComplete()
+            if (server) netIn.expectCancellation()
+          } finally {
+            messageIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
       "when user handler closes main stream and substream only afterwards" in new ServerTestSetup {
         // send half a message
         val pub = TestPublisher.manualProbe[ByteString]()

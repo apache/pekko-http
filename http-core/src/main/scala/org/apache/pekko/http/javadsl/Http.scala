@@ -593,6 +593,47 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
     }
 
   /**
+   * Connects to a WebSocket endpoint and accepts ordered data and Close commands, using default client settings.
+   * The returned flow must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionFlow(
+      request: WebSocketRequest): Flow[WebSocketCommand, Message, WebSocketClientSession] =
+    adaptWsSessionFlow(delegate.webSocketClientSessionFlow(request.asScala))
+
+  /**
+   * Connects to a WebSocket endpoint and accepts ordered data and Close commands.
+   * The returned flow must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionFlow(
+      request: WebSocketRequest,
+      connectionContext: ConnectionContext,
+      localAddress: Optional[InetSocketAddress],
+      settings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[WebSocketCommand, Message, WebSocketClientSession] =
+    adaptWsSessionFlow(
+      delegate.webSocketClientSessionFlow(request.asScala, connectionContext.asScala, localAddress.asScala,
+        settings.asScala, log))
+
+  /**
+   * Constructs the command-based WebSocket client layer for a caller-provided transport.
+   * The returned layer must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionLayer(
+      request: WebSocketRequest,
+      settings: ClientConnectionSettings,
+      log: LoggingAdapter)
+      : BidiFlow[WebSocketCommand, SslTlsOutbound, SslTlsInbound, Message, WebSocketClientSession] = {
+    val layer = delegate.webSocketClientSessionLayer(request.asScala, settings.asScala, log)
+    new BidiFlow(wsSessionAdapter.atopMat(layer)(Keep.right).mapMaterializedValue(adaptWsSession))
+  }
+
+  /**
    * Runs a single WebSocket conversation given a Uri and a flow that represents the client side of the
    * WebSocket conversation.
    *
@@ -715,6 +756,22 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
       : Flow[Message, Message, CompletionStage[WebSocketUpgradeResponse]] =
     Flow.fromGraph(JavaMapping.adapterBidiFlow[Message, sm.ws.Message, sm.ws.Message, Message].joinMat(wsLayer)(
       Keep.right).mapMaterializedValue(adaptWsUpgradeResponse _))
+
+  private def wsSessionAdapter
+      : stream.scaladsl.BidiFlow[WebSocketCommand, sm.ws.WebSocketCommand, sm.ws.Message, Message, NotUsed] =
+    stream.scaladsl.BidiFlow.fromFlows(
+      stream.scaladsl.Flow[WebSocketCommand].map(_.asScala),
+      stream.scaladsl.Flow[sm.ws.Message].map(Message.adapt))
+
+  private def adaptWsSessionFlow(
+      flow: stream.scaladsl.Flow[sm.ws.WebSocketCommand, sm.ws.Message, sm.ws.WebSocketClientSession])
+      : Flow[WebSocketCommand, Message, WebSocketClientSession] =
+    Flow.fromGraph(wsSessionAdapter.joinMat(flow)(Keep.right).mapMaterializedValue(adaptWsSession))
+
+  private def adaptWsSession(session: sm.ws.WebSocketClientSession): WebSocketClientSession =
+    new WebSocketClientSession(
+      adaptWsUpgradeResponse(session.upgradeResponse),
+      session.peerClose.map(close => Optional.ofNullable[WebSocketPeerClose](close.orNull))(ec).asJava)
 
   private def adaptWsFlow[Mat](javaFlow: Flow[? >: Message, ? <: Message, Mat])
       : stream.scaladsl.Flow[scaladsl.model.ws.Message, scaladsl.model.ws.Message, Mat] =

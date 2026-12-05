@@ -13,12 +13,14 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
+import scala.concurrent.{ Future, Promise }
 import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.event.Logging
+import pekko.http.scaladsl.model.ws.WebSocketPeerClose
 import Protocol.Opcode
 import pekko.stream.scaladsl.Flow
 import pekko.stream.stage._
@@ -34,10 +36,21 @@ import pekko.util.ByteString
 @InternalApi
 private[http] object FrameHandler {
 
-  def create(server: Boolean): Flow[FrameEventOrError, Output, NotUsed] =
-    Flow[FrameEventOrError].via(new HandlerStage(server))
+  private type PeerCloseObserver = Option[Promise[Option[WebSocketPeerClose]]]
+  private val noPeerCloseObserver = (None, NotUsed)
 
-  private class HandlerStage(server: Boolean) extends GraphStage[FlowShape[FrameEventOrError, Output]] {
+  def create(server: Boolean): Flow[FrameEventOrError, Output, NotUsed] =
+    Flow[FrameEventOrError].via(new HandlerStage[NotUsed](server, () => noPeerCloseObserver))
+
+  def createWithPeerClose(server: Boolean): Flow[FrameEventOrError, Output, Future[Option[WebSocketPeerClose]]] =
+    Flow.fromGraph(new HandlerStage[Future[Option[WebSocketPeerClose]]](server,
+      () => {
+        val observer = Promise[Option[WebSocketPeerClose]]()
+        (Some(observer), observer.future)
+      }))
+
+  private class HandlerStage[Mat](server: Boolean, materializeObserver: () => (PeerCloseObserver, Mat))
+      extends GraphStageWithMaterializedValue[FlowShape[FrameEventOrError, Output], Mat] {
 
     val in = Inlet[FrameEventOrError](Logging.simpleName(this) + ".in")
     val out = Outlet[Output](Logging.simpleName(this) + ".out")
@@ -45,12 +58,35 @@ private[http] object FrameHandler {
 
     override def toString: String = s"HandlerStage(server=$server)"
 
-    override def createLogic(attributes: Attributes): GraphStageLogic =
+    override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, Mat) = {
+      val (observer, mat) = materializeObserver()
+      (createLogic(observer), mat)
+    }
+
+    private def createLogic(peerCloseObserver: PeerCloseObserver): GraphStageLogic =
       new GraphStageLogic(shape) with OutHandler {
         setHandler(out, this)
         setHandler(in, IdleHandler)
 
         override def onPull(): Unit = pull(in)
+
+        override def postStop(): Unit =
+          peerCloseObserver.foreach { observer =>
+            val _ = observer.trySuccess(None)
+          }
+
+        private def parsePeerClose(data: ByteString): PeerClosed =
+          peerCloseObserver match {
+            case Some(observer) =>
+              FrameEventParser.foldCloseCode[PeerClosed](data)(
+                parsed => {
+                  val close = PeerClosed.fromCloseCode(parsed)
+                  val _ = observer.trySuccess(Some(new WebSocketPeerClose(close.code, close.reason)))
+                  close
+                },
+                PeerClosed.fromCloseCode)
+            case None => PeerClosed.parse(data)
+          }
 
         private object IdleHandler extends ControlFrameStartHandler {
           def setAndHandleFrameStartWith(newHandler: ControlFrameStartHandler, start: FrameStart): Unit = {
@@ -144,13 +180,13 @@ private[http] object FrameHandler {
           def handleControlFrame(opcode: Opcode, data: ByteString, nextHandler: InHandler): Unit = {
             setHandler(in, nextHandler)
             opcode match {
-              case Opcode.Ping => publishDirectResponse(FrameEvent.fullFrame(Opcode.Pong, None, data, fin = true))
+              case Opcode.Ping => push(out, PongReply(FrameEvent.fullFrame(Opcode.Pong, None, data, fin = true)))
               case Opcode.Pong =>
                 // ignore unsolicited Pong frame
                 pull(in)
               case Opcode.Close =>
                 setHandler(in, WaitForPeerTcpClose)
-                push(out, PeerClosed.parse(data))
+                push(out, parsePeerClose(data))
               case Opcode.Other(o) => closeWithCode(Protocol.CloseCodes.ProtocolError, "Unsupported opcode")
               case other           => failStage(
                   new IllegalStateException(
@@ -175,8 +211,6 @@ private[http] object FrameHandler {
             if (part.last) emitMultiple(out, Iterator(part, MessageEnd), () => setHandler(in, IdleHandler))
             else push(out, part)
 
-          def publishDirectResponse(frame: FrameStart): Unit = push(out, DirectAnswer(frame))
-
           override def onPush(): Unit = grab(in) match {
             case data: FrameData   => handleFrameData(data)
             case start: FrameStart => handleFrameStart(start)
@@ -186,8 +220,10 @@ private[http] object FrameHandler {
 
         private object CloseAfterPeerClosed extends InHandler {
           override def onPush(): Unit = grab(in) match {
-            case FrameStart(FrameHeader(Opcode.Close, _, length, _, _, _, _), data) =>
+            case FrameStart(header, data) if header.opcode == Opcode.Close =>
               setHandler(in, WaitForPeerTcpClose)
+              // The legacy protocol-failure path does not assemble a complete peer Close.
+              // It must not publish a status from a partially parsed frame.
               push(out, PeerClosed.parse(data))
             case _ => pull(in) // ignore all other data
           }
@@ -218,7 +254,10 @@ private[http] object FrameHandler {
   }
   object PeerClosed {
     def parse(data: ByteString): PeerClosed =
-      FrameEventParser.parseCloseCode(data) match {
+      fromCloseCode(FrameEventParser.parseCloseCode(data))
+
+    private[FrameHandler] def fromCloseCode(parsed: Option[(Int, String)]): PeerClosed =
+      parsed match {
         case Some((code, reason)) => PeerClosed(Some(code), reason)
         case None                 => PeerClosed(None)
       }
@@ -226,6 +265,9 @@ private[http] object FrameHandler {
 
   sealed trait BypassEvent extends Output
   final case class DirectAnswer(frame: FrameStart) extends BypassEvent
+
+  /** A response to the peer, not a synthetic keep-alive frame. */
+  final case class PongReply(frame: FrameStart) extends BypassEvent
   final case class ActivelyCloseWithCode(code: Option[Int], reason: String = "") extends MessagePart with BypassEvent {
     def isMessageEnd: Boolean = true
   }
