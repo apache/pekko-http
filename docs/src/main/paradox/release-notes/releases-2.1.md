@@ -55,7 +55,7 @@ are listed below.
 
 * Rendered `Accept` wildcard media ranges place the quality weight after all media-range parameters, as
   recommended by [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
-  Receiving either parameter order remains supported.
+  Receiving either parameter order remains supported ([PR1926](https://github.com/apache/pekko-http/pull/1926)).
 
 * For HTTP/1.1 `OPTIONS *`, the server now builds the effective URI from the request's Host field with an empty
   path and query, as specified by [RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3).
@@ -87,7 +87,7 @@ are listed below.
   @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection ([PR1766](https://github.com/apache/pekko-http/pull/1766)).
 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
-  Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
+  Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507), [PR1713](https://github.com/apache/pekko-http/pull/1713)).
 
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
@@ -101,7 +101,7 @@ are listed below.
 
 * When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
-  does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
+  does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8) ([PR1886](https://github.com/apache/pekko-http/pull/1886)).
 
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
@@ -118,7 +118,7 @@ are listed below.
 
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
   second on the same day (for example, `23:59:60` becomes `23:59:59`). The public `DateTime` type and
-  the interpretation of other date-valued fields, including cookie expiry, are unchanged.
+  the interpretation of other date-valued fields, including cookie expiry, are unchanged ([PR1771](https://github.com/apache/pekko-http/pull/1771)).
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
@@ -126,7 +126,7 @@ are listed below.
   requires a directive, so a raw field does not hide a later modeled field in typed lookup ([PR1747](https://github.com/apache/pekko-http/pull/1747)).
 
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
-  The typed `Content-Encoding` header still requires at least one coding.
+  The typed `Content-Encoding` header still requires at least one coding ([PR1884](https://github.com/apache/pekko-http/pull/1884)).
 
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
@@ -215,6 +215,13 @@ are listed below.
 
 * `ContentRange.Other.isOther()` now returns `true` ([PR1883](https://github.com/apache/pekko-http/pull/1883)).
 
+* HTTP/2 client: a request with a known-empty entity only gets an automatic `content-length: 0` when its method
+  expects content, as the HTTP/1.1 renderer already does. Empty `GET`, `HEAD` and `DELETE` requests are sent
+  without `content-length`; an empty `POST` still carries it ([PR1888](https://github.com/apache/pekko-http/pull/1888)).
+
+* A range request with a suffix range for a representation that is known to be empty is answered with the
+  original empty `200 OK` response, without `Content-Range`, instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
+
 ### Additions
 
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with
@@ -234,6 +241,8 @@ are listed below.
   was fixed at 3 seconds ([PR1486](https://github.com/apache/pekko-http/pull/1486)).
 * WebSocket server: the close code and reason sent when the handler completes can be customized
   ([PR1636](https://github.com/apache/pekko-http/pull/1636)).
+* WebSocket client: the close code and reason sent when the outgoing messages complete normally can be set
+  with `WebSocketSettings.withClientCompletionClose`. The default stays `1000` without a reason ([PR1830](https://github.com/apache/pekko-http/pull/1830)).
 * A typed `partitioned` flag on `HttpCookie` for cookies with the `Partitioned` attribute ([PR1562](https://github.com/apache/pekko-http/pull/1562)).
 * A typed `Content-Language` header model ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
 * `ContentTypeResolver.withExtensions` maps additional file extensions to media types for the file and
@@ -286,6 +295,9 @@ are listed below.
 * Free stream capacity as soon as an entity is cancelled, send `RST_STREAM` before a reset stream is closed,
   and write the final response bytes before the connection completes ([PR1423](https://github.com/apache/pekko-http/pull/1423), [PR1540](https://github.com/apache/pekko-http/pull/1540), [PR1455](https://github.com/apache/pekko-http/pull/1455)).
 * Measure the ping timeout with elapsed time rather than by counting timer callbacks ([PR1462](https://github.com/apache/pekko-http/pull/1462)).
+* Server: return connection-level receive window credit when a request entity with buffered data is discarded,
+  instead of waiting for a later DATA frame ([PR1662](https://github.com/apache/pekko-http/pull/1662)).
+* Reject an attempt to reparent the root of the priority tree, leaving the tree unchanged ([PR1674](https://github.com/apache/pekko-http/pull/1674)).
 
 #### WebSocket
 
@@ -311,6 +323,8 @@ are listed below.
 * `Cache-Control`: parse directive names case-insensitively and accept quoted decimal arguments
   ([PR1733](https://github.com/apache/pekko-http/pull/1733), [PR1744](https://github.com/apache/pekko-http/pull/1744)).
 * `Link`: parse parameter names case-insensitively and accept a quoted `hreflang` ([PR1755](https://github.com/apache/pekko-http/pull/1755)).
+* `Link`: escape quotes and backslashes in a rendered `title`, and quote a `media` value that is not a token
+  ([PR1897](https://github.com/apache/pekko-http/pull/1897)).
 * `TE`: keep the weight of a transfer coding ([PR1767](https://github.com/apache/pekko-http/pull/1767)).
 * `Retry-After`: parse a zero-padded number of seconds ([PR1721](https://github.com/apache/pekko-http/pull/1721)).
 * Range units: recognize `bytes` and `none` case-insensitively ([PR1739](https://github.com/apache/pekko-http/pull/1739)).
@@ -327,6 +341,10 @@ are listed below.
 * `conditional` with only a `Last-Modified`: an `If-None-Match` header now takes precedence over
   `If-Modified-Since`, as specified by RFC 9110 §13.2.2 ([PR1868](https://github.com/apache/pekko-http/pull/1868), [PR1881](https://github.com/apache/pekko-http/pull/1881)).
 * Release every inflater when a deflate or gzip decoding stream stops ([PR1915](https://github.com/apache/pekko-http/pull/1915)).
+* Range requests: resolve the end of a byte range against the entity length before converting it to an
+  exclusive offset, so that a range ending at `Long.MaxValue` no longer overflows ([PR1979](https://github.com/apache/pekko-http/pull/1979)).
+* Java server builder: a route bound with a custom materializer now runs with that materializer rather than
+  the system materializer ([PR1940](https://github.com/apache/pekko-http/pull/1940)).
 * Report an out-of-range WebSocket `close-timeout` as a `ConfigurationException` that names the setting
   ([PR1486](https://github.com/apache/pekko-http/pull/1486)).
 
@@ -338,6 +356,11 @@ are listed below.
 * HPACK: shorter static table lookups and coalesced table size updates ([PR1550](https://github.com/apache/pekko-http/pull/1550), [PR1438](https://github.com/apache/pekko-http/pull/1438)).
 * Avoid list copies when aggregating repeated query parameters ([PR1444](https://github.com/apache/pekko-http/pull/1444)).
 * spray-json: avoid a `ByteString` copy when parsing ([PR1891](https://github.com/apache/pekko-http/pull/1891)).
+* XML unmarshalling: decode the entity without first copying its bytes into an array ([PR1936](https://github.com/apache/pekko-http/pull/1936)).
+* HTTP/1.1: do not reserve buffer space for the payload when rendering a chunk ([PR1938](https://github.com/apache/pekko-http/pull/1938)).
+* HTTP/2 server: avoid an extra dispatch when the handler's response `Future` is already completed
+  ([PR1081](https://github.com/apache/pekko-http/pull/1081)).
+* `Uri`: parse a raw query string once when it is replaced on an existing `Uri` ([PR1935](https://github.com/apache/pekko-http/pull/1935)).
 
 ### Dependency Changes
 

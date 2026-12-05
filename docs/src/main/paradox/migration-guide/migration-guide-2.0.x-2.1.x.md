@@ -61,6 +61,8 @@ attention when upgrading. The @ref:[2.1 release notes](../release-notes/releases
   pick an excluded charset ([PR1766](https://github.com/apache/pekko-http/pull/1766)).
 * With `conditional` and range support, a date-form `If-Range` has to match `Last-Modified` exactly for a
   partial response ([PR1925](https://github.com/apache/pekko-http/pull/1925)).
+* A suffix range request for a representation that is known to be empty gets the empty `200 OK` response
+  instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
 
 ### Stricter input validation
 
@@ -79,6 +81,8 @@ Peers that send the following now get an error where 2.0.x accepted the message:
   ASCII (Punycode) form ([PR1539](https://github.com/apache/pekko-http/pull/1539)).
 * Explicitly decoding a response with a built-in coder removes only the matching outermost content coding, and
   leaves the response unchanged when the coder does not match ([PR1713](https://github.com/apache/pekko-http/pull/1713)).
+* The HTTP/2 client no longer adds `content-length: 0` to an empty `GET`, `HEAD` or `DELETE` request, as is
+  already the case for HTTP/1.1 ([PR1888](https://github.com/apache/pekko-http/pull/1888)).
 
 ## Configuration changes
 
