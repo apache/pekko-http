@@ -68,7 +68,7 @@ private[http] object WebSocketClientBlueprint {
     LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes).reversed
       .atop(simpleTls)
       .atopMat(handshake(request, settings, log, managedCompression))(Keep.right)
-      .atop(WebSocket.framing)
+      .atop(WebSocket.framing(settings.websocketSettings.maxInboundFramePayloadLength))
       .atop(withCompletionClose(stack, settings))
       .reversed
   }

@@ -21,11 +21,12 @@ import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
-import pekko.http.impl.engine.ws.FrameHandler.{ PeerClosed, UserHandlerCompleted }
+import pekko.http.impl.engine.ws.FrameHandler.{ PeerClosed, UserHandlerCompleted, UserHandlerErredOut }
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.testkit.{ CallingThreadDispatcher, ExplicitlyTriggeredScheduler, PekkoSpec, TestDuration }
+import pekko.util.ByteString
 
 class FrameOutHandlerSpec extends PekkoSpec(s"""
   pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}"
@@ -79,6 +80,72 @@ class FrameOutHandlerSpec extends PekkoSpec(s"""
         peerReply.trySuccess(None)
         transportEof.trySuccess(None)
       }
+    }
+
+    for ((notification, fromHandler) <- Seq("handler failure" -> true, "upstream failure" -> false)) {
+      s"send one 1009 close on a local frame limit $notification" in assertAllStagesStopped {
+        val limit = new FramePayloadLimitExceeded(126L, 125L)
+        val events: Source[FrameOutHandler.Input, ?] =
+          if (fromHandler) Source.single(UserHandlerErredOut(limit))
+          else Source.failed(limit)
+        val output = events.via(FrameOutHandler.create(serverSide = false, 100.millis, log)).runWith(Sink.seq)
+
+        val frames = Await.result(output, 3.seconds.dilated)
+        frames.size shouldBe 1
+        frames.head.header.opcode shouldBe Protocol.Opcode.Close
+        frames.head.data.take(2) shouldBe ByteString(0x03, 0xF1)
+      }
+    }
+
+    "not send a second close when a local frame limit is reported after normal close" in assertAllStagesStopped {
+      type Input = FrameOutHandler.Input
+      val waitingForPeer = Promise[Unit]()
+      val upstreamCompletion = Promise[Option[(Int, Input)]]()
+      val output = Source
+        .unfoldAsync[Int, Input](0) {
+          case 0 => Future.successful(Some((1, UserHandlerCompleted)))
+          case _ =>
+            // The fused handler requests this item after emitting the original Close.
+            waitingForPeer.success(())
+            upstreamCompletion.future
+        }
+        .via(FrameOutHandler.create(serverSide = false, 100.millis, log))
+        .runWith(Sink.seq)
+
+      try {
+        Await.result(waitingForPeer.future, 3.seconds.dilated)
+        upstreamCompletion.failure(new FramePayloadLimitExceeded(126L, 125L))
+        val frames = Await.result(output, 3.seconds.dilated)
+        frames.size shouldBe 1
+        frames.head.header.opcode shouldBe Protocol.Opcode.Close
+        frames.head.data shouldBe ByteString(0x03, 0xE8)
+      } finally upstreamCompletion.trySuccess(None)
+    }
+
+    "preserve an already selected peer close reply on a local frame limit notification" in assertAllStagesStopped {
+      type Input = FrameOutHandler.Input
+      val replySelected = Promise[Unit]()
+      val upstreamCompletion = Promise[Option[(Int, Input)]]()
+      val output = Source
+        .unfoldAsync[Int, Input](0) {
+          case 0 => Future.successful(Some((1, PeerClosed(Some(1001), "peer leaving"))))
+          case _ =>
+            // The fused handler requests this item only after selecting its reply to the peer.
+            replySelected.success(())
+            upstreamCompletion.future
+        }
+        .via(FrameOutHandler.create(serverSide = false, 100.millis, log))
+        .runWith(Sink.seq)
+
+      try {
+        Await.result(replySelected.future, 3.seconds.dilated)
+        // The parser reports its local limit using this failure type; no peer frame is parsed in this test.
+        upstreamCompletion.failure(new FramePayloadLimitExceeded(126L, 125L))
+        val frames = Await.result(output, 3.seconds.dilated)
+        frames.size shouldBe 1
+        frames.head.header.opcode shouldBe Protocol.Opcode.Close
+        frames.head.data shouldBe (ByteString(0x03, 0xE9) ++ ByteString("peer leaving"))
+      } finally upstreamCompletion.trySuccess(None)
     }
   }
 }
