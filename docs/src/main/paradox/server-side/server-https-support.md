@@ -140,11 +140,15 @@ Java
 
 The list of named groups and the `tls13Only` flag give you two policies:
 
- * **Prefer ML-KEM.** With @scala[`PreferMlKemGroups`]@java[`PREFER_ML_KEM_GROUPS`] and `tls13Only` off, ML-KEM is
-   used whenever the peer supports it. A peer without ML-KEM, or one that only supports TLS 1.2, can still connect
-   and then uses a classical key exchange.
+ * **Prefer ML-KEM.** With @scala[`PreferMlKemGroups`]@java[`PREFER_ML_KEM_GROUPS`] and `tls13Only` off, the
+   example server selects an ML-KEM group whenever the client offers one that the server has enabled and the
+   connection uses TLS 1.3. A client without ML-KEM, or one that only supports TLS 1.2, can still connect and then
+   uses a classical key exchange. A client with this policy only advertises a preference: it offers the ML-KEM
+   groups first, and a server that supports them may still select a classical group that both sides have enabled.
+   This policy is therefore not a guarantee that ML-KEM is used.
  * **Require ML-KEM.** With @scala[`MlKemGroups`]@java[`ML_KEM_GROUPS`] and `tls13Only` on, the handshake with any
-   peer that does not support TLS 1.3 with one of the ML-KEM groups fails.
+   peer that does not support TLS 1.3 with one of the ML-KEM groups fails. This is the policy to use, on the server
+   or on the client, when you need the guarantee.
 
 The order of the list matters, and it works differently on the two sides:
 
@@ -209,12 +213,16 @@ Java
 
  * Create the trust managers with the `TrustManagerFactory` of Conscrypt, as the example does. With the trust
    managers of the JDK's own provider, TLS 1.3 handshakes fail.
- * Like Bouncy Castle, Conscrypt only matches a host name against the subject alternative names of a certificate.
+ * By default, the tested version of Conscrypt only matches a host name against the subject alternative names of a
+   certificate, like Bouncy Castle does. The client example leaves endpoint identification enabled and does not
+   change this default. A hybrid key exchange does not replace this check: the server is still authenticated by its
+   certificate.
  * This example uses the default groups of Conscrypt, which prefer ML-KEM and do not require it: a peer that only
    offers classical groups still connects. The example cannot set a policy for a single `SSLEngine` on JDK 17,
    because the standard API for that, `SSLParameters.setNamedGroups`, needs JDK 20 or later.
- * Conscrypt also reads the `jdk.tls.namedGroups` system property when an engine has no groups of its own, on any
-   JDK. That is a setting for the whole process, which the other JSSE providers in it read as well, so it is a
+ * Separately from that API, the tested version of Conscrypt reads the `jdk.tls.namedGroups` system property when
+   an engine has no groups of its own, on any JDK. That is a setting for the whole process. It also affects any
+   other JSSE provider in the process that honors the property, and providers are not required to, so it is a
    deployment decision rather than something an example can set for you.
  * `conscrypt-openjdk-uber` contains native code for several platforms. See the Conscrypt documentation for the
    artifacts of single platforms and for the JVM options that native code needs on recent JDKs.

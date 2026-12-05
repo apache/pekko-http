@@ -104,12 +104,6 @@ object Dependencies {
       val scalatestplusScalacheck = "org.scalatestplus" %% "scalacheck-1-19" % (scalaTestVersion + ".0") % "test"
       val scalatestplusJUnit = "org.scalatestplus" %% "junit-4-13" % (scalaTestVersion + ".0") % "test"
       val classGraph = "io.github.classgraph" % "classgraph" % classGraphVersion % "test"
-
-      // for the ML-KEM key exchange examples, which run as tests
-      val bcprov = "org.bouncycastle" % "bcprov-jdk18on" % bouncyCastleVersion % "test"
-      val bctls = "org.bouncycastle" % "bctls-jdk18on" % bouncyCastleVersion % "test"
-      val bcpkix = "org.bouncycastle" % "bcpkix-jdk18on" % bouncyCastleVersion % "test"
-      val conscrypt = "org.conscrypt" % "conscrypt-openjdk-uber" % conscryptVersion % "test"
       val zstdJni = Compile.zstdJni % "test"
 
       // HTTP/2
