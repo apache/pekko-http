@@ -13,15 +13,16 @@
 
 package org.apache.pekko.http.javadsl
 
-import java.util.concurrent.CompletionStage
+import java.util.concurrent.{ CompletionStage, Executor }
 
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ ExecutionContext, Future }
 import scala.jdk.FutureConverters._
 
 import org.apache.pekko
 import pekko.actor.ClassicActorSystemProvider
-import pekko.annotation.InternalApi
+import pekko.annotation.{ ApiMayChange, InternalApi }
 import pekko.event.LoggingAdapter
+import pekko.http.{ ContextualRequestBinding, ServerBindingContext }
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.javadsl.settings.ServerSettings
@@ -135,6 +136,44 @@ trait ServerBuilder {
 }
 
 /**
+ * A server builder that can construct its request handler from its final binding context.
+ *
+ * Use `Http.get(system).newContextualServerAt` to opt into this capability. Ordinary
+ * server builders and existing `ServerBuilder` implementations do not need to support it.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+sealed trait ContextualServerBuilder extends ServerBuilder {
+  override def onInterface(interface: String): ContextualServerBuilder
+  override def onPort(port: Int): ContextualServerBuilder
+  override def logTo(log: LoggingAdapter): ContextualServerBuilder
+  override def withSettings(settings: ServerSettings): ContextualServerBuilder
+  override def adaptSettings(f: Function[ServerSettings, ServerSettings]): ContextualServerBuilder
+  override def enableHttps(context: HttpsConnectionContext): ContextualServerBuilder
+  override def withMaterializer(materializer: Materializer): ContextualServerBuilder
+
+  /**
+   * Calls the factory once at bind time with the builder's materializer and its execution context.
+   * Invokes the resulting request handler as `bind` normally does, without an extra executor submission.
+   */
+  def bindWithHandlerFactory(
+      createHandler: Function[
+        ? >: ServerBindingContext,
+        ? <: Function[? >: HttpRequest, ? <: CompletionStage[? <: HttpResponse]]]): CompletionStage[ServerBinding]
+
+  /**
+   * Calls the factory once at bind time and submits handler entry to the supplied executor for each request.
+   * This does not move transport I/O or change execution contexts already chosen by the handler.
+   */
+  def bindWithHandlerFactory(
+      executor: Executor,
+      createHandler: Function[
+        ? >: ServerBindingContext,
+        ? <: Function[? >: HttpRequest, ? <: CompletionStage[? <: HttpResponse]]]): CompletionStage[ServerBinding]
+}
+
+/**
  * A HandlerProvider can provide an asynchronous request handler given an ClassicActorSystemProvider.
  *
  * The main use case for this class is to enable passing a Route to ServerBuilder.bind().
@@ -152,6 +191,10 @@ private[http] trait MaterializerAwareHandlerProvider extends HandlerProvider {
 
 object ServerBuilder {
   private[http] def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
+    contextual(interface, port, system)
+
+  private[http] def contextual(interface: String, port: Int, system: ClassicActorSystemProvider)
+      : ContextualServerBuilder =
     Impl(
       interface, port,
       scaladsl.HttpConnectionContext,
@@ -167,23 +210,57 @@ object ServerBuilder {
       log: LoggingAdapter,
       settings: ServerSettings,
       system: ClassicActorSystemProvider,
-      materializer: Materializer) extends ServerBuilder {
+      materializer: Materializer) extends ContextualServerBuilder {
     private implicit def executionContext: ExecutionContext = system.classicSystem.dispatcher
     private def http: scaladsl.HttpExt = scaladsl.Http(system.classicSystem)
 
-    def onInterface(newInterface: String): ServerBuilder = copy(interface = newInterface)
-    def onPort(newPort: Int): ServerBuilder = copy(port = newPort)
-    def logTo(newLog: LoggingAdapter): ServerBuilder = copy(log = newLog)
-    def withSettings(newSettings: ServerSettings): ServerBuilder = copy(settings = newSettings)
-    def adaptSettings(f: Function[ServerSettings, ServerSettings]): ServerBuilder = copy(settings = f(settings))
-    def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
-    def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
+    override def onInterface(newInterface: String): ContextualServerBuilder = copy(interface = newInterface)
+    override def onPort(newPort: Int): ContextualServerBuilder = copy(port = newPort)
+    override def logTo(newLog: LoggingAdapter): ContextualServerBuilder = copy(log = newLog)
+    override def withSettings(newSettings: ServerSettings): ContextualServerBuilder = copy(settings = newSettings)
+    override def adaptSettings(f: Function[ServerSettings, ServerSettings]): ContextualServerBuilder =
+      copy(settings = f(settings))
+    override def enableHttps(newContext: HttpsConnectionContext): ContextualServerBuilder = copy(context = newContext)
+    override def withMaterializer(newMaterializer: Materializer): ContextualServerBuilder =
+      copy(materializer = newMaterializer)
+
+    private def bindHandler(handler: sm.HttpRequest => Future[sm.HttpResponse]): CompletionStage[ServerBinding] =
+      http.bindAndHandleAsyncImpl(
+        handler, interface, port, context.asScala, settings.asScala, parallelism = 0, log = log)(materializer)
+        .map(new ServerBinding(_)).asJava
 
     def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] =
-      http.bindAndHandleAsyncImpl(
-        handler.apply(_).asScala.map(_.asScala),
-        interface, port, context.asScala, settings.asScala, parallelism = 0, log = log)(materializer)
-        .map(new ServerBinding(_)).asJava
+      bindHandler(handler.apply(_).asScala.map(_.asScala))
+
+    override def bindWithHandlerFactory(
+        createHandler: Function[
+          ? >: ServerBindingContext,
+          ? <: Function[? >: HttpRequest, ? <: CompletionStage[? <: HttpResponse]]]): CompletionStage[ServerBinding] = {
+      val dispatcher = materializer.executionContext
+      val handler = createHandler.apply(new ServerBindingContext(system, materializer, dispatcher, dispatcher))
+      bindHandler(asScalaContextualHandler(handler))
+    }
+
+    override def bindWithHandlerFactory(
+        executor: Executor,
+        createHandler: Function[
+          ? >: ServerBindingContext,
+          ? <: Function[? >: HttpRequest, ? <: CompletionStage[? <: HttpResponse]]]): CompletionStage[ServerBinding] = {
+      val selected =
+        ContextualRequestBinding.fromJava(executor, cause => log.error(cause, "Unhandled request executor failure"))
+      val handler = createHandler.apply(new ServerBindingContext(system, materializer, selected, executor))
+      bindHandler(ContextualRequestBinding.schedule(asScalaContextualHandler(handler), selected))
+    }
+
+    // The response model conversion does not invoke user code or need a dispatcher hop.
+    private def asScalaContextualHandler(
+        handler: Function[? >: HttpRequest, ? <: CompletionStage[? <: HttpResponse]])
+        : sm.HttpRequest => Future[sm.HttpResponse] =
+      request => {
+        val response: CompletionStage[? <: HttpResponse] = handler.apply(request)
+        val scalaResponse: Future[HttpResponse] = response.asScala
+        scalaResponse.map(_.asScala)(ExecutionContext.parasitic)
+      }
 
     def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = {
       val handler = handlerProvider match {
