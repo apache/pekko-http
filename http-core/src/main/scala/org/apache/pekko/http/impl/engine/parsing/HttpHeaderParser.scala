@@ -655,7 +655,8 @@ private[http] object HttpHeaderParser {
 
     if (ix < limit)
       byteChar(input, ix) match {
-        case '\t'                                                               => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
+        case '\t' =>
+          scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
         case c @ ('\r' | '\n') if c == '\n' || byteAt(input, ix + 1) == LF_BYTE =>
           val next = if (c == '\n') ix + 1 else ix + 2
           val endOfValue = !WSP(byteChar(input, next))
