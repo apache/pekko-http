@@ -19,8 +19,6 @@ import java.util.Arrays.copyOf
 
 import scala.annotation.tailrec
 
-import org.parboiled2.CharPredicate
-
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
@@ -627,18 +625,21 @@ private[http] object HttpHeaderParser {
     val nextLineStart = lf + 1
     val hasCompleteUnfoldedLine = lf >= 0 && end < limit && nextLineStart < input.length &&
       !WSP(byteChar(input, nextLineStart))
-    if (hasCompleteUnfoldedLine && allPlainAscii(input, start, end)) (trimHeaderValue(input, start, end), nextLineStart)
+    if (hasCompleteUnfoldedLine && allPrintable(input, start, end)) (trimHeaderValue(input, start, end), nextLineStart)
     else scanHeaderValue(hhp, input, start, limit, log, mode)()
   }
 
   /**
-   * Checks whether the byte range contains only printable ASCII.
-   * In JMH, slicing and iterating allocated less for contiguous cache misses than a direct tail-recursive scan,
-   * but allocated more and reduced throughput for fragmented input. A tail-recursive scan or loop over the
-   * original range can avoid creating a composite slice and its iterators.
+   * Scans the original byte range for printable ASCII. In JMH, applying
+   * `CharPredicate.Printable` via `slice(...).forall` increased allocation and reduced
+   * throughput on fragmented input, which needs a composite slice and per-fragment iterators.
    */
-  private def allPlainAscii(input: ByteString, start: Int, end: Int): Boolean =
-    input.slice(start, end).forall(byte => CharPredicate.Printable(byte.toChar))
+  @tailrec private def allPrintable(input: ByteString, start: Int, end: Int): Boolean =
+    if (start >= end) true
+    else {
+      val byte = input(start)
+      byte >= ' ' && byte <= '~' && allPrintable(input, start + 1, end)
+    }
 
   @tailrec private def trimHeaderValue(input: ByteString, start: Int, end: Int): String =
     if (start == end) ""
