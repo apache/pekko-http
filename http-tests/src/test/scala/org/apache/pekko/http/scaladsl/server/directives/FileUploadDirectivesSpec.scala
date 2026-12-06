@@ -14,7 +14,7 @@
 package org.apache.pekko.http.scaladsl.server.directives
 
 import java.io.File
-import java.nio.file.{ Files, Path }
+import java.nio.file.{ Files, NoSuchFileException, Path }
 import java.util.Comparator
 
 import scala.concurrent.{ Await, Future }
@@ -24,8 +24,9 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.http.scaladsl.model.{ Multipart, _ }
-import pekko.http.scaladsl.server.{ MissingFormFieldRejection, Route, RoutingSpec }
+import pekko.http.scaladsl.server.{ ExceptionHandler, MissingFormFieldRejection, Route, RoutingSpec }
 import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.stream.IOOperationIncompleteException
 import pekko.stream.scaladsl.Source
 import pekko.testkit._
 import pekko.util.ByteString
@@ -60,6 +61,12 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
         responseAs[String] shouldEqual s"$SmallFileInfo stored at $destination"
         Files.isRegularFile(destination) shouldEqual true
         ByteString.fromArray(Files.readAllBytes(destination)) shouldEqual payload
+      }
+    }
+
+    "propagate the I/O failure when the destination cannot be opened" in {
+      checkMissingDestination { file =>
+        storeUploadedFile(SmallFileInfo.fieldName, _ => file) { (_, _) => complete(StatusCodes.OK) }
       }
     }
 
@@ -133,6 +140,12 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
         responseAs[String] shouldEqual s"$SmallFileInfo stored at $destination"
         Files.isRegularFile(destination) shouldEqual true
         ByteString.fromArray(Files.readAllBytes(destination)) shouldEqual payload
+      }
+    }
+
+    "propagate the I/O failure when the destination cannot be opened" in {
+      checkMissingDestination { file =>
+        storeUploadedFiles(SmallFileInfo.fieldName, _ => file) { _ => complete(StatusCodes.OK) }
       }
     }
 
@@ -571,6 +584,18 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
     }
 
   }
+
+  private def checkMissingDestination(routeFor: File => Route): Unit =
+    withTempDirectory { directory =>
+      val destination = directory.resolve("missing-directory").resolve("upload.dat")
+      val handleFailure = handleExceptions(ExceptionHandler {
+        case e: IOOperationIncompleteException if e.getCause.isInstanceOf[NoSuchFileException] =>
+          complete(StatusCodes.ServiceUnavailable)
+      })
+      Post("/", smallFileUpload("strict", ByteString("x"))) ~> handleFailure(routeFor(destination.toFile)) ~> check {
+        status shouldEqual StatusCodes.ServiceUnavailable
+      }
+    }
 
   private def smallFileUpload(entityType: String, payload: ByteString): Multipart.FormData = {
     val contentType = SmallFileInfo.contentType
