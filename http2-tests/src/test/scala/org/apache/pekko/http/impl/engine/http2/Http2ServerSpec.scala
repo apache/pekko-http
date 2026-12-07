@@ -2241,6 +2241,79 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         // also complete stream 1
         sendDataAndExpectOnNet(entity1DataOut, 1, "", endStream = true)
       })
+      "keep a sibling response streaming while another waits to send its trailer" in StreamTestKit.assertAllStagesStopped {
+        val window = 4
+        val setup =
+          new TestSetup(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, window)) with RequestResponseProbes
+        import setup._
+
+        val firstStream = 1
+        val secondStream = 3
+        val firstPart = ByteString("head")
+        val lastPart = ByteString("tail")
+        val trailer = RawHeader("x-result", "complete")
+
+        def sendGet(streamId: Int, path: String): Unit = {
+          val fields = Seq(":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.test", ":path" -> path)
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(fields))
+        }
+
+        def expectNonterminalData(streamId: Int, expected: ByteString): Unit = {
+          // Allow the payload to be split across DATA frames, but bound the check even for empty fragments.
+          var received = ByteString.empty
+          var framesLeft = expected.size + 1
+          while (received.size < expected.size && framesLeft > 0) {
+            val (endStream, fragment) = network.expectDATAFrame(streamId)
+            endStream shouldBe false
+            received ++= fragment
+            framesLeft -= 1
+          }
+          received shouldBe expected
+        }
+
+        try {
+          network.updateFromServerWindows(firstStream, _ => window)
+          network.updateFromServerWindows(secondStream, _ => window)
+          sendGet(firstStream, "/with-trailer")
+          val firstRequest = user.expectRequestRaw()
+          firstRequest.uri shouldBe Uri("http://example.test/with-trailer")
+          firstRequest.attribute(Http2.streamId) shouldBe Some(firstStream)
+          user.emitResponse(firstStream,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, firstPart ++ lastPart))
+              .addHeader(headers.Trailer(Seq(trailer.name)))
+              .addAttribute(AttributeKeys.trailer, Trailer(trailer)))
+          (network.expectDecodedResponseHEADERSPairs(firstStream, endStream = false) should contain).allOf(
+            ":status" -> "200", "trailer" -> "x-result")
+          expectNonterminalData(firstStream, firstPart)
+          network.remainingFromServerWindowFor(firstStream) shouldBe 0
+          network.remainingFromServerWindowForConnection shouldBe Http2Protocol.InitialWindowSize - window
+
+          sendGet(secondStream, "/sibling")
+          val secondRequest = user.expectRequestRaw()
+          secondRequest.uri shouldBe Uri("http://example.test/sibling")
+          secondRequest.attribute(Http2.streamId) shouldBe Some(secondStream)
+          val siblingData = TestPublisher.probe[ByteString]()
+          user.emitResponse(secondStream,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              Source.fromPublisher(siblingData))))
+          network.expectDecodedResponseHEADERSPairs(secondStream, endStream = false) should contain(":status" -> "200")
+          siblingData.sendNext(ByteString("ab"))
+          expectNonterminalData(secondStream, ByteString("ab"))
+
+          network.sendWINDOW_UPDATE(firstStream, window)
+          expectNonterminalData(firstStream, lastPart)
+          val trailingFields = network.decodeHeaders(network.expectHeaderBlock(firstStream, endStream = true))
+          trailingFields shouldEqual Seq("x-result" -> "complete")
+
+          siblingData.sendNext(ByteString("c"))
+          expectNonterminalData(secondStream, ByteString("c"))
+          siblingData.sendComplete()
+          network.expectDATAFrame(secondStream) shouldBe ((true, ByteString.empty))
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
       "receiving RST_STREAM for one of two sendable streams".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val theRequest = HttpRequest(protocol = HttpProtocols.`HTTP/2.0`)
