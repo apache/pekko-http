@@ -31,6 +31,7 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.unmarshalling._
 import pekko.testkit.EventFilter
+import pekko.util.ByteString
 
 import org.scalatest.Inside
 
@@ -158,6 +159,52 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           contentType = Some(ContentTypes.`text/plain(UTF-8)`))
       }
     }
+  }
+
+  "Accept parameter negotiation over HTTP/1.1" should {
+    val flowed = `text/plain`.withParams(Map("format" -> "flowed", "delsp" -> "yes")).withCharset(`UTF-8`)
+    val multipart = ContentType(`multipart/mixed`.withBoundary("PartBoundary"))
+    val binary = ContentType(`application/octet-stream`.withParams(Map("format" -> "flowed", "delsp" -> "yes")))
+    val json = ContentTypes.`application/json`
+    val multipartBody = "--PartBoundary\r\nContent-Type: text/plain\r\n\r\npart\r\n--PartBoundary--\r\n"
+    def offer(ct: ContentType, body: String): ToEntityMarshaller[Unit] =
+      Marshaller.withFixedContentType(ct)((_: Unit) => HttpEntity(ct, ByteString(body)))
+    val offers = Marshaller.oneOf(offer(flowed, "flowed text\r\n"), offer(multipart, multipartBody),
+      offer(binary, "binary"), offer(json, "{}"))
+    val route = complete(StatusCodes.OK, ())(offers)
+
+    // The matching parameterized range takes precedence over the lower-quality unparameterized one.
+    // Format and DelSp values for text/plain are case-insensitive; multipart boundaries are not.
+    val cases = List(
+      ("lowercase text/plain", "text/plain;format=flowed;delsp=yes", "text/plain", flowed, "flowed text\r\n"),
+      ("mixed-case Format", "text/plain;format=FlOwEd;delsp=yes", "text/plain", flowed, "flowed text\r\n"),
+      ("mixed-case DelSp", "text/plain;format=flowed;delsp=YeS", "text/plain", flowed, "flowed text\r\n"),
+      ("text wildcard", "text/*;format=FlOwEd;delsp=YeS", "text/*", flowed, "flowed text\r\n"),
+      ("any wildcard", "*/*;format=FlOwEd;delsp=YeS", "*/*", flowed, "flowed text\r\n"),
+      ("exact parameters on another type", "application/octet-stream;format=flowed;delsp=yes",
+        "application/octet-stream", binary, "binary"),
+      ("mixed-case Format on another type", "application/octet-stream;format=FlOwEd;delsp=yes",
+        "application/octet-stream", json, "{}"),
+      ("mixed-case DelSp on another type through a wildcard", "application/*;format=flowed;delsp=YeS",
+        "application/*", json, "{}"),
+      ("exact multipart boundary", "multipart/mixed;boundary=PartBoundary", "multipart/mixed", multipart,
+        multipartBody),
+      ("different multipart boundary", "multipart/mixed;boundary=partboundary", "multipart/mixed", json, "{}"))
+
+    for ((label, preferred, fallback, expectedType, expectedBody) <- cases)
+      s"select the expected representation for $label" in {
+        val accept = RawHeader("Accept", s"$preferred;q=0.9, $fallback;q=0.1, application/json;q=0.6")
+        Get().addHeader(accept) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          // Compare the parsed media type independently of the order of its parameters on the wire.
+          contentType.mediaType.mainType shouldEqual expectedType.mediaType.mainType
+          contentType.mediaType.subType shouldEqual expectedType.mediaType.subType
+          contentType.mediaType.params shouldEqual expectedType.mediaType.params
+          contentType.charsetOption shouldEqual expectedType.charsetOption
+          responseAs[ByteString] shouldEqual ByteString(expectedBody)
+        }
+      }
   }
 
   "The 'complete' directive" should {

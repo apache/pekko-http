@@ -69,10 +69,18 @@ object MediaRange {
       case None => params -> defaultQ
     }
 
-  private def parameterMatches(params: Map[String, String], name: String, expected: String,
-      ignoreNameCase: Boolean): Boolean =
+  private def parameterMatches(mediaType: MediaType, name: String, expected: String,
+      ignoreNameCase: Boolean): Boolean = {
+    // RFC 3676 registers case-insensitive Format and DelSp values for text/plain only.
+    def valueMatches(value: String): Boolean =
+      value == expected ||
+      (ignoreNameCase && mediaType.mainType == "text" && mediaType.subType == "plain" &&
+      (CharUtils.equalsAsciiCaseInsensitive(name, "format") || CharUtils.equalsAsciiCaseInsensitive(name, "delsp")) &&
+      CharUtils.equalsAsciiCaseInsensitive(value, expected))
+
+    val params = mediaType.params
     params.get(name) match {
-      case Some(value)            => value == expected
+      case Some(value)            => valueMatches(value)
       case None if ignoreNameCase =>
         // With no exact key to disambiguate aliases, all matching spellings must agree.
         val entries = params.iterator
@@ -80,17 +88,18 @@ object MediaRange {
         while (entries.hasNext) {
           val (key, value) = entries.next()
           if (CharUtils.equalsAsciiCaseInsensitive(name, key)) {
-            if (value != expected) return false
+            if (!valueMatches(value)) return false
             matched = true
           }
         }
         matched
       case None => false
     }
+  }
 
   private def matchesCustom(mainType: String, params: Map[String, String], mediaType: MediaType,
       ignoreNameCase: Boolean): Boolean = (mainType == "*" || mediaType.mainType == mainType) &&
-    params.forall { case (key, value) => parameterMatches(mediaType.params, key, value, ignoreNameCase) }
+    params.forall { case (key, value) => parameterMatches(mediaType, key, value, ignoreNameCase) }
 
   private def matchesOne(expected: MediaType, mediaType: MediaType, ignoreNameCase: Boolean): Boolean =
     expected.mainType == mediaType.mainType &&
@@ -99,10 +108,10 @@ object MediaRange {
       // Keep the established charset exception; only outbound Accept treats its spelling case-insensitively.
       case ("charset", _)                                                                     => true
       case (key, _) if ignoreNameCase && CharUtils.equalsAsciiCaseInsensitive(key, "charset") => true
-      case (key, value)                                                                       => parameterMatches(mediaType.params, key, value, ignoreNameCase)
+      case (key, value)                                                                       => parameterMatches(mediaType, key, value, ignoreNameCase)
     }
 
-  /** INTERNAL API: match media parameter names for outbound Accept negotiation. */
+  /** INTERNAL API: match media parameters for outbound Accept negotiation. */
   @InternalApi private[http] object Negotiation {
     def matches(range: MediaRange, mediaType: MediaType): Boolean = range match {
       case one: One       => matchesOne(one.mediaType, mediaType, ignoreNameCase = true)
