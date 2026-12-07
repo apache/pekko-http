@@ -524,6 +524,32 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    Seq[(String, CompletionCloseConnection => (() => Boolean))](
+      "Scala" -> (_.startScalaRequest(optIn = false)),
+      "Java" -> (_.startJavaFlow(optIn = false))).foreach { case (api, startClient) =>
+      s"deliver the final message before an empty peer Close through the $api client" in {
+        withCompletionCloseConnection { client =>
+          client.open(startClient(client))
+          // Two complete unmasked frames in the same read: Text("x"), then Close with no status.
+          client.send(ByteString(0x81, 0x01, 0x78, 0x88, 0x00))
+          client.messagesIn.expectNext(TextMessage("x"))
+          client.messagesIn.request(1).expectComplete()
+          client.completeMessagesOut()
+
+          val (opcode, length, fin, mask) = client.expectFrameHeaderOnNetwork()
+          (opcode, fin, mask.isDefined) shouldBe ((Protocol.Opcode.Close, true, true))
+          // Either omit the status or send normal closure; never put the local sentinel 1005 on the wire.
+          if (length != 0) {
+            length should (be >= 2L and be <= 125L)
+            val bytes = client.expectBytes(length.toInt)
+            val status = (((bytes(0) & 0xFF) << 8) | (bytes(1) & 0xFF)) ^ (mask.get >>> 16)
+            status shouldBe 1000
+          }
+          client.finishTransport()
+        }
+      }
+    }
+
     "retain the peer's Close reply when the client has opted into a custom completion Close" in {
       withCompletionCloseConnection { client =>
         client.open(client.startScalaRequest(optIn = true))
@@ -1755,12 +1781,12 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
-    def startJavaFlow(): () => Boolean = {
+    def startJavaFlow(optIn: Boolean = true): () => Boolean = {
       val session = JavaHttp.get(system).webSocketClientFlow(
         JavaWebSocketRequest.create(target),
         pekko.http.javadsl.ConnectionContext.noEncryption(),
         Optional.empty[InetSocketAddress](),
-        configuredSettings,
+        if (optIn) configuredSettings else settings,
         system.log)
       val (upgrade, _) = session.asScala.joinMat(javaHandler.asScala)(Keep.both).run()
       () => scala.jdk.javaapi.FutureConverters.asScala(upgrade).awaitResult(1.second.dilated).isValid
