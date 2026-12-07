@@ -252,10 +252,14 @@ A custom handler can override the five-argument `handle` to receive an @apidoc[I
 error: what is known about the request at the point where parsing gave up — its method, its raw request target and its
 protocol, each optional because a request can be rejected before that part of it has been read.
 
+For HTTP/1.x, when the parser captures the request target, `rawRequestTarget` contains the captured bytes decoded as
+US-ASCII. This also applies when the server rejects the request during effective URI validation, regardless of the
+`pekko.http.server.raw-request-uri-header` setting.
+
 @@@ warning
 
-`rawRequestTarget` is unvalidated, attacker-controlled input. It is by definition malformed whenever the request target
-is what failed to parse, and it can carry any byte the client chose to send — CR, LF, NUL, terminal control sequences.
+`rawRequestTarget` is unvalidated, attacker-controlled input. It may contain malformed text and control characters
+such as NUL.
 Written raw into a log it lets a client forge log lines or drive the terminal that displays them; written raw into a
 response body it is reflected input. A handler that logs or echoes it has to escape it first. The context's `toString`
 is escaped and safe to log as it is; the field itself is not.

@@ -1951,6 +1951,33 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
 
+    "pass the original authority-form target to the parsing error handler" in
+    assertAllStagesStopped(new TestSetup {
+      override def settings: ServerSettings =
+        super.settings.withParsingErrorHandler(
+          "org.apache.pekko.http.impl.engine.server.ContextReportingParsingErrorHandler$")
+          .withRawRequestUriHeader(false)
+
+      send("""GET user@[::1]:80 HTTP/1.0
+             |
+             |""")
+
+      requests.request(1)
+
+      expectResponseWithWipedDate(
+        """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 26
+           |
+           |GET user@[::1]:80 HTTP/1.0""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
     "pass the rejected request to the parsing error handler when the Host header does not match" in
     assertAllStagesStopped(new TestSetup {
       override def settings: ServerSettings =

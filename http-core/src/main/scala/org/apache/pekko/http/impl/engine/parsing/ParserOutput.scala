@@ -51,7 +51,10 @@ private[http] object ParserOutput {
       headers: List[HttpHeader],
       createEntity: EntityCreator[RequestOutput, RequestEntity],
       expect100Continue: Boolean,
-      closeRequested: Boolean) extends MessageStart with RequestOutput
+      closeRequested: Boolean) extends MessageStart with RequestOutput {
+    // Set by the parser before emitting. The server validates the original instance before calling copy.
+    private[http] var rawRequestTarget: Option[ByteString] = None
+  }
 
   final case class ResponseStart(
       statusCode: StatusCode,
