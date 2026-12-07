@@ -248,6 +248,46 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate If-Unmodified-Since before If-None-Match for an HTTP/1.1 GET" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val selectedTag = EntityTag("revision-1")
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val read = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        read(context)
+      }
+      val route = conditional(selectedTag, lastModified) { inner }
+
+      // Put the tag fields first: precondition order is independent of field order.
+      def request(date: DateTime, firstTag: String): HttpRequest =
+        Get("/revision").withHeaders(
+          RawHeader("If-None-Match", firstTag),
+          RawHeader("If-None-Match", "\"another-revision\""),
+          `If-Unmodified-Since`(date))
+
+      val weakMatch = "W/\"revision-1\""
+      request(lastModified - 1000, weakMatch) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      request(lastModified, weakMatch) ~!> route ~> check {
+        status shouldBe NotModified
+        header[ETag] shouldBe Some(ETag("revision-1"))
+        responseEntity.isKnownEmpty shouldBe true
+        invoked.get() shouldBe false
+      }
+
+      request(lastModified, "\"old-revision\"") ~!> route ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
