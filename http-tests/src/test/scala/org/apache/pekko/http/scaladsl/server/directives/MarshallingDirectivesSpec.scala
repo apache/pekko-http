@@ -161,6 +161,22 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "The 'complete' directive" should {
+    "respect an exact Accept range even when it or the wildcard has zero weight over HTTP/1.1" in {
+      val route = complete(StatusCodes.OK, "plain text")(PredefinedToEntityMarshallers.StringMarshaller)
+
+      // RFC 9110 sections 12.4.2 and 12.5.1: the most specific match sets the weight, including zero.
+      Get().addHeader(RawHeader("Accept", "*/*;q=1, text/plain;q=0")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.NotAcceptable
+      }
+      Get().addHeader(RawHeader("Accept", "text/plain;q=1, */*;q=0")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual ContentTypes.`text/plain(UTF-8)`
+        responseAs[String] shouldEqual "plain text"
+      }
+    }
+
     "respect media-range precedence for split and combined Accept fields over HTTP/1.1" in {
       val plainText = ContentTypes.`text/plain(UTF-8)`
       val json = ContentTypes.`application/json`
