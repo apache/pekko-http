@@ -258,8 +258,8 @@ US-ASCII. This also applies when the server rejects the request during effective
 
 @@@ warning
 
-`rawRequestTarget` is unvalidated, attacker-controlled input. It may contain malformed text and control characters
-such as NUL.
+`rawRequestTarget` is unvalidated, attacker-controlled input. It is by definition malformed whenever the request target
+is what failed to parse, and it can carry any byte the client chose to send — NUL, terminal control sequences.
 Written raw into a log it lets a client forge log lines or drive the terminal that displays them; written raw into a
 response body it is reflected input. A handler that logs or echoes it has to escape it first. The context's `toString`
 is escaped and safe to log as it is; the field itself is not.
