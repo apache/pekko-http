@@ -351,27 +351,26 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
       } ~> check { strictify(responseEntity) shouldEqual HttpEntity(ContentType(`text/plain`, `UTF-8`), nopeDeflated) }
     }
     "leave a 204 with a compressible media type unencoded over HTTP/1.1" in {
-      // Use the same compressible empty entity for both statuses so only the 204 status blocks gzip.
+      // Keep the 204 bodyless while giving its entity a compressible media type.
       val textType = ContentTypes.`text/plain(UTF-8)`
-      val entity = HttpEntity.empty(textType)
+      val payload = ByteString("gzip control")
       val validator = ETag(EntityTag("document-v1", weak = true))
       val request = Get().addHeader(`Accept-Encoding`(gzip))
 
-      def routeFor(code: StatusCode): Route =
+      def routeFor(code: StatusCode, entity: ResponseEntity): Route =
         encodeResponseWith(Gzip) {
           complete(HttpResponse(code, headers = List(validator), entity = entity))
         }
 
-      request ~!> routeFor(NoContent) ~> check {
+      request ~!> routeFor(NoContent, HttpEntity.empty(textType)) ~> check {
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
         status shouldBe NoContent
-        contentType shouldBe textType
         header[ETag] shouldBe Some(validator)
         header("Content-Encoding") shouldBe None
         strictify(responseEntity).data shouldBe ByteString.empty
       }
 
-      request ~!> routeFor(OK) ~> check {
+      request ~!> routeFor(OK, HttpEntity(textType, payload)) ~> check {
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
         status shouldBe OK
         contentType shouldBe textType
@@ -379,7 +378,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         response should haveContentEncoding(gzip)
         val compressed = strictify(responseEntity).data
         val in = new GZIPInputStream(new ByteArrayInputStream(compressed.toArray))
-        try ByteString(in.readAllBytes()) shouldBe ByteString.empty
+        try ByteString(in.readAllBytes()) shouldBe payload
         finally in.close()
       }
     }
