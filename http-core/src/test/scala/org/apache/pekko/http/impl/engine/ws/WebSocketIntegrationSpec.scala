@@ -406,6 +406,56 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "finish an in-flight streamed message before replying to the peer's normal Close over TCP" in
+    Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val peerClosed = Promise[Done]()
+      val tail = Promise[ByteString]()
+      val first = ByteString("A")
+      val last = ByteString("B")
+      val outgoing = Source.single[Message](BinaryMessage(Source.single(first).concat(Source.future(tail.future))))
+      val handler = Flow.fromSinkAndSource(Sink.ignore.mapMaterializedValue(peerClosed.completeWith(_)), outgoing)
+      val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(handler)
+        }, timeout)
+
+      try {
+        withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
+          // The streamed message is on the wire, but its source cannot finish yet.
+          ByteString(input.readNBytes(3)) shouldBe ByteString(0x02, 0x01, 0x41)
+          peer.getOutputStream.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+          Await.result(peerClosed.future, timeout) shouldBe Done
+          tail.success(last)
+
+          // RFC 6455 §5.5.1 permits finishing the current message before the Close reply.
+          // Pekko does so here. Do not depend on whether the last payload is in the FIN frame.
+          val rest = ByteString.newBuilder
+          val deadline = timeout.fromNow
+          var finished = false
+          while (!finished) {
+            deadline.hasTimeLeft() shouldBe true
+            val header = input.read()
+            (header & 0x7F) shouldBe 0x00 // continuation, RSV bits clear
+            finished = (header & 0x80) != 0
+            val size = input.read()
+            size should be >= 0
+            size should be <= (last.length - rest.length) // short, unmasked server frame
+            val bytes = input.readNBytes(size)
+            bytes.length shouldBe size
+            rest ++= bytes
+          }
+          rest.result() shouldBe last
+
+          ByteString(input.readNBytes(4)) shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+          input.read() shouldBe -1 // the peer's write side is still open
+        }
+      } finally {
+        val _ = tail.trySuccess(last)
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "finish TCP when the client and server independently initiate a normal Close" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       // The release of the peer's Close, not the fallback timer, must complete this handshake (RFC 6455 §5.5.1).
