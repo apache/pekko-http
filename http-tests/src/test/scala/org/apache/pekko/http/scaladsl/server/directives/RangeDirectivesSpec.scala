@@ -21,6 +21,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
@@ -32,6 +33,10 @@ import pekko.util.ByteString
 import org.scalatest.{ Inside, Inspectors }
 
 class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
+  override def cleanUp(): Unit =
+    try Await.result(Http().shutdownAllConnectionPools(), 5.seconds.dilated)
+    finally super.cleanUp()
+
   lazy val wrs =
     mapSettings(_.withRangeCountLimit(10).withRangeCoalescingThreshold(1L)) &
     withRangeSupport
@@ -122,6 +127,52 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     "return a partial response for a ranged request with a overlapping suffix range" in {
       Get() ~> addHeader(Range(ByteRange.suffix(100))) ~> completeWithRangedBytes(10) ~> check {
         responseAs[Array[Byte]] shouldEqual bytes(10)
+      }
+    }
+
+    "preserve response metadata in a single-range HTTP/1.1 response" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val fullResponse = HttpResponse(
+        headers = List(
+          `Cache-Control`(CacheDirectives.`max-age`(120)),
+          ETag("asset-v1"),
+          Expires(DateTime(2037, 1, 1)),
+          `Content-Location`(Uri("/variants/asset")),
+          RawHeader("Vary", "Accept-Language")),
+        entity = HttpEntity(ContentTypes.`application/octet-stream`, ByteString("ABCDEFGHIJ")))
+      val route = withRangeSupport { complete(fullResponse) }
+      val request = Get("/asset")
+      val cases = List(
+        (request, OK, ByteString("ABCDEFGHIJ"), List.empty[String]),
+        (request.withHeaders(Range(ByteRange(2, 4))), PartialContent, ByteString("CDE"), List("bytes 2-4/10")))
+
+      // RFC 9110 section 15.3.7: a 206 carries these fields when the corresponding 200 sends them.
+      val expectedMetadata = List(
+        "cache-control" -> "max-age=120",
+        "etag" -> "\"asset-v1\"",
+        "expires" -> "Thu, 01 Jan 2037 00:00:00 GMT",
+        "content-location" -> "/variants/asset")
+
+      for ((request, expectedStatus, expectedBytes, expectedRanges) <- cases) {
+        request ~!> route ~> check {
+          val received = responseAs[ByteString]
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual expectedStatus
+          received shouldEqual expectedBytes
+          responseEntity.contentLengthOption shouldEqual Some(expectedBytes.length.toLong)
+          headers.filter(_.is("content-range")).map(_.value) shouldEqual expectedRanges
+
+          headers.count(_.is("date")) shouldEqual 1
+          header[Date] should not be empty
+          for ((name, value) <- expectedMetadata) {
+            withClue(s"$name: ") {
+              headers.filter(_.is(name)).map(_.value) shouldEqual List(value)
+            }
+          }
+          val varyValues = headers.filter(_.is("vary")).map(_.value)
+          varyValues should have size 1
+          varyValues.head.equalsIgnoreCase("Accept-Language") shouldBe true
+        }
       }
     }
 
