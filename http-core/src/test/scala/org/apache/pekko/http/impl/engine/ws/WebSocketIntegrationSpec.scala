@@ -289,6 +289,14 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
     }
 
     "finish TLS orderly after a normal Close on an HTTP/2-enabled listener" in Utils.assertAllStagesStopped {
+      checkWssClose(pingBeforeClose = false)
+    }
+
+    "answer a nonempty WebSocket Ping over TLS without application data on the server" in Utils.assertAllStagesStopped {
+      checkWssClose(pingBeforeClose = true)
+    }
+
+    def checkWssClose(pingBeforeClose: Boolean): Unit = {
       val timeout = 3.seconds.dilated
       val host = "pekko.example.org"
       val defaults = ServerSettings(system).withEnableHttp2(true)
@@ -311,8 +319,10 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
           s"GET /close HTTP/1.1\r\nHost: $host:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
           "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", US_ASCII)
         val sendClose = Promise[SslTlsOutbound]()
-        val peer = Source.single[SslTlsOutbound](SendBytes(request))
-          .concat(Source.future(sendClose.future))
+        val sendPing = Promise[SslTlsOutbound]()
+        val openingSource = Source.single[SslTlsOutbound](SendBytes(request))
+        val controls = if (pingBeforeClose) openingSource.concat(Source.future(sendPing.future)) else openingSource
+        val peer = controls.concat(Source.future(sendClose.future))
           // Keep the client plaintext input open so only the server can initiate TLS closure.
           .concat(Source.maybe[SslTlsOutbound])
           .via(clientTls.join(Tcp(system).outgoingConnection(binding.localAddress)))
@@ -338,12 +348,21 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
             } shouldBe Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
             engine.getApplicationProtocol shouldBe "http/1.1"
 
+            def expectControl(expected: ByteString, name: String): Unit = {
+              var reply = ByteString.empty
+              while (reply.size < expected.size)
+                reply ++= nextTlsData().getOrElse(fail(s"TLS closed before the complete WebSocket $name"))
+              withClue(s"WebSocket $name: ") { reply shouldBe expected }
+            }
+
+            // RFC 6455 sections 5.5.2–5.5.3: a Pong carries the same payload. Wait before sending anything else.
+            if (pingBeforeClose) {
+              val ping = ByteString(0x31, 0x00, 0x7F)
+              sendPing.success(SendBytes(WSTestUtils.frame(Protocol.Opcode.Ping, ping, fin = true, mask = true)))
+              expectControl(ByteString(0x8A, 0x03, 0x31, 0x00, 0x7F), "Pong")
+            }
             sendClose.success(SendBytes(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true)))
-            val expectedClose = ByteString(0x88, 0x02, 0x03, 0xE8)
-            var reply = ByteString.empty
-            while (reply.size < expectedClose.size)
-              reply ++= nextTlsData().getOrElse(fail("TLS closed before the complete WebSocket Close reply"))
-            reply shouldBe expectedClose
+            expectControl(ByteString(0x88, 0x02, 0x03, 0xE8), "Close reply")
             nextTlsData() shouldBe None
           }
         finally {
@@ -553,6 +572,73 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
   }
 
   "A websocket client" should {
+    "answer a nonempty WebSocket Ping over TLS without application data on the client" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val hostname = "pekko.example.org"
+      val ping = ByteString(0x42, 0x00, 0x7F)
+      val peer = TestSubscriber.probe[FrameEvent]()
+      val sendPing = Promise[FrameEvent]()
+      val sendClose = Promise[FrameEvent]()
+      val serverSettings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext).bindSync { request =>
+            val flow = Flow.fromSinkAndSource(Sink.fromSubscriber(peer),
+              Source.future(sendPing.future).concat(Source.future(sendClose.future)))
+            request.attribute(webSocketUpgrade).get.asInstanceOf[UpgradeToWebSocketLowLevel]
+              .handleFrames(flow, subprotocol = None, compressionEnabled = false)
+          }, timeout)
+
+      try {
+        val settings = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val app = Flow.fromSinkAndSourceMat(Sink.ignore, Source.maybe[Message])(Keep.both)
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:${binding.localAddress.getPort}/"), app,
+          connectionContext = ExampleHttpContexts.exampleClientContext, settings = settings)
+
+        try peer.within(timeout) {
+            val response = Await.result(upgrade, timeout)
+            response shouldBe a[ValidUpgrade]
+            response.response.status shouldBe StatusCodes.SwitchingProtocols
+
+            def expectMaskedControl(opcode: Protocol.Opcode, expected: ByteString): Unit = {
+              val start = peer.requestNext() match {
+                case frame: FrameStart => frame
+                case other             => fail(s"Expected a WebSocket frame start, got $other")
+              }
+              start.header.opcode shouldBe opcode
+              start.header.fin shouldBe true
+              (start.header.rsv1 || start.header.rsv2 || start.header.rsv3) shouldBe false
+              start.header.length shouldBe expected.length.toLong
+              val mask = start.header.mask.getOrElse(fail(s"Expected a masked client $opcode"))
+              var data = start.data
+              while (data.size < expected.size) peer.requestNext() match {
+                case FrameData(part, _) => data ++= part
+                case other              => fail(s"Expected more client $opcode payload, got $other")
+              }
+              val decoded = ByteString.fromArray(data.zipWithIndex.map { case (octet, index) =>
+                (octet ^ (mask >>> (24 - (index & 3) * 8))).toByte
+              }.toArray)
+              withClue(s"WebSocket $opcode: ") { decoded shouldBe expected }
+            }
+
+            // The low-level peer receives the mask and the raw payload. The production client must generate the Pong.
+            sendPing.success(FrameEvent.fullFrame(Protocol.Opcode.Ping, None, ping, fin = true))
+            expectMaskedControl(Protocol.Opcode.Pong, ping)
+            finish.success(None)
+            expectMaskedControl(Protocol.Opcode.Close, ByteString(0x03, 0xE8))
+            sendClose.success(FrameEvent.closeFrame(Protocol.CloseCodes.Regular))
+            Await.result(incoming, timeout) shouldBe Done
+          }
+        finally {
+          val _ = finish.trySuccess(None)
+          peer.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "fail the materialized future if the request fails" in {
       val flow = Http().webSocketClientFlow(
         WebSocketRequest("ws://127.0.0.1:65535/no/server/here"),
