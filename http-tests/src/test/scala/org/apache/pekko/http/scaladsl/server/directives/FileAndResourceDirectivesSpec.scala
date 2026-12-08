@@ -18,6 +18,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.FileTime
+import java.time.Instant
 
 import scala.concurrent.duration._
 import scala.util.Properties
@@ -206,6 +207,42 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
           header[ETag] shouldBe Some(tag)
         }
+      } finally Files.deleteIfExists(file)
+    }
+
+    "evaluate If-Modified-Since at HTTP-date precision for a static file over HTTP/1.1" in {
+      val file = Files.createTempFile("pekko-http-file-ims", ".txt")
+      val body = "current file content"
+      val modifiedAt = FileTime.from(Instant.parse("2024-01-02T03:04:05.750Z"))
+      val rounded = "Tue, 02 Jan 2024 03:04:05 GMT"
+      // RFC 9110 section 13.1.3: a matching or later date can avoid sending the representation again.
+      val cases = Seq(
+        ("Tue, 02 Jan 2024 03:04:04 GMT", StatusCodes.OK, body),
+        (rounded, StatusCodes.NotModified, ""),
+        ("Tue, 02 Jan 2024 03:04:06 GMT", StatusCodes.NotModified, ""),
+        // A date ahead of the origin clock does not suppress the response in Pekko HTTP.
+        ("Fri, 01 Jan 2100 00:00:00 GMT", StatusCodes.OK, body))
+
+      try {
+        writeAllText(body, file.toFile)
+        Files.setLastModifiedTime(file, modifiedAt)
+        // The file API used by getFromFile must actually see a nonzero millisecond fraction.
+        file.toFile.lastModified() shouldBe modifiedAt.toMillis
+        val route = headerValueByType(`If-Modified-Since`) { _ =>
+          getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
+        }
+        val timeout = routeTestTimeout.duration
+
+        for ((since, expectedStatus, expectedBody) <- cases)
+          withClue(s"If-Modified-Since: $since: ") {
+            Get("/file.txt").addHeader(RawHeader("If-Modified-Since", since)) ~!> route ~> check {
+              response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+              status shouldBe expectedStatus
+              header[`Last-Modified`].map(_.value) shouldBe Some(rounded)
+              val data = responseEntity.toStrict(timeout).awaitResult(timeout).data
+              data.utf8String shouldBe expectedBody
+            }
+          }
       } finally Files.deleteIfExists(file)
     }
 
