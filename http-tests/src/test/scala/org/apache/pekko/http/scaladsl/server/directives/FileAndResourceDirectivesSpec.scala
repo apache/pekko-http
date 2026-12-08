@@ -226,8 +226,9 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       try {
         writeAllText(body, file.toFile)
         Files.setLastModifiedTime(file, modifiedAt)
-        // The file API used by getFromFile must actually see a nonzero millisecond fraction.
-        file.toFile.lastModified() shouldBe modifiedAt.toMillis
+        assume(
+          file.toFile.lastModified() == modifiedAt.toMillis,
+          "The test filesystem must preserve subsecond file modification times")
         val route = headerValueByType(`If-Modified-Since`) { _ =>
           getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
         }
@@ -290,7 +291,7 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           val newDate = expectResponse(revalidateOriginal, StatusCodes.OK, revisedDate, revisedBody)
           expectResponse(get.addHeader(RawHeader("If-Modified-Since", newDate)), StatusCodes.NotModified, revisedDate,
             "")
-        } finally binding.unbind().awaitResult(timeout)
+        } finally binding.terminate(timeout).awaitResult(timeout + timeout)
       } finally Files.deleteIfExists(file)
     }
 
