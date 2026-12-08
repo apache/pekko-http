@@ -635,6 +635,44 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "serve multipart byte ranges from a file over HTTP/2" in {
+      val file = java.nio.file.Files.createTempFile("pekko-http2-multipart-ranges", ".bin")
+      val contentType = ContentTypes.`application/octet-stream`
+      try {
+        java.nio.file.Files.write(file, ByteString("START" + ".".repeat(128) + "END").toArray)
+        new TestSetup {
+          override def handler: HttpRequest => Future[HttpResponse] =
+            Route.toFunction(Directives.getFromFile(file.toFile, contentType))
+
+          try {
+            val range = headers.Range(headers.ByteRange(0, 4), headers.ByteRange(133, 135))
+            sendClientRequest(HttpRequest(HttpMethods.GET, "/download.bin", headers = List(range)))
+            val response = expectClientResponse()
+            val body = response.entity.toStrict(3.seconds).futureValue
+
+            response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            response.status shouldBe StatusCodes.PartialContent
+            val mediaType = body.contentType.mediaType
+            mediaType.withParams(Map.empty) shouldBe MediaTypes.`multipart/byteranges`
+            mediaType.params.get("boundary").exists(_.nonEmpty) shouldBe true
+            // RFC 9110 section 15.3.7.2: multipart responses carry Content-Range on each part only.
+            response.headers.exists(_.is("content-range")) shouldBe false
+
+            val multipart = Unmarshal(body).to[pekko.http.scaladsl.model.Multipart.ByteRanges].futureValue
+            val parts = multipart.toStrict(3.seconds).futureValue.strictParts
+            parts.map(part => part.contentRange -> part.entity.data) shouldBe Seq(
+              pekko.http.scaladsl.model.ContentRange(0, 4, 136) -> ByteString("START"),
+              pekko.http.scaladsl.model.ContentRange(133, 135, 136) -> ByteString("END"))
+            parts.forall(_.rangeUnit == headers.RangeUnits.Bytes) shouldBe true
+            parts.forall(_.entity.contentType == contentType) shouldBe true
+          } finally {
+            try clientRequestsOut.sendComplete()
+            finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+          }
+        }
+      } finally java.nio.file.Files.deleteIfExists(file)
+    }
+
     "preserve the charset of a streamed HTTP/2 text response" in new TestSetup {
       try {
         val charset = HttpCharsets.`ISO-8859-1`
