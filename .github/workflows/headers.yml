@@ -46,4 +46,4 @@ jobs:
         run: cp .jvmopts-ci .jvmopts
 
       - name: Check headers
-        run: sbt +headerCheckAll
+        run: sbt checkLicenseHeaders

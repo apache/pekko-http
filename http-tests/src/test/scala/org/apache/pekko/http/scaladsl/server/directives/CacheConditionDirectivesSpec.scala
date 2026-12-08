@@ -182,6 +182,30 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "treat wildcard If-Match as an existence check for a weak ETag over HTTP/1.1" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(EntityTag("revision-1", weak = true)) { inner }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "\"revision-1\"")) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "*")) ~!> route ~> check {
+        status shouldBe OK
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        header[ETag].map(_.value) shouldBe Some("W/\"revision-1\"")
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
     "evaluate If-Match before If-None-Match for an HTTP/1.1 range request" in {
       val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
       val read = complete("twelve months")
@@ -220,6 +244,46 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         status shouldBe PartialContent
         header[`Content-Range`].map(_.value) shouldBe Some("bytes 7-12/13")
         responseAs[String] shouldBe "months"
+        invoked.get() shouldBe true
+      }
+    }
+
+    "evaluate If-Unmodified-Since before If-None-Match for an HTTP/1.1 GET" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val selectedTag = EntityTag("revision-1")
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val read = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        read(context)
+      }
+      val route = conditional(selectedTag, lastModified) { inner }
+
+      // Put the tag fields first: precondition order is independent of field order.
+      def request(date: DateTime, firstTag: String): HttpRequest =
+        Get("/revision").withHeaders(
+          RawHeader("If-None-Match", firstTag),
+          RawHeader("If-None-Match", "\"another-revision\""),
+          `If-Unmodified-Since`(date))
+
+      val weakMatch = "W/\"revision-1\""
+      request(lastModified - 1000, weakMatch) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      request(lastModified, weakMatch) ~!> route ~> check {
+        status shouldBe NotModified
+        header[ETag] shouldBe Some(ETag("revision-1"))
+        responseEntity.isKnownEmpty shouldBe true
+        invoked.get() shouldBe false
+      }
+
+      request(lastModified, "\"old-revision\"") ~!> route ~> check {
+        status shouldBe OK
+        responseAs[String] shouldBe "current revision"
         invoked.get() shouldBe true
       }
     }
@@ -298,6 +362,48 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         status shouldBe OK
         header[`Content-Range`] shouldBe None
         responseAs[String] shouldBe "ABCDEFGHIJ"
+      }
+    }
+
+    "evaluate If-Modified-Since before If-Range on a ranged GET over HTTP/1.1" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val earlier = lastModified - 1000
+      val stale = EntityTag("stale")
+      val reads = new java.util.concurrent.atomic.AtomicInteger
+      val read = complete("ABCDEFGHIJ")
+      val route = conditional(tag, lastModified) {
+        withRangeSupport { context =>
+          reads.incrementAndGet()
+          read(context)
+        }
+      }
+
+      def request(since: DateTime, validator: EntityTag): HttpRequest =
+        Get("/revision").withHeaders(Range(ByteRange(2, 4)), `If-Range`(validator), `If-Modified-Since`(since))
+
+      // RFC 9110 §§13.2.2 and 14.2: neither a matching nor a stale If-Range can override a 304.
+      for (validator <- List(tag, stale)) {
+        request(lastModified, validator) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe NotModified
+          header[`Content-Range`] shouldBe None
+          responseEntity.isKnownEmpty shouldBe true
+          reads.get() shouldBe 0
+        }
+      }
+
+      request(earlier, tag) ~!> route ~> check {
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 2-4/10")
+        responseAs[String] shouldBe "CDE"
+        reads.get() shouldBe 1
+      }
+
+      request(earlier, stale) ~!> route ~> check {
+        status shouldBe OK
+        header[`Content-Range`] shouldBe None
+        responseAs[String] shouldBe "ABCDEFGHIJ"
+        reads.get() shouldBe 2
       }
     }
 

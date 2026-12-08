@@ -192,8 +192,10 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         val route = getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
 
         val tag = Get() ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
           status shouldBe StatusCodes.OK
           responseAs[String] shouldBe body
+          header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
           header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
           header[ETag].getOrElse(fail("Expected an ETag for the file"))
         }
@@ -259,6 +261,36 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           header[ETag] shouldEqual Some(ETag(tag))
           header[`Content-Range`] shouldBe None
           responseAs[String] shouldEqual content
+        }
+      } finally file.delete()
+    }
+
+    "preserve a matching If-Range when an inner file route supplies the ETag" in {
+      val file = Files.createTempFile("pekkoHttpTest", null).toFile
+      try {
+        val content = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        writeAllText(content, file)
+        val route = mapSettings(_.withFileGetConditional(true)) {
+          conditional(DateTime(file.lastModified)) {
+            getFromFile(file)
+          }
+        }
+
+        val tag = Get() ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual content
+          header[ETag].map(_.etag).getOrElse(fail("Expected an ETag for the file"))
+        }
+        tag.weak shouldBe false
+
+        val range = Range(ByteRange(5, 9))
+        Get().withHeaders(range, `If-Range`(tag)) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.PartialContent
+          header[ETag] shouldEqual Some(ETag(tag))
+          header[`Content-Range`].map(_.value) shouldBe Some("bytes 5-9/26")
+          responseAs[String] shouldEqual "FGHIJ"
         }
       } finally file.delete()
     }
