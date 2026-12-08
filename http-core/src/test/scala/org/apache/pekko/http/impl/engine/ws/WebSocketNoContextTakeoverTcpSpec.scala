@@ -55,44 +55,20 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
   "WebSocket compression over TCP" must {
     "send independently decodable messages from the production server with both no-context parameters" in
     Utils.assertAllStagesStopped {
-      val settings = ServerSettings("""
-        pekko.http.server.websocket.compression {
-          enabled = on
-          permessage-deflate.allow-server-no-context = on
-          permessage-deflate.preferred-client-no-context = on
-        }
-      """)
-      val binding = Await.result(Http().newServerAt(host, 0).withSettings(settings).bindSync { request =>
-          request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])
-        }, timeout)
-
-      try Using.resource(new Socket) { socket =>
-          socket.connect(binding.localAddress, timeout.toMillis.toInt)
-          val peer = new Peer(socket, client = true)
-          val nonce = new Array[Byte](16)
-          random.nextBytes(nonce)
-          val key = Base64.getEncoder.encodeToString(nonce)
-          peer.write(ByteString(
-            s"GET / HTTP/1.1\r\nHost: $host:${binding.localAddress.getPort}\r\n" +
-            s"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
-            s"Sec-WebSocket-Key: $key\r\nSec-WebSocket-Extensions: $negotiatedExtension\r\n\r\n",
-            US_ASCII))
-
-          val headers = peer.readOpening()
-          headers.head should startWith("HTTP/1.1 101 ")
-          header(headers, "sec-websocket-accept") shouldBe accept(key)
-          extensionTokens(header(headers, "sec-websocket-extensions")) shouldBe extensionTokens(negotiatedExtension)
-
-          for ((text, index) <- messages.zipWithIndex) {
-            peer.sendCompressedText(text)
-            withClue(s"server message ${index + 1}: ") {
-              expectIndependentText(peer.readCompressedText(), text)
-            }
+      withEchoServer(negotiatedExtension, preferNoClientContext = true) { peer =>
+        for ((text, index) <- messages.zipWithIndex) {
+          peer.sendCompressedText(text)
+          withClue(s"server message ${index + 1}: ") {
+            expectIndependentText(peer.readCompressedText(), text)
           }
-
-          peer.closeHandshake()
         }
-      finally Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "retain the client compression history across independently compressed server replies" in
+    Utils.assertAllStagesStopped {
+      withEchoServer("permessage-deflate; server_no_context_takeover", preferNoClientContext = false)(
+        expectIndependentRepliesToHistoryDependentMessages)
     }
 
     "send independently decodable messages from the production client with both no-context parameters" in
@@ -156,22 +132,61 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
           val confirmed = response.response.header[`Sec-WebSocket-Extensions`].get.value()
           extensionTokens(confirmed) shouldBe extensionTokens(selected)
 
-          // Start with the "Hello" from RFC 7692 section 7.2.3.2. The second payload was generated with a raw zlib
-          // compressor continuing from that message, so "Hello again" requires the first message's LZ77 history.
-          val first = ByteString(0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
-          val second = ByteString(0xF2, 0x00, 0x11, 0x0A, 0x89, 0xE9, 0x89, 0x99, 0x79, 0x00, 0x00)
-          peer.sendCompressedTextPayload(first)
-          withClue("first client reply: ") {
-            expectIndependentText(peer.readCompressedText(), "Hello")
-          }
-          // The first complete reply exercises the client compressor before the server reuses its history.
-          peer.sendCompressedTextPayload(second)
-          withClue("second client reply: ") {
-            expectIndependentText(peer.readCompressedText(), "Hello again")
-          }
+          expectIndependentRepliesToHistoryDependentMessages(peer)
           peer.closeHandshake()
         }
       }
+    }
+  }
+
+  private def withEchoServer(extension: String, preferNoClientContext: Boolean)(verify: Peer => Unit): Unit = {
+    val settings = ServerSettings(s"""
+      pekko.http.server.websocket.compression {
+        enabled = on
+        permessage-deflate.allow-server-no-context = on
+        permessage-deflate.preferred-client-no-context = $preferNoClientContext
+      }
+    """)
+    val binding = Await.result(Http().newServerAt(host, 0).withSettings(settings).bindSync { request =>
+        request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])
+      }, timeout)
+
+    try Using.resource(new Socket) { socket =>
+        socket.connect(binding.localAddress, timeout.toMillis.toInt)
+        val peer = new Peer(socket, client = true)
+        val nonce = new Array[Byte](16)
+        random.nextBytes(nonce)
+        val key = Base64.getEncoder.encodeToString(nonce)
+        peer.write(ByteString(
+          s"GET / HTTP/1.1\r\nHost: $host:${binding.localAddress.getPort}\r\n" +
+          s"Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+          s"Sec-WebSocket-Key: $key\r\nSec-WebSocket-Extensions: $extension\r\n\r\n",
+          US_ASCII))
+
+        val headers = peer.readOpening()
+        headers.head should startWith("HTTP/1.1 101 ")
+        header(headers, "sec-websocket-accept") shouldBe accept(key)
+        extensionTokens(header(headers, "sec-websocket-extensions")) shouldBe extensionTokens(extension)
+
+        verify(peer)
+        peer.closeHandshake()
+      }
+    finally Await.result(binding.terminate(1.second.dilated), timeout)
+  }
+
+  private def expectIndependentRepliesToHistoryDependentMessages(peer: Peer): Unit = {
+    // Start with the "Hello" from RFC 7692 section 7.2.3.2. The second payload was generated with a raw zlib
+    // compressor continuing from that message, so "Hello again" requires the first message's LZ77 history.
+    val first = ByteString(0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
+    val second = ByteString(0xF2, 0x00, 0x11, 0x0A, 0x89, 0xE9, 0x89, 0x99, 0x79, 0x00, 0x00)
+    peer.sendCompressedTextPayload(first)
+    withClue("first reply: ") {
+      expectIndependentText(peer.readCompressedText(), "Hello")
+    }
+    // Finish the first echo before reusing the sender's history on the same connection.
+    peer.sendCompressedTextPayload(second)
+    withClue("second reply: ") {
+      expectIndependentText(peer.readCompressedText(), "Hello again")
     }
   }
 
