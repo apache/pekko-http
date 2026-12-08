@@ -70,18 +70,18 @@ object MediaRange {
     }
 
   private def parameterMatches(mediaType: MediaType, name: String, expected: String,
-      ignoreNameCase: Boolean): Boolean = {
+      forAcceptNegotiation: Boolean): Boolean = {
     // RFC 3676 registers case-insensitive Format and DelSp values for text/plain only.
     def valueMatches(value: String): Boolean =
       value == expected ||
-      (ignoreNameCase && mediaType.mainType == "text" && mediaType.subType == "plain" &&
+      (forAcceptNegotiation && mediaType.mainType == "text" && mediaType.subType == "plain" &&
       (CharUtils.equalsAsciiCaseInsensitive(name, "format") || CharUtils.equalsAsciiCaseInsensitive(name, "delsp")) &&
       CharUtils.equalsAsciiCaseInsensitive(value, expected))
 
     val params = mediaType.params
     params.get(name) match {
-      case Some(value)            => valueMatches(value)
-      case None if ignoreNameCase =>
+      case Some(value)                  => valueMatches(value)
+      case None if forAcceptNegotiation =>
         // With no exact key to disambiguate aliases, all matching spellings must agree.
         val entries = params.iterator
         var matched = false
@@ -98,24 +98,24 @@ object MediaRange {
   }
 
   private def matchesCustom(mainType: String, params: Map[String, String], mediaType: MediaType,
-      ignoreNameCase: Boolean): Boolean = (mainType == "*" || mediaType.mainType == mainType) &&
-    params.forall { case (key, value) => parameterMatches(mediaType, key, value, ignoreNameCase) }
+      forAcceptNegotiation: Boolean): Boolean = (mainType == "*" || mediaType.mainType == mainType) &&
+    params.forall { case (key, value) => parameterMatches(mediaType, key, value, forAcceptNegotiation) }
 
-  private def matchesOne(expected: MediaType, mediaType: MediaType, ignoreNameCase: Boolean): Boolean =
+  private def matchesOne(expected: MediaType, mediaType: MediaType, forAcceptNegotiation: Boolean): Boolean =
     expected.mainType == mediaType.mainType &&
     expected.subType == mediaType.subType &&
     expected.params.forall {
       // Keep the established charset exception; only outbound Accept treats its spelling case-insensitively.
-      case ("charset", _)                                                                     => true
-      case (key, _) if ignoreNameCase && CharUtils.equalsAsciiCaseInsensitive(key, "charset") => true
-      case (key, value)                                                                       => parameterMatches(mediaType, key, value, ignoreNameCase)
+      case ("charset", _)                                                                           => true
+      case (key, _) if forAcceptNegotiation && CharUtils.equalsAsciiCaseInsensitive(key, "charset") => true
+      case (key, value)                                                                             => parameterMatches(mediaType, key, value, forAcceptNegotiation)
     }
 
   /** INTERNAL API: match media parameters for outbound Accept negotiation. */
   @InternalApi private[http] object Negotiation {
     def matches(range: MediaRange, mediaType: MediaType): Boolean = range match {
-      case one: One       => matchesOne(one.mediaType, mediaType, ignoreNameCase = true)
-      case custom: Custom => matchesCustom(custom.mainType, custom.params, mediaType, ignoreNameCase = true)
+      case one: One       => matchesOne(one.mediaType, mediaType, forAcceptNegotiation = true)
+      case custom: Custom => matchesCustom(custom.mainType, custom.params, mediaType, forAcceptNegotiation = true)
       case other          => other.matches(mediaType)
     }
   }
@@ -131,7 +131,7 @@ object MediaRange {
   private final case class Custom(mainType: String, params: Map[String, String], qValue: Float)
       extends MediaRange with ValueRenderable {
     require(0.0f <= qValue && qValue <= 1.0f, "qValue must be >= 0 and <= 1.0")
-    def matches(mediaType: MediaType) = matchesCustom(mainType, params, mediaType, ignoreNameCase = false)
+    def matches(mediaType: MediaType) = matchesCustom(mainType, params, mediaType, forAcceptNegotiation = false)
     def withParams(params: Map[String, String]) = custom(mainType, params, qValue)
     def withQValue(qValue: Float) = if (qValue != this.qValue) custom(mainType, params, qValue) else this
     private def renderWildcard[R <: Rendering](r: R): r.type = r ~~ mainType ~~ '/' ~~ '*'
@@ -184,7 +184,7 @@ object MediaRange {
     override def isMultipart = mediaType.isMultipart
     override def isText = mediaType.isText
     override def isVideo = mediaType.isVideo
-    def matches(mediaType: MediaType) = matchesOne(this.mediaType, mediaType, ignoreNameCase = false)
+    def matches(mediaType: MediaType) = matchesOne(this.mediaType, mediaType, forAcceptNegotiation = false)
     def withParams(params: Map[String, String]) = copy(mediaType = mediaType.withParams(params))
     def withQValue(qValue: Float) = copy(qValue = qValue)
     def render[R <: Rendering](r: R): r.type = if (qValue < 1.0f) r ~~ mediaType ~~ ";q=" ~~ qValue else r ~~ mediaType
