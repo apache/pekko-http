@@ -798,6 +798,75 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
   }
 
   "A websocket client" should {
+    "send a configured unsolicited Pong over TLS" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val hostname = "pekko.example.org"
+      val payload = ByteString(0x50, 0x00, 0x7F, 0x80, 0xFF)
+      val peer = TestSubscriber.probe[FrameEvent]()
+      val sendClose = Promise[FrameEvent]()
+      val serverSettings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext).bindSync { request =>
+            val flow = Flow.fromSinkAndSource(Sink.fromSubscriber(peer), Source.future(sendClose.future))
+            request.attribute(webSocketUpgrade).get.asInstanceOf[UpgradeToWebSocketLowLevel]
+              .handleFrames(flow, subprotocol = None, compressionEnabled = false)
+          }, timeout)
+
+      try {
+        val defaults = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val settings = defaults.withWebsocketSettings(defaults.websocketSettings
+          .withPeriodicKeepAliveMode("pong")
+          .withPeriodicKeepAliveMaxIdle(100.millis.dilated)
+          .withPeriodicKeepAliveData(() => payload))
+        val app = Flow.fromSinkAndSourceMat(Sink.ignore, Source.maybe[Message])(Keep.both)
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:${binding.localAddress.getPort}/"), app,
+          connectionContext = ExampleHttpContexts.exampleClientContext, settings = settings)
+
+        try {
+          val response = Await.result(upgrade, timeout)
+          response shouldBe a[ValidUpgrade]
+          response.response.status shouldBe StatusCodes.SwitchingProtocols
+
+          peer.within(timeout) {
+            // RFC 6455 sections 5.3, 5.5 and 5.5.3 allow an unsolicited Pong;
+            // a client control frame must still be masked and unfragmented.
+            val start = peer.requestNext() match {
+              case frame: FrameStart => frame
+              case other             => fail(s"Expected a client WebSocket frame start, got $other")
+            }
+            start.header.opcode shouldBe Protocol.Opcode.Pong
+            start.header.fin shouldBe true
+            start.header.length shouldBe payload.length.toLong
+            val mask = start.header.mask.getOrElse(fail("Expected a masked client Pong"))
+            var data = start.data
+            var complete = start.lastPart
+            while (!complete) peer.requestNext() match {
+              case FrameData(part, last) =>
+                data ++= part
+                complete = last
+              case other => fail(s"Expected the rest of the client Pong, got $other")
+            }
+            val decoded = ByteString.fromArray(data.zipWithIndex.map { case (octet, index) =>
+              (octet ^ (mask >>> (24 - (index % 4) * 8))).toByte
+            }.toArray)
+            decoded shouldBe payload
+          }
+
+          // Allow any already queued heartbeat while the peer starts normal close.
+          val _ = peer.request(Long.MaxValue)
+          sendClose.success(FrameEvent.closeFrame(Protocol.CloseCodes.Regular))
+          Await.result(incoming, timeout) shouldBe Done
+        } finally {
+          val _ = finish.trySuccess(None)
+          peer.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "answer a nonempty WebSocket Ping over TLS without application data on the client" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val hostname = "pekko.example.org"
