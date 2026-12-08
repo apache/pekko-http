@@ -234,6 +234,81 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       binding.unbind()
     }
 
+    for (binary <- Seq(false, true)) {
+      val messageType = if (binary) "binary" else "text"
+      s"send a masked empty final continuation for a streamed $messageType message over TCP" in
+      Utils.assertAllStagesStopped {
+        val timeout = 3.seconds.dilated
+        val payloadOnWire = Promise[Done]()
+        val finalContinuation = Promise[FrameHeader]()
+        val inspectFrames = Flow[FrameEvent].map { frame =>
+          if (frame.data.nonEmpty) {
+            val _ = payloadOnWire.trySuccess(Done)
+          }
+          frame match {
+            case FrameStart(header, _) if header.opcode == Protocol.Opcode.Continuation && header.fin =>
+              val _ = finalContinuation.trySuccess(header)
+            case _ =>
+          }
+          frame
+        }
+
+        def strict(message: Message): scala.concurrent.Future[Message] = message match {
+          case bytes: BinaryMessage => bytes.toStrict(timeout)
+          case text: TextMessage    => text.toStrict(timeout)
+        }
+
+        val settings = ServerSettings(system).withEnableHttp2(false)
+        // Observe the production parser before unmasking, then use the ordinary server stack to echo the message.
+        val handler = inspectFrames.via(WebSocket.stack(true, settings.websocketSettings, system.log)
+          .join(Flow[Message].mapAsync(1)(strict)))
+        val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync { request =>
+            request.attribute(webSocketUpgrade).get.asInstanceOf[UpgradeToWebSocketLowLevel]
+              .handleFrames(handler, None)
+          }, timeout)
+
+        try {
+          val finishBody = Promise[Done]()
+          def streamed[A](value: A): Source[A, pekko.NotUsed] =
+            Source.single(value).concat(Source.future(finishBody.future).mapConcat(_ => List.empty[A]))
+
+          val bytes = ByteString(0xEA)
+          val message = if (binary) BinaryMessage(streamed(bytes)) else TextMessage(streamed("z"))
+          val expected = if (binary) BinaryMessage.Strict(bytes) else TextMessage.Strict("z")
+          val outgoing = Source.single[Message](message).concatMat(Source.maybe[Message])(Keep.right)
+          val client = Flow.fromSinkAndSourceMat(TestSink[Message](), outgoing)(Keep.both)
+          val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/echo")
+          val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(request, client)
+
+          try {
+            val opened = Await.result(upgrade, timeout)
+            opened shouldBe a[ValidUpgrade]
+            opened.response.status shouldBe StatusCodes.SwitchingProtocols
+
+            // The one-byte payload is on the wire before the source completes without another element.
+            // Do not rely on the number or size of non-final frames or on TCP read boundaries.
+            Await.result(payloadOnWire.future, timeout) shouldBe Done
+            finishBody.success(Done)
+
+            // RFC 6455 sections 5.1–5.3 require the client mask and key even for an empty continuation.
+            val header = Await.result(finalContinuation.future, timeout)
+            header.length shouldBe 0L
+            header.mask shouldBe defined
+            Await.result(strict(incoming.requestNext()), timeout) shouldBe expected
+
+            finish.trySuccess(None) shouldBe true
+            incoming.request(1).expectComplete()
+          } finally {
+            finishBody.trySuccess(Done)
+            finish.trySuccess(None)
+            incoming.cancel()
+          }
+        } finally {
+          val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
     "send a Close reply before ending its TCP output without waiting for the close timeout" in
     Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
