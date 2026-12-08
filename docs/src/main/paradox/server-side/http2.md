@@ -169,6 +169,8 @@ To read an incoming request's trailers, consume content and trailers in one subs
 @scala[`chunks`]@java[`getChunks()`] stream of its `Chunked` entity. On normal completion, any exposed
 trailing fields arrive in one `LastChunk` after the content, in received order and separate from the
 initial request headers. If no fields are exposed, the stream completes without a `LastChunk`.
+The application can start reading the body before the trailers arrive, including after a request
+crosses the configured strict-entity collection threshold and switches to streaming.
 @scala[Read `LastChunk.trailer`.]@java[Check `ChunkStreamPart.isLastChunk()` and call `getTrailerHeaders()` on that part.]
 
 The byte-only @scala[`dataBytes`]@java[`getDataBytes()`] stream completes normally when you consume

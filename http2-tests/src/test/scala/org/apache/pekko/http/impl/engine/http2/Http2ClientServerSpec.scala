@@ -440,11 +440,21 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           val trailerFieldNames = Set("x-upload-result", "x-upload-note", "content-digest")
           serverRequest.request.headers.exists(h => trailerFieldNames(h.lowercaseName)) shouldBe false
 
+          val firstBodyBytes = Promise[ByteString]()
           val chunks = serverRequest.request.entity match {
-            case HttpEntity.Chunked(_, source) => source.runWith(Sink.seq)
-            case other                         => fail(s"Expected a chunked request, got ${other.getClass.getSimpleName}")
+            case HttpEntity.Chunked(_, source) =>
+              source.runFold(Vector.empty[HttpEntity.ChunkStreamPart]) { (parts, part) =>
+                if (!part.isLastChunk && part.data.nonEmpty)
+                  firstBodyBytes.trySuccess(part.data)
+                parts :+ part
+              }
+            case other =>
+              fail(s"Expected a chunked request, got ${other.getClass.getSimpleName}")
           }
-          // The application has a real streaming entity before the upload ends in both cases.
+          // Observe body bytes in the application before the client can send the suffix or trailing fields.
+          val first = firstBodyBytes.future.futureValue
+          first shouldBe prefix.take(first.length)
+          chunks.isCompleted shouldBe false
           remaining.success(suffix)
           val parts = chunks.futureValue
           parts.count(_.isLastChunk) shouldBe 1
