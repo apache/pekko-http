@@ -338,7 +338,10 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       val timeout = 5.seconds.dilated
       val received = TestProbe()
       val binding = Http().newServerAt(host, 0)
-        .withSettings(ServerSettings(system).withEnableHttp2(false).withRawRequestUriHeader(true))
+        .withSettings(ServerSettings(system)
+          .withEnableHttp2(false)
+          .withRawRequestUriHeader(true)
+          .withRemoteAddressAttribute(true))
         .bindSync { request =>
           received.ref ! request
           if (request.method == OPTIONS)
@@ -349,8 +352,8 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       val port = binding.localAddress.getPort
 
       try {
-        val (requests, responses) = Source.queue[HttpRequest](1)
-          .via(Http().connectionTo(host).toPort(port).http())
+        val ((requests, connection), responses) = Source.queue[HttpRequest](1)
+          .viaMat(Http().connectionTo(host).toPort(port).http())(Keep.both)
           .mapAsync(1) { response =>
             response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
           }
@@ -366,6 +369,10 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
           // RFC 9112 sections 3.2.4 and 3.3: emit the literal target; reconstruct an empty path and query.
           val (options, capabilities) = exchange(HttpRequest(OPTIONS, Uri("*")))
           val optionsRequest = received.expectMsgType[HttpRequest](timeout)
+          val clientAddress = connection.awaitResult(timeout).localAddress
+          clientAddress.getPort should be > 0
+          val expectedRemote = Some(RemoteAddress.IP(clientAddress.getAddress, Some(clientAddress.getPort)))
+          optionsRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
           optionsRequest.method shouldBe OPTIONS
           optionsRequest.uri.toString shouldBe s"http://$host:$port"
           optionsRequest.header[Host] shouldBe Some(Host(host, port))
@@ -377,6 +384,7 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
 
           val (ok, report) = exchange(HttpRequest(GET, "/report?view=full"))
           val getRequest = received.expectMsgType[HttpRequest](timeout)
+          getRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
           getRequest.method shouldBe GET
           getRequest.uri.toString shouldBe s"http://$host:$port/report?view=full"
           getRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("/report?view=full")
