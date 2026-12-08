@@ -19,6 +19,9 @@ package org.apache.pekko.http.impl.engine.client
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.concurrent.{ Future, Promise }
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
@@ -28,9 +31,6 @@ import pekko.http.scaladsl.settings.ConnectionPoolSettings
 import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
-
-import scala.concurrent.{ Future, Promise }
-import scala.concurrent.duration._
 
 class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
   import system.dispatcher
