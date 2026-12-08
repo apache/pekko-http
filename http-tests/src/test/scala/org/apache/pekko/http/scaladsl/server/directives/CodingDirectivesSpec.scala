@@ -575,6 +575,49 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
     }
   }
 
+  "response coding for a localized representation" should {
+    "preserve the selected language and body over HTTP/1.1" in {
+      val english = Language("en")
+      val frenchCanadian = Language("fr-CA")
+      val route = MiscDirectives.selectPreferredLanguage(english, frenchCanadian) { selected =>
+        encodeResponseWith(Gzip, NoCoding) {
+          val greeting = if (selected == frenchCanadian) "Allô!" else "Welcome!"
+          RespondWithDirectives.respondWithHeader(`Content-Language`(selected)) {
+            complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, greeting))
+          }
+        }
+      }
+
+      val identityPreferred = "identity;q=1, gzip;q=0.4"
+      val frenchPreferred = "fr;q=1, en;q=0.6"
+      // A language range may select a longer tag: RFC 9110 section 12.5.4 and RFC 4647 section 3.3.1.
+      val cases = List(
+        ("en;q=1, fr;q=0.6", identityPreferred, "en", "Welcome!", false),
+        (frenchPreferred, identityPreferred, "fr-ca", "Allô!", false),
+        (frenchPreferred, "gzip;q=1, identity;q=0.4", "fr-ca", "Allô!", true))
+      for ((language, encoding, expectedLanguage, expectedBody, compressed) <- cases) {
+        val headers = List(RawHeader("Accept-Language", language), RawHeader("Accept-Encoding", encoding))
+        checkWireResponse(headers, route) { (response, data) =>
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.status shouldEqual OK
+          response.headers.count(_.is("content-language")) shouldBe 1
+          response.header[`Content-Language`].map(_.value.toLowerCase(java.util.Locale.ROOT)) shouldBe
+          Some(expectedLanguage)
+          val payload = if (compressed) {
+            response.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(gzip))
+            val decoded = new GZIPInputStream(new ByteArrayInputStream(data.toArray))
+            try ByteString.fromArray(decoded.readAllBytes())
+            finally decoded.close()
+          } else {
+            response.headers.exists(_.is("content-encoding")) shouldBe false
+            data
+          }
+          payload shouldEqual ByteString(expectedBody)
+        }
+      }
+    }
+  }
+
   "response encoding negotiation across repeated Accept-Encoding header fields" should {
     // Each scenario lists Accept-Encoding field values, sent over the network either as separate header lines or
     // combined into one line, so that the server's parsing of repeated header lines is covered too.
