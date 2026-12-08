@@ -212,7 +212,13 @@ private[http2] class Http2FrameParsing(
           val payload = reader.take(length)
           val maybeframe = FrameType.byId(tpe) match {
             case OptionVal.Some(ft) =>
-              Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              // The payload is complete here, so running out of bytes means the frame is too short for the fields
+              // its type and flags require (RFC 9113, section 4.2). Waiting for more data could never resolve that.
+              try Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              catch {
+                case NeedMoreData =>
+                  throw new Http2Compliance.IllegalHttp2FrameSize(length, "is too small for the fields of this frame")
+              }
             case OptionVal.None =>
               log.debug("Ignoring unknown frame type {}", tpe)
               None
