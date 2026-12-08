@@ -33,10 +33,6 @@ import pekko.util.ByteString
 import org.scalatest.{ Inside, Inspectors }
 
 class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
-  override def cleanUp(): Unit =
-    try Await.result(Http().shutdownAllConnectionPools(), 5.seconds.dilated)
-    finally super.cleanUp()
-
   lazy val wrs =
     mapSettings(_.withRangeCountLimit(10).withRangeCoalescingThreshold(1L)) &
     withRangeSupport
@@ -131,7 +127,7 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     }
 
     "preserve response metadata in a single-range HTTP/1.1 response" in {
-      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val timeout = 5.seconds.dilated
       val fullResponse = HttpResponse(
         headers = List(
           `Cache-Control`(CacheDirectives.`max-age`(120)),
@@ -153,17 +149,27 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
         "expires" -> "Thu, 01 Jan 2037 00:00:00 GMT",
         "content-location" -> "/variants/asset")
 
-      for ((request, expectedStatus, expectedBytes, expectedRanges) <- cases) {
-        request ~!> route ~> check {
-          val received = responseAs[ByteString]
-          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
-          status shouldEqual expectedStatus
+      val host = "127.0.0.1"
+      val http = Http()
+      val binding = http.newServerAt(host, 0).bind(route).awaitResult(timeout)
+      try {
+        val replies = Source(cases.map(_._1))
+          .via(http.connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1)(reply => reply.entity.toStrict(timeout).map(entity => reply -> entity.data))
+          .runWith(Sink.seq)
+          .awaitResult(timeout)
+
+        replies should have size 2
+        for (((_, expectedStatus, expectedBytes, expectedRanges), (reply, received)) <- cases.zip(replies)) {
+          val headers = reply.headers
+          reply.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          reply.status shouldEqual expectedStatus
           received shouldEqual expectedBytes
-          responseEntity.contentLengthOption shouldEqual Some(expectedBytes.length.toLong)
+          reply.entity.contentLengthOption shouldEqual Some(expectedBytes.length.toLong)
           headers.filter(_.is("content-range")).map(_.value) shouldEqual expectedRanges
 
           headers.count(_.is("date")) shouldEqual 1
-          header[Date] should not be empty
+          reply.header[Date] should not be empty
           for ((name, value) <- expectedMetadata) {
             withClue(s"$name: ") {
               headers.filter(_.is(name)).map(_.value) shouldEqual List(value)
@@ -173,7 +179,7 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
           varyValues should have size 1
           varyValues.head.equalsIgnoreCase("Accept-Language") shouldBe true
         }
-      }
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
     "ignore an unknown range unit over HTTP/1.1 while still serving a known byte range" in {
