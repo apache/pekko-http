@@ -288,6 +288,115 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "finish TCP when the client and server independently initiate a normal Close" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      // The release of the peer's Close, not the fallback timer, must complete this handshake (RFC 6455 §5.5.1).
+      val closeTimeout = 1.hour
+      val clientReason = "client done"
+      val serverReason = "server done"
+      val clientPayload = ByteString(0x03, 0xE8) ++ ByteString(clientReason)
+      val serverPayload = ByteString(0x03, 0xE8) ++ ByteString(serverReason)
+      val expectedServerClose = ByteString(0x88, serverPayload.length) ++ serverPayload
+      val serverApp = TestPublisher.probe[Message]()
+      val serverReceivedClose = Promise[Done]()
+      val serverSettings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync { request =>
+          val handler = Flow.fromSinkAndSource(Sink.ignore.mapMaterializedValue(serverReceivedClose.completeWith(_)),
+            Source.fromPublisher(serverApp))
+          val upgraded = request.attribute(webSocketUpgrade).get.handleMessages(handler)
+          WebSocketUpgrade.withCompletionClose(upgraded, 1000, serverReason)
+        }, timeout)
+
+      try {
+        val armHold = Promise[Done]()
+        val clientCloseReady = Promise[ByteString]()
+        val sendClientClose = Promise[Done]()
+        val clientFrameSize = 2 + 4 + clientPayload.length
+        val holdClientClose = Flow[ByteString].statefulMapConcat { () =>
+          val pending = ByteString.newBuilder
+          var captured = false
+          bytes =>
+            if (!armHold.isCompleted || captured) bytes :: Nil
+            else {
+              pending ++= bytes
+              if (pending.length < clientFrameSize) Nil
+              else {
+                captured = true
+                val frame = pending.result()
+                clientCloseReady.success(frame)
+                frame :: Nil
+              }
+            }
+        }.mapAsync(1) { bytes =>
+          if (armHold.isCompleted) sendClientClose.future.map(_ => bytes)(scala.concurrent.ExecutionContext.parasitic)
+          else scala.concurrent.Future.successful(bytes)
+        }
+
+        // A separate non-cancelling read branch distinguishes TCP completion from downstream WS cancellation.
+        val readTcp = Flow.fromGraph(GraphDSL.createGraph(TestSink[ByteString]()) { implicit builder => observer =>
+          val tcp = builder.add(Tcp(system).outgoingConnection(binding.localAddress, halfClose = true))
+          val reads = builder.add(Broadcast[ByteString](2, eagerCancel = false))
+          tcp.out      ~> reads.in
+          reads.out(1) ~> observer
+          FlowShape(tcp.in, reads.out(0))
+        })
+        val clientApp = TestPublisher.probe[Message]()
+        val defaults = ClientConnectionSettings(system)
+        val clientSettings = defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout)
+          .withClientCompletionClose(1000, clientReason))
+        val clientLayer = Http().webSocketClientLayer(
+          WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/"), clientSettings)
+        val ((upgrade, wire), clientIn) = Source.fromPublisher(clientApp)
+          .viaMat(clientLayer.atop(TLSPlacebo()).joinMat(holdClientClose.viaMat(readTcp)(Keep.right))(Keep.both))(
+            Keep.right)
+          .toMat(TestSink[Message]())(Keep.both)
+          .run()
+
+        try wire.within(timeout) {
+            wire.request(Long.MaxValue)
+            clientIn.request(1)
+            val headerEnd = ByteString("\r\n\r\n")
+            var opening = ByteString.empty
+            while (!opening.endsWith(headerEnd) && opening.size < 4096) opening ++= wire.expectNext()
+            opening.endsWith(headerEnd) shouldBe true
+            Await.result(upgrade, timeout).response.status shouldBe StatusCodes.SwitchingProtocols
+
+            // The client has independently produced a masked Close; hold its bytes until the server's local Close.
+            armHold.success(Done)
+            clientApp.sendComplete()
+            val clientClose = Await.result(clientCloseReady.future, timeout)
+            clientClose.size shouldBe clientFrameSize
+            clientClose.take(2) shouldBe ByteString(0x88, 0x80 | clientPayload.length)
+            val mask = clientClose.slice(2, 6)
+            val decoded = ByteString.fromArray(clientClose.drop(6).zipWithIndex.map { case (octet, index) =>
+              (octet ^ mask(index & 3)).toByte
+            }.toArray)
+            decoded shouldBe clientPayload
+
+            serverApp.sendComplete()
+            var serverClose = ByteString.empty
+            while (serverClose.size < expectedServerClose.size) serverClose ++= wire.expectNext()
+            withClue(s"server Close reason ${serverClose.drop(4).utf8String}: ") {
+              serverClose shouldBe expectedServerClose
+            }
+            // The client observes the WebSocket Close while the TCP read side is still open.
+            clientIn.expectComplete()
+            serverReceivedClose.isCompleted shouldBe false
+            wire.expectNoMessage(100.millis.dilated)
+            sendClientClose.success(Done)
+            Await.result(serverReceivedClose.future, timeout) shouldBe Done
+            wire.expectComplete()
+          }
+        finally {
+          val _ = sendClientClose.trySuccess(Done)
+          clientIn.cancel()
+          wire.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "finish TLS orderly after a normal Close on an HTTP/2-enabled listener" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val host = "pekko.example.org"
