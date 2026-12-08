@@ -69,6 +69,7 @@ import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
+import pekko.stream.scaladsl.Tcp
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestSubscriber
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -366,6 +367,73 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         secondHints.cancel()
         setup.network.fromNet.sendError(new RuntimeException("test cleanup"))
         setup.network.toNet.cancel()
+      }
+    }
+
+    "deliver two Early Hints before the final response over TCP" in StreamTestKit.assertAllStagesStopped {
+      val frames = Http2FrameProbe()
+      val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+      val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
+
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val remote = binding.localAddress
+      val client = Http().connectionTo(remote.getHostString).toPort(remote.getPort).http2WithPriorKnowledge()
+      val connection = Source.fromPublisher(requests).viaMat(client)(Keep.right)
+        .toMat(Sink.fromSubscriber(responses))(Keep.left).run()
+      try {
+        val connected = connection.futureValue.remoteAddress
+        connected.getHostString shouldBe remote.getHostString
+        connected.getPort shouldBe remote.getPort
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network.sendFrame(SettingsFrame(Nil))
+        network.sendFrame(SettingsAckFrame(Nil))
+        network.expectSettingsAck()
+
+        hints.request(3)
+        responses.request(2)
+        val streamId = 1
+        requests.sendNext(Get("/early-hints").addAttribute(EarlyHintsObserver.attributeKey, observer))
+        val requestFields = network.decodeHeaders(network.expectHeaderBlock(streamId)).toMap
+        (requestFields should contain).allOf(":method" -> "GET", ":scheme" -> "http", ":path" -> "/early-hints")
+
+        // RFC 9113 section 8.1 allows multiple interim HEADERS before the final response.
+        network.sendHEADERS(streamId, endStream = false,
+          Seq(RawHeader(":status", "103"), RawHeader("link", "</first.css>; rel=preload")))
+        network.sendHEADERS(streamId, endStream = false,
+          Seq(RawHeader(":status", "103"), RawHeader("link", "</second.js>; rel=preload")))
+        hints.expectNext().headers.map(h => h.lowercaseName -> h.value) shouldBe
+        Seq("link" -> "</first.css>; rel=preload")
+        hints.expectNext().headers.map(h => h.lowercaseName -> h.value) shouldBe
+        Seq("link" -> "</second.js>; rel=preload")
+
+        // The observer has delivered both hints before the peer is allowed to send any final headers.
+        network.sendHEADERS(streamId, endStream = false,
+          Seq(RawHeader(":status", "200"), RawHeader("link", "</final.css>; rel=stylesheet")))
+        val response = responses.expectNext()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        response.headers.filter(_.is("link")).map(_.value) shouldBe Seq("</final.css>; rel=stylesheet")
+        response.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+        hints.expectComplete()
+
+        network.sendDATA(streamId, endStream = true, ByteString("final over TCP"))
+        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString("final over TCP")
+        requests.sendComplete()
+        responses.expectComplete()
+      } finally {
+        try hints.cancel()
+        finally {
+          try responses.cancel()
+          finally {
+            try network.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
       }
     }
 
