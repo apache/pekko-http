@@ -188,6 +188,34 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
       }
     }
 
+    "apply a more specific Accept weight to each text format over HTTP/1.1" in {
+      val flowed = `text/plain`.withParams(Map("format" -> "flowed", "delsp" -> "no")).withCharset(`UTF-8`)
+      val fixed = `text/plain`.withParams(Map("format" -> "fixed")).withCharset(`UTF-8`)
+      val representations = Marshaller.oneOf(
+        // RFC 3676 section 4.2: the space before CRLF makes the first line flow into the next.
+        Marshaller.withFixedContentType(flowed)((prefix: String) => HttpEntity(flowed, s"$prefix \r\nis ready.\r\n")),
+        Marshaller.withFixedContentType(fixed)((prefix: String) => HttpEntity(fixed, s"$prefix is ready.\r\n")))
+      val route = complete(StatusCodes.OK, "Your statement")(representations)
+
+      // RFC 9110 section 12.5.1: the more specific range sets the weight only for the format it matches.
+      val cases = List(
+        ("flowed", Map("format" -> "fixed"), "Your statement is ready.\r\n"),
+        ("fixed", Map("format" -> "flowed", "delsp" -> "no"), "Your statement \r\nis ready.\r\n"))
+      for ((lowerPriorityFormat, expectedParams, expectedBody) <- cases) {
+        val accept = RawHeader("Accept",
+          s"text/*;q=0.9, text/plain;q=0.8, text/plain;format=$lowerPriorityFormat;q=0.2")
+        Get().addHeader(accept) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType.mediaType.mainType shouldEqual "text"
+          contentType.mediaType.subType shouldEqual "plain"
+          contentType.mediaType.params shouldEqual expectedParams
+          contentType.charsetOption shouldEqual Some(`UTF-8`)
+          responseAs[pekko.util.ByteString] shouldEqual pekko.util.ByteString(expectedBody)
+        }
+      }
+    }
+
     "properly marshal failed Futures even in a NoContent context (#589)" in {
       def doSomethingWhichReturnsAFailedFuture(): Future[String] =
         Future.failed(new Exception("oops"))
