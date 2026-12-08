@@ -1127,6 +1127,82 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
     }
 
     "respect settings" should {
+      "apply a table resize beside an unsupported peer setting on a live TCP connection" in
+      StreamTestKit.assertAllStagesStopped {
+        val inventory = RawHeader("x-inventory", "ready")
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = TestSubscriber.probe[HttpResponse]()
+        val toClient = TestPublisher.probe[ByteString]()
+        val frames = Http2FrameProbe()
+        val peer = new NetworkSide(toClient, frames.plainDataProbe, frames)
+        val peerFlow = Flow.fromSinkAndSource(peer.sink, Source.fromPublisher(toClient))
+        val binding = Tcp(system).bindAndHandle(peerFlow, "127.0.0.1", 0).futureValue
+        val remote = binding.localAddress
+        val host = remote.getHostString
+        val port = remote.getPort
+        val client = Http().connectionTo(host).toPort(port).http2WithPriorKnowledge()
+
+        def requestBlock(streamId: Int, path: String): ByteString = {
+          responses.request(1)
+          requests.sendNext(HttpRequest(uri = path, headers = List(inventory)))
+          peer.expectHeaderBlock(streamId, endStream = true)
+        }
+
+        def expectOrdinaryRequest(block: ByteString, path: String): Unit = {
+          val fields = peer.decodeHeaders(block)
+          fields.filter(_._1.startsWith(":")) should contain theSameElementsAs Seq(
+            ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path)
+          fields.filter(_._1 == "x-inventory") shouldBe Seq("x-inventory" -> "ready")
+          peer.decoder.endHeaderBlock() shouldBe false
+        }
+
+        try {
+          val connection = Source.fromPublisher(requests).viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responses))(Keep.left).run()
+          connection.futureValue.remoteAddress.getPort shouldBe port
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.sendFrame(SettingsFrame(Nil))
+          peer.sendFrame(SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          expectOrdinaryRequest(requestBlock(1, "/before"), "/before")
+          peer.sendHEADERS(1, endStream = true, List(RawHeader(":status", "200")))
+          val before = responses.expectNext()
+          before.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          before.status shouldBe StatusCodes.OK
+          before.entity.isKnownEmpty shouldBe true
+
+          // RFC 9113 sections 6.5 and 6.5.2: ignore only the unsupported setting, not the entire frame.
+          // Advertise RFC 8441 SETTINGS_ENABLE_CONNECT_PROTOCOL=1, followed by SETTINGS_HEADER_TABLE_SIZE=0.
+          val mixed = ByteString(0, 8, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0)
+          peer.sendFrame(FrameType.SETTINGS, Flags.NO_FLAGS, 0, mixed)
+          peer.expectSettingsAck()
+
+          // RFC 7541 section 4.2: the first affected field block starts with the table size update.
+          val resized = requestBlock(3, "/after")
+          resized.take(1) shouldBe ByteString(0x20)
+          peer.decoder.setMaxHeaderTableSize(0)
+          expectOrdinaryRequest(resized, "/after")
+
+          val finalBody = ByteString("ordinary response")
+          peer.sendHEADERS(3, endStream = false, List(RawHeader(":status", "200")))
+          peer.sendDATA(3, endStream = true, finalBody)
+          val after = responses.expectNext()
+          after.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          after.status shouldBe StatusCodes.OK
+          after.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe finalBody
+          requests.sendComplete()
+          responses.expectComplete()
+        } finally {
+          try responses.cancel()
+          finally {
+            try peer.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
+      }
+
       "continue an active upload while another request waits for its stream slot" in
       StreamTestKit.assertAllStagesStopped {
         val waitingRequest = Get("https://www.example.com/waiting")
