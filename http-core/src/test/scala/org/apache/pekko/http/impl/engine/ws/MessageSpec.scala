@@ -898,40 +898,6 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           netOut.cancel()
         }
       }
-      "answer the latest of two pings before the next continuation" in new ServerTestSetup {
-        // RFC 6455 sections 5.4 and 5.5.3: a Pong echoes its Ping's application data.
-        // If earlier Pings remain unanswered, the endpoint may reply only to the latest one.
-        val earlier = ByteString(0xFF, 0x00)
-        val latest = ByteString(0x80, 0xFE)
-
-        def readPong(): ByteString = {
-          expectFrameHeaderOnNetwork(Opcode.Pong, latest.size, fin = true) shouldBe None
-          expectNetworkData(latest.size)
-        }
-
-        try {
-          pushInput(frame(Opcode.Binary, ByteString("x"), fin = false, mask = true))
-          val body = expectBinaryMessage().dataStream.runFold(ByteString.empty)(_ ++ _)
-
-          netOut.request(Long.MaxValue)
-          pushInput(frame(Opcode.Ping, earlier, fin = true, mask = true) ++
-            frame(Opcode.Ping, latest, fin = true, mask = true))
-          val firstPong = readPong()
-          if (firstPong == earlier) readPong() shouldBe latest
-          else firstPong shouldBe latest
-
-          pushInput(frame(Opcode.Continuation, ByteString("y"), fin = true, mask = true) ++
-            frame(Opcode.Text, ByteString("next"), fin = true, mask = true))
-          Await.result(body, 3.seconds.dilated) shouldBe ByteString("xy")
-          Await.result(expectTextMessage().textStream.runFold("")(_ + _), 3.seconds.dilated) shouldBe "next"
-
-          pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = true))
-          expectComplete(messageIn)
-        } finally {
-          messageIn.cancel()
-          netOut.cancel()
-        }
-      }
       "respond to ping frames interleaved with data frames (without mixing frame data)" in new ServerTestSetup {
         // receive multi-frame message
         // receive and handle interleaved ping frame

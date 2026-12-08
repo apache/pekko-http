@@ -71,6 +71,42 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  private def withRawWebSocket[T](address: InetSocketAddress, timeout: FiniteDuration)(
+      check: (BufferedInputStream, java.io.OutputStream) => T): T =
+    Using.resource(new Socket) { peer =>
+      peer.connect(address, timeout.toMillis.toInt)
+      peer.setSoTimeout(timeout.toMillis.toInt)
+      val input = new BufferedInputStream(peer.getInputStream)
+      val output = peer.getOutputStream
+      // Only the server under test handles the upgrade and frames. The peer uses an ordinary RFC 6455 request.
+      val opening =
+        s"""GET /echo HTTP/1.1
+           |Host: ${address.getHostString}:${address.getPort}
+           |Upgrade: websocket
+           |Connection: Upgrade
+           |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+           |Sec-WebSocket-Version: 13
+           |
+           |""".stripMargin.replace("\n", "\r\n")
+      output.write(opening.getBytes(US_ASCII))
+
+      val headers = new StringBuilder
+      val endOfHeaders = "\r\n\r\n"
+      while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+        val next = input.read()
+        withClue("reading the opening handshake: ") { next should be >= 0 }
+        headers.append(next.toChar)
+      }
+      headers.endsWith(endOfHeaders) shouldBe true
+      val lines = headers.result().linesIterator
+      lines.next() should startWith("HTTP/1.1 101 ")
+      lines.map(_.span(_ != ':')).collectFirst {
+        case (name, value) if name.equalsIgnoreCase("Sec-WebSocket-Accept") => value.drop(1).trim
+      } shouldBe Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+      check(input, output)
+    }
+
   "A WebSocket server" must {
 
     "not reset the connection when no data are flowing" in Utils.assertAllStagesStopped {
@@ -244,33 +280,7 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         }, timeout)
 
       try {
-        Using.resource(new Socket) { peer =>
-          peer.connect(binding.localAddress, timeout.toMillis.toInt)
-          peer.setSoTimeout(timeout.toMillis.toInt)
-          val input = new BufferedInputStream(peer.getInputStream)
-          val output = peer.getOutputStream
-          // Only the server under test handles the upgrade and frames. The peer uses an ordinary RFC 6455 request.
-          val opening =
-            s"""GET /echo HTTP/1.1
-               |Host: 127.0.0.1:${binding.localAddress.getPort}
-               |Upgrade: websocket
-               |Connection: Upgrade
-               |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
-               |Sec-WebSocket-Version: 13
-               |
-               |""".stripMargin.replace("\n", "\r\n")
-          output.write(opening.getBytes(US_ASCII))
-
-          val headers = new StringBuilder
-          val endOfHeaders = "\r\n\r\n"
-          while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
-            val next = input.read()
-            withClue("reading the opening handshake: ") { next should be >= 0 }
-            headers.append(next.toChar)
-          }
-          headers.endsWith(endOfHeaders) shouldBe true
-          headers.result().linesIterator.next() should startWith("HTTP/1.1 101 ")
-
+        withRawWebSocket(binding.localAddress, timeout) { (input, output) =>
           output.write(WSTestUtils.frame(Protocol.Opcode.Text, ByteString("echo"), fin = true, mask = true).toArray)
           // Unmasked final Text frame, then an unmasked final Close with status 1000 and no reason.
           val echo = ByteString(0x81, 0x04) ++ ByteString("echo")
@@ -282,6 +292,63 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
 
           // The client's write side is still open, so EOF must come from the server.
           input.read() shouldBe -1
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "answer the latest of two pings during a fragmented message over TCP" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val received = Promise[SinkQueueWithCancel[Message]]()
+      val incoming = Sink.queue[Message]().mapMaterializedValue(received.success)
+      val handler = Flow.fromSinkAndSourceCoupled(incoming, Source.maybe[Message])
+      val settings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(handler)
+        }, timeout)
+
+      try {
+        withRawWebSocket(binding.localAddress, timeout) { (input, output) =>
+          val messages = Await.result(received.future, timeout)
+          val earlierPong = ByteString(0x8A, 0x02, 0xFF, 0x00)
+          val latestPong = ByteString(0x8A, 0x02, 0x80, 0xFE)
+          def readShortControlFrame(): ByteString = ByteString(input.readNBytes(4))
+
+          try {
+            // Non-final Binary frame with payload "x" and masking key 37 fa 21 3d.
+            output.write(ByteString(0x02, 0x81, 0x37, 0xFA, 0x21, 0x3D, 0x4F).toArray)
+            val binary = Await.result(messages.pull(), timeout) match {
+              case Some(message: BinaryMessage) => message.toStrict(timeout)
+              case other                        => fail(s"Expected the start of a binary message, got $other")
+            }
+
+            // RFC 6455 sections 5.4 and 5.5.3: allow Ping during fragmentation and
+            // require the latest Pong without requiring a separate reply to the earlier Ping.
+            val pings = ByteString(
+              0x89, 0x82, 0x98, 0x73, 0xA1, 0x2C, 0x67, 0x73, // opaque payload ff 00
+              0x89, 0x82, 0x46, 0xC8, 0x20, 0x93, 0xC6, 0x36) // opaque payload 80 fe
+            output.write(pings.toArray)
+            val firstPong = readShortControlFrame()
+            (if (firstPong == earlierPong) readShortControlFrame() else firstPong) shouldBe latestPong
+
+            // Final Continuation with "y", followed by a separate final Text frame with "next".
+            output.write(ByteString(
+              0x80, 0x81, 0x87, 0xE3, 0x72, 0x47, 0xFE,
+              0x81, 0x84, 0xF2, 0x44, 0xBD, 0x68, 0x9C, 0x21, 0xC5, 0x1C).toArray)
+            Await.result(binary, timeout) shouldBe BinaryMessage.Strict(ByteString("xy"))
+            val text = Await.result(messages.pull(), timeout) match {
+              case Some(message: TextMessage) => Await.result(message.toStrict(timeout), timeout)
+              case other                      => fail(s"Expected a separate text message, got $other")
+            }
+            text shouldBe TextMessage.Strict("next")
+
+            output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+            Await.result(messages.pull(), timeout) shouldBe None
+            val nextFrame = readShortControlFrame()
+            val close = if (nextFrame == earlierPong) readShortControlFrame() else nextFrame
+            close shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+          } finally messages.cancel()
         }
       } finally {
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
