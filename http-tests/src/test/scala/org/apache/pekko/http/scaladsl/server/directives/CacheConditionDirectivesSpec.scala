@@ -367,22 +367,30 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
-    "let a wildcard If-Match take precedence for a date-only PUT" in {
+    "let a wildcard If-Match take precedence for a date-only HTTP/1.1 PUT" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val stale = `If-Unmodified-Since`(lastModified - 1000)
       val request = Put("/report", HttpEntity("updated report"))
-      val stale = `If-Unmodified-Since`(timestamp - 1000)
       val updates = new java.util.concurrent.atomic.AtomicInteger(0)
-      val update: Route = context => {
-        updates.incrementAndGet()
-        completeOk(context)
+      val route = put {
+        conditional(lastModified) {
+          entity(as[String]) { report =>
+            updates.incrementAndGet()
+            complete(report)
+          }
+        }
       }
-      val route = conditional(timestamp) { update }
 
-      request ~> stale ~> route ~> check {
-        status shouldEqual PreconditionFailed
+      request.withHeaders(stale) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
         updates.get() shouldBe 0
       }
-      request ~> `If-Match`.`*` ~> stale ~> route ~> check {
-        status shouldEqual OK
+      request.withHeaders(`If-Match`.`*`, stale) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        responseAs[String] shouldBe "updated report"
         updates.get() shouldBe 1
       }
     }
