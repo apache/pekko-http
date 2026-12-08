@@ -659,6 +659,90 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "preserve negotiated metadata through a conditional transparent HTTP/2 HEAD" in {
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val representation = ByteString("negotiated HTTP/2 report")
+      val lastModified = pekko.http.scaladsl.model.DateTime(2020, 2, 2, 12, 0, 0)
+      val earlier = pekko.http.scaladsl.model.DateTime(2020, 2, 1, 12, 0, 0)
+      val vary = headers.RawHeader("Vary", "Accept-Encoding")
+      val preferGzip = headers.`Accept-Encoding`(HttpEncodings.gzip, HttpEncodings.identity.withQValue(0.4f))
+      val preferIdentity = headers.`Accept-Encoding`(HttpEncodings.identity, HttpEncodings.gzip.withQValue(0.4f))
+      val gzipCoding = Some(headers.`Content-Encoding`(HttpEncodings.gzip))
+
+      new TestSetup {
+        override def serverSettings: ServerSettings =
+          super.serverSettings.withEnableHttp2(true).withTransparentHeadRequests(true)
+
+        override def handler: HttpRequest => Future[HttpResponse] = {
+          import Directives._
+          Route.toFunction {
+            path("encoded-report") {
+              get {
+                respondWithHeader(vary) {
+                  encodeResponseWith(Coders.Gzip, Coders.NoCoding) {
+                    conditional(lastModified) {
+                      complete(HttpEntity(contentType, representation))
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        def exchange(method: HttpMethod, fields: HttpHeader*): (HttpResponse, ByteString) = {
+          sendClientRequest(HttpRequest(method, "/encoded-report", headers = fields.toList))
+          val response = expectClientResponse()
+          val body = response.entity.toStrict(3.seconds).futureValue.data
+          response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          val varyValues = response.headers.filter(_.is("vary")).map(_.value)
+          varyValues.size shouldBe 1
+          varyValues.head.equalsIgnoreCase("Accept-Encoding") shouldBe true
+          (response, body)
+        }
+
+        def checkSelected(response: HttpResponse, coding: Option[headers.`Content-Encoding`]): Unit = {
+          response.status shouldBe StatusCodes.OK
+          response.entity.contentType shouldBe contentType
+          response.headers.filter(_.is("content-encoding")) shouldBe coding.toList
+        }
+
+        try {
+          val (gzipGet, encoded) = exchange(HttpMethods.GET, preferGzip)
+          checkSelected(gzipGet, gzipCoding)
+          val input = new ByteArrayInputStream(encoded.toArray)
+          Using.resource(new java.util.zip.GZIPInputStream(input)) { decoder =>
+            ByteString.fromArray(decoder.readAllBytes()) shouldBe representation
+          }
+          val observed = gzipGet.header[headers.`Last-Modified`].getOrElse(fail("Expected Last-Modified on GET"))
+          observed.date shouldBe lastModified
+
+          val (identityGet, plain) = exchange(HttpMethods.GET, preferIdentity)
+          checkSelected(identityGet, None)
+          plain shouldBe representation
+
+          // RFC 9110 sections 9.3.2 and 15.4.5: HEAD carries no content,
+          // and a 304 retains the Vary field that the corresponding 200 would have sent.
+          val stale = headers.`If-Modified-Since`(earlier)
+          val (gzipHead, noGzipBody) = exchange(HttpMethods.HEAD, preferGzip, stale)
+          checkSelected(gzipHead, gzipCoding)
+          noGzipBody shouldBe ByteString.empty
+
+          val (identityHead, noIdentityBody) = exchange(HttpMethods.HEAD, preferIdentity, stale)
+          checkSelected(identityHead, None)
+          noIdentityBody shouldBe ByteString.empty
+
+          val (notModified, emptyBody) =
+            exchange(HttpMethods.HEAD, preferGzip, headers.`If-Modified-Since`(observed.date))
+          notModified.status shouldBe StatusCodes.NotModified
+          emptyBody shouldBe ByteString.empty
+        } finally {
+          try clientRequestsOut.sendComplete()
+          finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+        }
+      }
+    }
+
     "keep typed Accept-Encoding out of streamed response trailers" in new TestSetup {
       val body = ByteString("monthly summary")
       val accepted = headers.`Accept-Encoding`(HttpEncodings.gzip)
