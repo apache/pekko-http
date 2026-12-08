@@ -1770,6 +1770,51 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDATA(TheStreamId, true, 0)
         })
 
+      "use new connection credit on a sibling while the first stream still has no credit".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          def respond(streamId: Int, path: String, body: ByteString): Unit = {
+            val headers = network.encodeHeaderPairs(Seq(
+              ":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> path))
+            network.sendHEADERS(streamId, endStream = true, endHeaders = true, headers)
+            user.expectRequest().uri.path.toString shouldBe path
+            user.emitResponse(streamId,
+              HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, body)))
+            network.expectDecodedHEADERS(streamId, endStream = false).status shouldBe StatusCodes.OK
+          }
+
+          def expectBlocked(marker: String): Unit = {
+            // A PING is not flow-controlled. Its reply also checks bytes buffered by the probe after the last frame.
+            network.expectNoBytes(100.millis)
+            val payload = ByteString(marker)
+            network.sendFrame(PingFrame(ack = false, payload))
+            network.expectFrame(FrameType.PING, Flags.ACK, 0, payload)
+          }
+
+          val prefix = ByteString(Array.tabulate[Byte](65535)(_.toByte))
+          val tail = ByteString("A")
+          val sibling = ByteString("B")
+          respond(1, "/first", prefix ++ tail)
+
+          var remaining = prefix
+          while (remaining.nonEmpty) {
+            val (endStream, data) = network.expectDATAFrame(1)
+            endStream shouldBe false
+            data shouldBe remaining.take(data.length)
+            remaining = remaining.drop(data.length)
+          }
+
+          // RFC 9113 section 6.9.1: DATA consumes both connection and stream credit; HEADERS consumes neither.
+          respond(3, "/sibling", sibling)
+          expectBlocked("before-B")
+          network.sendWINDOW_UPDATE(0, 1)
+          network.expectDATA(3, endStream = true, sibling)
+
+          network.sendWINDOW_UPDATE(1, 1)
+          expectBlocked("before-A")
+          network.sendWINDOW_UPDATE(0, 1)
+          network.expectDATA(1, endStream = true, tail)
+        })
+
       "distribute increases to SETTINGS_INITIAL_WINDOW_SIZE to streams correctly while sending out response".inAssertAllStagesStopped(
         new WaitingForResponseDataSetup {
           // A SETTINGS_INITIAL_WINDOW_SIZE change also adjusts active stream windows (RFC 9113 section 6.9.2).
