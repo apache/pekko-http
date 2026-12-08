@@ -87,7 +87,8 @@ trait RangeDirectives {
 
       def indexRange(entityLength: Long)(range: ByteRange): IndexRange =
         range match {
-          case ByteRange.Slice(start, end)    => new IndexRange(start, math.min(end + 1, entityLength))
+          case ByteRange.Slice(start, end) =>
+            new IndexRange(start, ByteRangeEnd.exclusiveOffset(end, entityLength))
           case ByteRange.FromOffset(first)    => new IndexRange(first, entityLength)
           case ByteRange.Suffix(suffixLength) => new IndexRange(math.max(0, entityLength - suffixLength), entityLength)
         }
@@ -194,8 +195,8 @@ trait RangeDirectives {
                     case Nil =>
                       cancelSupersededQueryEntity(entity)
                       ctx.reject(UnsatisfiableRangeRejection(ranges, length))
-                    case _ if forQuery && length == 0 =>
-                      // A satisfiable suffix against an empty result cannot produce a byte interval.
+                    case _ if length == 0 =>
+                      // An empty representation has no byte interval to send.
                       ctx.complete(response)
                     case Seq(satisfiableRange) =>
                       val partial = rangeResponse(satisfiableRange, entity, length, headers)
@@ -259,4 +260,9 @@ object RangeDirectives extends RangeDirectives {
   private val acceptByteRangesHeaders = List(acceptByteRangesHeader)
   private val respondWithAcceptByteRangesHeader: Directive0 =
     RespondWithDirectives.respondWithHeader(acceptByteRangesHeader)
+}
+
+private[directives] object ByteRangeEnd {
+  def exclusiveOffset(inclusiveEnd: Long, representationLength: Long): Long =
+    if (inclusiveEnd < representationLength) inclusiveEnd + 1L else representationLength
 }

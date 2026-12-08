@@ -538,6 +538,8 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   "response encoding negotiation for an optional Accept-Encoding field" should {
     "distinguish an explicitly empty field from an omitted field over HTTP/1.1" in {
       val expectedBody = ByteString("Yeah!")
+      // RFC 9110 section 12.5.5: application-supplied selecting fields apply to both variants.
+      val vary = RawHeader("Vary", "Accept-Language, Accept-Encoding")
 
       def checkRequest(headers: Seq[HttpHeader], expectedFields: Seq[HttpHeader])(
           assertions: (HttpResponse, ByteString) => Unit): Unit = {
@@ -545,13 +547,16 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         val route = extractRequest { request =>
           receivedFields.trySuccess(request.headers.filter(_.is("accept-encoding")))
           // Put gzip first so the preference when any coding is acceptable is observable.
-          encodeResponseWith(Gzip, NoCoding) { yeah }
+          encodeResponseWith(Gzip, NoCoding) {
+            RespondWithDirectives.respondWithHeader(vary) { yeah }
+          }
         }
 
         checkWireResponse(headers, route) { (response, data) =>
           receivedFields.future.awaitResult(3.seconds.dilated) shouldEqual expectedFields
           response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
           response.status shouldEqual OK
+          response.headers.filter(_.is("vary")).map(_.value) shouldEqual List("Accept-Language, Accept-Encoding")
           assertions(response, data)
         }
       }
@@ -566,6 +571,49 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
       checkRequest(List(RawHeader("Accept-Encoding", "")), List(`Accept-Encoding`())) { (response, data) =>
         response.headers.exists(_.is("content-encoding")) shouldBe false
         data shouldEqual expectedBody
+      }
+    }
+  }
+
+  "response coding for a localized representation" should {
+    "preserve the selected language and body over HTTP/1.1" in {
+      val english = Language("en")
+      val frenchCanadian = Language("fr-CA")
+      val route = MiscDirectives.selectPreferredLanguage(english, frenchCanadian) { selected =>
+        encodeResponseWith(Gzip, NoCoding) {
+          val greeting = if (selected == frenchCanadian) "Allô!" else "Welcome!"
+          RespondWithDirectives.respondWithHeader(`Content-Language`(selected)) {
+            complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, greeting))
+          }
+        }
+      }
+
+      val identityPreferred = "identity;q=1, gzip;q=0.4"
+      val frenchPreferred = "fr;q=1, en;q=0.6"
+      // A language range may select a longer tag: RFC 9110 section 12.5.4 and RFC 4647 section 3.3.1.
+      val cases = List(
+        ("en;q=1, fr;q=0.6", identityPreferred, "en", "Welcome!", false),
+        (frenchPreferred, identityPreferred, "fr-ca", "Allô!", false),
+        (frenchPreferred, "gzip;q=1, identity;q=0.4", "fr-ca", "Allô!", true))
+      for ((language, encoding, expectedLanguage, expectedBody, compressed) <- cases) {
+        val headers = List(RawHeader("Accept-Language", language), RawHeader("Accept-Encoding", encoding))
+        checkWireResponse(headers, route) { (response, data) =>
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.status shouldEqual OK
+          response.headers.count(_.is("content-language")) shouldBe 1
+          response.header[`Content-Language`].map(_.value.toLowerCase(java.util.Locale.ROOT)) shouldBe
+          Some(expectedLanguage)
+          val payload = if (compressed) {
+            response.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(gzip))
+            val decoded = new GZIPInputStream(new ByteArrayInputStream(data.toArray))
+            try ByteString.fromArray(decoded.readAllBytes())
+            finally decoded.close()
+          } else {
+            response.headers.exists(_.is("content-encoding")) shouldBe false
+            data
+          }
+          payload shouldEqual ByteString(expectedBody)
+        }
       }
     }
   }

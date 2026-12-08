@@ -14,7 +14,7 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
@@ -25,6 +25,7 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.testkit.TestPublisher
 import pekko.testkit._
@@ -271,6 +272,22 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     }
   }
 
+  "Closed byte range endpoint conversion" should {
+    "match unbounded arithmetic at the representation and Long boundaries" in {
+      val lengths = Seq(1L, 2L, Long.MaxValue)
+      val ends = Seq(0L, 1L, Long.MaxValue - 1L, Long.MaxValue)
+      for {
+        length <- lengths
+        end <- ends
+      } {
+        val expected = (BigInt(end) + 1).min(BigInt(length))
+        withClue(s"end=$end, length=$length: ") {
+          BigInt(ByteRangeEnd.exclusiveOffset(end, length)) shouldBe expected
+        }
+      }
+    }
+  }
+
   "The `withRangeSupport` directive" should {
     def completeWithRangedBytes(length: Byte) =
       wrs(complete(HttpEntity.Default(ContentTypes.`application/octet-stream`, length,
@@ -312,6 +329,18 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "clamp a closed range to the representation length over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange(7, 12)))
+      request ~!> completeWithRangedBytes(10) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 7-9/10")
+        responseEntity.contentLengthOption shouldEqual Some(3L)
+        responseAs[Array[Byte]] shouldEqual Array[Byte](7, 8, 9)
+      }
+    }
+
     "return a partial response for a ranged request with a single range with undefined lastBytePosition" in {
       Get() ~> addHeader(Range(ByteRange.fromOffset(5))) ~> completeWithRangedBytes(10) ~> check {
         responseAs[Array[Byte]] shouldEqual Array[Byte](5, 6, 7, 8, 9)
@@ -330,6 +359,31 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "ignore an unknown range unit over HTTP/1.1 while still serving a known byte range" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val seenRange = new AtomicReference[Option[String]](None)
+      val route = extractRequest { request =>
+        seenRange.set(request.headers.find(_.is("range")).map(_.value))
+        withRangeSupport { complete("0123456789") }
+      }
+
+      Get().withHeaders(RawHeader("Range", "items=1-3")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some("items=1-3")
+        status shouldEqual OK
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "0123456789"
+      }
+
+      Get().withHeaders(RawHeader("Range", "bytes=1-3")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some("bytes=1-3")
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 1-3/10")
+        responseAs[String] shouldEqual "123"
+      }
+    }
+
     "be transparent to non-GET requests" in {
       Post() ~> addHeader(Range(ByteRange(1, 2))) ~> completeWithRangedBytes(5) ~> check {
         responseAs[Array[Byte]] shouldEqual bytes(5)
@@ -340,6 +394,27 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       Get() ~> addHeader(Range(ByteRange(1, 2))) ~> Route.seal(wrs(reject())) ~> check {
         status == NotFound
         headers.exists { case `Content-Range`(_, _) => true; case _ => false } shouldEqual false
+      }
+    }
+
+    "leave an empty representation intact for a satisfiable suffix range over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(Range(ByteRange.suffix(2)))
+      val emptyResponse = HttpResponse(headers = List(ETag("empty")))
+
+      request ~!> withRangeSupport(complete(emptyResponse)) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[ETag] shouldEqual Some(ETag("empty"))
+        headers.exists(_.is("content-range")) shouldBe false
+        responseEntity.isKnownEmpty shouldBe true
+      }
+
+      request ~!> withRangeSupport(complete("abcd")) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 2-3/4")
+        responseAs[String] shouldEqual "cd"
       }
     }
 
@@ -368,6 +443,29 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     "reject an unsatisfiable single suffix range with length 0" in {
       Get() ~> addHeader(Range(ByteRange.suffix(0))) ~> completeWithRangedBytes(42) ~> check {
         rejection shouldEqual UnsatisfiableRangeRejection(ByteRange.suffix(0) :: Nil, 42)
+      }
+    }
+
+    "return two disjoint multipart ranges over HTTP/1.1 with default settings" in {
+      val originalType = ContentTypes.`application/octet-stream`
+      val entity = HttpEntity(originalType, ByteString("alpha" + ".".repeat(200) + "omega"))
+      val requested = Range(ByteRange(0, 4), ByteRange(205, 209))
+      val timeout = 3.seconds.dilated
+
+      Get().withHeaders(requested) ~!> withRangeSupport(complete(entity)) ~> check {
+        status shouldEqual PartialContent
+        headers.exists(_.is("content-range")) shouldBe false
+        mediaType.withParams(Map.empty) shouldEqual MediaTypes.`multipart/byteranges`
+        mediaType.params.get("boundary").exists(_.nonEmpty) shouldBe true
+
+        val parts = Await.result(responseAs[Multipart.ByteRanges].toStrict(timeout), timeout).strictParts
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        parts.size shouldEqual 2
+        parts.map { part =>
+          (part.rangeUnit, part.contentRange, part.entity.contentType, part.entity.data)
+        } should contain theSameElementsAs Seq(
+          (RangeUnits.Bytes, ContentRange(0, 4, 210), originalType, ByteString("alpha")),
+          (RangeUnits.Bytes, ContentRange(205, 209, 210), originalType, ByteString("omega")))
       }
     }
 
