@@ -35,8 +35,9 @@ trait WebSocketUpgradeResponse {
   def response: HttpResponse
 
   /**
-   * If valid, returns `Some(subprotocol)` (if any was requested), or `None` if none was
-   * chosen or offered.
+   * On a valid upgrade, returns an `Optional` containing the subprotocol selected by the server.
+   * If the server did not select a subprotocol, returns `Optional.empty()`, even when the client
+   * offered one or more subprotocols.
    */
   def chosenSubprotocol: Optional[String]
 

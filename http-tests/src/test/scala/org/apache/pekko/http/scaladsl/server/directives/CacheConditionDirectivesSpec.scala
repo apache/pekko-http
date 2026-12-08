@@ -182,6 +182,72 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "treat wildcard If-Match as an existence check for a weak ETag over HTTP/1.1" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val current = complete("current revision")
+      val inner: Route = context => {
+        invoked.set(true)
+        current(context)
+      }
+      val route = conditional(EntityTag("revision-1", weak = true)) { inner }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "\"revision-1\"")) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      Get("/revision").addHeader(RawHeader("If-Match", "*")) ~!> route ~> check {
+        status shouldBe OK
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        header[ETag].map(_.value) shouldBe Some("W/\"revision-1\"")
+        responseAs[String] shouldBe "current revision"
+        invoked.get() shouldBe true
+      }
+    }
+
+    "evaluate If-Match before If-None-Match for an HTTP/1.1 range request" in {
+      val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val read = complete("twelve months")
+      val inner: Route = context => {
+        invoked.set(true)
+        read(context)
+      }
+      val route = conditional(tag) {
+        withRangeSupport { inner }
+      }
+      val range = Range(ByteRange(7, 12))
+      val stale = EntityTag("stale")
+
+      // Put If-None-Match first to distinguish RFC precedence from header order.
+      def request(ifMatch: EntityTag, ifNoneMatch: EntityTag): HttpRequest =
+        Get("/revision").withHeaders(range, `If-None-Match`(ifNoneMatch), `If-Match`(ifMatch))
+
+      request(stale, tag) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      request(tag, tag) ~!> route ~> check {
+        status shouldBe NotModified
+        header[ETag] shouldBe Some(ETag(tag))
+        header[`Content-Range`] shouldBe None
+        responseEntity.isKnownEmpty shouldBe true
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        invoked.get() shouldBe false
+      }
+
+      // When both preconditions pass, the same route still serves the requested bytes.
+      request(tag, stale) ~!> route ~> check {
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 7-12/13")
+        responseAs[String] shouldBe "months"
+        invoked.get() shouldBe true
+      }
+    }
+
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK

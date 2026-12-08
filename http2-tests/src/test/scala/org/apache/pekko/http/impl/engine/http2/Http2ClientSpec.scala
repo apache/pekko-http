@@ -29,9 +29,11 @@ import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
+import pekko.http.impl.engine.http2.Http2Protocol.Flags
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.LogByteStringTools
@@ -56,7 +58,9 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings }
+import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
+import pekko.http.scaladsl.server.Route
+import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
 import pekko.stream.Attributes
 import pekko.stream.Attributes.LogLevels
 import pekko.stream.OverflowStrategy
@@ -95,6 +99,43 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
   override def failOnSevereMessages: Boolean = true
 
   "The Http/2 client implementation" should {
+    "retain the caller association on a bodyless 304 from a real conditional HTTP/2 route" in
+    StreamTestKit.assertAllStagesStopped {
+      val tag = headers.ETag("asset-v1")
+      val route = get {
+        conditional(tag.etag) {
+          complete(HttpResponse(entity = HttpEntity("ordinary representation")))
+        }
+      }
+      val server = Http2Blueprint.handleWithStreamIdHeader(1)(Route.toFunction(route)(system))(system.dispatcher)
+        .join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+          telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()(system)))
+      val client = Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry)
+
+      val associationKey = AttributeKey[SimpleRequestResponseAttribute[String]]("conditional-route-caller")
+      val association = SimpleRequestResponseAttribute("ordinary-304")
+      val request = Get("http://cache.example.test/asset")
+        .addHeader(headers.`If-None-Match`(headers.EntityTagRange(tag.etag)))
+        .addAttribute(associationKey, association)
+      // Keep the request source open while awaiting the first response.
+      val (requestCompletion, responseFuture) = Source.single(request)
+        .concatMat(Source.maybe[HttpRequest])(Keep.right)
+        .via(client.join(server))
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      try {
+        val response = responseFuture.futureValue
+        response.status shouldBe StatusCodes.NotModified
+        response.header[headers.ETag] shouldBe Some(headers.ETag("asset-v1"))
+        response.entity.isKnownEmpty shouldBe true
+        response.entity.contentLengthOption shouldBe Some(0L)
+        response.attribute(associationKey) shouldBe Some(association)
+      } finally {
+        requestCompletion.trySuccess(None)
+      }
+    }
+
     for {
       interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103))
       finalBody <- Seq(ByteString.empty, ByteString("final response"))
@@ -156,6 +197,41 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "round-trip ordinary initial fields through both HTTP/2 stacks" in
+    StreamTestKit.assertAllStagesStopped {
+      import pekko.http.scaladsl.settings.ServerSettings
+
+      val requestSeen = Promise[HttpRequest]()
+      val handler = Http2Blueprint.handleWithStreamIdHeader(1) { request =>
+        requestSeen.success(request)
+        Future.successful(HttpResponse().addHeader(RawHeader("x-end-to-end", "from-server")))
+      }(system.dispatcher)
+      val server = handler.join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+        telemetry = NoOpTelemetry, dateHeaderRendering = DateHeaderRendering()(system)))
+      val client = Http2Blueprint.clientStack(ClientConnectionSettings(system), system.log, NoOpTelemetry)
+
+      val request = Get("http://www.example.com/ordinary").addHeader(RawHeader("x-end-to-end", "from-client"))
+      // Keep the request source open while awaiting the response.
+      val (requestCompletion, responseFuture) = Source.single(request)
+        .concatMat(Source.maybe[HttpRequest])(Keep.right)
+        .via(client.join(server))
+        .toMat(Sink.head)(Keep.both)
+        .run()
+
+      try {
+        // The stock parsers require the pseudo-header fields to precede these ordinary fields.
+        val response = responseFuture.futureValue
+        response.status shouldBe StatusCodes.OK
+        response.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-server")
+        val receivedRequest = requestSeen.future.futureValue
+        receivedRequest.method shouldBe GET
+        receivedRequest.uri shouldBe Uri("http://www.example.com/ordinary")
+        receivedRequest.headers.find(_.is("x-end-to-end")).map(_.value) shouldBe Some("from-client")
+      } finally {
+        requestCompletion.trySuccess(None)
+      }
+    }
+
     "retain uploads and sibling responses after ordinary interim statuses" in
     StreamTestKit.assertAllStagesStopped {
       val setup = new TestSetup with NetProbes
@@ -183,6 +259,39 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         setup.network.fromNet.sendError(new RuntimeException("test cleanup"))
         setup.network.toNet.cancel()
       }
+    }
+
+    for (endStream <- Seq(false, true)) {
+      s"account for padding-only DATA on a zero-length 200 response (END_STREAM = $endStream)".inAssertAllStagesStopped(
+        new TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+          private def initialWindow = Http2Protocol.InitialWindowSize
+          private def targetWindow = 2 * initialWindow + 32
+          override def settings: ClientConnectionSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(targetWindow)
+              .withIncomingStreamLevelBufferSize(targetWindow))
+
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), RawHeader("content-length", "0")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.entity shouldBe HttpEntity.Empty
+
+          network.sendFrame(FrameType.DATA, Flags.PADDED | Flags.END_STREAM.ifSet(endStream), 1, ByteString(2, 0, 0))
+          val returnedCredit = targetWindow - initialWindow + 3
+          if (endStream) network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, returnedCredit)
+          else {
+            val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+            updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, returnedCredit),
+              WindowUpdateFrame(1, returnedCredit))
+            network.sendDATA(1, endStream = true, ByteString.empty)
+          }
+
+          user.emitRequest(Get("https://www.example.com/next"))
+          network.expect[HeadersFrame]().streamId shouldBe 3
+          network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "200")))
+          user.expectResponse().status shouldBe StatusCodes.OK
+        })
     }
 
     "notify Scala and Java observers before final responses without mixing request streams" in
@@ -391,6 +500,40 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
     "accept content-free status responses" should {
       def conditionalGet(uri: String): HttpRequest =
         Get(uri).withHeaders(RawHeader("if-none-match", "\"cached\""))
+
+      for (status <- Seq(StatusCodes.NoContent, StatusCodes.NotModified); endStream <- Seq(false, true)) {
+        s"account for padding-only DATA after ${status.intValue} (END_STREAM = $endStream)".inAssertAllStagesStopped(
+          new TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+            private def initialWindow = Http2Protocol.InitialWindowSize
+            private def targetWindow = 2 * initialWindow + 32
+            override def settings: ClientConnectionSettings =
+              super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(targetWindow)
+                .withIncomingStreamLevelBufferSize(targetWindow))
+
+            user.emitRequest(conditionalGet("https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", status.intValue.toString)))
+            val response = user.expectResponse()
+            response.status shouldBe status
+            response.entity shouldBe HttpEntity.Empty
+
+            network.sendFrame(FrameType.DATA, Flags.PADDED | Flags.END_STREAM.ifSet(endStream), 1,
+              ByteString(2, 0, 0))
+            val returnedCredit = targetWindow - initialWindow + 3
+            if (endStream) network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, returnedCredit)
+            else {
+              val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+              updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, returnedCredit),
+                WindowUpdateFrame(1, returnedCredit))
+              network.sendDATA(1, endStream = true, ByteString.empty)
+            }
+
+            user.emitRequest(conditionalGet("https://www.example.com/next"))
+            network.expect[HeadersFrame]().streamId shouldBe 3
+            network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "200")))
+            user.expectResponse().status shouldBe StatusCodes.OK
+          })
+      }
 
       for (status <- Seq(StatusCodes.NoContent, StatusCodes.ResetContent, StatusCodes.NotModified);
         endInHeaders <- Seq(true, false)) {

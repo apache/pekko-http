@@ -25,6 +25,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, Flags, FrameType,
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
@@ -382,6 +383,46 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           response = HPackSpecExamples.ThirdResponse,
           expectedResponseHeaderBlock = HPackSpecExamples.C63ThirdResponseWithHuffman)
       })
+      "keep outbound HPACK tables separate when reusing a server graph" in StreamTestKit.assertAllStagesStopped {
+        import HPackSpecExamples._
+        val settings = ServerSettings(system).withServerHeader(None)
+        val sharedServer = Http2Blueprint.serverStack(settings, system.log, telemetry = NoOpTelemetry,
+          dateHeaderRendering = Http().dateHeaderRendering)
+
+        def withPeer(run: SimpleRequestResponseRoundtripSetup => Unit): Unit = {
+          val peer = new SimpleRequestResponseRoundtripSetup {
+            override def modifyServer(
+                _server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) =
+              sharedServer
+          }
+          try run(peer)
+          finally {
+            try peer.network.fromNet.sendComplete()
+            finally peer.network.toNet.cancel()
+          }
+        }
+
+        val request = HttpRequest(HttpMethods.GET, "http://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`)
+        val otherResponse = FirstResponse.withHeaders(FirstResponse.headers :+ RawHeader("k", "x"))
+        // The golden octets pin Pekko's default encoder choices, not the RFC's only valid encoding.
+        // A literal with incremental indexing for k: x, following the RFC example's fields.
+        val otherFirstBlock = C61FirstResponseWithHuffman ++ hex"40 01 6b 01 78"
+
+        withPeer { first =>
+          first.requestResponseRoundtrip(1, C41FirstRequestWithHuffman, request, FirstResponse,
+            C61FirstResponseWithHuffman)
+
+          // Keep both materializations live. The second needs a fresh table and learns a distinct entry.
+          withPeer { second =>
+            second.requestResponseRoundtrip(1, C41FirstRequestWithHuffman, request, otherResponse, otherFirstBlock)
+
+            val nextRequest = request.withHeaders(headers.`Cache-Control`(CacheDirectives.`no-cache`))
+            first.requestResponseRoundtrip(3, C42SecondRequestWithHuffman, nextRequest, SecondResponse,
+              C52SecondResponseWithoutHuffman)
+          }
+        }
+      }
+
       "GET request in one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
@@ -986,6 +1027,118 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           responseHeaders.filter(_._1 == name) shouldEqual Seq(name -> value)
         }
         network.expectDATA(streamId, endStream = true, ByteString("def"))
+      })
+
+    for (strictSize <- Seq(0, 8)) {
+      s"restore flow credit for discarded DATA padding before consuming an entity (strict limit $strictSize)"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          // Set a target just above twice the initial window so the existing batch policy runs on the first frame.
+          private val initialWindow = Http2Protocol.InitialWindowSize
+          private val targetWindow = 2 * initialWindow + 32
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(strictSize)
+              .withIncomingConnectionLevelBufferSize(2 * Http2Protocol.InitialWindowSize + 32)
+              .withIncomingStreamLevelBufferSize(2 * Http2Protocol.InitialWindowSize + 32))
+
+          val body = ByteString("data")
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          if (strictSize == 0) user.expectRequest().entity.isStrict shouldBe false
+
+          // One legal, small padded frame; its four body bytes are still retained in either receive path.
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(2) ++ body ++ ByteString(0, 0))
+
+          val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+          val returnedCredit = targetWindow - initialWindow + 3 // Pad Length field and the two padding bytes.
+          updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, returnedCredit),
+            WindowUpdateFrame(1, returnedCredit))
+        })
+
+      s"deliver only entity bytes from final padded DATA with Content-Length (strict limit $strictSize)"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(strictSize))
+
+          val body = ByteString("data")
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload",
+            "content-length" -> body.length.toString)
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          network.sendFrame(FrameType.DATA, Flags.PADDED | Flags.END_STREAM, 1,
+            ByteString(2) ++ body ++ ByteString(0, 0))
+
+          val received = user.expectRequest()
+          received.entity.isStrict shouldBe (strictSize > 0)
+          Await.result(received.entity.toStrict(3.seconds.dilated), 3.seconds.dilated).data shouldBe body
+        })
+    }
+
+    "preserve received DATA credit across the strict-to-streamed entity handoff".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        private def initialWindow = Http2Protocol.InitialWindowSize
+        // Buffered content keeps both windows above the batching threshold. Consuming it crosses the threshold.
+        private def targetWindow = 2 * (initialWindow - 4)
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(4)
+            .withIncomingConnectionLevelBufferSize(targetWindow)
+            .withIncomingStreamLevelBufferSize(targetWindow))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload",
+          "content-length" -> "4")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(2) ++ ByteString("ab") ++ ByteString(0, 0))
+        network.sendDATA(1, endStream = false, ByteString("cd"))
+
+        val request = user.expectRequest()
+        request.entity.isStrict shouldBe false
+        val entity = ByteStringSinkProbe()
+        request.entity.dataBytes.runWith(entity.sink)
+        entity.expectBytes(ByteString("abcd"))
+
+        val restored = targetWindow - initialWindow + 7 // Four content bytes, plus three bytes of padding overhead.
+        val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+        updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, restored), WindowUpdateFrame(1, restored))
+
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        entity.expectComplete()
+      })
+
+    "fail the connection with PROTOCOL_ERROR when DATA padding exceeds the frame payload".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        // Pad Length 3 with only two octets left in the frame (RFC 9113, section 6.1)
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(3, 0, 0))
+
+        val (_, errorCode) = network.expectGOAWAY()
+        errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+      })
+
+    "reset a stream whose collected DATA exceeds the stream window only through its padding".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        private def initialWindow = Http2Protocol.InitialWindowSize
+        // keep the entity in the collecting state for the whole stream window, and let the padded frame through
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1)
+            .withMinCollectStrictEntitySize(2 * initialWindow)
+            .withMaxFrameSize(1024 * 1024))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+
+        // raise the connection window so that only the stream window can be exceeded below
+        network.sendDATA(1, endStream = false, ByteString("0000"))
+        network.pollForWindowUpdates(500.millis)
+
+        // The entity bytes alone still fit the stream window (4 + initialWindow - 5 = initialWindow - 1), the
+        // Pad Length field and one octet of padding do not.
+        val body = ByteString(new Array[Byte](initialWindow - 5))
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(1) ++ body ++ ByteString(0))
+        network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
       })
 
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
@@ -2230,7 +2383,35 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
     }
 
     "respect settings" should {
-      "initial MAX_FRAME_SIZE" in pending
+      "limit DATA frames to the initial maximum before the peer advertises a larger size".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val streamId = 1
+          val maxFramePayload = 16 * 1024 // RFC 9113 Sections 4.1 and 6.5.2
+          val body = bytes(maxFramePayload, 'a'.toByte) ++ ByteString("final bytes")
+
+          val request = HttpRequest(uri = "http://www.example.com/frame-size", protocol = HttpProtocols.`HTTP/2.0`)
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.sendHEADERS(streamId, endStream = true,
+            Seq(
+              RawHeader(":method", "GET"),
+              RawHeader(":scheme", "http"),
+              RawHeader(":authority", "www.example.com"),
+              RawHeader(":path", "/frame-size")))
+          user.expectRequest() shouldBe request
+          user.emitResponse(streamId, HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, body)))
+          val responseHeaders = network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap
+          responseHeaders should contain(":status" -> "200")
+
+          val received = ByteString.newBuilder
+          var endStream = false
+          while (!endStream) {
+            val (last, payload) = network.expectDATAFrame(streamId)
+            payload.size should be <= maxFramePayload
+            received ++= payload
+            endStream = last
+          }
+          received.result() shouldBe body
+        })
 
       "received non-zero length payload Settings with ACK flag (invalid 6.5)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
