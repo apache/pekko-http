@@ -19,12 +19,26 @@ import scala.concurrent.Future
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.http.impl.engine.http2.FrameEvent.{ PingFrame, SettingsAckFrame, SettingsFrame }
+import pekko.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
+import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{
+  ContentTypes,
+  HttpEntity,
+  HttpMethods,
+  HttpProtocols,
+  HttpRequest,
+  HttpResponse,
+  StatusCodes,
+  Uri
+}
 import pekko.stream.OverflowStrategy
 import pekko.stream.scaladsl.{ Keep, Source, Tcp }
 import pekko.stream.scaladsl.Sink
+import pekko.stream.testkit.TestPublisher
+import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
 class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
@@ -70,6 +84,95 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
 
       source.complete()
       fromServer.plainDataProbe.expectComplete()
+    }
+
+    "give a sibling new connection credit when a stream has exhausted both windows" in {
+      val firstPrefix = ByteString(Array.tabulate[Byte](65535)(i => (i + (i >>> 8)).toByte))
+      val firstTail = ByteString("A")
+      val sibling = ByteString("B")
+      val requests = TestProbe()
+      val loopback = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        requests.ref ! request
+        request.uri.path.toString match {
+          case "/first" =>
+            Future.successful(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              firstPrefix ++ firstTail)))
+          case "/sibling" =>
+            Future.successful(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, sibling)))
+          case _ =>
+            Future.successful(HttpResponse(status = StatusCodes.NotFound))
+        }
+      }.futureValue
+      val host = loopback.localAddress.getHostString
+      val port = loopback.localAddress.getPort
+      val authority = s"$host:$port"
+
+      val toServer = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport with WindowTracking {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = toServer.sendNext(bytes)
+      }
+
+      def request(streamId: Int, path: String): Unit = {
+        val fields = network.encodeHeaderPairs(Seq(
+          ":method" -> "GET", ":scheme" -> "http", ":authority" -> authority, ":path" -> path))
+        network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+        val received = requests.expectMsgType[HttpRequest]
+        received.method shouldBe HttpMethods.GET
+        received.uri shouldBe Uri(s"http://$authority$path")
+        received.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        network.expectDecodedHEADERS(streamId, endStream = false).status shouldBe StatusCodes.OK
+      }
+
+      def expectBlocked(marker: String): Unit = {
+        network.expectNoBytes(100.millis)
+        // The same wire probe consumes the PING reply, so no buffered DATA may precede it.
+        val payload = ByteString(marker)
+        network.sendFrame(PingFrame(ack = false, payload))
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, payload)
+      }
+
+      try {
+        val connected = Source.fromPublisher(toServer)
+          .viaMat(Tcp(system).outgoingConnection(host, port))(Keep.right)
+          .toMat(network.sink)(Keep.left)
+          .run()
+        connected.futureValue.remoteAddress.getPort shouldBe port
+
+        network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+        network.expectSETTINGS()
+        network.sendFrame(SettingsAckFrame(Nil))
+        network.expectSettingsAck()
+
+        request(1, "/first")
+        var remaining = firstPrefix
+        var framesLeft = firstPrefix.length + 1
+        while (remaining.nonEmpty && framesLeft > 0) {
+          val (endStream, data) = network.expectDATAFrame(1)
+          endStream shouldBe false
+          data shouldBe remaining.take(data.length)
+          remaining = remaining.drop(data.length)
+          framesLeft -= 1
+        }
+        remaining shouldBe ByteString.empty
+
+        // RFC 9113 section 6.9.1: DATA consumes both windows, but HEADERS does not consume either.
+        request(3, "/sibling")
+        expectBlocked("before-B")
+        network.sendWINDOW_UPDATE(0, 1)
+        network.expectDATA(3, endStream = true, sibling)
+
+        network.sendWINDOW_UPDATE(1, 1)
+        expectBlocked("before-A")
+        network.sendWINDOW_UPDATE(0, 1)
+        network.expectDATA(1, endStream = true, firstTail)
+
+        toServer.sendComplete()
+        network.plainDataProbe.expectComplete()
+      } finally {
+        try network.plainDataProbe.cancel()
+        finally loopback.terminate(1.second).futureValue
+      }
     }
 
     "respond to cleartext HTTP/2 requests with cleartext HTTP/2 (connection level client API)" in {
