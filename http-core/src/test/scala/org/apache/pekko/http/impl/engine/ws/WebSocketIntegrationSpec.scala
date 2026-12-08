@@ -433,6 +433,48 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "echo without compression over TCP when the server declines the client offer" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val host = "127.0.0.1"
+      val offer = Promise[Seq[String]]()
+      val settings = ServerSettings("pekko.http.server.websocket.compression.enabled = on")
+      val binding = Await.result(Http().newServerAt(host, 0).withSettings(settings).bindSync { request =>
+          val _ = offer.trySuccess(request.header[`Sec-WebSocket-Extensions`].toList.flatMap(_.extensions.map(_.name)))
+          request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message], None, compressionEnabled = false)
+        }, timeout)
+
+      try {
+        val defaults = ClientConnectionSettings(system)
+        val managedClient =
+          defaults.withWebsocketSettings(defaults.websocketSettings.withClientCompressionEnabled(true))
+        val text = "uncompressed loopback echo"
+        val outgoing = Source.single[Message](TextMessage(text)).concatMat(Source.maybe[Message])(Keep.right)
+        val client = Flow.fromSinkAndSourceMat(TestSink[Message](), outgoing)(Keep.both)
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"ws://$host:${binding.localAddress.getPort}/echo"),
+          client,
+          settings = managedClient)
+
+        try {
+          val result = Await.result(upgrade, timeout)
+          result shouldBe a[ValidUpgrade]
+          result.response.status shouldBe StatusCodes.SwitchingProtocols
+          Await.result(offer.future, timeout) shouldBe Seq("permessage-deflate")
+          // RFC 6455 §4.2.2 and RFC 7692 §5: a declined extension is omitted from the successful upgrade.
+          result.response.headers.filter(_.is("sec-websocket-extensions")) shouldBe empty
+          val echoed = incoming.requestNext().asTextMessage.asScala.toStrict(timeout)
+          Await.result(echoed, timeout).text shouldBe text
+
+          finish.success(None)
+          incoming.request(1).expectComplete()
+        } finally {
+          val _ = finish.trySuccess(None)
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "negotiate managed compression through the Java client settings" in Utils.assertAllStagesStopped {
       withManagedCompressionEchoServer { (uri, timeout) =>
         val greeting = "Java loopback echo"
