@@ -118,11 +118,11 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
         def acceptPeer(): (TestSubscriber.Probe[ByteString], TestPublisher.Probe[ByteString]) = {
           val received = TestSubscriber.probe[ByteString]()
           val sent = TestPublisher.probe[ByteString]()
-          val requests = Flow[ByteString]
+          val requestHeads = Flow[ByteString]
             .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 2048))
             .to(Sink.fromSubscriber(received))
           connections.expectNext().handleWith(Flow.fromSinkAndSourceCoupled(
-            requests, Source.fromPublisher(sent).via(stopConnections.flow)))
+            requestHeads, Source.fromPublisher(sent).via(stopConnections.flow)))
           received.request(Long.MaxValue)
           (received, sent)
         }
