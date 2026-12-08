@@ -111,15 +111,7 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
 
         try Using.resource(listener.accept()) { socket =>
             val peer = new Peer(socket, client = false)
-            val request = peer.readOpening()
-            request.head shouldBe "GET / HTTP/1.1"
-            header(request, "sec-websocket-extensions").takeWhile(_ != ';').trim shouldBe deflate
-            val key = header(request, "sec-websocket-key")
-            // RFC 7692 sections 7.1.1.1–7.1.1.2 allow both parameters in the response to this offer.
-            peer.write(ByteString(
-              s"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-              s"Sec-WebSocket-Accept: ${accept(key)}\r\nSec-WebSocket-Extensions: $negotiatedExtension\r\n\r\n",
-              US_ASCII))
+            acceptClientUpgrade(peer, negotiatedExtension)
             val response = Await.result(upgrade, timeout)
             response shouldBe a[ValidUpgrade]
             response.response.status shouldBe StatusCodes.SwitchingProtocols
@@ -142,6 +134,57 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
         finally incoming.cancel()
       }
     }
+
+    "retain the server compression history across independently compressed client replies" in
+    Utils.assertAllStagesStopped {
+      Using.resource(new ServerSocket) { listener =>
+        listener.bind(new InetSocketAddress(host, 0))
+        listener.setSoTimeout(timeout.toMillis.toInt)
+        val defaults = ClientConnectionSettings(system)
+        val settings = defaults.withWebsocketSettings(defaults.websocketSettings.withClientCompressionEnabled(true))
+        val (upgrade, _) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"ws://$host:${listener.getLocalPort}/"),
+          Flow[Message],
+          settings = settings)
+
+        Using.resource(listener.accept()) { socket =>
+          val peer = new Peer(socket, client = false)
+          val selected = "permessage-deflate; client_no_context_takeover"
+          acceptClientUpgrade(peer, selected)
+          val response = Await.result(upgrade, timeout)
+          response shouldBe a[ValidUpgrade]
+          val confirmed = response.response.header[`Sec-WebSocket-Extensions`].get.value()
+          extensionTokens(confirmed) shouldBe extensionTokens(selected)
+
+          // Start with the "Hello" from RFC 7692 section 7.2.3.2. The second payload was generated with a raw zlib
+          // compressor continuing from that message, so "Hello again" requires the first message's LZ77 history.
+          val first = ByteString(0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
+          val second = ByteString(0xF2, 0x00, 0x11, 0x0A, 0x89, 0xE9, 0x89, 0x99, 0x79, 0x00, 0x00)
+          peer.sendCompressedTextPayload(first)
+          withClue("first client reply: ") {
+            expectIndependentText(peer.readCompressedText(), "Hello")
+          }
+          // The first complete reply exercises the client compressor before the server reuses its history.
+          peer.sendCompressedTextPayload(second)
+          withClue("second client reply: ") {
+            expectIndependentText(peer.readCompressedText(), "Hello again")
+          }
+          peer.closeHandshake()
+        }
+      }
+    }
+  }
+
+  private def acceptClientUpgrade(peer: Peer, selected: String): Unit = {
+    val request = peer.readOpening()
+    request.head shouldBe "GET / HTTP/1.1"
+    header(request, "sec-websocket-extensions").takeWhile(_ != ';').trim shouldBe deflate
+    val key = header(request, "sec-websocket-key")
+    // RFC 7692 sections 7.1.1.1–7.1.1.2 allow these parameters in a response to this offer.
+    peer.write(ByteString(
+      s"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+      s"Sec-WebSocket-Accept: ${accept(key)}\r\nSec-WebSocket-Extensions: $selected\r\n\r\n",
+      US_ASCII))
   }
 
   private def header(opening: Vector[String], name: String): String = {
@@ -208,8 +251,10 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
       bytes.result().decodeString(US_ASCII).linesIterator.filter(_.nonEmpty).toVector
     }
 
-    def sendCompressedText(text: String): Unit = {
-      val compressed = compressWithFreshDictionary(text)
+    def sendCompressedText(text: String): Unit =
+      sendCompressedTextPayload(compressWithFreshDictionary(text))
+
+    def sendCompressedTextPayload(compressed: ByteString): Unit = {
       val mask = if (client) Some(random.nextInt()) else None
       val data = mask.fold(compressed)(key => applyMask(compressed, key))
       write(WSTestUtils.frameHeader(Protocol.Opcode.Text, data.length, fin = true, mask = mask, rsv1 = true) ++ data)
