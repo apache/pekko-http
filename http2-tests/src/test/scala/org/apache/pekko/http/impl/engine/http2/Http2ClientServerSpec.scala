@@ -102,8 +102,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
   // #sendEarlyHints
 
   private def withTestPeer[M](
-      connection: Flow[ByteString, ByteString, M],
-      target: Uri)(observe: Http2FrameHpackSupport => Unit): Unit = {
+      connection: Flow[ByteString, ByteString, M])(observe: Http2FrameHpackSupport => Unit): Unit = {
     val fromPeer = TestPublisher.probe[ByteString]()
     val wire = Http2FrameProbe()
     val peer = new Http2FrameHpackSupport {
@@ -120,7 +119,6 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       peer.expectSETTINGS()
       peer.sendFrame(FrameEvent.SettingsAckFrame(Nil))
       peer.expectSettingsAck()
-      peer.sendRequest(1, HttpRequest(uri = target))
       observe(peer)
     } finally {
       try fromPeer.sendComplete()
@@ -242,7 +240,10 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       import pekko.stream.scaladsl.Tcp
 
       def withPeer(port: Int)(observe: Http2FrameHpackSupport => Unit): Unit =
-        withTestPeer(Tcp().outgoingConnection("127.0.0.1", port), Uri(s"http://127.0.0.1:$port/index"))(observe)
+        withTestPeer(Tcp().outgoingConnection("127.0.0.1", port)) { peer =>
+          peer.sendRequest(1, HttpRequest(uri = s"http://127.0.0.1:$port/index"))
+          observe(peer)
+        }
 
       val releaseJavaFinal = new CompletableFuture[Done]()
       val javaHandler: Function[javadsl.model.HttpRequest, CompletionStage[javadsl.model.HttpResponse]] =
@@ -291,6 +292,72 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "keep automatic 100 Continue separate from Early Hints before a final response ending in DATA over TCP" in {
+      import system.dispatcher
+
+      import pekko.http.scaladsl.model.EarlyHintsSender
+      import pekko.stream.scaladsl.Tcp
+
+      val host = "127.0.0.1"
+      val upload = ByteString("uploaded bytes")
+      val responseBody = ByteString("final response")
+      val hintLink = "</ready.css>; rel=preload; as=style"
+      val finalLink = "</final.css>; rel=stylesheet"
+      val receivedUpload = Promise[(HttpRequest, ByteString)]()
+      val releaseFinal = Promise[HttpResponse]()
+      val finalResponse = HttpResponse(
+        headers = List(headers.RawHeader("Link", finalLink)),
+        entity = HttpEntity(ContentTypes.`application/octet-stream`, responseBody))
+      val binding = Http().newServerAt(host, 0)
+        .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(
+          _.withEarlyHintsEnabled(true)
+            .withMinCollectStrictEntitySize(16)
+            .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize)))
+        .bind { request =>
+          request.entity.toStrict(3.seconds).flatMap { entity =>
+            val _ = receivedUpload.trySuccess((request, entity.data))
+            EarlyHintsSender.from(request).get
+              .send(List(headers.RawHeader("Link", hintLink)))
+              .flatMap(_ => releaseFinal.future)
+          }
+        }.futureValue
+
+      try {
+        val port = binding.localAddress.getPort
+        withTestPeer(Tcp().outgoingConnection(host, port)) { peer =>
+          val streamId = 1
+          val request = HttpRequest(
+            method = HttpMethods.POST,
+            uri = s"http://$host:$port/upload",
+            headers = List(headers.Expect.`100-continue`),
+            entity = HttpEntity(ContentTypes.`application/octet-stream`, upload))
+          peer.sendRequestHEADERS(streamId, request, endStream = false)
+
+          // RFC 9110 section 10.1.1 permits this peer to wait for 100 before sending the request content.
+          peer.expectDecodedResponseHEADERSPairs(streamId, endStream = false) shouldBe Seq(":status" -> "100")
+          peer.sendDATA(streamId, endStream = true, upload)
+
+          val (received, body) = receivedUpload.future.futureValue
+          received.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          received.method shouldBe HttpMethods.POST
+          received.uri.path.toString shouldBe "/upload"
+          body shouldBe upload
+
+          // RFC 9113 section 8.1 keeps both interim HEADERS on this stream before the final response.
+          peer.expectDecodedResponseHEADERSPairs(streamId, endStream = false) shouldBe
+          Seq(":status" -> "103", "link" -> hintLink)
+          releaseFinal.success(finalResponse)
+          val finalHeaders = peer.expectDecodedResponseHEADERSPairs(streamId, endStream = false)
+          finalHeaders.head shouldBe (":status" -> "200")
+          finalHeaders.filter(_._1 == "link") shouldBe Seq("link" -> finalLink)
+          peer.expectDATA(streamId, endStream = true, responseBody)
+        }
+      } finally {
+        val _ = releaseFinal.trySuccess(finalResponse)
+        binding.terminate(1.second).futureValue
+      }
+    }
+
     "deliver Early Hints over TLS from the documented Scala and Java bindings" in {
       import java.util.concurrent.CompletableFuture
 
@@ -317,7 +384,8 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           closing = TLSClosing.eagerClose)
         val connection = Http2Blueprint.unwrapTls.atop(tls).join(settings.transport.connectTo(host, port, settings))
 
-        withTestPeer(connection, Uri(s"https://$host:$port/index")) { peer =>
+        withTestPeer(connection) { peer =>
+          peer.sendRequest(1, HttpRequest(uri = s"https://$host:$port/index"))
           clientEngine.future.futureValue.getApplicationProtocol shouldBe "h2"
           peer.expectDecodedResponseHEADERSPairs(1, endStream = false) shouldBe
           Seq(":status" -> "103", "link" -> "</main.css>; rel=preload; as=style")

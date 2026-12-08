@@ -75,7 +75,7 @@ class Http2ServerEarlyHintsSpec extends Http2SpecWithMaterializer("") {
         }
       })
 
-    "keep automatic 100 Continue separate from enabled Early Hints".inAssertAllStagesStopped(
+    "keep automatic 100 Continue separate from Early Hints before a final response ending in HEADERS".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings = super.settings.mapHttp2Settings(
           _.withEarlyHintsEnabled(true)
