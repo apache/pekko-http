@@ -182,6 +182,60 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "revalidate a selected language representation over HTTP/1.1" in {
+      val english = Language("en")
+      val french = Language("fr")
+      val route = selectPreferredLanguage(english, french) { selected =>
+        val (revision, greeting) =
+          if (selected == french) (EntityTag("greeting-fr-v1"), "Bonjour, voilà Pekko !")
+          else (EntityTag("greeting-en-v1"), "Hello from Pekko!")
+        // RFC 9110 sections 13.1.2 and 15.4.5: validate the selected representation and keep
+        // the same Vary field on an otherwise bodyless 304.
+        respondWithHeader(RawHeader("Vary", "Accept-Language")) {
+          conditional(revision) {
+            respondWithHeader(`Content-Language`(selected)) {
+              complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, greeting))
+            }
+          }
+        }
+      }
+
+      val timeout = scala.concurrent.duration.FiniteDuration(5, java.util.concurrent.TimeUnit.SECONDS)
+      def await[T](result: scala.concurrent.Future[T]): T = scala.concurrent.Await.result(result, timeout)
+      val http = pekko.http.scaladsl.Http()
+      val binding = await(http.newServerAt("127.0.0.1", 0).bind(route))
+      try {
+        val uri = Uri(s"http://127.0.0.1:${binding.localAddress.getPort}/greeting")
+        def fetch(language: Language, validator: Option[EntityTag] = None): (HttpResponse, pekko.util.ByteString) = {
+          val request = HttpRequest(uri = uri, headers = List(`Accept-Language`(language)))
+          val conditionalRequest = validator.fold(request)(tag => request.addHeader(`If-None-Match`(tag)))
+          val response = await(http.singleRequest(conditionalRequest))
+          val body = await(response.entity.toStrict(timeout)).data
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          val vary = response.headers.filter(_.is("vary")).flatMap(_.value.split(","))
+          vary.map(_.trim.toLowerCase(java.util.Locale.ROOT)).toSet shouldBe Set("accept-language")
+          (response, body)
+        }
+
+        val (en, englishBody) = fetch(english)
+        en.status shouldBe OK
+        en.header[ETag] shouldBe Some(ETag("greeting-en-v1"))
+        en.header[`Content-Language`] shouldBe Some(`Content-Language`(Language("en")))
+        englishBody shouldBe pekko.util.ByteString("Hello from Pekko!")
+
+        val (fr, frenchBody) = fetch(french, en.header[ETag].map(_.etag))
+        fr.status shouldBe OK
+        fr.header[ETag] shouldBe Some(ETag("greeting-fr-v1"))
+        fr.header[`Content-Language`] shouldBe Some(`Content-Language`(Language("fr")))
+        frenchBody shouldBe pekko.util.ByteString("Bonjour, voilà Pekko !")
+
+        val (notModified, emptyBody) = fetch(french, fr.header[ETag].map(_.etag))
+        notModified.status shouldBe NotModified
+        notModified.header[ETag] shouldBe Some(ETag("greeting-fr-v1"))
+        emptyBody shouldBe pekko.util.ByteString.empty
+      } finally scala.concurrent.Await.result(binding.terminate(timeout), timeout + timeout)
+    }
+
     "treat wildcard If-Match as an existence check for a weak ETag over HTTP/1.1" in {
       val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
       val current = complete("current revision")
