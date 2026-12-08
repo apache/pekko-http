@@ -49,6 +49,7 @@ private final class LineParser(maxLineSize: Int,
 
       private var buffer = ByteString.empty
       private var lastCharWasCr = false
+      private var firstLine = true
       private lazy val log = Logging(materializer.system, classOf[LineParser])
 
       setHandlers(in, out, this)
@@ -74,8 +75,17 @@ private final class LineParser(maxLineSize: Int,
         }
 
         def lineAt(bs: ByteString, from: Int, until: Int): Option[String] = {
-          val lineByteSize = until - from
-          val line = bs.slice(from, until).utf8String
+          // WHATWG UTF-8 decoding ignores one BOM at the start of an event stream.
+          // Check the complete first line so a prefix split across inputs is handled the same way.
+          val lineStart =
+            if (firstLine) {
+              firstLine = false
+              if (until - from >= 3 &&
+                bs(from) == 0xEF.toByte && bs(from + 1) == 0xBB.toByte && bs(from + 2) == 0xBF.toByte) from + 3
+              else from
+            } else from
+          val lineByteSize = until - lineStart
+          val line = bs.slice(lineStart, until).utf8String
           if (maxLineSize > 0 && lineByteSize > maxLineSize) handleLineOversized(lineByteSize, line)
           else Some(line)
         }

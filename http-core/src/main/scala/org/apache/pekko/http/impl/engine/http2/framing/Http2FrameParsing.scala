@@ -83,14 +83,15 @@ private[http] object Http2FrameParsing {
         HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
 
       case FrameType.DATA =>
-        val pad = Flags.PADDED.isSet(flags)
         val endStream = Flags.END_STREAM.isSet(flags)
-
-        val paddingLength =
-          if (pad) payload.readByte() & 0xFF
-          else 0
-
-        DataFrame(streamId, endStream, payload.take(payload.remainingSize - paddingLength))
+        if (Flags.PADDED.isSet(flags)) {
+          val paddingLength = payload.readByte() & 0xFF
+          val dataLength = payload.remainingSize - paddingLength
+          // RFC 9113, section 6.1: the padding must fit after the Pad Length field.
+          if (dataLength < 0)
+            throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "HTTP/2 DATA padding exceeds the frame payload")
+          PaddedDataFrame(streamId, endStream, payload.take(dataLength), paddingLength + 1)
+        } else DataFrame(streamId, endStream, payload.takeAll())
 
       case FrameType.SETTINGS =>
         val ack = Flags.ACK.isSet(flags)
