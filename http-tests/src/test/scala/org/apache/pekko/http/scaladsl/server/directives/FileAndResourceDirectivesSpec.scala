@@ -192,8 +192,10 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         val route = getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
 
         val tag = Get() ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
           status shouldBe StatusCodes.OK
           responseAs[String] shouldBe body
+          header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
           header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
           header[ETag].getOrElse(fail("Expected an ETag for the file"))
         }
