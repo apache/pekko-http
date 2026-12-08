@@ -13,21 +13,33 @@
 
 package org.apache.pekko.http.scaladsl.server.directives
 
+import java.io.BufferedInputStream
+import java.net.Socket
+import java.nio.charset.StandardCharsets.US_ASCII
+import java.security.SecureRandom
+import java.util.Base64
 import java.util.function.Predicate
+
+import scala.concurrent.Await
+import scala.concurrent.duration._
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.http.impl.engine.server.InternalCustomHeader
+import pekko.http.impl.engine.ws.Protocol.Opcode
+import pekko.http.impl.engine.ws.WSTestUtils
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.{
   HttpOrigin,
   HttpOriginRange,
   Origin,
-  `Sec-WebSocket-Protocol`,
   Upgrade,
-  UpgradeProtocol
+  UpgradeProtocol,
+  `Sec-WebSocket-Protocol`
 }
 import pekko.http.scaladsl.model.ws._
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.server.{
   ExpectedWebSocketRequestRejection,
   Route,
@@ -35,8 +47,9 @@ import pekko.http.scaladsl.server.{
   UnsupportedWebSocketSubprotocolRejection
 }
 import pekko.http.scaladsl.testkit.WSProbe
-import pekko.stream.{ FlowShape, Graph, OverflowStrategy }
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.{ FlowShape, Graph, OverflowStrategy }
+import pekko.testkit._
 import pekko.util.ByteString
 
 class WebSocketDirectivesSpec extends RoutingSpec {
@@ -171,6 +184,63 @@ class WebSocketDirectivesSpec extends RoutingSpec {
         }
       }
     }
+    "select the case-exact WebSocket subprotocol from a later offer field over TCP" in {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val route = handleWebSocketMessagesForProtocol(greeter, "chat") ~
+        handleWebSocketMessagesForProtocol(echo, "Chat")
+      val binding = Await.result(Http().newServerAt(host, 0).bind(Route.toFunction(route)), timeout)
+      try {
+        Using.resource(new Socket) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val in = new BufferedInputStream(socket.getInputStream)
+          val out = socket.getOutputStream
+          val random = new SecureRandom
+          val nonce = new Array[Byte](16)
+          random.nextBytes(nonce)
+          val key = Base64.getEncoder.encodeToString(nonce)
+          val authority = s"$host:" + binding.localAddress.getPort
+
+          // RFC 6455 section 11.3.4 allows multiple request fields but at most one response field.
+          val request = s"GET / HTTP/1.1\r\nHost: $authority\r\n" +
+            s"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\n" +
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: diagnostics\r\nsEc-WebSocket-Protocol: Chat\r\n\r\n"
+          out.write(request.getBytes(US_ASCII))
+
+          val response = new StringBuilder
+          val endOfHeaders = "\r\n\r\n"
+          while (response.length < 4096 && !response.endsWith(endOfHeaders)) {
+            val byte = in.read()
+            withClue("reading the opening response: ") { byte should be >= 0 }
+            response.append(byte.toChar)
+          }
+          response.endsWith(endOfHeaders) shouldBe true
+          val lines = response.result().linesIterator
+          lines.next() should startWith("HTTP/1.1 101 ")
+          val protocols = lines.flatMap { line =>
+            val (name, value) = line.span(_ != ':')
+            Option.when(name.equalsIgnoreCase("Sec-WebSocket-Protocol"))(value.drop(1).trim)
+          }.toList
+          protocols shouldBe List("Chat")
+
+          def sendMasked(opcode: Opcode, payload: ByteString): Unit = {
+            val mask = random.nextInt()
+            val header = WSTestUtils.frameHeader(opcode, payload.length.toLong, fin = true, mask = Some(mask))
+            out.write((header ++ WSTestUtils.maskedBytes(payload, mask)._1).toArray)
+          }
+
+          sendMasked(Opcode.Text, ByteString("Peter"))
+          // The earlier case-distinct route would greet instead of echoing this message.
+          val reply = ByteString(0x81, 0x05) ++ ByteString("Peter")
+          ByteString(in.readNBytes(reply.length)) shouldBe reply
+
+          sendMasked(Opcode.Close, ByteString(0x03, 0xE8))
+          ByteString(in.readNBytes(4)) shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+        }
+      } finally Await.result(binding.terminate(1.second.dilated), timeout)
+    }
+
     "reject websocket requests if no subprotocol matches" in {
       WS("http://localhost/", Flow[Message], List("other")) ~> websocketMultipleProtocolRoute ~> check {
         rejections.collect {
