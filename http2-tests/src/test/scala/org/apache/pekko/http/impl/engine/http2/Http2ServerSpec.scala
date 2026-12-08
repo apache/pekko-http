@@ -31,7 +31,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.OverflowStrategy
-import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source, SourceQueueWithComplete, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -875,6 +875,76 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         pairs should contain("content-type" -> "application/octet-stream")
         network.expectNoBytes(100.millis)
       })
+
+      "end only the HEAD response without DATA on a shared TCP connection" in StreamTestKit.assertAllStagesStopped {
+        val representation = ByteString.fromInts(0x43, 0x61, 0x66, 0xC3, 0xA9) // UTF-8 "Café", five octets
+        val response = HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, representation))
+        val requests = TestProbe()
+        val head = Promise[HttpResponse]()
+        val get = Promise[HttpResponse]()
+        val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+          requests.ref ! request
+          if (request.method == HttpMethods.HEAD) head.future else get.future
+        }.futureValue
+
+        val host = binding.localAddress.getHostString
+        val port = binding.localAddress.getPort
+        val authority = s"$host:$port"
+        val toServer = TestPublisher.probe[ByteString]()
+        val frames = Http2FrameProbe()
+        val network = new NetworkSide(toServer, frames.plainDataProbe, frames) with Http2FrameHpackSupport
+
+        def sendRequest(streamId: Int, method: String): Unit = {
+          val fields = network.encodeHeaderPairs(Seq(
+            ":method" -> method, ":scheme" -> "http", ":authority" -> authority, ":path" -> "/resource"))
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+        }
+
+        try {
+          val connection = Source.fromPublisher(toServer)
+            .viaMat(Tcp(system).outgoingConnection(host, port))(Keep.right)
+            .toMat(network.sink)(Keep.left)
+            .run()
+          connection.futureValue.remoteAddress.getPort shouldBe port
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          network.expectSETTINGS()
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          sendRequest(1, "HEAD")
+          sendRequest(3, "GET")
+          val received = Vector.fill(2)(requests.expectMsgType[HttpRequest])
+          received.map(_.method).toSet shouldBe Set(HttpMethods.HEAD, HttpMethods.GET)
+          received.foreach { request =>
+            request.uri shouldBe Uri(s"http://$authority/resource")
+            request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          }
+
+          // RFC 9110 sections 8.6 and 9.3.2 and RFC 9113 section 8.1.1:
+          // HEAD advertises the length of the GET representation without sending its content.
+          head.success(response)
+          val headFields = network.expectDecodedResponseHEADERSPairs(1, endStream = true).toMap
+          headFields should contain(":status" -> "200")
+          headFields should contain("content-length" -> "5")
+
+          get.success(response)
+          val getFields = network.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap
+          getFields should contain(":status" -> "200")
+          getFields should contain("content-length" -> "5")
+          network.expectDATA(3, endStream = true, representation)
+
+          // Any HEAD DATA buffered in the wire probe must not pass unnoticed after the GET.
+          val marker = ByteString("head-get")
+          network.expectNoBytes(100.millis)
+          network.sendFrame(PingFrame(ack = false, marker))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, marker)
+          toServer.sendComplete()
+          network.plainDataProbe.expectComplete()
+        } finally {
+          try network.plainDataProbe.cancel()
+          finally binding.terminate(1.second).futureValue
+        }
+      }
 
       "not send DATA frames for a streamed response entity and cancel it".inAssertAllStagesStopped(
         new HeadRequestSetup {
