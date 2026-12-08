@@ -331,6 +331,8 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       request(includeIfMatch = true, noneMatch = nonMatchingTag) ~!> route ~> check {
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
         status shouldBe OK
+        headers.filter(_.is("etag")) shouldBe Seq(ETag("report-v2"))
+        headers.filter(_.is("last-modified")) shouldBe Seq(`Last-Modified`(DateTime(2024, 6, 3, 0, 0, 1)))
         responseAs[String] shouldBe "report updated"
         writes.get() shouldBe 1
         stored.get() shouldBe replacementReport
