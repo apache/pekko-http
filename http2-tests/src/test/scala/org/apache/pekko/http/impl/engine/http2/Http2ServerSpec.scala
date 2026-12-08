@@ -31,7 +31,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.OverflowStrategy
-import pekko.stream.scaladsl.{ BidiFlow, Flow, Source, SourceQueueWithComplete }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source, SourceQueueWithComplete, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -575,6 +575,17 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
         })
 
+      "reject a padded DATA frame that is too short to hold its Pad Length field".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString.empty)
+
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.FRAME_SIZE_ERROR)
+        })
+
       "advertise SETTINGS_MAX_HEADER_LIST_SIZE to the peer" in
       new TestSetupWithoutHandshake with RequestResponseProbes {
         network.sendBytes(Http2Protocol.ClientConnectionPreface)
@@ -875,6 +886,76 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         pairs should contain("content-type" -> "application/octet-stream")
         network.expectNoBytes(100.millis)
       })
+
+      "end only the HEAD response without DATA on a shared TCP connection" in StreamTestKit.assertAllStagesStopped {
+        val representation = ByteString.fromInts(0x43, 0x61, 0x66, 0xC3, 0xA9) // UTF-8 "Café", five octets
+        val response = HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, representation))
+        val requests = TestProbe()
+        val head = Promise[HttpResponse]()
+        val get = Promise[HttpResponse]()
+        val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+          requests.ref ! request
+          if (request.method == HttpMethods.HEAD) head.future else get.future
+        }.futureValue
+
+        val host = binding.localAddress.getHostString
+        val port = binding.localAddress.getPort
+        val authority = s"$host:$port"
+        val toServer = TestPublisher.probe[ByteString]()
+        val frames = Http2FrameProbe()
+        val network = new NetworkSide(toServer, frames.plainDataProbe, frames) with Http2FrameHpackSupport
+
+        def sendRequest(streamId: Int, method: String): Unit = {
+          val fields = network.encodeHeaderPairs(Seq(
+            ":method" -> method, ":scheme" -> "http", ":authority" -> authority, ":path" -> "/resource"))
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+        }
+
+        try {
+          val connection = Source.fromPublisher(toServer)
+            .viaMat(Tcp(system).outgoingConnection(host, port))(Keep.right)
+            .toMat(network.sink)(Keep.left)
+            .run()
+          connection.futureValue.remoteAddress.getPort shouldBe port
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          network.expectSETTINGS()
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          sendRequest(1, "HEAD")
+          sendRequest(3, "GET")
+          val received = Vector.fill(2)(requests.expectMsgType[HttpRequest])
+          received.map(_.method).toSet shouldBe Set(HttpMethods.HEAD, HttpMethods.GET)
+          received.foreach { request =>
+            request.uri shouldBe Uri(s"http://$authority/resource")
+            request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          }
+
+          // RFC 9110 sections 8.6 and 9.3.2 and RFC 9113 section 8.1.1:
+          // HEAD advertises the length of the GET representation without sending its content.
+          head.success(response)
+          val headFields = network.expectDecodedResponseHEADERSPairs(1, endStream = true).toMap
+          headFields should contain(":status" -> "200")
+          headFields should contain("content-length" -> "5")
+
+          get.success(response)
+          val getFields = network.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap
+          getFields should contain(":status" -> "200")
+          getFields should contain("content-length" -> "5")
+          network.expectDATA(3, endStream = true, representation)
+
+          // Any HEAD DATA buffered in the wire probe must not pass unnoticed after the GET.
+          val marker = ByteString("head-get")
+          network.expectNoBytes(100.millis)
+          network.sendFrame(PingFrame(ack = false, marker))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, marker)
+          toServer.sendComplete()
+          network.plainDataProbe.expectComplete()
+        } finally {
+          try network.plainDataProbe.cancel()
+          finally binding.terminate(1.second).futureValue
+        }
+      }
 
       "not send DATA frames for a streamed response entity and cancel it".inAssertAllStagesStopped(
         new HeadRequestSetup {
@@ -2241,6 +2322,79 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         // also complete stream 1
         sendDataAndExpectOnNet(entity1DataOut, 1, "", endStream = true)
       })
+      "keep a sibling response streaming while another waits to send its trailer" in StreamTestKit.assertAllStagesStopped {
+        val window = 4
+        val setup =
+          new TestSetup(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, window)) with RequestResponseProbes
+        import setup._
+
+        val firstStream = 1
+        val secondStream = 3
+        val firstPart = ByteString("head")
+        val lastPart = ByteString("tail")
+        val trailer = RawHeader("x-result", "complete")
+
+        def sendGet(streamId: Int, path: String): Unit = {
+          val fields = Seq(":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.test", ":path" -> path)
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(fields))
+        }
+
+        def expectNonterminalData(streamId: Int, expected: ByteString): Unit = {
+          // Allow the payload to be split across DATA frames, but bound the check even for empty fragments.
+          var received = ByteString.empty
+          var framesLeft = expected.size + 1
+          while (received.size < expected.size && framesLeft > 0) {
+            val (endStream, fragment) = network.expectDATAFrame(streamId)
+            endStream shouldBe false
+            received ++= fragment
+            framesLeft -= 1
+          }
+          received shouldBe expected
+        }
+
+        try {
+          network.updateFromServerWindows(firstStream, _ => window)
+          network.updateFromServerWindows(secondStream, _ => window)
+          sendGet(firstStream, "/with-trailer")
+          val firstRequest = user.expectRequestRaw()
+          firstRequest.uri shouldBe Uri("http://example.test/with-trailer")
+          firstRequest.attribute(Http2.streamId) shouldBe Some(firstStream)
+          user.emitResponse(firstStream,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, firstPart ++ lastPart))
+              .addHeader(headers.Trailer(Seq(trailer.name)))
+              .addAttribute(AttributeKeys.trailer, Trailer(trailer)))
+          (network.expectDecodedResponseHEADERSPairs(firstStream, endStream = false) should contain).allOf(
+            ":status" -> "200", "trailer" -> "x-result")
+          expectNonterminalData(firstStream, firstPart)
+          network.remainingFromServerWindowFor(firstStream) shouldBe 0
+          network.remainingFromServerWindowForConnection shouldBe Http2Protocol.InitialWindowSize - window
+
+          sendGet(secondStream, "/sibling")
+          val secondRequest = user.expectRequestRaw()
+          secondRequest.uri shouldBe Uri("http://example.test/sibling")
+          secondRequest.attribute(Http2.streamId) shouldBe Some(secondStream)
+          val siblingData = TestPublisher.probe[ByteString]()
+          user.emitResponse(secondStream,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              Source.fromPublisher(siblingData))))
+          network.expectDecodedResponseHEADERSPairs(secondStream, endStream = false) should contain(":status" -> "200")
+          siblingData.sendNext(ByteString("ab"))
+          expectNonterminalData(secondStream, ByteString("ab"))
+
+          network.sendWINDOW_UPDATE(firstStream, window)
+          expectNonterminalData(firstStream, lastPart)
+          val trailingFields = network.decodeHeaders(network.expectHeaderBlock(firstStream, endStream = true))
+          trailingFields shouldEqual Seq("x-result" -> "complete")
+
+          siblingData.sendNext(ByteString("c"))
+          expectNonterminalData(secondStream, ByteString("c"))
+          siblingData.sendComplete()
+          network.expectDATAFrame(secondStream) shouldBe ((true, ByteString.empty))
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
       "receiving RST_STREAM for one of two sendable streams".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val theRequest = HttpRequest(protocol = HttpProtocols.`HTTP/2.0`)
@@ -2466,6 +2620,58 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           // Source completion may arrive after the last non-empty DATA frame.
           if (!secondEndStream)
             network.expectFramePayload(FrameType.DATA, Flags.END_STREAM, 1) shouldBe ByteString.empty
+        })
+
+      "apply all settings before resuming a flow-controlled response".inAssertAllStagesStopped(
+        new TestSetup(
+          Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 1),
+          Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 32768)) with RequestResponseProbes {
+          val streamId = 1
+          val frameLimit = 16384
+          val payload = ByteString.fromArray(Array.tabulate[Byte](24577)(i => (i % 251).toByte))
+
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.sendRequest(streamId,
+            HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+          user.expectRequest()
+          // Leave network demand outstanding across the response headers, first DATA, and PING ACK.
+          // Request before any of those frames so DATA cannot be ordered behind the SETTINGS ACK just by backpressure.
+          network.toNet.request(6)
+          user.emitResponse(streamId,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, payload)))
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap should contain(
+            ":status" -> "200")
+
+          // The peer probe tracks WINDOW_UPDATE automatically, but not changes to INITIAL_WINDOW_SIZE.
+          network.updateFromServerWindows(streamId, _ => 1)
+          val (firstEnd, first) = network.expectDATAFrame(streamId)
+          firstEnd shouldBe false
+          first shouldBe payload.take(1)
+
+          // A control frame can make progress while the response DATA is still blocked by the stream window.
+          val ping = ByteString("settings")
+          network.sendFrame(PingFrame(ack = false, ping))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, ping)
+
+          // The first entry releases the pending body; the second reduces the frame size in the same SETTINGS.
+          network.sendFrame(SettingsFrame(List(
+            Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, payload.length),
+            Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, frameLimit))))
+          network.expectSettingsAck()
+          network.updateFromServerWindows(streamId, _ + (payload.length - 1))
+
+          network.within(5.seconds) {
+            val received = ByteString.newBuilder
+            received ++= first
+            var endStream = false
+            while (!endStream) {
+              val (end, data) = network.expectDATAFrame(streamId)
+              data.length should be <= frameLimit
+              received ++= data
+              endStream = end
+            }
+            received.result() shouldBe payload
+          }
         })
 
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of streams".inAssertAllStagesStopped(

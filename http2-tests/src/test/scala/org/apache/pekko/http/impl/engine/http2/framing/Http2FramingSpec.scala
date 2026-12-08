@@ -108,6 +108,30 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "frames too short for their mandatory fields" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      val ping = FrameRenderer.render(PingFrame(ack = false, ByteString("abcdefgh")))
+      Seq(
+        ("DATA with PADDED but no Pad Length", FrameType.DATA, Flags.PADDED, ByteString.empty),
+        ("HEADERS with PADDED but no Pad Length", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS,
+          ByteString.empty),
+        ("HEADERS with PRIORITY but a truncated priority field", FrameType.HEADERS,
+          Flags.PRIORITY | Flags.END_HEADERS, ByteString(0, 0, 0)),
+        ("PUSH_PROMISE without a complete promised stream id", FrameType.PUSH_PROMISE, Flags.END_HEADERS,
+          ByteString(0, 0)),
+        ("GOAWAY without an error code", FrameType.GOAWAY, Flags.NO_FLAGS, ByteString(0, 0, 0, 1))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val streamId = if (frameType == FrameType.GOAWAY) 0 else 1
+            // the valid frame that follows must not be taken for the missing bytes
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, streamId, payload) ++ ping)
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+            ErrorCode.FRAME_SIZE_ERROR
+          }
+      }
+    }
     "HEADER frames" should {
       "without padding + priority settings" in {
         b"""xxxxxxxx

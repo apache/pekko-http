@@ -38,7 +38,8 @@ import pekko.util.ByteString
 class WebSocketPongDuringStreamSpec extends PekkoSpecWithMaterializer(
       "pekko.http.server.websocket.compression.enabled = off") {
   "A WebSocket server" must {
-    "reply to a Ping before an application text stream can finish over TCP" in Utils.assertAllStagesStopped {
+    "reply to empty and nonempty Pings during a paused text stream over TCP" in
+    Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val prefix = "hello "
       val suffix = "world"
@@ -68,6 +69,11 @@ class WebSocketPongDuringStreamSpec extends PekkoSpecWithMaterializer(
           output.write(WSTestUtils.frame(Protocol.Opcode.Ping, ping, fin = true, mask = true).toArray)
           val expectedPong = ByteString(0x8A, 0x03, 0x31, 0x00, 0x7F)
           ByteString(input.readNBytes(expectedPong.length)) shouldBe expectedPong
+
+          // RFC 6455 sections 5.5.2–5.5.3: an empty Ping still needs a Pong with the same payload.
+          val maskedEmptyPing = ByteString(0x89, 0x80) ++ WSTestUtils.intBE(scala.util.Random.nextInt())
+          output.write(maskedEmptyPing.toArray)
+          ByteString(input.readNBytes(2)) shouldBe ByteString(0x8A, 0x00)
 
           // The data continuation cannot reach the server renderer before the peer has observed the Pong.
           val _ = tail.success(suffix)

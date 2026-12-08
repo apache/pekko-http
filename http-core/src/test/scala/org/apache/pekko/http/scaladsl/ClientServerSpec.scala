@@ -109,49 +109,52 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       }
     }
 
-    "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
+    "reuse an HTTP/1.1 TCP connection after a bodyless 304" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
       val etag = headers.ETag("edition-1")
       val condition = headers.`If-None-Match`(etag.etag)
       val get = HttpRequest(GET, "/edition")
       val expectedBody = ByteString("current edition")
 
-      val handler = Flow[HttpRequest].map { request =>
+      val binding = Http().newServerAt(host, 0).bindSync { request =>
         if (request.header[headers.`If-None-Match`].contains(condition))
           HttpResponse(status = StatusCodes.NotModified, headers = List(etag))
         else
           HttpResponse(headers = List(etag), entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, expectedBody))
-      }
-      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
-      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
-      val requests = TestPublisher.probe[HttpRequest]()
-      val responses = Source.fromPublisher(requests)
-        .via(client.join(server))
-        .mapAsync(1) { response =>
-          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
-        }
-        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+      }.awaitResult(timeout)
 
       try {
-        val first = responses.pull()
-        requests.sendNext(get.addHeader(condition))
-        val (notModified, emptyBody) = first.awaitResult(timeout).get
-        notModified.status shouldBe StatusCodes.NotModified
-        notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        notModified.header[headers.ETag] shouldBe Some(etag)
-        emptyBody shouldBe ByteString.empty
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = Source.fromPublisher(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .runWith(Sink.queue[(HttpResponse, ByteString)]())
 
-        // Send the next request only after the first entity stream completed.
-        val second = responses.pull()
-        requests.sendNext(get)
-        val (ok, body) = second.awaitResult(timeout).get
-        ok.status shouldBe StatusCodes.OK
-        ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        body shouldBe expectedBody
+        try {
+          val first = responses.pull()
+          requests.sendNext(get.addHeader(condition))
+          val (notModified, emptyBody) = first.awaitResult(timeout).get
+          notModified.status shouldBe StatusCodes.NotModified
+          notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          notModified.header[headers.ETag] shouldBe Some(etag)
+          emptyBody shouldBe ByteString.empty
 
-        requests.sendComplete()
-        responses.pull().awaitResult(timeout) shouldBe None
-      } finally responses.cancel()
+          // RFC 9112 section 6.3: the 304 ends at the headers and has no message body.
+          // Send the next request on this connection only once the first entity has completed.
+          val second = responses.pull()
+          requests.sendNext(get)
+          val (ok, body) = second.awaitResult(timeout).get
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          body shouldBe expectedBody
+
+          requests.sendComplete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
     "finish a 304 with a selected representation length without consuming the next response" in
@@ -328,6 +331,74 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         }
         rawValues shouldBe List("text/xml", "application/json")
         unmodeledBody shouldBe ByteString("query ready")
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
+    "send server-wide OPTIONS and then GET over the same HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val received = TestProbe()
+      val binding = Http().newServerAt(host, 0)
+        .withSettings(ServerSettings(system)
+          .withEnableHttp2(false)
+          .withRawRequestUriHeader(true)
+          .withRemoteAddressAttribute(true))
+        .bindSync { request =>
+          received.ref ! request
+          if (request.method == OPTIONS)
+            HttpResponse(headers = List(headers.Allow(GET, OPTIONS)), entity = "server capabilities")
+          else HttpResponse(entity = "current report")
+        }
+        .awaitResult(timeout)
+      val port = binding.localAddress.getPort
+
+      try {
+        val ((requests, connection), responses) = Source.queue[HttpRequest](1)
+          .viaMat(Http().connectionTo(host).toPort(port).http())(Keep.both)
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .toMat(Sink.queue[(HttpResponse, ByteString)]())(Keep.both)
+          .run()
+
+        def exchange(request: HttpRequest): (HttpResponse, ByteString) = {
+          requests.offer(request) shouldBe QueueOfferResult.Enqueued
+          responses.pull().awaitResult(timeout).get
+        }
+
+        try {
+          // RFC 9112 sections 3.2.4 and 3.3: emit the literal target; reconstruct an empty path and query.
+          val (options, capabilities) = exchange(HttpRequest(OPTIONS, Uri("*")))
+          val optionsRequest = received.expectMsgType[HttpRequest](timeout)
+          val clientAddress = connection.awaitResult(timeout).localAddress
+          clientAddress.getPort should be > 0
+          val expectedRemote = Some(RemoteAddress.IP(clientAddress.getAddress, Some(clientAddress.getPort)))
+          optionsRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          optionsRequest.method shouldBe OPTIONS
+          optionsRequest.uri.toString shouldBe s"http://$host:$port"
+          optionsRequest.header[Host] shouldBe Some(Host(host, port))
+          optionsRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("*")
+          options.status shouldBe StatusCodes.OK
+          options.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          options.header[headers.Allow].map(_.methods.toSet) shouldBe Some(Set(GET, OPTIONS))
+          capabilities shouldBe ByteString("server capabilities")
+
+          val (ok, report) = exchange(HttpRequest(GET, "/report?view=full"))
+          val getRequest = received.expectMsgType[HttpRequest](timeout)
+          getRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          getRequest.method shouldBe GET
+          getRequest.uri.toString shouldBe s"http://$host:$port/report?view=full"
+          getRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("/report?view=full")
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          ok.header[headers.Allow] shouldBe None
+          report shouldBe ByteString("current report")
+
+          requests.complete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
       } finally {
         val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
       }
