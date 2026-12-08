@@ -45,15 +45,13 @@ trait HPackEncodingSupport {
 
   def headerPairsForRequest(request: HttpRequest): Seq[(String, String)] = {
     val uri = request.uri
-    // A standalone authority has no "//" prefix. For explicit web targets, preserve the authority and query.
-    // Leave the historical placeholders used by relative framing fixtures unchanged.
+    // Keep the query for explicit HTTP(S) targets and the path-only form for relative fixtures.
     val explicitHttpTarget = uri.authority.nonEmpty && (uri.scheme == "http" || uri.scheme == "https")
-    val authority = uri.authority.toString
     Seq(
       ":method" -> request.method.value,
       ":scheme" -> uri.scheme,
       ":path" -> (if (explicitHttpTarget) uri.toHttpRequestTargetOriginForm.toString else uri.path.toString),
-      ":authority" -> (if (explicitHttpTarget) authority else authority.drop(2)),
+      ":authority" -> uri.authority.toString,
       "content-type" -> request.entity.contentType.render(new StringRendering).get) ++
     request.entity.contentLengthOption.flatMap {
       case len if len != 0 => Some("content-length" -> len.toString)
