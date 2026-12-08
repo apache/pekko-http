@@ -2468,6 +2468,58 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.expectFramePayload(FrameType.DATA, Flags.END_STREAM, 1) shouldBe ByteString.empty
         })
 
+      "apply all settings before resuming a flow-controlled response".inAssertAllStagesStopped(
+        new TestSetup(
+          Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 1),
+          Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 32768)) with RequestResponseProbes {
+          val streamId = 1
+          val frameLimit = 16384
+          val payload = ByteString.fromArray(Array.tabulate[Byte](24577)(i => (i % 251).toByte))
+
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.sendRequest(streamId,
+            HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+          user.expectRequest()
+          // Leave network demand outstanding across the response headers, first DATA, and PING ACK.
+          // Request before any of those frames so DATA cannot be ordered behind the SETTINGS ACK just by backpressure.
+          network.toNet.request(6)
+          user.emitResponse(streamId,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, payload)))
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap should contain(
+            ":status" -> "200")
+
+          // The peer probe tracks WINDOW_UPDATE automatically, but not changes to INITIAL_WINDOW_SIZE.
+          network.updateFromServerWindows(streamId, _ => 1)
+          val (firstEnd, first) = network.expectDATAFrame(streamId)
+          firstEnd shouldBe false
+          first shouldBe payload.take(1)
+
+          // A control frame can make progress while the response DATA is still blocked by the stream window.
+          val ping = ByteString("settings")
+          network.sendFrame(PingFrame(ack = false, ping))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, ping)
+
+          // The first entry releases the pending body; the second reduces the frame size in the same SETTINGS.
+          network.sendFrame(SettingsFrame(List(
+            Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, payload.length),
+            Setting(SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, frameLimit))))
+          network.expectSettingsAck()
+          network.updateFromServerWindows(streamId, _ + (payload.length - 1))
+
+          network.within(5.seconds) {
+            val received = ByteString.newBuilder
+            received ++= first
+            var endStream = false
+            while (!endStream) {
+              val (end, data) = network.expectDATAFrame(streamId)
+              data.length should be <= frameLimit
+              received ++= data
+              endStream = end
+            }
+            received.result() shouldBe payload
+          }
+        })
+
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of streams".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
