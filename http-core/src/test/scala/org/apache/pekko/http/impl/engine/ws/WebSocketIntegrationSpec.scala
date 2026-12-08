@@ -71,6 +71,36 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  private def withRawWebSocketPeer[T](
+      localAddress: InetSocketAddress,
+      timeout: FiniteDuration)(test: (Socket, BufferedInputStream) => T): T =
+    Using.resource(new Socket) { peer =>
+      peer.connect(localAddress, timeout.toMillis.toInt)
+      peer.setSoTimeout(timeout.toMillis.toInt)
+      val input = new BufferedInputStream(peer.getInputStream)
+      val opening =
+        s"""GET /echo HTTP/1.1
+           |Host: 127.0.0.1:${localAddress.getPort}
+           |Upgrade: websocket
+           |Connection: Upgrade
+           |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+           |Sec-WebSocket-Version: 13
+           |
+           |""".stripMargin.replace("\n", "\r\n")
+      peer.getOutputStream.write(opening.getBytes(US_ASCII))
+
+      val headers = new StringBuilder
+      val endOfHeaders = "\r\n\r\n"
+      while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+        val next = input.read()
+        withClue("reading the opening handshake: ") { next should be >= 0 }
+        headers.append(next.toChar)
+      }
+      headers.endsWith(endOfHeaders) shouldBe true
+      headers.result().linesIterator.next() should startWith("HTTP/1.1 101 ")
+      test(peer, input)
+    }
+
   "A WebSocket server" must {
 
     "not reset the connection when no data are flowing" in Utils.assertAllStagesStopped {
@@ -319,33 +349,8 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         }, timeout)
 
       try {
-        Using.resource(new Socket) { peer =>
-          peer.connect(binding.localAddress, timeout.toMillis.toInt)
-          peer.setSoTimeout(timeout.toMillis.toInt)
-          val input = new BufferedInputStream(peer.getInputStream)
+        withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
           val output = peer.getOutputStream
-          // Only the server under test handles the upgrade and frames. The peer uses an ordinary RFC 6455 request.
-          val opening =
-            s"""GET /echo HTTP/1.1
-               |Host: 127.0.0.1:${binding.localAddress.getPort}
-               |Upgrade: websocket
-               |Connection: Upgrade
-               |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
-               |Sec-WebSocket-Version: 13
-               |
-               |""".stripMargin.replace("\n", "\r\n")
-          output.write(opening.getBytes(US_ASCII))
-
-          val headers = new StringBuilder
-          val endOfHeaders = "\r\n\r\n"
-          while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
-            val next = input.read()
-            withClue("reading the opening handshake: ") { next should be >= 0 }
-            headers.append(next.toChar)
-          }
-          headers.endsWith(endOfHeaders) shouldBe true
-          headers.result().linesIterator.next() should startWith("HTTP/1.1 101 ")
-
           output.write(WSTestUtils.frame(Protocol.Opcode.Text, ByteString("echo"), fin = true, mask = true).toArray)
           // Unmasked final Text frame, then an unmasked final Close with status 1000 and no reason.
           val echo = ByteString(0x81, 0x04) ++ ByteString("echo")
@@ -356,6 +361,44 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
           ByteString(input.readNBytes(close.length)) shouldBe close
 
           // The client's write side is still open, so EOF must come from the server.
+          input.read() shouldBe -1
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "deliver the final text and finish a peer-initiated Going Away close over TCP" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val received = Promise[Seq[String]]()
+      val handler = Flow[Message]
+        .mapAsync(1) {
+          case message: TextMessage =>
+            message.toStrict(timeout).map(_.text)(scala.concurrent.ExecutionContext.parasitic)
+          case other => fail(s"Expected the peer's final text message, got $other")
+        }
+        .alsoToMat(Sink.seq[String])(Keep.right)
+        .mapConcat[Message](_ => Nil)
+        .mapMaterializedValue(received.completeWith)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(handler)
+        }, timeout)
+
+      try {
+        withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
+          val text = "final dispatch"
+          val data = WSTestUtils.frame(Protocol.Opcode.Text, ByteString(text), fin = true, mask = true)
+          val close = WSTestUtils.closeFrame(Protocol.CloseCodes.GoingAway, mask = true, msg = "D\u00e9part")
+          peer.getOutputStream.write((data ++ close).toArray)
+
+          // RFC 6455 sections 5.5.1 and 7.4.1: a valid Going Away Close needs a reply.
+          // Echoing the UTF-8 reason is Pekko HTTP behavior, not an RFC requirement.
+          val reply = ByteString(0x88, 0x09, 0x03, 0xE9, 0x44, 0xC3, 0xA9, 0x70, 0x61, 0x72, 0x74)
+          ByteString(input.readNBytes(reply.length)) shouldBe reply
+          Await.result(received.future, timeout) shouldBe Seq(text)
+
+          // The peer has not closed its write side; expect the server to end TCP after the reply.
           input.read() shouldBe -1
         }
       } finally {
