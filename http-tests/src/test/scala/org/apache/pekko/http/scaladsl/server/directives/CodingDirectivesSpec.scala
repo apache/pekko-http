@@ -538,6 +538,8 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   "response encoding negotiation for an optional Accept-Encoding field" should {
     "distinguish an explicitly empty field from an omitted field over HTTP/1.1" in {
       val expectedBody = ByteString("Yeah!")
+      // RFC 9110 section 12.5.5: application-supplied selecting fields apply to both variants.
+      val vary = RawHeader("Vary", "Accept-Language, Accept-Encoding")
 
       def checkRequest(headers: Seq[HttpHeader], expectedFields: Seq[HttpHeader])(
           assertions: (HttpResponse, ByteString) => Unit): Unit = {
@@ -545,13 +547,16 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         val route = extractRequest { request =>
           receivedFields.trySuccess(request.headers.filter(_.is("accept-encoding")))
           // Put gzip first so the preference when any coding is acceptable is observable.
-          encodeResponseWith(Gzip, NoCoding) { yeah }
+          encodeResponseWith(Gzip, NoCoding) {
+            RespondWithDirectives.respondWithHeader(vary) { yeah }
+          }
         }
 
         checkWireResponse(headers, route) { (response, data) =>
           receivedFields.future.awaitResult(3.seconds.dilated) shouldEqual expectedFields
           response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
           response.status shouldEqual OK
+          response.headers.filter(_.is("vary")).map(_.value) shouldEqual List("Accept-Language, Accept-Encoding")
           assertions(response, data)
         }
       }
