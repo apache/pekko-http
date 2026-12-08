@@ -365,6 +365,48 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate If-Modified-Since before If-Range on a ranged GET over HTTP/1.1" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val earlier = lastModified - 1000
+      val stale = EntityTag("stale")
+      val reads = new java.util.concurrent.atomic.AtomicInteger
+      val read = complete("ABCDEFGHIJ")
+      val route = conditional(tag, lastModified) {
+        withRangeSupport { context =>
+          reads.incrementAndGet()
+          read(context)
+        }
+      }
+
+      def request(since: DateTime, validator: EntityTag): HttpRequest =
+        Get("/revision").withHeaders(Range(ByteRange(2, 4)), `If-Range`(validator), `If-Modified-Since`(since))
+
+      // RFC 9110 §§13.2.2 and 14.2: neither a matching nor a stale If-Range can override a 304.
+      for (validator <- List(tag, stale)) {
+        request(lastModified, validator) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe NotModified
+          header[`Content-Range`] shouldBe None
+          responseEntity.isKnownEmpty shouldBe true
+          reads.get() shouldBe 0
+        }
+      }
+
+      request(earlier, tag) ~!> route ~> check {
+        status shouldBe PartialContent
+        header[`Content-Range`].map(_.value) shouldBe Some("bytes 2-4/10")
+        responseAs[String] shouldBe "CDE"
+        reads.get() shouldBe 1
+      }
+
+      request(earlier, stale) ~!> route ~> check {
+        status shouldBe OK
+        header[`Content-Range`] shouldBe None
+        responseAs[String] shouldBe "ABCDEFGHIJ"
+        reads.get() shouldBe 2
+      }
+    }
+
     "not filter out a `Range` header if `If-Range` does match the ETag" in {
       Get() ~> `If-Range`(tag) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }
