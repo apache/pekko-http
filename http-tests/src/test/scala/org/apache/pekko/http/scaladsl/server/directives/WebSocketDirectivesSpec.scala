@@ -30,16 +30,16 @@ import pekko.http.impl.engine.ws.Protocol.Opcode
 import pekko.http.impl.engine.ws.WSTestUtils
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.AttributeKeys.webSocketUpgrade
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.{
   HttpOrigin,
   HttpOriginRange,
   Origin,
+  `Sec-WebSocket-Protocol`,
   Upgrade,
-  UpgradeProtocol,
-  `Sec-WebSocket-Protocol`
+  UpgradeProtocol
 }
 import pekko.http.scaladsl.model.ws._
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.server.{
   ExpectedWebSocketRequestRejection,
   Route,
@@ -47,8 +47,8 @@ import pekko.http.scaladsl.server.{
   UnsupportedWebSocketSubprotocolRejection
 }
 import pekko.http.scaladsl.testkit.WSProbe
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.{ FlowShape, Graph, OverflowStrategy }
+import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
 
