@@ -15,8 +15,8 @@ package org.apache.pekko.http.impl.engine.ws
 
 import java.util.concurrent.TimeoutException
 
-import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -27,12 +27,19 @@ import pekko.http.impl.engine.parsing.ParserOutput.{ MessageStartError, NeedMore
 import pekko.http.impl.engine.parsing.{ HttpHeaderParser, HttpResponseParser, ParserOutput }
 import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
 import pekko.http.impl.settings.{ WebSocketCompressionSettingsImpl, WebSocketSettingsImpl }
-import pekko.http.impl.util.LogByteStringTools
-import pekko.http.impl.util.{ SingletonException, StreamUtils }
+import pekko.http.impl.util.{ LogByteStringTools, StreamUtils }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.headers.{ Host, `Sec-WebSocket-Extensions` }
 import pekko.http.scaladsl.model.ws._
-import pekko.http.scaladsl.model.{ HttpEntity, HttpMethods, HttpResponse }
+import pekko.http.scaladsl.model.{
+  HttpEntity,
+  HttpMethods,
+  HttpProtocol,
+  HttpProtocols,
+  HttpResponse,
+  StatusCode,
+  StatusCodes
+}
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.TLSProtocol._
 import pekko.stream._
@@ -146,31 +153,23 @@ private[http] object WebSocketClientBlueprint {
               if (result.tryFailure(failure)) failStage(failure)
             }
 
-          // a special version of the parser which only parses one message and then reports the remaining data
-          // if some is available
+          // Report one complete handshake response and pass any subsequent bytes to the WebSocket framing layer.
           val parser: HttpResponseParser =
             new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
-              var first = true
               override def handleInformationalResponses = false
-              override protected def parseMessage(input: ByteString, offset: Int): StateResult = {
-                if (first) {
-                  try {
-                    // If we're called recursively then that's a next message
-                    first = false
-                    super.parseMessage(input, offset)
-                  } catch {
-                    // Specifically NotEnoughDataException, but that's not visible here
-                    case t: SingletonException => {
-                      // If parsing the first message fails, retry and treat it like the first message again.
-                      first = true
-                      throw t
-                    }
-                  }
-                } else {
+
+              // RFC 6455 §4.1 and RFC 9110 §15.2: Early Hints are still HTTP. They do not complete the
+              // opening handshake or contribute headers to the subsequent Switching Protocols response.
+              override protected def ignoreBodylessInformationalResponse(status: StatusCode, protocol: HttpProtocol)
+                  : Boolean =
+                status == StatusCodes.EarlyHints && protocol == HttpProtocols.`HTTP/1.1`
+
+              override protected def parseMessage(input: ByteString, offset: Int): StateResult =
+                if (hasPendingResponse) super.parseMessage(input, offset)
+                else {
                   emit(RemainingBytes(input.drop(offset)))
                   terminate()
                 }
-              }
             }
           parser.setContextForNextResponse(HttpResponseParser.ResponseContext(HttpMethods.GET, None))
 

@@ -559,24 +559,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               peer.setSoTimeout(timeout.toMillis.toInt)
               val input = new BufferedInputStream(peer.getInputStream)
               val output = peer.getOutputStream
-              val headers = new StringBuilder
-              val endOfHeaders = "\r\n\r\n"
-              while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
-                val next = input.read()
-                withClue("reading the client opening handshake: ") { next should be >= 0 }
-                headers.append(next.toChar)
-              }
-              headers.endsWith(endOfHeaders) shouldBe true
-              val keyHeader = "Sec-WebSocket-Key:"
-              val key = headers.result().linesIterator
-                .find(_.regionMatches(true, 0, keyHeader, 0, keyHeader.length))
-                .map(_.drop(keyHeader.length).trim)
-                .getOrElse(fail("The client opening handshake did not contain a WebSocket key"))
-              // Construct the fixture's RFC 6455 handshake independently of the production client's validator.
-              val accept = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1")
-                .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(US_ASCII)))
-              output.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-              s"Sec-WebSocket-Accept: $accept\r\n\r\n").getBytes(US_ASCII))
+              output.write(tcpUpgradeResponse(input).toArray)
               isValidUpgrade() shouldBe true
 
               // RFC 6455 §5.5.1: an unmasked Text("x") followed by a Close with no status; TCP may split the bytes.
@@ -1478,6 +1461,57 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         }
     }
 
+    Seq("without interim responses" -> false, "after Early Hints" -> true).foreach {
+      case (scenario, sendEarlyHints) =>
+        s"receive an ordinary WebSocket message over TCP $scenario" in Utils.assertAllStagesStopped {
+          val timeout = 3.seconds.dilated
+          val host = "127.0.0.1"
+          Using.resource(new ServerSocket) { listener =>
+            listener.bind(new InetSocketAddress(host, 0))
+            listener.setSoTimeout(timeout.toMillis.toInt)
+            val incoming = TestSubscriber.probe[Message]()
+            val handler = Flow.fromSinkAndSourceMat(Sink.fromSubscriber(incoming), Source.maybe[Message])(Keep.right)
+            val (upgrade, finish) = Http(system).singleWebSocketRequest(
+              WebSocketRequest(s"ws://$host:${listener.getLocalPort}/ws"), handler)
+            try Using.resource(listener.accept()) { peer =>
+                peer.setSoTimeout(timeout.toMillis.toInt)
+                val input = new BufferedInputStream(peer.getInputStream)
+                val output = peer.getOutputStream
+                val switchingProtocols = tcpUpgradeResponse(input, "X-Opening-Result: complete\r\n")
+                val message = WSTestUtils.frame(Protocol.Opcode.Text, ByteString("hello"), fin = true, mask = false)
+                // RFC 6455 §4.1 / RFC 9110 §15.2: a 103 is still an HTTP response, not a protocol switch.
+                if (sendEarlyHints)
+                  output.write("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n".getBytes(US_ASCII))
+                output.write((switchingProtocols ++ message).toArray)
+
+                val response = upgrade.awaitResult(timeout)
+                response shouldBe a[ValidUpgrade]
+                response.response.status.intValue shouldBe 101
+                response.response.headers.filter(_.is("x-opening-result")).map(_.value) shouldBe List("complete")
+                response.response.headers.exists(_.is("link")) shouldBe false
+                incoming.requestNext().asTextMessage.asScala.toStrict(timeout).awaitResult(timeout).text shouldBe
+                "hello"
+
+                output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = false).toArray)
+                incoming.request(1).expectComplete()
+                val _ = finish.trySuccess(None)
+                val closeHeader = input.readNBytes(2)
+                closeHeader.length shouldBe 2
+                (closeHeader(0) & 0xFF) shouldBe 0x88
+                (closeHeader(1) & 0x80) shouldBe 0x80
+                val closePayloadLength = closeHeader(1) & 0x7F
+                closePayloadLength should be <= 125
+                input.readNBytes(4 + closePayloadLength).length shouldBe 4 + closePayloadLength
+                peer.shutdownOutput()
+                input.read() shouldBe -1
+              }
+            finally {
+              val _ = finish.trySuccess(None)
+            }
+          }
+        }
+    }
+
     "manual scenario client sends first" in new EstablishedConnectionSetup with ClientProbes {
       messagesOut.sendNext(TextMessage("Message 1"))
 
@@ -1755,6 +1789,27 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       |Connection: upgrade
       |
       |""".stripMarginWithNewline("\r\n")
+  }
+
+  private def tcpUpgradeResponse(input: BufferedInputStream, finalHeaders: String = ""): ByteString = {
+    val headers = new StringBuilder
+    val endOfHeaders = "\r\n\r\n"
+    while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+      val next = input.read()
+      withClue("reading the client opening handshake: ") { next should be >= 0 }
+      headers.append(next.toChar)
+    }
+    headers.endsWith(endOfHeaders) shouldBe true
+    val keyHeader = "Sec-WebSocket-Key:"
+    val key = headers.result().linesIterator
+      .find(_.regionMatches(true, 0, keyHeader, 0, keyHeader.length))
+      .map(_.drop(keyHeader.length).trim)
+      .getOrElse(fail("The client opening handshake did not contain a WebSocket key"))
+    // Construct the fixture's RFC 6455 handshake independently of the production client's validator.
+    val accept = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1")
+      .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(US_ASCII)))
+    ByteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      s"Sec-WebSocket-Accept: $accept\r\n$finalHeaders\r\n", US_ASCII)
   }
 
   private def withCompletionCloseConnection(run: CompletionCloseConnection => Unit): Unit =
