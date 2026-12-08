@@ -225,7 +225,8 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
 
             // Peer answers with a different status and a UTF-8 reason, without closing the transport yet.
             send(ByteString(0x88, 0x85, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x54, 0x83, 0xB9))
-            val observed = Await.result(peerClose.future, 3.seconds).getOrElse(fail("Expected the peer's Close"))
+            val observed =
+              Await.result(peerClose.future, remainingOrDefault).getOrElse(fail("Expected the peer's Close"))
             observed.code shouldBe Some(1000)
             observed.reason shouldBe "d\u00e9"
             netOut.request(1)
@@ -319,7 +320,7 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
             compressionChecks.get() shouldBe 1
             expectBytes(ByteString(0x88, 0x05, 0x03, 0xE9, 0x62, 0x79, 0x65))
             send(ByteString(0x88, 0x85, 0x10, 0x20, 0x30, 0x40, 0x13, 0xC8, 0x54, 0x83, 0xB9))
-            val close = Await.result(observed.future, 3.seconds).get()
+            val close = Await.result(observed.future, remainingOrDefault).get()
             close.getCode.getAsInt shouldBe 1000
             close.getReason shouldBe "d\u00e9"
             netOut.request(1)

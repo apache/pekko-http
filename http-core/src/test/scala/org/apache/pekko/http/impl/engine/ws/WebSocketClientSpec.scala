@@ -547,11 +547,11 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
     "acknowledge a peer-first session Close without waiting for the application output" in {
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
-        client.open(() => session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+        client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
 
         // Application output stays open. Its configured completion code/reason must not override the reply.
         client.send(ByteString(0x88, 0x05, 0x03, 0xE8, 0x64, 0xC3, 0xA9))
-        session.peerClose.awaitResult(1.second.dilated).map(c => (c.code, c.reason)) shouldBe
+        session.peerClose.awaitResult(remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
         Some((Some(1000), "d\u00e9"))
         client.expectBytes(ByteString(0x88, 0x85, 0xBB, 0x20, 0xB4, 0x60, 0xB8, 0xC8, 0xD0, 0xA3, 0x12))
         client.messagesIn.expectComplete()
@@ -563,9 +563,9 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
     "distinguish an empty peer Close from transport completion without a Close" in {
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
-        client.open(() => session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+        client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
         client.send(ByteString(0x88, 0x00))
-        session.peerClose.awaitResult(1.second.dilated).map(c => (c.code, c.reason)) shouldBe
+        session.peerClose.awaitResult(remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
         Some((None, ""))
         client.expectBytes(ByteString(0x88, 0x80, 0xBB, 0x20, 0xB4, 0x60))
         client.messagesIn.expectComplete()
@@ -575,20 +575,20 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
-        client.open(() => session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+        client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
         client.completeNetworkIn()
-        session.peerClose.awaitResult(1.second.dilated) shouldBe None
+        session.peerClose.awaitResult(remainingOrDefault) shouldBe None
       }
     }
 
     "send a session Close without a status code when explicitly requested" in {
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
-        client.open(() => session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+        client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
         client.commandsOut.sendNext(WebSocketCommand.close())
         client.expectBytes(ByteString(0x88, 0x80, 0xBB, 0x20, 0xB4, 0x60))
         client.send(ByteString(0x88, 0x00))
-        session.peerClose.awaitResult(1.second.dilated).map(c => (c.code, c.reason)) shouldBe
+        session.peerClose.awaitResult(remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
         Some((None, ""))
         client.messagesIn.expectComplete()
         client.finishTransport()
@@ -618,7 +618,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         val session = client.startCoupledSessionFlow()
         client.expectBytes(UpgradeRequestBytes)
         client.send(UpgradeResponseBytes)
-        session.upgradeResponse.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+        session.upgradeResponse.awaitResult(remainingOrDefault) shouldBe a[ValidUpgrade]
 
         // The WebSocket application emits its explicit Close in response to a normal Text message.
         client.send(ByteString(0x81, 0x01, 0x78))
@@ -626,7 +626,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
         // The peer's data and acknowledgement can already share a transport read when the app flow stops.
         client.send(ByteString(0x81, 0x04, 0x6C, 0x61, 0x73, 0x74, 0x88, 0x05, 0x03, 0xE8, 0x64, 0xC3, 0xA9))
-        session.peerClose.awaitResult(1.second.dilated).map(c => (c.code, c.reason)) shouldBe
+        session.peerClose.awaitResult(remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
         Some((Some(1000), "d\u00e9"))
         client.finishTransport()
       }
@@ -636,7 +636,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow(managedCompression = true)
         client.openWithManagedCompression(() =>
-          session.upgradeResponse.awaitResult(1.second.dilated).isInstanceOf[ValidUpgrade])
+          session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
 
         // A complete, normally compressed "abcd" text message after the negotiated upgrade.
         client.send(ByteString(0xC1, 0x06, 0x4A, 0x4C, 0x4A, 0x4E, 0x01, 0x00))
@@ -645,7 +645,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         client.commandsOut.sendNext(WebSocketCommand.close(1001, "bye"))
         client.expectMaskedFrameOnNetwork(Protocol.Opcode.Close, ByteString(0x03, 0xE9, 0x62, 0x79, 0x65), fin = true)
         client.sendWSCloseFrame(Protocol.CloseCodes.Regular)
-        session.peerClose.awaitResult(1.second.dilated).flatMap(_.code) shouldBe Some(1000)
+        session.peerClose.awaitResult(remainingOrDefault).flatMap(_.code) shouldBe Some(1000)
         client.messagesIn.expectComplete()
         client.finishTransport()
       }
