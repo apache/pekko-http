@@ -109,49 +109,52 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       }
     }
 
-    "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
+    "reuse an HTTP/1.1 TCP connection after a bodyless 304" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
       val etag = headers.ETag("edition-1")
       val condition = headers.`If-None-Match`(etag.etag)
       val get = HttpRequest(GET, "/edition")
       val expectedBody = ByteString("current edition")
 
-      val handler = Flow[HttpRequest].map { request =>
+      val binding = Http().newServerAt(host, 0).bindSync { request =>
         if (request.header[headers.`If-None-Match`].contains(condition))
           HttpResponse(status = StatusCodes.NotModified, headers = List(etag))
         else
           HttpResponse(headers = List(etag), entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, expectedBody))
-      }
-      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
-      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
-      val requests = TestPublisher.probe[HttpRequest]()
-      val responses = Source.fromPublisher(requests)
-        .via(client.join(server))
-        .mapAsync(1) { response =>
-          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
-        }
-        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+      }.awaitResult(timeout)
 
       try {
-        val first = responses.pull()
-        requests.sendNext(get.addHeader(condition))
-        val (notModified, emptyBody) = first.awaitResult(timeout).get
-        notModified.status shouldBe StatusCodes.NotModified
-        notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        notModified.header[headers.ETag] shouldBe Some(etag)
-        emptyBody shouldBe ByteString.empty
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = Source.fromPublisher(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .runWith(Sink.queue[(HttpResponse, ByteString)]())
 
-        // Send the next request only after the first entity stream completed.
-        val second = responses.pull()
-        requests.sendNext(get)
-        val (ok, body) = second.awaitResult(timeout).get
-        ok.status shouldBe StatusCodes.OK
-        ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        body shouldBe expectedBody
+        try {
+          val first = responses.pull()
+          requests.sendNext(get.addHeader(condition))
+          val (notModified, emptyBody) = first.awaitResult(timeout).get
+          notModified.status shouldBe StatusCodes.NotModified
+          notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          notModified.header[headers.ETag] shouldBe Some(etag)
+          emptyBody shouldBe ByteString.empty
 
-        requests.sendComplete()
-        responses.pull().awaitResult(timeout) shouldBe None
-      } finally responses.cancel()
+          // RFC 9112 section 6.3: the 304 ends at the headers and has no message body.
+          // Send the next request on this connection only once the first entity has completed.
+          val second = responses.pull()
+          requests.sendNext(get)
+          val (ok, body) = second.awaitResult(timeout).get
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          body shouldBe expectedBody
+
+          requests.sendComplete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
     "finish a 304 with a selected representation length without consuming the next response" in
