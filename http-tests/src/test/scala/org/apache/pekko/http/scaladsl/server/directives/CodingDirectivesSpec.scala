@@ -575,6 +575,51 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
     }
   }
 
+  "response coding for a transparent HEAD" should {
+    "preserve the GET coding selected for gzip or identity over HTTP/1.1" in {
+      val timeout = 5.seconds.dilated
+      val host = "127.0.0.1"
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val expected = ByteString("report: ready")
+      val route = path("report") {
+        get { encodeResponseWith(Gzip, NoCoding) { complete(HttpEntity(contentType, expected)) } }
+      }
+      val settings = pekko.http.scaladsl.settings.ServerSettings(system)
+        .withEnableHttp2(false)
+        .withTransparentHeadRequests(true)
+      val binding = Http().newServerAt(host, 0).withSettings(settings).bind(route).awaitResult(timeout)
+      try {
+        val cases = for {
+          (encoding, coding) <- List("gzip;q=1, identity;q=0.4" -> Some(gzip), "identity;q=1, gzip;q=0.4" -> None)
+          method <- List(HttpMethods.HEAD, HttpMethods.GET)
+        } yield HttpRequest(method, "/report", headers = List(RawHeader("Accept-Encoding", encoding))) -> coding
+
+        val responses = Source(cases.map(_._1))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1)(response => response.entity.toStrict(timeout).map(entity => response -> entity))
+          .runWith(Sink.seq)
+          .awaitResult(timeout)
+
+        responses.size shouldBe cases.size
+        // RFC 9110 section 9.3.2: HEAD preserves known GET metadata but does not send content.
+        for (((request, coding), (response, entity)) <- cases.zip(responses)) {
+          withClue(s"${request.method.value}, ${coding.map(_.value).getOrElse("identity")}: ") {
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.status shouldBe OK
+            entity.contentType shouldBe contentType
+            response.headers.filter(_.is("content-encoding")) shouldBe coding.map(`Content-Encoding`(_)).toList
+            if (request.method == HttpMethods.HEAD) entity.data shouldBe ByteString.empty
+            else if (coding.contains(gzip)) {
+              val decoded = new GZIPInputStream(new ByteArrayInputStream(entity.data.toArray))
+              try ByteString.fromArray(decoded.readAllBytes()) shouldBe expected
+              finally decoded.close()
+            } else entity.data shouldBe expected
+          }
+        }
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+  }
+
   "response coding for a localized representation" should {
     "preserve the selected language and body over HTTP/1.1" in {
       val english = Language("en")
