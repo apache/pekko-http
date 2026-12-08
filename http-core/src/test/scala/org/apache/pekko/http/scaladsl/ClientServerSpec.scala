@@ -336,6 +336,74 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       }
     }
 
+    "send server-wide OPTIONS and then GET over the same HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val received = TestProbe()
+      val binding = Http().newServerAt(host, 0)
+        .withSettings(ServerSettings(system)
+          .withEnableHttp2(false)
+          .withRawRequestUriHeader(true)
+          .withRemoteAddressAttribute(true))
+        .bindSync { request =>
+          received.ref ! request
+          if (request.method == OPTIONS)
+            HttpResponse(headers = List(headers.Allow(GET, OPTIONS)), entity = "server capabilities")
+          else HttpResponse(entity = "current report")
+        }
+        .awaitResult(timeout)
+      val port = binding.localAddress.getPort
+
+      try {
+        val ((requests, connection), responses) = Source.queue[HttpRequest](1)
+          .viaMat(Http().connectionTo(host).toPort(port).http())(Keep.both)
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .toMat(Sink.queue[(HttpResponse, ByteString)]())(Keep.both)
+          .run()
+
+        def exchange(request: HttpRequest): (HttpResponse, ByteString) = {
+          requests.offer(request) shouldBe QueueOfferResult.Enqueued
+          responses.pull().awaitResult(timeout).get
+        }
+
+        try {
+          // RFC 9112 sections 3.2.4 and 3.3: emit the literal target; reconstruct an empty path and query.
+          val (options, capabilities) = exchange(HttpRequest(OPTIONS, Uri("*")))
+          val optionsRequest = received.expectMsgType[HttpRequest](timeout)
+          val clientAddress = connection.awaitResult(timeout).localAddress
+          clientAddress.getPort should be > 0
+          val expectedRemote = Some(RemoteAddress.IP(clientAddress.getAddress, Some(clientAddress.getPort)))
+          optionsRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          optionsRequest.method shouldBe OPTIONS
+          optionsRequest.uri.toString shouldBe s"http://$host:$port"
+          optionsRequest.header[Host] shouldBe Some(Host(host, port))
+          optionsRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("*")
+          options.status shouldBe StatusCodes.OK
+          options.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          options.header[headers.Allow].map(_.methods.toSet) shouldBe Some(Set(GET, OPTIONS))
+          capabilities shouldBe ByteString("server capabilities")
+
+          val (ok, report) = exchange(HttpRequest(GET, "/report?view=full"))
+          val getRequest = received.expectMsgType[HttpRequest](timeout)
+          getRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          getRequest.method shouldBe GET
+          getRequest.uri.toString shouldBe s"http://$host:$port/report?view=full"
+          getRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("/report?view=full")
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          ok.header[headers.Allow] shouldBe None
+          report shouldBe ByteString("current report")
+
+          requests.complete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "preserve request data chunk extensions over HTTP/1.1" in Utils.assertAllStagesStopped {
       val chunks: List[ChunkStreamPart] =
         List(Chunk(ByteString("first"), "label=sample;part=first"), Chunk("second"), LastChunk)
