@@ -321,6 +321,36 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
         responseEntity shouldEqual HttpEntity(ContentType(`text/plain`, `ISO-8859-1`), foo)
       }
     }
+
+    "honor the same Accept-Charset weights in split and combined HTTP/1.1 fields" in {
+      val utf8 = ContentTypes.`text/plain(UTF-8)`
+      val latin1 = `text/plain`.withCharset(`ISO-8859-1`)
+      val representations: ToEntityMarshaller[String] = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)),
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)))
+      val route = complete(StatusCodes.OK, "café")(representations)
+      val latin1Preferred = List("UTF-8;q=0.4", "ISO-8859-1;q=0.9")
+      val utf8Preferred = List("UTF-8;q=0.9", "ISO-8859-1;q=0.4")
+      val latin1Bytes = List[Byte](0x63, 0x61, 0x66, 0xE9.toByte)
+      val utf8Bytes = List[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte)
+
+      // RFC 9110 sections 5.2, 5.3 and 12.5.2: the list has the same meaning across field lines.
+      val cases = List(
+        (latin1Preferred, latin1, latin1Bytes),
+        (List(latin1Preferred.mkString(", ")), latin1, latin1Bytes),
+        (utf8Preferred, utf8, utf8Bytes))
+      for ((fields, expectedType, expectedBytes) <- cases) {
+        val headers = RawHeader("Accept", "text/plain") :: fields.map(RawHeader("Accept-Charset", _))
+        Get().withHeaders(headers) ~!> route ~> check {
+          val body = responseEntity.dataBytes.runFold(pekko.util.ByteString.empty)(_ ++ _).futureValue
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual expectedType
+          body.toList shouldEqual expectedBytes
+        }
+      }
+    }
+
     "render text with UTF-8 encoding if an `Accept-Charset` request header requests an unknown encoding" in {
       Get() ~> `Accept-Charset`(HttpCharset("unknown")(Nil)) ~> complete(foo) ~> check {
         responseEntity shouldEqual HttpEntity(ContentType(`text/plain`, `UTF-8`), foo)
