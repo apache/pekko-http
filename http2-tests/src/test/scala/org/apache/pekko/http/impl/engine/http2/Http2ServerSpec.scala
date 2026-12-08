@@ -1029,6 +1029,118 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDATA(streamId, endStream = true, ByteString("def"))
       })
 
+    for (strictSize <- Seq(0, 8)) {
+      s"restore flow credit for discarded DATA padding before consuming an entity (strict limit $strictSize)"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          // Set a target just above twice the initial window so the existing batch policy runs on the first frame.
+          private val initialWindow = Http2Protocol.InitialWindowSize
+          private val targetWindow = 2 * initialWindow + 32
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(strictSize)
+              .withIncomingConnectionLevelBufferSize(2 * Http2Protocol.InitialWindowSize + 32)
+              .withIncomingStreamLevelBufferSize(2 * Http2Protocol.InitialWindowSize + 32))
+
+          val body = ByteString("data")
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          if (strictSize == 0) user.expectRequest().entity.isStrict shouldBe false
+
+          // One legal, small padded frame; its four body bytes are still retained in either receive path.
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(2) ++ body ++ ByteString(0, 0))
+
+          val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+          val returnedCredit = targetWindow - initialWindow + 3 // Pad Length field and the two padding bytes.
+          updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, returnedCredit),
+            WindowUpdateFrame(1, returnedCredit))
+        })
+
+      s"deliver only entity bytes from final padded DATA with Content-Length (strict limit $strictSize)"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(strictSize))
+
+          val body = ByteString("data")
+          val headers = Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload",
+            "content-length" -> body.length.toString)
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+          network.sendFrame(FrameType.DATA, Flags.PADDED | Flags.END_STREAM, 1,
+            ByteString(2) ++ body ++ ByteString(0, 0))
+
+          val received = user.expectRequest()
+          received.entity.isStrict shouldBe (strictSize > 0)
+          Await.result(received.entity.toStrict(3.seconds.dilated), 3.seconds.dilated).data shouldBe body
+        })
+    }
+
+    "preserve received DATA credit across the strict-to-streamed entity handoff".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        private def initialWindow = Http2Protocol.InitialWindowSize
+        // Buffered content keeps both windows above the batching threshold. Consuming it crosses the threshold.
+        private def targetWindow = 2 * (initialWindow - 4)
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(4)
+            .withIncomingConnectionLevelBufferSize(targetWindow)
+            .withIncomingStreamLevelBufferSize(targetWindow))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload",
+          "content-length" -> "4")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(2) ++ ByteString("ab") ++ ByteString(0, 0))
+        network.sendDATA(1, endStream = false, ByteString("cd"))
+
+        val request = user.expectRequest()
+        request.entity.isStrict shouldBe false
+        val entity = ByteStringSinkProbe()
+        request.entity.dataBytes.runWith(entity.sink)
+        entity.expectBytes(ByteString("abcd"))
+
+        val restored = targetWindow - initialWindow + 7 // Four content bytes, plus three bytes of padding overhead.
+        val updates = Seq(network.expect[WindowUpdateFrame](), network.expect[WindowUpdateFrame]())
+        updates should contain theSameElementsAs Seq(WindowUpdateFrame(0, restored), WindowUpdateFrame(1, restored))
+
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        entity.expectComplete()
+      })
+
+    "fail the connection with PROTOCOL_ERROR when DATA padding exceeds the frame payload".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        // Pad Length 3 with only two octets left in the frame (RFC 9113, section 6.1)
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(3, 0, 0))
+
+        val (_, errorCode) = network.expectGOAWAY()
+        errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+      })
+
+    "reset a stream whose collected DATA exceeds the stream window only through its padding".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        private def initialWindow = Http2Protocol.InitialWindowSize
+        // keep the entity in the collecting state for the whole stream window, and let the padded frame through
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1)
+            .withMinCollectStrictEntitySize(2 * initialWindow)
+            .withMaxFrameSize(1024 * 1024))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+
+        // raise the connection window so that only the stream window can be exceeded below
+        network.sendDATA(1, endStream = false, ByteString("0000"))
+        network.pollForWindowUpdates(500.millis)
+
+        // The entity bytes alone still fit the stream window (4 + initialWindow - 5 = initialWindow - 1), the
+        // Pad Length field and one octet of padding do not.
+        val body = ByteString(new Array[Byte](initialWindow - 5))
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(1) ++ body ++ ByteString(0))
+        network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
+      })
+
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         val streamId = 1
@@ -1107,53 +1219,101 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         Await.result(body, 3.seconds.dilated) shouldBe expectedBody
       })
 
-    "complete a collected request on trailing HEADERS and replenish connection credit".inAssertAllStagesStopped(
-      new TestSetup with RequestResponseProbes {
-        override def settings: ServerSettings =
-          super.settings.mapHttp2Settings(
-            _.withMaxConcurrentStreams(1)
-              .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize + 1)
-              .withMinCollectStrictEntitySize(Http2Protocol.InitialWindowSize + 1))
+    "complete a collected request on trailing HEADERS and replenish connection credit over TLS" in {
+      import javax.net.ssl.SSLEngine
 
-        val streamId = 1
-        val contentType = ContentTypes.`application/octet-stream`
-        // Use all initial receive credit, but stay below the threshold for switching to a streamed entity.
-        val body = ByteString("x" * Http2Protocol.InitialWindowSize)
-        val trailer = RawHeader("x-upload-result", "complete")
-        val requestFields = Seq(
-          ":method" -> "POST",
-          ":scheme" -> "https",
-          ":authority" -> "example.com",
-          ":path" -> "/upload",
-          "content-type" -> "application/octet-stream",
-          "content-length" -> body.length.toString,
-          "trailer" -> trailer.name)
-        user.requestIn.request(1)
-        network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(requestFields))
-        body.grouped(Http2Protocol.InitialMaxFrameSize).foreach { part =>
-          network.sendDATA(streamId, endStream = false, part)
+      import pekko.http.impl.util.ExampleHttpContexts
+      import pekko.stream.TLSClosing
+      import pekko.stream.scaladsl.{ Tcp, TLS }
+
+      val host = "127.0.0.1"
+      val tlsHost = "pekko.example.org"
+      val receiveCapacity = 64 * 1024
+      val requests = TestProbe()
+      val finalResponse = Promise[HttpResponse]()
+      val binding = Http().newServerAt(host, 0)
+        .enableHttps(ExampleHttpContexts.exampleServerContext)
+        .adaptSettings(_.withEnableHttp2(true).mapHttp2Settings(_.withMaxConcurrentStreams(1)
+          .withIncomingConnectionLevelBufferSize(receiveCapacity)
+          .withMinCollectStrictEntitySize(receiveCapacity)))
+        .bind { request =>
+          requests.ref ! request
+          finalResponse.future
+        }.futureValue
+
+      try {
+        val port = binding.localAddress.getPort
+        val negotiated = Promise[SSLEngine]()
+        val tls = TLS(
+          () => {
+            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((tlsHost, port)))
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array("h2"))
+            engine.setSSLParameters(parameters)
+            val _ = negotiated.trySuccess(engine)
+            engine
+          },
+          closing = TLSClosing.eagerClose)
+        val frames = Http2FrameProbe()
+        val fromPeer = TestPublisher.probe[ByteString]()
+        val network = new NetworkSide(fromPeer, frames.plainDataProbe, frames) with Http2FrameHpackSupport
+        val connection = Http2Blueprint.unwrapTls.atop(tls).join(Tcp().outgoingConnection(host, port))
+        val _ = Source.fromPublisher(fromPeer).via(connection).runWith(frames.sink)
+
+        try {
+          network.sendBytes(Http2Protocol.ClientConnectionPreface)
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSETTINGS()
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+          negotiated.future.futureValue.getApplicationProtocol shouldBe "h2"
+
+          val streamId = 1
+          val contentType = ContentTypes.`application/octet-stream`
+          // Spend the initial receive credit without reaching the strict-to-streamed threshold.
+          val body = ByteString(Array.tabulate[Byte](receiveCapacity - 1)(i => (i % 251).toByte))
+          val trailer = RawHeader("x-upload-result", "complete")
+          val requestFields = Seq(
+            ":method" -> "POST",
+            ":scheme" -> "https",
+            ":authority" -> s"$tlsHost:$port",
+            ":path" -> "/upload",
+            "content-type" -> "application/octet-stream",
+            "content-length" -> body.length.toString,
+            "trailer" -> trailer.name)
+          network.sendHEADERS(streamId, endStream = false, endHeaders = true, network.encodeHeaderPairs(requestFields))
+          body.grouped(Http2Protocol.InitialMaxFrameSize).foreach { part =>
+            network.sendDATA(streamId, endStream = false, part)
+          }
+
+          // A peer ACK after the DATA establishes that the server reached this point before END_STREAM.
+          val pingData = ByteString("received")
+          network.sendFrame(PingFrame(ack = false, pingData))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+          requests.expectNoMessage(100.millis)
+          network.remainingWindowForIncomingDataOnConnection shouldBe 0
+
+          // RFC 9113 section 8.1 allows the trailing field block to finish the normal request.
+          network.sendHEADERS(streamId, endStream = true, headers = List(trailer))
+          val received = requests.expectMsgType[HttpRequest]
+          received.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          received.method shouldBe HttpMethods.POST
+          received.uri shouldBe Uri(s"https://$tlsHost:$port/upload")
+          received.entity shouldBe HttpEntity.Strict(contentType, body)
+          received.headers.exists(_.is(trailer.lowercaseName)) shouldBe false
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, receiveCapacity)
+
+          finalResponse.success(HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) should contain(":status" -> "200")
+        } finally {
+          try fromPeer.sendComplete()
+          finally frames.plainDataProbe.cancel()
         }
-
-        // The peer has sent the entire declared body, but has not sent END_STREAM yet.
-        val pingData = ByteString("received")
-        network.sendFrame(PingFrame(ack = false, pingData))
-        network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
-        user.requestIn.expectNoMessage(100.millis)
-        network.remainingWindowForIncomingDataOnConnection shouldBe 0
-
-        network.sendHEADERS(streamId, endStream = true, headers = List(trailer))
-        val received = user.requestIn.expectNext()
-        received.protocol shouldBe HttpProtocols.`HTTP/2.0`
-        received.method shouldBe HttpMethods.POST
-        received.uri shouldBe Uri("https://example.com/upload")
-        received.entity shouldBe HttpEntity.Strict(contentType, body)
-        received.headers.exists(_.is(trailer.lowercaseName)) shouldBe false
-        network.expectWindowUpdate()
-        network.remainingWindowForIncomingDataOnConnection shouldBe (Http2Protocol.InitialWindowSize + 1)
-
-        user.emitResponse(streamId, HttpResponse())
-        network.expectDecodedResponseHEADERSPairs(streamId, endStream = true) should contain(":status" -> "200")
-      })
+      } finally {
+        val _ = finalResponse.trySuccess(HttpResponse())
+        binding.terminate(1.second).futureValue
+      }
+    }
 
     def requestTests(minCollectStrictEntityBytes: Int) = {
       abstract class RequestEntityTestSetup extends TestSetup with RequestResponseProbes {

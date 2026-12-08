@@ -89,6 +89,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
+* The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
+  zlib-wrapped member has not finished. This applies when decoding requests or responses.
+  The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
+  and `gzip` decoding are unchanged by this check ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
+
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
@@ -117,8 +122,17 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   Cookie expiry parsing and canonical date rendering are unchanged.
 
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
-  second on the same day (for example, `23:59:60` becomes `23:59:59`). The public `DateTime` type and
-  the interpretation of other date-valued fields, including cookie expiry, are unchanged.
+  second on the same day (for example, `23:59:60` becomes `23:59:59`).
+
+* For an absolute `Retry-After`, the parser accepts `23:59:60` on the last day of any calendar
+  month from 1972 onward, without checking whether a leap second occurred. It validates the
+  original date and weekday, then uses midnight on the following day to avoid shortening the
+  requested wait. If rounding would move the deadline into year 10000, the absolute date cannot
+  be modeled. As with ordinary HTTP dates, the calendar result can exceed `DateTime.MaxValue`
+  (`2199-12-31T23:59:59Z`). `DateTime.plus` and `DateTime.minus` throw `IllegalArgumentException`
+  if their calculated epoch millisecond value falls outside the narrower range from
+  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays, other date-valued fields such
+  as cookie expiry, and the public `DateTime` type are unchanged.
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
