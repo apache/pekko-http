@@ -584,7 +584,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "response encoding negotiation for an optional Accept-Encoding field" should {
-    "distinguish an explicitly empty field from an omitted field over HTTP/1.1" in {
+    "distinguish an omitted field from requests that select identity over HTTP/1.1" in {
       val expectedBody = ByteString("Yeah!")
       // RFC 9110 section 12.5.5: application-supplied selecting fields apply to both variants.
       val vary = RawHeader("Vary", "Accept-Language, Accept-Encoding")
@@ -616,9 +616,18 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         finally decoded.close()
       }
 
-      checkRequest(List(RawHeader("Accept-Encoding", "")), List(`Accept-Encoding`())) { (response, data) =>
-        response.headers.exists(_.is("content-encoding")) shouldBe false
-        data shouldEqual expectedBody
+      // RFC 9110 section 12.5.3: excluding gzip still allows identity; a named identity overrides "*;q=0".
+      val identityCases = List(
+        "" -> `Accept-Encoding`(),
+        "gzip;q=0" -> `Accept-Encoding`(gzip.withQValue(0f)),
+        "*;q=0, identity;q=0.4" -> `Accept-Encoding`(HttpEncodingRange.`*`(0f), identity.withQValue(0.4f)))
+      for ((value, expectedField) <- identityCases) {
+        withClue(s"Accept-Encoding: '$value': ") {
+          checkRequest(List(RawHeader("Accept-Encoding", value)), List(expectedField)) { (response, data) =>
+            response.headers.exists(_.is("content-encoding")) shouldBe false
+            data shouldEqual expectedBody
+          }
+        }
       }
     }
   }
