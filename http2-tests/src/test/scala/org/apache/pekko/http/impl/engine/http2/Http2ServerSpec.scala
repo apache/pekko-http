@@ -95,6 +95,84 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       })
     }
 
+    "reset a malformed request stream with PROTOCOL_ERROR after the 400 if the request is still open" should {
+      // RFC 9113 section 8.1.1: a malformed request is a stream error of type PROTOCOL_ERROR, and a server may send
+      // a response before resetting the stream
+      abstract class OpenMalformedRequestSetup extends TestSetup with RequestResponseProbes {
+        def request(extra: (String, String)*): Seq[(String, String)] =
+          Seq(":method" -> "POST", ":scheme" -> "https", ":path" -> "/", ":authority" -> "www.example.com") ++ extra
+
+        def badRequestThenResetThenStillUsable(headerPairs: Seq[(String, String)]): Unit = {
+          user.requestIn.request(1)
+          // the request has a body that the peer has not sent yet
+          network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "400")
+          network.expectDATAFrame(1)._1 shouldBe true
+          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+
+          // DATA the peer sent before it saw the RST_STREAM is ignored, and the connection keeps serving
+          network.sendDATA(1, endStream = true, ByteString("late"))
+          network.sendRequest(3,
+            HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+          user.expectRequest()
+          user.emitResponse(3, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+        }
+      }
+
+      "for a header field found malformed while decoding the header block".inAssertAllStagesStopped(
+        new OpenMalformedRequestSetup {
+          badRequestThenResetThenStillUsable(request("x-a" -> "foo\u0000bar"))
+        })
+      "for a request found malformed while parsing it".inAssertAllStagesStopped(new OpenMalformedRequestSetup {
+        badRequestThenResetThenStillUsable(request("content-length" -> "4", "content-length" -> "4"))
+      })
+    }
+
+    "not reset a request stream with PROTOCOL_ERROR after a 400" should {
+      // a PING is answered ahead of other frames, so its ACK directly after the response shows that no RST_STREAM
+      // was sent for the stream
+      def expectNothingBeforePingAck(network: NetworkSide): Unit = {
+        val pingData = ByteString("12345678")
+        network.sendFrame(PingFrame(ack = false, pingData))
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+      }
+
+      "if the peer ended a malformed request while its data is still buffered".inAssertAllStagesStopped(
+        // a stream window of 0 holds back the DATA frame of the 400 until the request has been ended
+        new TestSetup(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 0)) with RequestResponseProbes {
+          user.requestIn.request(1)
+          network.sendHEADERS(1, endStream = false, endHeaders = true,
+            network.encodeHeaderPairs(Seq(":method" -> "POST", ":scheme" -> "https", ":path" -> "/",
+              ":authority" -> "www.example.com", "content-length" -> "4", "content-length" -> "4")))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "400")
+
+          // nobody reads the entity of a malformed request, so this stays buffered and the stream state is kept
+          network.sendDATA(1, endStream = true, ByteString("body"))
+          network.expectWindowUpdate() // the first DATA on the connection tops up the connection-level window
+          network.sendWINDOW_UPDATE(1, 1000)
+          network.expectDATAFrame(1)._1 shouldBe true
+          expectNothingBeforePingAck(network)
+        })
+
+      "if the 400 is the application's response to a well-formed request that is still open".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendHEADERS(1, endStream = false, endHeaders = true,
+            network.encodeHeaderPairs(Seq(":method" -> "POST", ":scheme" -> "https", ":path" -> "/",
+              ":authority" -> "www.example.com")))
+          user.expectRequest().method shouldBe HttpMethods.POST
+          user.emitResponse(1, HttpResponse(StatusCodes.BadRequest, entity = "rejected by the application"))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "400")
+          network.expectDATAFrame(1)._1 shouldBe true
+          expectNothingBeforePingAck(network)
+
+          // the request is still open for the peer
+          network.sendDATA(1, endStream = true, ByteString("late"))
+          network.expectWindowUpdate() // the first DATA on the connection tops up the connection-level window
+          expectNothingBeforePingAck(network)
+        })
+    }
+
     "support simple round-trips" should {
       abstract class SimpleRequestResponseRoundtripSetup extends TestSetup with RequestResponseProbes {
         def requestResponseRoundtrip(
