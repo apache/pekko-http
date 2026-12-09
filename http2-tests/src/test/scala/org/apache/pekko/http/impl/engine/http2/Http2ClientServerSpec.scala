@@ -484,6 +484,34 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "complete a 205 response without content and serve a subsequent GET on the same connection" in new TestSetup {
+      try {
+        sendClientRequest(HttpRequest(uri = "/reset"))
+        val reset = expectServerRequest()
+        reset.request.uri.path.toString shouldBe "/reset"
+        val firstStreamId = reset.request.attribute(Http2.streamId).get
+        reset.sendResponse(HttpResponse(StatusCodes.ResetContent))
+
+        // RFC 9110 section 15.3.6: a 205 has no content, regardless of how HTTP/2 ends the stream.
+        val first = expectClientResponse()
+        first.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        first.status shouldBe StatusCodes.ResetContent
+        first.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+
+        sendClientRequest(HttpRequest(uri = "/next"))
+        val next = expectServerRequest()
+        next.request.uri.path.toString shouldBe "/next"
+        next.request.attribute(Http2.streamId).get should be > firstStreamId
+        next.sendResponse(HttpResponse(entity = "still connected"))
+
+        val second = expectClientResponse()
+        second.status shouldBe StatusCodes.OK
+        second.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString("still connected")
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue
+      }
+    }
     "wait for the streamed response to finish when discarding and then serve another request" in new TestSetup {
       sendClientRequest(HttpRequest(uri = "/discard"))
       val firstRequest = expectServerRequest()
