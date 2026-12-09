@@ -419,6 +419,52 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore an unsatisfiable resume range when the representation's date has changed over HTTP/1.1" in {
+      val oldDate = DateTime(2024, 1, 2, 3, 4, 5)
+      val newDate = DateTime(2024, 1, 3, 3, 4, 5)
+      def revision(date: DateTime, content: String): Route =
+        conditional(date) { withRangeSupport { complete(content) } }
+
+      // Each revision has a distinct modification second and no ETag, so its date is a strong validator.
+      val current = new java.util.concurrent.atomic.AtomicReference(revision(oldDate, "ABCDEFGHIJ"))
+      val route: Route = ctx => current.get()(ctx)
+      val host = "127.0.0.1"
+      val http = pekko.http.scaladsl.Http()
+      val binding = http.newServerAt(host, 0).bind(route).futureValue
+      try {
+        val get = Get(s"http://$host:${binding.localAddress.getPort}/revision")
+        def fetch(headers: HttpHeader*): (HttpResponse, String) = {
+          val response = http.singleRequest(get.withHeaders(headers.toList)).futureValue
+          val body = response.entity.toStrict(testKitSettings.DefaultTimeout.duration).futureValue.data.utf8String
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          (response, body)
+        }
+
+        val (first, prefix) = fetch(Range(ByteRange(0, 4)))
+        first.status shouldBe PartialContent
+        first.header[`Content-Range`].map(_.value) shouldBe Some("bytes 0-4/10")
+        first.header[ETag] shouldBe None
+        prefix shouldBe "ABCDE"
+        val original = first.header[`Last-Modified`].getOrElse(fail("Missing original Last-Modified")).date
+        original shouldBe oldDate
+
+        current.set(revision(newDate, "xyz"))
+        val resume = Range(ByteRange.fromOffset(5))
+        // RFC 9110 section 13.1.5: a stale If-Range makes the range irrelevant, even if it is now unsatisfiable.
+        val (replacement, fullBody) = fetch(resume, `If-Range`(original))
+        replacement.status shouldBe OK
+        replacement.header[`Content-Range`] shouldBe None
+        replacement.header[ETag] shouldBe None
+        fullBody shouldBe "xyz"
+        val updated = replacement.header[`Last-Modified`].getOrElse(fail("Missing updated Last-Modified")).date
+        updated shouldBe newDate
+
+        val (unsatisfied, _) = fetch(resume, `If-Range`(updated))
+        unsatisfied.status shouldBe RangeNotSatisfiable
+        unsatisfied.header[`Content-Range`].map(_.value) shouldBe Some("bytes */3")
+      } finally binding.unbind().futureValue
+    }
+
     "evaluate If-Modified-Since before If-Range on a ranged GET over HTTP/1.1" in {
       val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
       val earlier = lastModified - 1000
