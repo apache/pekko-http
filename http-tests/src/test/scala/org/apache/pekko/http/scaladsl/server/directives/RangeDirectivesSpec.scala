@@ -163,6 +163,33 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "ignore byte ranges on an accepted GET response over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val requested = Range(ByteRange(1, 3))
+      val route = withRangeSupport {
+        path("pending") {
+          complete(HttpResponse(status = Accepted, entity = HttpEntity("report pending")))
+        } ~ path("ready") {
+          complete("ABCDEFGHIJ")
+        }
+      }
+
+      // RFC 9110 section 14.2: evaluate Range only if the response without it would be 200.
+      Get("/pending").withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual Accepted
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "report pending"
+      }
+
+      Get("/ready").withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 1-3/10")
+        responseAs[String] shouldEqual "BCD"
+      }
+    }
+
     "leave an empty representation intact for a satisfiable suffix range over HTTP/1.1" in {
       implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
       val request = Get().withHeaders(Range(ByteRange.suffix(2)))
