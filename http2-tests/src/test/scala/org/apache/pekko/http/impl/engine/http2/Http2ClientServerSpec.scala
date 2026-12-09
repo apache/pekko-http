@@ -484,6 +484,34 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "reuse the direct HTTP/2 connection after a 204 response" in new TestSetup {
+      override def handler: HttpRequest => Future[HttpResponse] = request =>
+        Future.successful {
+          request.uri.path.toString match {
+            case "/empty" => HttpResponse(StatusCodes.NoContent)
+            case "/next"  => HttpResponse(entity = "next response")
+            case _        => HttpResponse(StatusCodes.NotFound)
+          }
+        }
+
+      def get(path: String, expectedStatus: StatusCode): ByteString = {
+        sendClientRequest(HttpRequest(HttpMethods.GET, path))
+        val response = expectClientResponse()
+        val bytes = response.entity.toStrict(3.seconds).futureValue.data
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe expectedStatus
+        bytes
+      }
+
+      try {
+        get("/empty", StatusCodes.NoContent) shouldBe ByteString.empty
+        // RFC 9110 section 15.3.5 and RFC 9113 section 8.1: the 204 ends its response, not the connection.
+        get("/next", StatusCodes.OK) shouldBe ByteString("next response")
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
     "wait for the streamed response to finish when discarding and then serve another request" in new TestSetup {
       sendClientRequest(HttpRequest(uri = "/discard"))
       val firstRequest = expectServerRequest()
