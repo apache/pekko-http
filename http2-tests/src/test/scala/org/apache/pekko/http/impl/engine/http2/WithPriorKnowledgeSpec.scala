@@ -87,6 +87,51 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
       fromServer.plainDataProbe.expectComplete()
     }
 
+    "serve a new request after a PRIORITY frame on a closed stream" in {
+      val loopback = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        val status = (request.method, request.uri.path.toString) match {
+          case (HttpMethods.GET, "/closed") => StatusCodes.NoContent
+          case (HttpMethods.GET, "/next")   => StatusCodes.OK
+          case _                            => StatusCodes.NotFound
+        }
+        Future.successful(HttpResponse(status = status))
+      }.futureValue
+      val host = loopback.localAddress.getHostString
+      val port = loopback.localAddress.getPort
+      val toServer = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = toServer.sendNext(bytes)
+      }
+
+      def get(streamId: Int, path: String): Unit = {
+        val fields = network.encodeHeaderPairs(Seq(
+          ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path))
+        network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+      }
+
+      try {
+        Source.fromPublisher(toServer).via(Tcp(system).outgoingConnection(host, port)).runWith(network.sink)
+        network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+        network.expectSETTINGS()
+        network.sendFrame(SettingsAckFrame(Nil))
+        network.expectSettingsAck()
+
+        get(1, "/closed")
+        network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":status" -> "204")
+
+        // RFC 9113 §6.3 permits PRIORITY in any stream state, including closed.
+        network.sendPRIORITY(1, exclusiveFlag = false, streamDependency = 0, weight = 16)
+        get(3, "/next")
+        network.expectDecodedResponseHEADERSPairs(3, endStream = true) should contain(":status" -> "200")
+        toServer.sendComplete()
+        network.plainDataProbe.expectComplete()
+      } finally {
+        try network.plainDataProbe.cancel()
+        finally loopback.terminate(1.second).futureValue
+      }
+    }
+
     "give a sibling new connection credit when a stream has exhausted both windows" in {
       val firstPrefix = ByteString(Array.tabulate[Byte](65535)(i => (i + (i >>> 8)).toByte))
       val firstTail = ByteString("A")
