@@ -299,12 +299,14 @@ to close after a HEAD response. This allows a HEAD response without `Content-Len
 
 ### Choosing a multipart boundary
 
-`Multipart.toEntity` generates a boundary by default. If you supply your own boundary, or override
-the multipart marshaller's boundary generator, use a value of 1 to 70 characters as specified by
-[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1). Pass the boundary value
-itself, without the header quotes or the delimiter's two leading hyphens. Creating a strict or streamed
-entity with an empty or overlong boundary now throws `IllegalArgumentException`. This does not change
-how incoming messages are handled.
+When creating a multipart entity, prefer @scala[`toEntity`]@java[`toEntity()`] without an explicit boundary
+so Pekko HTTP generates one for you.
+
+If you supply a boundary yourself or override the multipart marshaller's boundary generator, choose
+a value of 1 to 70 ASCII characters from the grammar in
+[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), with no trailing space.
+Pass just the boundary value, without any header quotes or the delimiter's two extra hyphens.
+Choose a value that does not occur as a delimiter within any of the parts.
 
 ### Multipart form-data field names
 
