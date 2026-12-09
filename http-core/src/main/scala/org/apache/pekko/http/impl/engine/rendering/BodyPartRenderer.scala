@@ -53,6 +53,7 @@ private[http] object BodyPartRenderer {
       _log: LoggingAdapter,
       filenameEncoding: FilenameEncoding): GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] =
     new GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] {
+      requireBoundaryLength(boundary)
       var firstBoundaryRendered = false
 
       val in: Inlet[Multipart.BodyPart] = Inlet("BodyPartRenderer.in")
@@ -119,6 +120,7 @@ private[http] object BodyPartRenderer {
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter, filenameEncoding: FilenameEncoding): ByteString = {
+    requireBoundaryLength(boundary)
     val r = new ByteStringRendering(partHeadersSizeHint)
     if (parts.nonEmpty) {
       var first = true
@@ -133,6 +135,10 @@ private[http] object BodyPartRenderer {
     renderFinalBoundary(r, boundary)
     r.get
   }
+
+  // RFC 2046 section 5.1.1: count the boundary value, not the delimiter's leading "--".
+  private def requireBoundaryLength(boundary: String): Unit =
+    require(boundary.nonEmpty && boundary.length <= 70, "A multipart boundary must be 1 to 70 characters long")
 
   private def partHeaders(part: Multipart.BodyPart, encoding: FilenameEncoding): Seq[HttpHeader] =
     if (encoding == ExtendedFilename || !part.isInstanceOf[Multipart.FormData.BodyPart]) part.headers

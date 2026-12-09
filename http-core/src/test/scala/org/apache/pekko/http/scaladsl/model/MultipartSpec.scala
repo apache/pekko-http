@@ -16,6 +16,7 @@ package org.apache.pekko.http.scaladsl.model
 import org.apache.pekko
 import pekko.http.impl.engine.rendering.BodyPartRenderer
 import pekko.http.impl.util.{ DefaultNoLogging, PekkoSpecWithMaterializer }
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.headers._
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
@@ -26,6 +27,56 @@ import scala.concurrent.duration._
 
 class MultipartSpec extends PekkoSpecWithMaterializer {
   "Multipart.General" should {
+    for {
+      (label, size) <- Seq("empty" -> 0, "overlong" -> 71)
+      streamed <- Seq(false, true)
+    } {
+      s"reject an $label boundary before rendering (streamed=$streamed)" in {
+        val part = Multipart.General.BodyPart.Strict(HttpEntity("data"))
+        val multipart = if (streamed) Multipart.General(MediaTypes.`multipart/mixed`, Source.single(part))
+        else Multipart.General(MediaTypes.`multipart/mixed`, part)
+        val error = intercept[IllegalArgumentException](multipart.toEntity("x" * size))
+        error.getMessage should include("1 to 70")
+      }
+    }
+
+    "accept a one-character boundary without changing media type boundary removal" in {
+      val part = Multipart.General.BodyPart.Strict(HttpEntity("data"))
+      val entity = Multipart.General(MediaTypes.`multipart/mixed`, part).toEntity("x")
+      entity.contentType.mediaType.params.get("boundary") shouldBe Some("x")
+      MediaTypes.`multipart/mixed`.withBoundary("x").withBoundary("").params.get("boundary") shouldBe None
+    }
+
+    "send a 70-character boundary unchanged for strict and streamed HTTP/1.1 responses" in {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      // A colon requires quoting in the Content-Type header, but not in the delimiter.
+      val boundary = "a" * 68 + ":z"
+      val part = Multipart.General.BodyPart.Strict(HttpEntity("data"))
+      val strict = Multipart.General(MediaTypes.`multipart/mixed`, part)
+      val streamed = Multipart.General(MediaTypes.`multipart/mixed`, Source.single(part))
+      val binding = Await.result(Http().newServerAt(host, 0).bindSync { request =>
+          HttpResponse(entity = (if (request.uri.path.toString == "/strict") strict else streamed).toEntity(boundary))
+        }, timeout)
+
+      try {
+        val received = Source(List(HttpRequest(uri = "/strict"), HttpRequest(uri = "/streamed")))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.toStrict(timeout).map(response.entity.contentLengthOption -> _)(system.dispatcher)
+          }
+          .runWith(Sink.seq)
+        val (lengths, entities) = Await.result(received, timeout).unzip
+        val expected =
+          ByteString(s"--$boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\ndata\r\n--$boundary--")
+        lengths shouldBe Seq(Some(expected.length.toLong), None)
+        entities.map(_.data) shouldBe Seq(expected, expected)
+        entities.map(_.contentType.mediaType.params.get("boundary")) shouldBe Seq(Some(boundary), Some(boundary))
+      } finally {
+        val _ = Await.result(binding.terminate(timeout), timeout)
+      }
+    }
+
     "support `toStrict` on the streamed model" in {
       val streamed = Multipart.General(
         MediaTypes.`multipart/mixed`,
