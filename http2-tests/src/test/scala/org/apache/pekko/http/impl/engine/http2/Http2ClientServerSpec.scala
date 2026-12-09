@@ -965,6 +965,75 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+
+    "preserve response metadata on a conditional HTTP/2 304" in {
+      val tag = headers.ETag("tls-cache-v1")
+      val policy = List[HttpHeader](
+        headers.`Cache-Control`(headers.CacheDirectives.`max-age`(90)),
+        headers.Expires(pekko.http.scaladsl.model.DateTime(2038, 2, 1, 12, 0, 0)),
+        headers.`Content-Location`(Uri("/representations/tls-cache-v1")),
+        headers.RawHeader("Vary", "Accept-Language"))
+
+      new TestSetup {
+        override def serverSettings: ServerSettings = super.serverSettings.withEnableHttp2(true)
+
+        override def handler: HttpRequest => Future[HttpResponse] = {
+          import Directives._
+          Route.toFunction {
+            path("cached-report") {
+              get {
+                respondWithHeaders(policy) {
+                  conditional(tag.etag) {
+                    complete("current TLS representation")
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        // RFC 9110 section 15.4.5: include the cache metadata the full response would have sent.
+        def checkMetadata(response: HttpResponse): Unit = {
+          val fields = List(
+            "cache-control" -> "max-age=90",
+            "etag" -> "\"tls-cache-v1\"",
+            "expires" -> "Mon, 01 Feb 2038 12:00:00 GMT",
+            "content-location" -> "/representations/tls-cache-v1")
+          for ((name, value) <- fields) {
+            withClue(s"$name: ") {
+              response.headers.filter(_.is(name)).map(_.value) shouldBe List(value)
+            }
+          }
+          response.headers.count(_.is("date")) shouldBe 1
+          response.header[headers.Date] should not be empty
+          val varyValues = response.headers.filter(_.is("vary")).map(_.value)
+          varyValues.size shouldBe 1
+          varyValues.head.equalsIgnoreCase("Accept-Language") shouldBe true
+        }
+
+        try {
+          val request = HttpRequest(uri = "/cached-report")
+          sendClientRequest(request)
+          val full = expectClientResponse()
+          val fullBody = full.entity.toStrict(3.seconds).futureValue
+          full.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          full.status shouldBe StatusCodes.OK
+          fullBody.data shouldBe ByteString("current TLS representation")
+          checkMetadata(full)
+          val receivedTag = full.header[headers.ETag].getOrElse(fail("Expected a modeled ETag on the 200 response"))
+          sendClientRequest(request.addHeader(headers.`If-None-Match`(headers.EntityTagRange(receivedTag.etag))))
+          val notModified = expectClientResponse()
+          val emptyBody = notModified.entity.toStrict(3.seconds).futureValue
+          notModified.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          notModified.status shouldBe StatusCodes.NotModified
+          emptyBody.data shouldBe ByteString.empty
+          checkMetadata(notModified)
+        } finally {
+          try clientRequestsOut.sendComplete()
+          finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+        }
+      }
+    }
   }
 
   case class ServerRequest(request: HttpRequest, promise: Promise[HttpResponse]) {
