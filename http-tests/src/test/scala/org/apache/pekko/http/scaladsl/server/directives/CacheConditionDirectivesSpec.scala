@@ -565,6 +565,39 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore If-Modified-Since for an HTTP/1.1 GET with a concrete tag and no current ETag" in {
+      val date = "Sun, 02 Feb 2020 12:00:00 GMT"
+      val previousTag = "\"previous\""
+      val since = RawHeader("If-Modified-Since", date)
+      val tag = RawHeader("If-None-Match", previousTag)
+      val observed = new java.util.concurrent.atomic.AtomicReference[Option[(Option[String], Option[String])]](None)
+      val dateOnly = conditional(DateTime(2020, 2, 2, 12, 0, 0)) { complete("dated report") }
+      val route = extractRequest { request =>
+        val parsedDate = request.header[`If-Modified-Since`].map(_.value)
+        val parsedTag = request.header[`If-None-Match`].map(_.value)
+        observed.set(Some((parsedDate, parsedTag)))
+        dateOnly
+      }
+
+      Get("/dated-report").withHeaders(since) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        observed.get() shouldBe Some((Some(date), None))
+        status shouldBe NotModified
+        headers.exists(_.is("etag")) shouldBe false
+        responseEntity.isKnownEmpty shouldBe true
+      }
+
+      // RFC 9110 section 13.1.3 gives If-None-Match precedence even without a current ETag.
+      Get("/dated-report").withHeaders(since, tag) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        observed.get() shouldBe Some((Some(date), Some(previousTag)))
+        status shouldBe OK
+        header[`Last-Modified`].map(_.value) shouldBe Some(date)
+        headers.exists(_.is("etag")) shouldBe false
+        responseAs[String] shouldBe "dated report"
+      }
+    }
+
     "return PreconditionFailed for PUT with a wildcard If-None-Match but no ETag" in {
       Put() ~> `If-None-Match`.`*` ~> timestampedOnly ~> check {
         status shouldEqual PreconditionFailed
