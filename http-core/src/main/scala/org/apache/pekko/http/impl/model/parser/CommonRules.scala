@@ -361,7 +361,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `cookie-expires-date`: Rule1[DateTime] = rule {
     (`cookie-IMF-fixdate` | `cookie-asctime-date` |
     `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) |
-    cookieDateWithMonthSuffix | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
+    cookieImfDate(true) | cookieAsctimeDate(true) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
   def `cookie-time-of-day` = rule { (digit2 | digit) ~ ':' ~ (digit2 | digit) ~ ':' ~ (digit2 | digit) }
@@ -388,12 +388,10 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def cookieMonthSuffix(extended: Boolean): Rule0 =
     if (extended) rule { oneOrMore(ALPHANUM | ':' | `obs-text`) } else rule { MATCH }
 
-  private def cookieDateWithMonthSuffix: Rule1[DateTime] =
-    try rule { (cookieImfDate(true) | cookieAsctimeDate(true)) ~ &(OWS ~ (anyOf(";") | EOI)) }
-    catch {
-      // An invalid date with a previously unrecognized month token still follows the existing fallback.
-      case _: IllegalArgumentException | _: ParsingException => rule { MISMATCH }
-    }
+  // Check the suffix form is complete before running calendar and weekday validation.
+  // Once recognized, it reports validation errors just like the ordinary spelling.
+  private def cookieExpiryBoundary(extended: Boolean): Rule0 =
+    if (extended) rule { &(OWS ~ (anyOf(";") | EOI)) } else rule { MATCH }
 
   // Keep cookie-date1/2/3 in sync with date1/2/3 above, including the two-digit year mapping.
   // Only the month rule differs.
@@ -415,7 +413,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def cookieImfDate(extended: Boolean) = rule {
     (`day-name-l` | `day-name`) ~ ", " ~
     (`cookie-date1`(extended) | `cookie-date2`(extended)) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
-    ("GMT" | "UTC" | "-0000") ~> {
+    ("GMT" | "UTC" | "-0000") ~ cookieExpiryBoundary(extended) ~> {
       (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
@@ -424,7 +422,8 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `cookie-asctime-date`: Rule1[DateTime] = cookieAsctimeDate(false)
 
   private def cookieAsctimeDate(extended: Boolean) = rule {
-    `day-name` ~ ' ' ~ `cookie-date3`(extended) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~ optional(" -0000") ~> {
+    `day-name` ~ ' ' ~ `cookie-date3`(extended) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~
+    optional(" -0000") ~ cookieExpiryBoundary(extended) ~> {
       (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
