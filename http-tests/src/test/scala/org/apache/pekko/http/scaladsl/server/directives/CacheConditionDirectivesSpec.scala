@@ -479,6 +479,51 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore Range when only the opaque tag matches If-Range over HTTP/1.1" in {
+      val partial = withRangeSupport { complete("ABCDEFGHIJ") }
+      val strongRoute = conditional(EntityTag("resume-v1")) { partial }
+      val weakRoute = conditional(EntityTag("resume-v1", weak = true)) { partial }
+      val useWeakTag = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val route: Route = context => (if (useWeakTag.get()) weakRoute else strongRoute) (context)
+
+      val timeout = scala.concurrent.duration.FiniteDuration(5, java.util.concurrent.TimeUnit.SECONDS)
+      def await[T](result: scala.concurrent.Future[T]): T = scala.concurrent.Await.result(result, timeout)
+      val http = pekko.http.scaladsl.Http()
+      val binding = await(http.newServerAt("127.0.0.1", 0).bind(route))
+      try {
+        val uri = Uri(s"http://127.0.0.1:${binding.localAddress.getPort}/revision")
+        def fetch(headers: HttpHeader*): (HttpResponse, String) = {
+          val response = await(http.singleRequest(HttpRequest(uri = uri, headers = headers.toList)))
+          val body = await(response.entity.toStrict(timeout)).data.utf8String
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          (response, body)
+        }
+
+        val (initial, firstBytes) = fetch(Range(ByteRange(0, 1)))
+        initial.status shouldBe PartialContent
+        initial.header[`Content-Range`].map(_.value) shouldBe Some("bytes 0-1/10")
+        firstBytes shouldBe "AB"
+        val validator = initial.header[ETag].getOrElse(fail("Expected a strong ETag on the partial response"))
+        validator.value shouldBe "\"resume-v1\""
+
+        val range = Range(ByteRange(2, 4))
+        val ifRange = `If-Range`(validator.etag)
+        val (continued, nextBytes) = fetch(range, ifRange)
+        continued.status shouldBe PartialContent
+        continued.header[ETag] shouldBe Some(validator)
+        continued.header[`Content-Range`].map(_.value) shouldBe Some("bytes 2-4/10")
+        nextBytes shouldBe "CDE"
+
+        // RFC 9110 sections 8.8.3.2 and 13.1.5: the same opaque tag is not a strong match if it is now weak.
+        useWeakTag.set(true)
+        val (restarted, allBytes) = fetch(range, ifRange)
+        restarted.status shouldBe OK
+        restarted.header[ETag].map(_.value) shouldBe Some("W/\"resume-v1\"")
+        restarted.header[`Content-Range`] shouldBe None
+        allBytes shouldBe "ABCDEFGHIJ"
+      } finally scala.concurrent.Await.result(binding.terminate(timeout), timeout + timeout)
+    }
+
     "ignore `If-Match` if the ETag is omitted" in {
       Get() ~> `If-Match`(EntityTag("old")) ~> timestampedOnly ~> check {
         status shouldEqual OK
