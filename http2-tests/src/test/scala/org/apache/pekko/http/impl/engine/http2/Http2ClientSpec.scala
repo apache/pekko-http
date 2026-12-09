@@ -1654,11 +1654,13 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
       })
 
+      val uploadResultTrailer = RawHeader("x-upload-result", "complete")
       Seq(
-        ("read the complete response", false, false),
-        ("cancel the unread response", true, false),
-        ("read the complete response after peer EOF", false, true)).foreach {
-        case (action, cancelUnread, closePeerFirst) =>
+        ("read the complete response", false, false, None),
+        ("cancel the unread response", true, false, None),
+        ("read the complete response after peer EOF", false, true, None),
+        ("read the complete response with trailing fields", false, false, Some(uploadResultTrailer))).foreach {
+        case (action, cancelUnread, closePeerFirst, trailer) =>
           s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
             val frames = Http2FrameProbe()
             val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
@@ -1726,14 +1728,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
               // This response does not depend on the remainder of the upload. Keep its entity unmaterialized
               // until we see the peer's RFC 9113 section 8.1 upload stop take effect.
-              network.sendHEADERS(uploadId, endStream = false, Seq(RawHeader(":status", "200")))
+              val initialHeaders = Seq(RawHeader(":status", "200")) ++
+                trailer.map(field => RawHeader("trailer", field.name))
+              network.sendHEADERS(uploadId, endStream = false, initialHeaders)
               val response = responses.requestNext()
               response.protocol shouldBe HttpProtocols.`HTTP/2.0`
               response.status shouldBe StatusCodes.OK
               val parts = Vector('a', 'b', 'c').map(c => ByteString(Array.fill(12 * 1024)(c.toByte)))
               val expected = parts.foldLeft(ByteString.empty)(_ ++ _)
               parts.init.foreach(part => network.sendDATA(uploadId, endStream = false, part))
-              network.sendDATA(uploadId, endStream = true, parts.last)
+              network.sendDATA(uploadId, endStream = trailer.isEmpty, parts.last)
+              // RFC 9113 section 8.1: a trailing HEADERS with END_STREAM can complete the response before NO_ERROR.
+              trailer.foreach(field => network.sendHEADERS(uploadId, endStream = true, Seq(field)))
               network.remainingWindowForIncomingDataOnConnection shouldBe window - expected.size
               network.sendFrame(RstStreamFrame(uploadId, ErrorCode.NO_ERROR))
               upload.expectCancellation()
@@ -1751,8 +1757,20 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
                   0
                 case other => fail(s"Expected a PING acknowledgement, got $other")
               }
-              def readResponse(): Unit =
-                response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
+              def readResponse(): Unit = trailer match {
+                case None =>
+                  response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
+                case Some(field) =>
+                  response.headers.exists(_.is(field.lowercaseName)) shouldBe false
+                  val chunks = response.entity match {
+                    case Chunked(_, parts) => parts.runWith(Sink.seq).futureValue
+                    case other             => fail(s"Expected a chunked entity, got ${other.getClass.getSimpleName}")
+                  }
+                  val last = LastChunk(extension = "", List(field))
+                  chunks.collect { case chunk: LastChunk => chunk } shouldBe Seq(last)
+                  chunks.last shouldBe last
+                  chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
+              }
 
               if (closePeerFirst) {
                 // Complete the peer's TCP write side, then observe the production client close its
