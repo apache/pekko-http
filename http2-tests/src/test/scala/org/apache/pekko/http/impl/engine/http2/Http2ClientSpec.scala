@@ -644,6 +644,75 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           expectedResponse = HPackSpecExamples.ThirdResponseModeled)
       })
 
+      "retain a dynamic HPACK entry after a never-indexed field over TCP" in
+      StreamTestKit.assertAllStagesStopped {
+        val frames = Http2FrameProbe()
+        val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        val requestOut = TestPublisher.probe[HttpRequest]()
+        val responseIn = TestSubscriber.probe[HttpResponse]()
+        val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
+
+        try {
+          val host = binding.localAddress.getHostString
+          val port = binding.localAddress.getPort
+          val client = Http().connectionTo(host).toPort(port).http2WithPriorKnowledge()
+          val connection = Source.fromPublisher(requestOut).viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responseIn))(Keep.left).run().futureValue
+          connection.remoteAddress.getHostString shouldBe host
+          connection.remoteAddress.getPort shouldBe port
+
+          network.expectBytes(Http2Protocol.ClientConnectionPreface)
+          network.expectSETTINGS()
+          network.sendFrame(SettingsFrame(Nil))
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          def label(streamId: Int, block: ByteString): Seq[String] = {
+            val path = s"/label-$streamId"
+            responseIn.request(1)
+            requestOut.sendNext(Get(path))
+            val frame = network.within(5.seconds) {
+              Iterator.continually(network.expect[FrameEvent]()).dropWhile(_.isInstanceOf[WindowUpdateFrame]).next()
+            }
+            frame match {
+              case HeadersFrame(`streamId`, true, true, request, _) =>
+                val pseudo = network.decodeHeaders(request).filter(_._1.startsWith(":"))
+                pseudo should contain theSameElementsAs Seq(
+                  ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path)
+                network.decoder.endHeaderBlock() shouldBe false
+              case other =>
+                fail(s"Expected complete request headers on stream $streamId, got $other")
+            }
+
+            network.sendHEADERS(streamId, endStream = true, endHeaders = true, block)
+            val response = responseIn.expectNext()
+            response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            response.status shouldBe StatusCodes.OK
+            response.entity.isKnownEmpty shouldBe true
+            response.headers.filter(_.is("x-label")).map(_.value)
+          }
+
+          // Each block starts with static index 8 (:status 200). The first literal inserts at dynamic index 62.
+          val inserted = ByteString(0x88, 0x40, 7) ++ ByteString("x-label") ++ ByteString(4) ++ ByteString("blue")
+          label(1, inserted) shouldBe List("blue")
+          // RFC 7541 section 6.2.3: 0x1f marks Never Indexed, with name index 15 + 47 = 62 and a new literal value.
+          val neverIndexed = ByteString(0x88, 0x1F, 0x2F, 4) ++ ByteString("gold")
+          label(3, neverIndexed) shouldBe List("gold")
+          // The next block references the existing field, so it must still decode to the original value.
+          label(5, ByteString(0x88, 0xBE)) shouldBe List("blue")
+
+          requestOut.sendComplete()
+          responseIn.expectComplete()
+        } finally {
+          try responseIn.cancel()
+          finally {
+            try network.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
+      }
+
       "accept response with one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
           user.emitRequest(Get("https://www.example.com/"))
