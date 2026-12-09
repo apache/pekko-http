@@ -1730,6 +1730,95 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         }
       }
 
+      "retain HPACK history after consuming only the body of a response with split trailers over TCP" in
+      StreamTestKit.assertAllStagesStopped {
+        val frames = Http2FrameProbe()
+        val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        val requestOut = TestPublisher.probe[HttpRequest]()
+        val responseIn = TestSubscriber.probe[HttpResponse]()
+        val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
+
+        try {
+          val host = binding.localAddress.getHostString
+          val port = binding.localAddress.getPort
+          val client = Http().connectionTo(host).toPort(port).http2WithPriorKnowledge()
+          val remote = Source.fromPublisher(requestOut).viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responseIn))(Keep.left).run().futureValue.remoteAddress
+          remote.getHostString shouldBe host
+          remote.getPort shouldBe port
+
+          def expectGet(streamId: Int, path: String): Unit = {
+            responseIn.request(1)
+            requestOut.sendNext(Get(path))
+            // The request is independent of when the client replenishes receive credit for the previous body.
+            val next = network.within(5.seconds) {
+              Iterator.continually(network.expect[FrameEvent]()).dropWhile(_.isInstanceOf[WindowUpdateFrame]).next()
+            }
+            next match {
+              case HeadersFrame(`streamId`, true, true, block, _) =>
+                val pseudo = network.decodeHeaders(block).filter(_._1.startsWith(":"))
+                pseudo should contain theSameElementsAs Seq(
+                  ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path)
+                network.decoder.endHeaderBlock() shouldBe false
+              case other =>
+                fail(s"Expected complete request headers on stream $streamId, got $other")
+            }
+          }
+
+          network.expectBytes(Http2Protocol.ClientConnectionPreface)
+          network.expectSETTINGS()
+          network.sendFrame(SettingsFrame(Nil))
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          val body = ByteString("abc")
+          // Precomputed SHA-256 of the body above, sent unchanged in both messages.
+          val digest = "sha-256=:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=:"
+          val fieldName = ByteString("content-digest")
+          val value = ByteString(digest)
+
+          expectGet(1, "/first")
+          // The initial fields use static :status 200 plus a literal Trailer without indexing.
+          val initial = ByteString(0x88, 0x00, 7) ++ ByteString("trailer") ++ ByteString(fieldName.size) ++ fieldName
+          network.sendHEADERS(1, endStream = false, endHeaders = true, initial)
+          val first = responseIn.expectNext()
+          first.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          first.status shouldBe StatusCodes.OK
+          first.headers.exists(_.is("content-digest")) shouldBe false
+          first.entity.isChunked shouldBe true
+          val firstBytes = first.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+          network.sendDATA(1, endStream = false, body)
+
+          // RFC 9113 sections 4.3 and 6.10: finish decoding the field block even if the application ignores trailers.
+          // Content-Digest is allowed here by RFC 9530 section 2. Insert it only in this fragmented trailing block.
+          val prefix = ByteString(0x40, fieldName.size) ++ fieldName ++ ByteString(value.size) ++ value.take(8)
+          network.sendHEADERS(1, endStream = true, endHeaders = false, prefix)
+          network.sendCONTINUATION(1, endHeaders = true, value.drop(8))
+          firstBytes.futureValue shouldBe body
+
+          expectGet(3, "/second")
+          // RFC 7541 sections 2.3.2 and 6.1: static :status 200 plus index 62, the sole dynamic entry.
+          // This block cannot supply Content-Digest without decoding the earlier trailer on this connection.
+          network.sendHEADERS(3, endStream = false, endHeaders = true, ByteString(0x88, 0xBE))
+          val second = responseIn.expectNext()
+          second.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          second.status shouldBe StatusCodes.OK
+          second.headers.filter(_.is("content-digest")).map(_.value) shouldBe List(digest)
+          val secondBytes = second.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+          network.sendDATA(3, endStream = true, body)
+          secondBytes.futureValue shouldBe body
+          requestOut.sendComplete()
+          responseIn.expectComplete()
+        } finally {
+          try responseIn.cancel()
+          finally {
+            try network.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
+      }
+
       "expose trailers without DATA or Content-Length".inAssertAllStagesStopped(new WaitingForResponseSetup {
         network.sendHEADERS(streamId, endStream = false,
           Seq(RawHeader(":status", "200"), RawHeader("trailer", "etag")))
