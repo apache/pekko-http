@@ -17,29 +17,35 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
-import scala.concurrent.Future
+import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.http.impl.engine.http2.FrameEvent.SettingsAckFrame
+import pekko.http.impl.engine.http2.FrameEvent.{ SettingsAckFrame, SettingsFrame }
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.model.{ HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.RawHeader
+import pekko.stream.scaladsl.{ Source, Tcp }
+import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.util.ByteString
 
 class Http2HeaderTableResizeAckSpec extends Http2SpecWithMaterializer("") {
   "The HTTP/2 server" should {
-    "acknowledge each peer table size and encode only the minimum and final size before the next fields" in
+    "acknowledge each peer table size and encode only the minimum and final size before the next fields on a TCP connection" in
     StreamTestKit.assertAllStagesStopped {
       val reply = HttpResponse(StatusCodes.NoContent, headers = List(RawHeader("x-inventory", "ready")))
-      val setup = new TestSetup with HandlerFunctionSupport {
-        override def handler: HttpRequest => Future[HttpResponse] = _ => Future.successful(reply)
-      }
-      val network = setup.network
+      val binding = Http().newServerAt("127.0.0.1", 0)
+        .adaptSettings(_.withServerHeader(None))
+        .bindSync(_ => reply).futureValue
+      val address = binding.localAddress
+      val frames = Http2FrameProbe()
+      val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        with Http2FrameHpackSupport
       val requestFields = List(
         RawHeader(":method", "GET"),
         RawHeader(":scheme", "http"),
-        RawHeader(":authority", "example.test"),
+        RawHeader(":authority", s"${address.getHostString}:${address.getPort}"),
         RawHeader(":path", "/inventory"))
 
       def responseBlock(streamId: Int): ByteString = {
@@ -54,10 +60,16 @@ class Http2HeaderTableResizeAckSpec extends Http2SpecWithMaterializer("") {
       }
 
       try {
+        Source.fromPublisher(network.fromNet)
+          .via(Tcp(system).outgoingConnection(address.getHostString, address.getPort)).runWith(network.sink)
+        network.sendBytes(Http2Protocol.ClientConnectionPreface)
+        network.sendFrame(SettingsFrame(Nil))
+        network.expectSETTINGS()
+        network.expectSettingsAck()
         network.sendFrame(SettingsAckFrame(Nil))
         expectReply(responseBlock(1))
 
-        // All three settings are acknowledged between the same two response field blocks.
+        // Observe each SETTINGS acknowledgement (RFC 9113 §6.5.3) before sending the next change.
         for (size <- List(128, 32, 4096)) {
           network.sendSETTING(SETTINGS_HEADER_TABLE_SIZE, size)
           network.expectSettingsAck()
@@ -65,16 +77,18 @@ class Http2HeaderTableResizeAckSpec extends Http2SpecWithMaterializer("") {
         }
 
         val resized = responseBlock(3)
-        // Leading HPACK updates for 32 and 4096, immediately followed by static :status 204.
+        // RFC 7541 §4.2: only the minimum (32) and final size (4096) precede the indexed :status 204.
         resized.take(6) shouldBe ByteString(0x3F, 0x01, 0x3F, 0xE1, 0x1F, 0x89)
         expectReply(resized)
 
         val next = responseBlock(5)
         next.head shouldBe 0x89.toByte
         expectReply(next)
-      } finally {
         network.fromNet.sendComplete()
-        network.toNet.cancel()
+        network.toNet.expectComplete()
+      } finally {
+        try network.toNet.cancel()
+        finally binding.terminate(1.second).futureValue
       }
     }
   }
