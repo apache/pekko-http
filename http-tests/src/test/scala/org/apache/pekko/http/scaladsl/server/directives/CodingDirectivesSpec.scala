@@ -490,7 +490,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         Gzip.decode(bytes).awaitResult(1.second.dilated) should readAs(text)
       }
     }
-    "preserve a declared trailer on an HTTP/1.1 gzip response" in {
+    "preserve a declared trailer when decoding an HTTP/1.1 gzip response" in {
       val first = ByteString("report ")
       val second = ByteString("complete")
       val trailer = RawHeader("X-Report-State", "ready")
@@ -519,11 +519,14 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
             result.status shouldEqual OK
             result.protocol shouldEqual HttpProtocols.`HTTP/1.1`
             result should haveContentEncoding(gzip)
-            result.header[TrailerHeader] shouldEqual Some(declaration)
-            result.headers.exists(_.is(trailer.lowercaseName)) shouldBe false
-            result.entity match {
+            val decoded = decodeMessage(result)
+            decoded.headers.exists(_.is("content-encoding")) shouldBe false
+            // RFC 9110 section 6.5: keep retained trailer fields separate from the initial fields.
+            decoded.header[TrailerHeader].map(_.values) shouldEqual Some(Seq("X-Report-State"))
+            decoded.headers.exists(_.is("x-report-state")) shouldBe false
+            decoded.entity match {
               case chunked: HttpEntity.Chunked => chunked.chunks.runWith(Sink.seq)
-              case other                       => fail(s"Expected a chunked response entity, got $other")
+              case other                       => fail(s"Expected a decoded chunked response entity, got $other")
             }
           }
           .runWith(Sink.head)
@@ -536,8 +539,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         }
         parts.lastOption shouldEqual Some(terminal)
         parts.collect { case last: LastChunk => last } shouldEqual Seq(terminal)
-        val compressed = parts.foldLeft(ByteString.empty)(_ ++ _.data)
-        Gzip.decode(compressed).awaitResult(timeout) shouldEqual (first ++ second)
+        parts.foldLeft(ByteString.empty)(_ ++ _.data) shouldEqual ByteString("report complete")
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
     "preserve gzip response bytes across an empty stream element" in {
