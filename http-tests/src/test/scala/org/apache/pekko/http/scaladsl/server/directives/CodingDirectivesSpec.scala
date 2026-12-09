@@ -422,6 +422,54 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         strictify(responseEntity) shouldEqual entity
       }
     }
+    "preserve an acceptable declared coding when another encoder is preferred over HTTP/1.1" in {
+      val text = ByteString("A selected body that can be sent as plain text or deflate.")
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val buffer = new java.io.ByteArrayOutputStream
+      // RFC 9110 section 8.4.1.2: the deflate content coding has a zlib wrapper.
+      val deflated = new java.util.zip.DeflaterOutputStream(buffer)
+      try deflated.write(text.toArray)
+      finally deflated.close()
+      val storedBytes = ByteString.fromArray(buffer.toByteArray)
+
+      val route = encodeResponseWith(Deflate, Gzip) {
+        parameter("body") {
+          case "stored" =>
+            complete(HttpResponse(
+              headers = List(RawHeader("Content-Encoding", "deflate")),
+              entity = HttpEntity(contentType, storedBytes)))
+          case _ => complete(HttpEntity(contentType, text))
+        }
+      }
+      // Both codings are acceptable, but gzip has the higher weight (RFC 9110 section 12.5.3).
+      val headers = List(`Accept-Encoding`(gzip, deflate.withQValue(0.4f)))
+      val timeout = 5.seconds.dilated
+      val http = Http()
+      val binding = http.newServerAt("127.0.0.1", 0).bind(route).awaitResult(timeout)
+      try {
+        def fetch(variant: String): (HttpResponse, ByteString) = {
+          val uri = Uri(s"http://127.0.0.1:${binding.localAddress.getPort}/?body=$variant")
+          val response = http.singleRequest(HttpRequest(uri = uri, headers = headers)).awaitResult(timeout)
+          val body = response.entity.toStrict(timeout).awaitResult(timeout).data
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.status shouldEqual OK
+          (response, body)
+        }
+
+        val (stored, received) = fetch("stored")
+        stored.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(deflate))
+        received shouldEqual storedBytes
+        val inflated = new java.util.zip.InflaterInputStream(new ByteArrayInputStream(received.toArray))
+        try ByteString.fromArray(inflated.readAllBytes()) shouldEqual text
+        finally inflated.close()
+
+        val (fresh, compressed) = fetch("fresh")
+        fresh.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(gzip))
+        val unzipped = new GZIPInputStream(new ByteArrayInputStream(compressed.toArray))
+        try ByteString.fromArray(unzipped.readAllBytes()) shouldEqual text
+        finally unzipped.close()
+      } finally binding.terminate(timeout).awaitResult(timeout + timeout)
+    }
     "correctly encode the chunk stream produced by a chunked response" in {
       val text = "This is a somewhat lengthy text that is being chunked by the autochunk directive!"
       val textChunks =
