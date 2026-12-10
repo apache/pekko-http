@@ -120,8 +120,9 @@ The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a 
 with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
 [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
 case, IP addresses by value, and a port equal to the default port of the scheme is the same as no port. A `Host`
-header whose value cannot be parsed is rejected as well. A `Host` header that passes the comparison is kept as it was
-sent; it is not rewritten. A request without `:authority`, or with an empty one, is not compared.
+header whose value cannot be parsed is rejected as well. A `Host` header that passes the comparison remains available
+to the application as a modeled `Host` header in the request headers; it is not replaced with the value of
+`:authority`. A request without `:authority`, or with an empty one, is not compared.
 
 ## Flow-control window updates
 

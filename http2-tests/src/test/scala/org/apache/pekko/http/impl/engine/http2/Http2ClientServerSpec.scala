@@ -575,6 +575,39 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       secondResponse.status shouldBe StatusCodes.OK
       Unmarshal(secondResponse.entity).to[String].futureValue shouldBe "next response"
     }
+    "dispatch a request whose Host header carries the default port that :authority leaves out" in {
+      val http = Http()
+      val seen = Promise[HttpRequest]()
+      val route: Route = {
+        import Directives._
+        (get & path("host") & host("pekko.example.org") & extractRequest) { request =>
+          seen.trySuccess(request)
+          complete("dispatched")
+        }
+      }
+      val binding = http.newServerAt("127.0.0.1", 0).bind(Route.toFunction(route)).futureValue
+
+      try {
+        // the client renders ':authority' from the URI and the explicit Host header next to it
+        val request =
+          HttpRequest(uri = "http://pekko.example.org/host", headers = headers.Host("pekko.example.org", 80) :: Nil)
+        val response = Source.single(request)
+          .via(http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledge())
+          .runWith(Sink.head)
+          .futureValue
+
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "dispatched"
+
+        val dispatched = seen.future.futureValue
+        dispatched.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        // the URI authority comes from ':authority', which has no port
+        dispatched.uri.authority shouldBe Uri.Authority(Uri.Host("pekko.example.org"))
+        // the modelled Host header is still available to the route and is not replaced with ':authority'
+        dispatched.headers.collect { case h: headers.Host => h } shouldBe Seq(headers.Host("pekko.example.org", 80))
+      } finally binding.terminate(1.second).futureValue
+    }
     "relay a streamed entity across HTTP/2 connections before the source completes" in {
       val http = Http()
       val prefix = ByteString("first part ")
