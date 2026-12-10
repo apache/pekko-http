@@ -88,7 +88,11 @@ object LinkParam {
 
 object LinkParams {
 
-  /** The Scala type of an extension target attribute. */
+  /**
+   * The Scala type of an extension target attribute.
+   *
+   * @since 2.1.0
+   */
   type Extension = LinkExtensionParam
 
   // Include ':' so URI-valued relations are quoted (see https://www.rfc-editor.org/rfc/rfc8288.html#section-3.3).

@@ -308,6 +308,9 @@ A modeled `Link` preserves extension attributes such as `as=style` on a preload 
 such as `rel` still use their dedicated types. Extension names are normalized to lowercase, and values retain
 their original case. An attribute with no value is distinct from one with an explicitly empty value.
 
+Quote the media type in a `type` attribute, for example `type="text/css"`; a subsequent `as=style` is a separate
+link attribute. See [RFC 8288, section 3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+
 @scala[Use `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` with `LinkValue`.
 Read an extension's value as an `Option[String]` with `valueOption`.]
 @java[Pass `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` to `LinkValue.create`.

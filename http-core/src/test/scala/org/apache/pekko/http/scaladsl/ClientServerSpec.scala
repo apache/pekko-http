@@ -256,6 +256,35 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
+    "parse the quoted Link type and its following extension over HTTP/1.1 TCP" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val link = headers.RawHeader("Link", """</site.css>; rel=preload; type="text/css"; as=style""")
+      val binding = Http().newServerAt(host, 0).bindSync(_ => HttpResponse(headers = List(link))).awaitResult(timeout)
+      try {
+        val received = Source.single(HttpRequest(uri = "/"))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.status shouldBe StatusCodes.OK
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            val modeled = response.header[headers.Link].getOrElse(fail("Expected a modeled Link header"))
+            modeled.values.map(_.uri.path.toString) shouldBe Seq("/site.css")
+            val params = modeled.values.head.params
+            params.map(_.key) shouldBe Seq("rel", "type", "as")
+            params.head.value shouldBe "preload"
+            val mediaTypes = params.collect { case headers.LinkParams.`type`(mediaType) => mediaType }
+            mediaTypes.map(_.value) shouldBe Seq("text/css")
+            mediaTypes.head.params shouldBe empty
+            params.collect {
+              case extension: headers.LinkParams.Extension => extension.key -> extension.valueOption
+            } shouldBe Seq("as" -> Some("style"))
+            response.entity.dataBytes.runWith(Sink.ignore)
+          }
+          .runWith(Sink.head)
+        received.awaitResult(timeout)
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
     "receive a declared ETag only after the streamed HTTP/1.1 response body" in Utils.assertAllStagesStopped {
       val body = ByteString("report")
       val etag = headers.ETag(headers.EntityTag("report-v1"))
