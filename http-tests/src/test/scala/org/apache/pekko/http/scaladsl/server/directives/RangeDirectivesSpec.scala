@@ -384,9 +384,32 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
-    "be transparent to non-GET requests" in {
-      Post() ~> addHeader(Range(ByteRange(1, 2))) ~> completeWithRangedBytes(5) ~> check {
-        responseAs[Array[Byte]] shouldEqual bytes(5)
+    "ignore Range on POST while serving the same byte range on GET over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val requested = RawHeader("Range", "bytes=1-3")
+      val seenRange = new AtomicReference[Option[(HttpMethod, String)]](None)
+      val route = withRangeSupport {
+        extractRequest { request =>
+          seenRange.set(request.header[Range].map(range => (request.method, range.value)))
+          complete("ABCDEFGHIJ")
+        }
+      }
+
+      // RFC 9110 section 14.2 defines Range handling for GET, not POST.
+      Post().withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some((HttpMethods.POST, "bytes=1-3"))
+        status shouldEqual OK
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "ABCDEFGHIJ"
+      }
+
+      Get().withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRange.get() shouldBe Some((HttpMethods.GET, "bytes=1-3"))
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 1-3/10")
+        responseAs[String] shouldEqual "BCD"
       }
     }
 
@@ -394,6 +417,33 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       Get() ~> addHeader(Range(ByteRange(1, 2))) ~> Route.seal(wrs(reject())) ~> check {
         status == NotFound
         headers.exists { case `Content-Range`(_, _) => true; case _ => false } shouldEqual false
+      }
+    }
+
+    "ignore byte ranges on an accepted GET response over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val requested = Range(ByteRange(1, 3))
+      val route = withRangeSupport {
+        path("pending") {
+          complete(HttpResponse(status = Accepted, entity = HttpEntity("report pending")))
+        } ~ path("ready") {
+          complete("ABCDEFGHIJ")
+        }
+      }
+
+      // RFC 9110 section 14.2: evaluate Range only if the response without it would be 200.
+      Get("/pending").withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual Accepted
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "report pending"
+      }
+
+      Get("/ready").withHeaders(requested) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual PartialContent
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes 1-3/10")
+        responseAs[String] shouldEqual "BCD"
       }
     }
 
