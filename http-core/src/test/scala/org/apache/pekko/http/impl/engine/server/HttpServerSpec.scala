@@ -648,9 +648,8 @@ class HttpServerSpec extends PekkoSpec(
              |Host: example.com
              |
              |""")
-        val expectedRequest = HttpRequest(GET, uri = "http://example.com/", headers = List(Host("example.com")))
-          .addAttribute(HttpAttributes.TransparentHeadRequests, ())
-        expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual expectedRequest
+        expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual HttpRequest(GET,
+          uri = "http://example.com/", headers = List(Host("example.com")))
         shutdownBlueprint()
       })
 

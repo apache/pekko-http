@@ -37,11 +37,21 @@ private[http] class RequestContextImpl(
     val materializer: Materializer,
     val log: LoggingAdapter,
     val settings: RoutingSettings,
-    val parserSettings: ParserSettings) extends RequestContext {
+    val parserSettings: ParserSettings,
+    private[server] val transparentHeadRequests: Boolean) extends RequestContext {
+
+  def this(request: HttpRequest, unmatchedPath: Uri.Path, executionContext: ExecutionContextExecutor,
+      materializer: Materializer, log: LoggingAdapter, settings: RoutingSettings, parserSettings: ParserSettings) =
+    this(request, unmatchedPath, executionContext, materializer, log, settings, parserSettings,
+      transparentHeadRequests = false)
 
   def this(request: HttpRequest, log: LoggingAdapter, settings: RoutingSettings, parserSettings: ParserSettings)(
       implicit ec: ExecutionContextExecutor, materializer: Materializer) =
-    this(request, request.uri.path, ec, materializer, log, settings, parserSettings)
+    this(request, request.uri.path, ec, materializer, log, settings, parserSettings, transparentHeadRequests = false)
+
+  def this(request: HttpRequest, log: LoggingAdapter, settings: RoutingSettings, parserSettings: ParserSettings,
+      transparentHeadRequests: Boolean)(implicit ec: ExecutionContextExecutor, materializer: Materializer) =
+    this(request, request.uri.path, ec, materializer, log, settings, parserSettings, transparentHeadRequests)
 
   def reconfigure(executionContext: ExecutionContextExecutor, materializer: Materializer, log: LoggingAdapter,
       settings: RoutingSettings): RequestContext =
@@ -123,7 +133,8 @@ private[http] class RequestContextImpl(
       log: LoggingAdapter = log,
       routingSettings: RoutingSettings = settings,
       parserSettings: ParserSettings = parserSettings) =
-    new RequestContextImpl(request, unmatchedPath, executionContext, materializer, log, routingSettings, parserSettings)
+    new RequestContextImpl(request, unmatchedPath, executionContext, materializer, log, routingSettings, parserSettings,
+      transparentHeadRequests)
 
   override def toString: String =
     s"""RequestContext($request, $unmatchedPath, [more settings])"""

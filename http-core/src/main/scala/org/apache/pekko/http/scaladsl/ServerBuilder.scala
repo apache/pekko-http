@@ -122,6 +122,13 @@ trait ServerBuilder {
  */
 @InternalApi
 private[http] object ServerBuilder {
+
+  /** INTERNAL API: a routing handler that can capture this binding's settings without marking requests. */
+  @InternalApi
+  trait BindingAwareHandler {
+    def forBinding(settings: ServerSettings): HttpRequest => Future[HttpResponse]
+  }
+
   def apply(interface: String, port: Int, system: ClassicActorSystemProvider): ServerBuilder =
     Impl(
       interface,
@@ -156,8 +163,14 @@ private[http] object ServerBuilder {
     def bindFlow(handlerFlow: Flow[HttpRequest, HttpResponse, ?]): Future[ServerBinding] =
       http.bindAndHandleImpl(handlerFlow, interface, port, context, settings, log)(materializer)
 
-    def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] =
-      http.bindAndHandleAsyncImpl(handler, interface, port, context, settings, parallelism = 0, log)(materializer)
+    def bind(handler: HttpRequest => Future[HttpResponse]): Future[ServerBinding] = {
+      val bindingHandler = handler match {
+        case aware: BindingAwareHandler => aware.forBinding(settings)
+        case _                          => handler
+      }
+      http.bindAndHandleAsyncImpl(bindingHandler, interface, port, context, settings, parallelism = 0, log)(
+        materializer)
+    }
 
     def bindSync(handler: HttpRequest => HttpResponse): Future[ServerBinding] =
       bind(req => FastFuture.successful(handler(req)))

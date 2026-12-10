@@ -83,14 +83,15 @@ private[http] object Http2FrameParsing {
         HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
 
       case FrameType.DATA =>
-        val pad = Flags.PADDED.isSet(flags)
         val endStream = Flags.END_STREAM.isSet(flags)
-
-        val paddingLength =
-          if (pad) payload.readByte() & 0xFF
-          else 0
-
-        DataFrame(streamId, endStream, payload.take(payload.remainingSize - paddingLength))
+        if (Flags.PADDED.isSet(flags)) {
+          val paddingLength = payload.readByte() & 0xFF
+          val dataLength = payload.remainingSize - paddingLength
+          // RFC 9113, section 6.1: the padding must fit after the Pad Length field.
+          if (dataLength < 0)
+            throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "HTTP/2 DATA padding exceeds the frame payload")
+          PaddedDataFrame(streamId, endStream, payload.take(dataLength), paddingLength + 1)
+        } else DataFrame(streamId, endStream, payload.takeAll())
 
       case FrameType.SETTINGS =>
         val ack = Flags.ACK.isSet(flags)
@@ -211,7 +212,13 @@ private[http2] class Http2FrameParsing(
           val payload = reader.take(length)
           val maybeframe = FrameType.byId(tpe) match {
             case OptionVal.Some(ft) =>
-              Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              // The payload is complete here, so running out of bytes means the frame is too short for the fields
+              // its type and flags require (RFC 9113, section 4.2). Waiting for more data could never resolve that.
+              try Some(parseFrame(ft, flags, streamId, new ByteReader(payload), log))
+              catch {
+                case NeedMoreData =>
+                  throw new Http2Compliance.IllegalHttp2FrameSize(length, "is too small for the fields of this frame")
+              }
             case OptionVal.None =>
               log.debug("Ignoring unknown frame type {}", tpe)
               None
