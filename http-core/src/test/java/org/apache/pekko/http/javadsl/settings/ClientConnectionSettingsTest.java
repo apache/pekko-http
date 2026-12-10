@@ -119,6 +119,20 @@ public class ClientConnectionSettingsTest {
   }
 
   @Test
+  public void testNullParserFieldSectionSizeInheritsConfiguredSharedLimit() {
+    Config config =
+        ConfigFactory.parseString(
+                "pekko.http.parsing.max-http1-field-section-size = 64\n"
+                    + "pekko.http.client.parsing.max-http1-field-section-size = null")
+            .withFallback(ConfigFactory.defaultReference())
+            .resolve();
+
+    assertEquals(
+        64L,
+        ClientConnectionSettings.create(config).getParserSettings().getMaxHttp1FieldSectionSize());
+  }
+
+  @Test
   public void testReadBackManagedWebSocketCompressionSetting() {
     ClientConnectionSettings original = ClientConnectionSettings.create("");
     ClientConnectionSettings enabled =

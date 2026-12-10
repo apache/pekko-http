@@ -18,7 +18,9 @@ The default `infinite` preserves the individual field length and count limits wi
 A complete legacy configuration that omits this setting uses the same default.
 A finite limit must be positive and applies separately to each field section, including informational responses and trailers.
 Set a parser-specific override under `pekko.http.server.parsing`, `pekko.http.client.parsing`, or
-`pekko.http.host-connection-pool.client.parsing`. This setting does not affect HTTP/2 or multipart part headers.
+`pekko.http.host-connection-pool.client.parsing`. An explicit `null` uses the shared `pekko.http.parsing` value,
+or the default if that value is also absent or `null`. To disable a configured shared limit in a specific parser,
+set that override to `infinite`. This setting does not affect HTTP/2 or multipart part headers.
 
 These are the relevant default configuration values for the Apache Pekko HTTP modules.
 

@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.scaladsl.settings
 
-import com.typesafe.config.{ ConfigException, ConfigFactory }
+import com.typesafe.config.ConfigFactory
 import org.apache.pekko.testkit.PekkoSpec
 
 class ServerSettingsSpec extends PekkoSpec {
@@ -35,7 +35,7 @@ class ServerSettingsSpec extends PekkoSpec {
       ServerSettings(system).parserSettings.maxHttp1FieldSectionSize shouldBe Long.MaxValue
     }
 
-    "load a legacy Config without an HTTP/1 field-section limit" in {
+    "load an HTTP/1 field-section limit from legacy Config and null overrides" in {
       val key = "max-http1-field-section-size"
       val commonPath = s"pekko.http.parsing.$key"
       val serverPath = s"pekko.http.server.parsing.$key"
@@ -50,7 +50,11 @@ class ServerSettingsSpec extends PekkoSpec {
       ClientConnectionSettings(finite).parserSettings.maxHttp1FieldSectionSize shouldBe 64L
 
       val explicitNull = ConfigFactory.parseString(s"$serverPath = null").withFallback(finite).resolve()
-      intercept[ConfigException.Null](ServerSettings(explicitNull))
+      ServerSettings(explicitNull).parserSettings.maxHttp1FieldSectionSize shouldBe 64L
+      val nullShared = ConfigFactory.parseString(s"$commonPath = null").withFallback(legacy).resolve()
+      ServerSettings(nullShared).parserSettings.maxHttp1FieldSectionSize shouldBe Long.MaxValue
+      val explicitInfinite = ConfigFactory.parseString(s"$serverPath = infinite").withFallback(finite).resolve()
+      ServerSettings(explicitInfinite).parserSettings.maxHttp1FieldSectionSize shouldBe Long.MaxValue
       val explicitZero = ConfigFactory.parseString(s"$clientPath = 0").withFallback(finite).resolve()
       intercept[IllegalArgumentException](ClientConnectionSettings(explicitZero)).getMessage should include(
         s"$key must be > 0")

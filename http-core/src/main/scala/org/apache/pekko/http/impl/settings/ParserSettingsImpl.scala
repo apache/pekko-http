@@ -266,9 +266,12 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
     fromSubConfig(root, root.getConfig("pekko.http.server.parsing"))
 
   def fromSubConfig(root: Config, inner: Config): ParserSettingsImpl = {
-    val c = inner.withFallback(root.getConfig(prefix))
+    val shared = root.getConfig(prefix)
+    val c = inner.withFallback(shared)
     val cacheConfig = c.getConfig("header-cache")
     val fieldSectionSizeKey = "max-http1-field-section-size"
+    // A null override must not discard a finite shared limit.
+    val fieldSectionConfig = if (c.hasPath(fieldSectionSizeKey)) c else shared
 
     new ParserSettingsImpl(
       c.getIntBytes("max-uri-length"),
@@ -299,7 +302,9 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       noCustomMethods,
       noCustomStatusCodes,
       noCustomMediaTypes,
-      if (c.hasPathOrNull(fieldSectionSizeKey)) c.getPossiblyInfiniteBytes(fieldSectionSizeKey) else Long.MaxValue)
+      if (fieldSectionConfig.hasPath(fieldSectionSizeKey))
+        fieldSectionConfig.getPossiblyInfiniteBytes(fieldSectionSizeKey)
+      else Long.MaxValue)
   }
 
 }

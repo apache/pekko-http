@@ -45,7 +45,7 @@ abstract class ParserSettings private[pekko] () extends pekko.http.javadsl.setti
    *
    * @since 2.1.0
    */
-  def maxHttp1FieldSectionSize: Long = getMaxHttp1FieldSectionSize
+  def maxHttp1FieldSectionSize: Long = Long.MaxValue
 
   def maxContentLength: Long
   def maxToStrictBytes: Long
