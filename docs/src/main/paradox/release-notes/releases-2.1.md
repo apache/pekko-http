@@ -91,6 +91,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
 
+* Valid repeated `Connection` field lines in an HTTP/1.1 request or response now appear as one modeled
+  header with all options in received order. Previously applications could see only the first modeled field line.
+  Connection lifetime is unchanged. HTTP/1.0 still exposes the first modeled field line, while its
+  connection handling continues to use all the received options. Other HTTP versions are unchanged.
+
 * An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
   even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can

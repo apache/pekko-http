@@ -864,6 +864,40 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "deliver a message after an upgrade with split Connection response fields" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            sendWireData("""HTTP/1.1 101 Switching Protocols
+                           |Upgrade: websocket
+                           |Sec-WebSocket-Accept: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=
+                           |Connection: keep-alive
+                           |Server: pekko-http/test
+                           |Connection: upgrade
+                           |
+                           |""")
+            val upgrade = response.futureValue
+            upgrade shouldBe a[ValidUpgrade]
+            val responseHeaders = upgrade.response.headers
+            val connectionTokens = responseHeaders.collect { case header: Connection => header.tokens }
+            connectionTokens shouldBe List(Seq("keep-alive", "upgrade"))
+            val expectedRelativeOrder = List("sec-websocket-accept", "connection", "server")
+            val headerNames = responseHeaders.map(_.lowercaseName)
+            headerNames.filter(expectedRelativeOrder.contains) shouldBe expectedRelativeOrder
+            sendWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            messagesIn.expectNext(TextMessage("hello"))
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+            closeNetworkInput()
+          }
+        }
+      }
+    }
+
     "establish connection with header values sent in parts" in new TestSetup with ClientEchoes {
       expectWireData(UpgradeRequestBytes)
       sendWireData("""HTTP/1.1 101 """)
