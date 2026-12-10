@@ -23,6 +23,7 @@ import java.util.Optional;
 import org.apache.pekko.http.scaladsl.model.IllegalUriException;
 import org.apache.pekko.japi.Pair;
 import org.junit.jupiter.api.Test;
+import org.parboiled2.CharPredicate;
 
 public class UriTest {
 
@@ -118,6 +119,14 @@ public class UriTest {
     Uri uri = Uri.create("http://foo.com").query(Query.create(Pair.create("foo", "bar")));
     // #create-uri-with-query
     assertEquals(Optional.of("foo=bar"), uri.rawQueryString());
+  }
+
+  @Test
+  public void testQueryRenderUsesCharsetAndKeepPredicate() {
+    Query query = Query.create(Map.of("k1", "Aé"));
+    assertEquals("k1=A%E9", query.render(HttpCharsets.ISO_8859_1));
+    assertEquals("%6B1=%41%E9", query.render(HttpCharsets.ISO_8859_1, CharPredicate.Digit()));
+    assertEquals("%6B1=%41%C3%A9", query.render(HttpCharsets.UTF_8, CharPredicate.Digit()));
   }
 
   @Test

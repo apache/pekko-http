@@ -14,7 +14,6 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
-import scala.annotation.tailrec
 import scala.util.control.NonFatal
 
 import org.apache.pekko
@@ -197,28 +196,16 @@ object CodingDirectives extends CodingDirectives {
   import BasicDirectives._
   import RouteDirectives._
 
-  // HTTP/1.1 parsing supplies a List; avoid an iterator or building a combined header on that path.
-  @tailrec
-  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader], seen: Boolean = false): Boolean =
-    headers match {
-      case Nil                                  => false
-      case (header: `Content-Encoding`) :: tail =>
-        if (seen || header.encodings.lengthCompare(1) > 0) true
-        else hasMultipleModeledContentCodings(tail, seen = true)
-      case _ :: tail => hasMultipleModeledContentCodings(tail, seen)
-      case _         =>
-        val iterator = headers.iterator
-        var found = seen
-        while (iterator.hasNext) {
-          iterator.next() match {
-            case header: `Content-Encoding` =>
-              if (found || header.encodings.lengthCompare(1) > 0) return true
-              found = true
-            case _ =>
-          }
-        }
-        false
-    }
+  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader]): Boolean = {
+    val iterator = headers.iterator
+    var codings = 0
+    while (codings < 2 && iterator.hasNext)
+      iterator.next() match {
+        case header: `Content-Encoding` => codings += header.encodings.size
+        case _                          =>
+      }
+    codings > 1
+  }
 
   private def _encodeResponse(encoders: Seq[Encoder]): Directive0 =
     BasicDirectives.extractRequest.flatMap { request =>

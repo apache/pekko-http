@@ -111,17 +111,40 @@ object MediaRange {
     }
   }
 
+  /** INTERNAL API: Accept writes the weight last without changing other model text. */
+  @InternalApi private[model] object AcceptRangeRenderer extends Renderer[MediaRange] {
+    def render[R <: Rendering](r: R, mediaRange: MediaRange): r.type = mediaRange match {
+      case custom: Custom => custom.renderForAccept(r)
+      case _              => mediaRange.render(r)
+    }
+  }
+
   private final case class Custom(mainType: String, params: Map[String, String], qValue: Float)
       extends MediaRange with ValueRenderable {
     require(0.0f <= qValue && qValue <= 1.0f, "qValue must be >= 0 and <= 1.0")
     def matches(mediaType: MediaType) = matchesCustom(mainType, params, mediaType, ignoreNameCase = false)
     def withParams(params: Map[String, String]) = custom(mainType, params, qValue)
     def withQValue(qValue: Float) = if (qValue != this.qValue) custom(mainType, params, qValue) else this
-    def render[R <: Rendering](r: R): r.type = {
-      r ~~ mainType ~~ '/' ~~ '*'
-      if (qValue < 1.0f) r ~~ ";q=" ~~ qValue
+    private def renderWildcard[R <: Rendering](r: R): r.type = r ~~ mainType ~~ '/' ~~ '*'
+
+    private def renderWeight[R <: Rendering](r: R): r.type =
+      if (qValue < 1.0f) r ~~ ";q=" ~~ qValue else r
+
+    private def renderParameters[R <: Rendering](r: R): r.type = {
       if (params.nonEmpty) params.foreach { case (k, v) => r ~~ ';' ~~ ' ' ~~ k ~~ '=' ~~# v }
       r
+    }
+
+    def render[R <: Rendering](r: R): r.type = {
+      renderWildcard(r)
+      renderWeight(r)
+      renderParameters(r)
+    }
+
+    def renderForAccept[R <: Rendering](r: R): r.type = {
+      renderWildcard(r)
+      renderParameters(r)
+      renderWeight(r)
     }
     override def isApplication = mainType == "application"
     override def isAudio = mainType == "audio"

@@ -1705,6 +1705,41 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
 
+      "keep client context when only server_no_context_takeover is negotiated" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          override def settings =
+            withCompression(_.copy(allowServerNoContext = true))
+
+          sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n")
+
+          val request = expectRequest()
+          responses.sendNext(request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message]))
+
+          expectResponseWithWipedDate(
+            """HTTP/1.1 101 Switching Protocols
+              |Upgrade: websocket
+              |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+              |Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: upgrade
+              |
+              |""")
+
+          // The second client message needs the first message's history. Each server reply must decode on its own.
+          for (payload <- List(CompressedHello, CompressedHelloWithContext)) {
+            sendWSFrame(Protocol.Opcode.Text, payload, fin = true, mask = true, rsv1 = true)
+            inflatePerMessage(expectCompressedMessage(Protocol.Opcode.Text)).utf8String shouldEqual "Hello"
+          }
+
+          sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+          expectWSCloseFrame(Protocol.CloseCodes.Regular)
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
+
       "reset the server decompressor when client_no_context_takeover is negotiated" in Utils.assertAllStagesStopped {
         new TestSetup {
           override def settings =

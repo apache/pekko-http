@@ -27,7 +27,7 @@ trait HostDirectives {
   import RouteDirectives._
 
   /**
-   * Extracts the hostname part of the Host request header value.
+   * Extracts the host name from the request URI's authority, without the port.
    *
    * @group host
    */

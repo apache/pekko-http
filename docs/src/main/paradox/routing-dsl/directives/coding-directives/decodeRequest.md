@@ -22,6 +22,8 @@
 Decompresses the incoming request if it is `gzip` or `deflate` compressed. It also accepts the legacy name `x-gzip`
 as gzip when it is the only coding in a single modeled `Content-Encoding` field. Uncompressed requests are passed
 through untouched. A request with an unsupported coding is rejected with an @apidoc[UnsupportedRequestEncodingRejection].
+If a zlib-wrapped `deflate` stream ends before its compressed member is complete, decoding fails instead of
+reporting successful completion with partial data.
 A request body with multiple modeled content codings is rejected rather than partially decoded. See
 @ref[decodeRequestWith](decodeRequestWith.md) for the scope of this check.
 
