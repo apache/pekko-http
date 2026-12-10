@@ -33,12 +33,27 @@ import pekko.http.javadsl.model.headers.{
   ContentDispositionTypes => JavaDispositionTypes
 }
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpEntity, HttpHeader, HttpResponse, MediaTypes, Multipart }
+import pekko.http.scaladsl.model.{
+  HttpEntity,
+  HttpHeader,
+  HttpRequest,
+  HttpResponse,
+  MediaTypes,
+  Multipart,
+  StatusCodes
+}
 import pekko.http.scaladsl.model.headers.{ `Content-Disposition`, ContentDispositionTypes }
+import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.testkit._
 
 class Http1ContentDispositionSpec extends PekkoSpecWithMaterializer {
+  private val host = "127.0.0.1"
+  private val expectedMultipartBody =
+    "--report-boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
+    "Content-Disposition: attachment; FiLeNaMe=\"report.txt\"\r\n\r\n" +
+    "ready\r\n--report-boundary--"
+
   "The HTTP/1.1 server" should {
     "derive an extended filename from a mixed-case Scala filename parameter" in {
       val automatic = `Content-Disposition`(ContentDispositionTypes.attachment, Map("FiLeNaMe" -> "€ rates.txt"))
@@ -61,10 +76,27 @@ class Http1ContentDispositionSpec extends PekkoSpecWithMaterializer {
 
       withResponse(HttpResponse(entity = multipart)) { (lines, body) =>
         dispositions(lines) shouldBe empty
-        body shouldBe
-        ("--report-boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
-        "Content-Disposition: attachment; FiLeNaMe=\"report.txt\"\r\n\r\n" +
-        "ready\r\n--report-boundary--")
+        body shouldBe expectedMultipartBody
+      }
+    }
+
+    "leave attachment parameter spelling unchanged inside a streamed multipart body" in {
+      val header = `Content-Disposition`(ContentDispositionTypes.attachment, Map("FiLeNaMe" -> "report.txt"))
+      val part = Multipart.General.BodyPart(HttpEntity("ready"), List(header))
+      val multipart = Multipart.General(MediaTypes.`multipart/mixed`, Source.single(part)).toEntity("report-boundary")
+
+      withBinding(HttpResponse(entity = multipart)) { (binding, timeout) =>
+        val body = Source.single(HttpRequest(uri = "/download"))
+          .via(Http().outgoingConnection(host, binding.localAddress.getPort))
+          .mapAsync(1) { response =>
+            response.status shouldBe StatusCodes.OK
+            response.headers.exists(_.is("content-disposition")) shouldBe false
+            response.entity.isChunked shouldBe true
+            response.entity.toStrict(timeout)
+          }
+          .runWith(Sink.head)
+          .awaitResult(timeout)
+        body.data.utf8String shouldBe expectedMultipartBody
       }
     }
   }
@@ -81,29 +113,32 @@ class Http1ContentDispositionSpec extends PekkoSpecWithMaterializer {
     }
 
   private def withResponse(response: HttpResponse)(verify: (List[String], String) => Unit): Unit =
+    withBinding(response) { (binding, timeout) =>
+      Using.resource(new Socket()) { peer =>
+        peer.connect(binding.localAddress, timeout.toMillis.toInt)
+        peer.setSoTimeout(timeout.toMillis.toInt)
+        val out = peer.getOutputStream
+        out.write(
+          s"GET /download HTTP/1.1\r\nHost: $host:${binding.localAddress.getPort}\r\nConnection: close\r\n\r\n"
+            .getBytes(US_ASCII))
+        out.flush()
+
+        val reader = new BufferedReader(new InputStreamReader(peer.getInputStream, US_ASCII))
+        reader.readLine() should startWith("HTTP/1.1 200 ")
+        val lines = Iterator.continually(reader.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
+        val body = new StringWriter
+        val _ = reader.transferTo(body)
+        verify(lines, body.toString)
+      }
+    }
+
+  private def withBinding(response: HttpResponse)(verify: (Http.ServerBinding, FiniteDuration) => Unit): Unit =
     assertAllStagesStopped {
-      val host = "127.0.0.1"
       val timeout = 5.seconds.dilated
       val binding = Http().newServerAt(host, 0).bind(_ => Future.successful(response)).awaitResult(timeout)
 
-      try {
-        Using.resource(new Socket()) { peer =>
-          peer.connect(binding.localAddress, timeout.toMillis.toInt)
-          peer.setSoTimeout(timeout.toMillis.toInt)
-          val out = peer.getOutputStream
-          out.write(
-            s"GET /download HTTP/1.1\r\nHost: $host:${binding.localAddress.getPort}\r\nConnection: close\r\n\r\n"
-              .getBytes(US_ASCII))
-          out.flush()
-
-          val reader = new BufferedReader(new InputStreamReader(peer.getInputStream, US_ASCII))
-          reader.readLine() should startWith("HTTP/1.1 200 ")
-          val lines = Iterator.continually(reader.readLine()).takeWhile(line => line != null && line.nonEmpty).toList
-          val body = new StringWriter
-          val _ = reader.transferTo(body)
-          verify(lines, body.toString)
-        }
-      } finally {
+      try verify(binding, timeout)
+      finally {
         val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
       }
     }

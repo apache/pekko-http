@@ -210,6 +210,9 @@ private[http] trait Rendering {
   protected def mark: Int
   protected def check(mark: Int): Boolean
 
+  // Multipart entity renderers select this explicitly, independently of the underlying buffer type.
+  private[http] def isMultipartHeaderBlock: Boolean = false
+
   /**
    * Renders a header safely, i.e. checking that it does not contain any CR of LF characters. If it does
    * the header should be discarded.
@@ -259,11 +262,6 @@ private[http] trait Rendering {
 }
 
 private[http] object Rendering {
-
-  /** Marks a sink for fields inside a multipart body rather than the HTTP header section. */
-  @InternalApi
-  trait MultipartHeaders extends Rendering
-
   val floatFormat = new DecimalFormat("0.0##", DecimalFormatSymbols.getInstance(Locale.ROOT))
   val `\"` = CharPredicate('\\', '"')
 
@@ -404,8 +402,12 @@ private[http] class ByteArrayRendering(sizeHint: Int, logDiscardedHeader: String
  * INTERNAL API
  */
 @InternalApi
-private[http] class ByteStringRendering(sizeHint: Int, logDiscardedHeader: String => Unit = _ => ()) extends Rendering {
-  def this(sizeHint: Int) = this(sizeHint, _ => ())
+private[http] class ByteStringRendering(
+    sizeHint: Int,
+    logDiscardedHeader: String => Unit = _ => (),
+    override private[http] val isMultipartHeaderBlock: Boolean) extends Rendering {
+  def this(sizeHint: Int, logDiscardedHeader: String => Unit) = this(sizeHint, logDiscardedHeader, false)
+  def this(sizeHint: Int) = this(sizeHint, _ => (), false)
 
   private val builder = new ByteStringBuilder
   builder.sizeHint(sizeHint)

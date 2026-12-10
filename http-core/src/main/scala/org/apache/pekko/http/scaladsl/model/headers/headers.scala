@@ -549,7 +549,7 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
     val exactFilenameCount = (if (exactFilename.isDefined) 1 else 0) + (if (hasExactExtendedFilename) 1 else 0)
     // Skip the alias lookup when there are no missing keys to find, or no other keys to check.
     val renderedParams =
-      if (exactFilenameCount == 2 || params.size == exactFilenameCount || r.isInstanceOf[Rendering.MultipartHeaders])
+      if (exactFilenameCount == 2 || params.size == exactFilenameCount || r.isMultipartHeaderBlock)
         params
       else `Content-Disposition`.canonicalFilenameParams(params)
     val filename = if (renderedParams eq params) exactFilename else renderedParams.get("filename")
