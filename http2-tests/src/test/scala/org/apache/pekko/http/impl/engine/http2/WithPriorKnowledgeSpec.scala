@@ -15,11 +15,12 @@ package org.apache.pekko.http.impl.engine.http2
 
 import java.util.Base64
 
-import scala.concurrent.Future
+import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.http.impl.engine.http2.FrameEvent.{ PingFrame, SettingsAckFrame, SettingsFrame }
+import pekko.http.impl.engine.http2.FrameEvent.{ PingFrame, Setting, SettingsAckFrame, SettingsFrame }
+import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE
 import pekko.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util.PekkoSpecWithMaterializer
@@ -84,6 +85,51 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
 
       source.complete()
       fromServer.plainDataProbe.expectComplete()
+    }
+
+    "serve a new request after a PRIORITY frame on a closed stream" in {
+      val loopback = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        val status = (request.method, request.uri.path.toString) match {
+          case (HttpMethods.GET, "/closed") => StatusCodes.NoContent
+          case (HttpMethods.GET, "/next")   => StatusCodes.OK
+          case _                            => StatusCodes.NotFound
+        }
+        Future.successful(HttpResponse(status = status))
+      }.futureValue
+      val host = loopback.localAddress.getHostString
+      val port = loopback.localAddress.getPort
+      val toServer = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = toServer.sendNext(bytes)
+      }
+
+      def get(streamId: Int, path: String): Unit = {
+        val fields = network.encodeHeaderPairs(Seq(
+          ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path))
+        network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+      }
+
+      try {
+        Source.fromPublisher(toServer).via(Tcp(system).outgoingConnection(host, port)).runWith(network.sink)
+        network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+        network.expectSETTINGS()
+        network.sendFrame(SettingsAckFrame(Nil))
+        network.expectSettingsAck()
+
+        get(1, "/closed")
+        network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":status" -> "204")
+
+        // RFC 9113 §6.3 permits PRIORITY in any stream state, including closed.
+        network.sendPRIORITY(1, exclusiveFlag = false, streamDependency = 0, weight = 16)
+        get(3, "/next")
+        network.expectDecodedResponseHEADERSPairs(3, endStream = true) should contain(":status" -> "200")
+        toServer.sendComplete()
+        network.plainDataProbe.expectComplete()
+      } finally {
+        try network.plainDataProbe.cancel()
+        finally loopback.terminate(1.second).futureValue
+      }
     }
 
     "give a sibling new connection credit when a stream has exhausted both windows" in {
@@ -170,6 +216,109 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
         toServer.sendComplete()
         network.plainDataProbe.expectComplete()
       } finally {
+        try network.plainDataProbe.cancel()
+        finally loopback.terminate(1.second).futureValue
+      }
+    }
+
+    "retain separate stream credits after reducing the initial window on a live connection" in {
+      val siblingTail = Promise[ByteString]()
+      val siblingFinished = Promise[pekko.Done]()
+      val requests = TestProbe()
+      val loopback = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        requests.ref ! request
+        val response = request.uri.path.toString match {
+          case "/debt" =>
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, ByteString("abcdEF")))
+          case "/positive" =>
+            val body = Source.single(ByteString("b")).concat(Source.future(siblingTail.future))
+              .watchTermination { (_, done) =>
+                val _ = siblingFinished.completeWith(done)
+              }
+            HttpResponse(entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, body))
+          case _ => HttpResponse(status = StatusCodes.NotFound)
+        }
+        Future.successful(response)
+      }.futureValue
+      val host = loopback.localAddress.getHostString
+      val port = loopback.localAddress.getPort
+      val toServer = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = toServer.sendNext(bytes)
+      }
+
+      def open(streamId: Int, path: String): Unit = {
+        val uri = Uri(s"http://$host:$port$path")
+        val fields = network.encodeHeaderPairs(Seq(
+          ":method" -> "GET", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> path))
+        network.sendHEADERS(streamId, endStream = true, endHeaders = true, fields)
+        val request = requests.expectMsgType[HttpRequest]
+        request.method shouldBe HttpMethods.GET
+        request.uri shouldBe uri
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        network.expectDecodedHEADERS(streamId, endStream = false).status shouldBe StatusCodes.OK
+      }
+
+      def readNonterminal(streamId: Int, expected: ByteString): Unit = {
+        @scala.annotation.tailrec
+        def read(remaining: ByteString): Unit = {
+          if (remaining.nonEmpty) {
+            val (end, data) = network.expectDATAFrame(streamId)
+            end shouldBe false
+            data shouldBe remaining.take(data.length)
+            read(remaining.drop(data.length))
+          }
+        }
+        read(expected)
+      }
+
+      def checkpoint(marker: String): Unit = {
+        val opaque = ByteString(marker)
+        network.sendFrame(PingFrame(ack = false, opaque))
+        // Use the same wire reader, so a DATA frame already sent cannot be skipped to find the ACK.
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, opaque)
+      }
+
+      try {
+        val connected = Source.fromPublisher(toServer)
+          .viaMat(Tcp(system).outgoingConnection(host, port))(Keep.right)
+          .toMat(network.sink)(Keep.left)
+          .run()
+        connected.futureValue.remoteAddress.getPort shouldBe port
+
+        val settings = SettingsFrame(Seq(Setting(SETTINGS_INITIAL_WINDOW_SIZE, 4)))
+        network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(settings))
+        network.expectSETTINGS()
+        network.sendFrame(SettingsAckFrame(Nil))
+        network.expectSettingsAck()
+
+        open(1, "/debt")
+        readNonterminal(1, ByteString("abcd"))
+        open(3, "/positive")
+        readNonterminal(3, ByteString("b"))
+
+        // RFC 9113 §6.9.2: apply the signed delta to both active stream windows, not the connection.
+        // The -2 delta leaves stream 1 at -2 and stream 3 at +1. Paying only the debt must not allow DATA.
+        network.sendSETTING(SETTINGS_INITIAL_WINDOW_SIZE, 2)
+        network.expectSettingsAck()
+        network.sendWINDOW_UPDATE(1, 2)
+        checkpoint("debtpaid")
+
+        siblingTail.success(ByteString("CD"))
+        readNonterminal(3, ByteString("C"))
+        checkpoint("sibling0")
+        network.sendWINDOW_UPDATE(3, 1)
+        network.expectDATA(3, endStream = true, ByteString("D"))
+        siblingFinished.future.futureValue shouldBe pekko.Done
+        checkpoint("siblingX")
+
+        network.sendWINDOW_UPDATE(1, 2)
+        network.expectDATA(1, endStream = true, ByteString("EF"))
+        toServer.sendComplete()
+        network.plainDataProbe.expectComplete()
+      } finally {
+        siblingTail.trySuccess(ByteString("CD"))
         try network.plainDataProbe.cancel()
         finally loopback.terminate(1.second).futureValue
       }
