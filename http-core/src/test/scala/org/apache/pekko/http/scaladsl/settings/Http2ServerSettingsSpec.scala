@@ -150,6 +150,17 @@ class Http2ServerSettingsSpec extends PekkoSpec {
       enabled.getEarlyHintsEnabled shouldBe true
     }
 
+    "default to off for null even with an enabled fallback" in {
+      val path = "pekko.http.server.http2.early-hints-enabled"
+      val enabled = ConfigFactory.parseString(s"$path = on").withFallback(ConfigFactory.load())
+      val explicitNull = ConfigFactory.parseString(s"$path = null").withFallback(enabled)
+
+      Http2ServerSettings(enabled).earlyHintsEnabled shouldBe true
+      explicitNull.getIsNull(path) shouldBe true
+      Http2ServerSettings(explicitNull).earlyHintsEnabled shouldBe false
+      javadsl.settings.Http2ServerSettings.create(explicitNull).getEarlyHintsEnabled shouldBe false
+    }
+
     "compose with OPTIONS and HPACK settings through the Scala and Java APIs" in {
       val base = Http2ServerSettings(system)
       val policy: javadsl.settings.HpackIndexingPolicy = (_, _) => true

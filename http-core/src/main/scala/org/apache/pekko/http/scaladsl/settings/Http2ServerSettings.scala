@@ -477,7 +477,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
       outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
-      earlyHintsEnabledSetting = c.hasPathOrNull("early-hints-enabled") && c.getBoolean("early-hints-enabled")
+      earlyHintsEnabledSetting = c.hasPath("early-hints-enabled") && c.getBoolean("early-hints-enabled")
     )
   }
 }
