@@ -15,10 +15,11 @@ package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
 
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.Done
 import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
@@ -55,7 +56,64 @@ import pekko.util.ByteString
 
 import org.scalatest.concurrent.ScalaFutures
 
-class Http2PersistentClientTlsSpec extends Http2PersistentClientSpec(true)
+class Http2PersistentClientTlsSpec extends Http2PersistentClientSpec(true) {
+  "The managed HTTP/2 TLS connection" should {
+    "mask the direct GOAWAY opt-in across TLS retirement and replacement" in StreamTestKit.assertAllStagesStopped {
+      final class TransportObservation(
+          val connection: Future[Http.OutgoingConnection],
+          val terminated: Future[Done],
+          val sendGoAwayOnGracefulClose: Boolean)
+
+      val physicalConnections = TestProbe()
+      val setup = new TestSetup(tls = true) {
+        override def clientSettings: ClientConnectionSettings = {
+          val original = super.clientSettings
+          val transport = new ClientTransport {
+            override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+                implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+              original.transport.connectTo(host, port, settings).watchTermination { (connection, terminated) =>
+                physicalConnections.ref ! new TransportObservation(
+                  connection, terminated, settings.http2Settings.sendGoAwayOnGracefulClose)
+                connection
+              }
+          }
+          val configured = original.withTransport(transport).withHttp2Settings(
+            Http2ClientSettings("""
+              pekko.http.client.http2.persistent-connection-max-age = 1s
+              pekko.http.client.http2.persistent-connection-max-age-jitter = 0
+            """).withSendGoAwayOnGracefulClose(true))
+          configured.http2Settings.sendGoAwayOnGracefulClose shouldBe true
+          configured
+        }
+      }
+
+      def roundTrip(uri: String): (ServerRequest, TransportObservation) = {
+        setup.client.sendRequest(HttpRequest(uri = uri))
+        val transport = physicalConnections.expectMsgType[TransportObservation]
+        val request = setup.server.expectRequest()
+        request.clientPort shouldBe transport.connection.futureValue.localAddress.getPort
+        setup.server.sendResponseFor(request, HttpResponse(StatusCodes.NoContent))
+        val response = setup.client.responsesIn.expectNext()
+        response.status shouldBe StatusCodes.NoContent
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request -> transport
+      }
+
+      try {
+        setup.client.responsesIn.request(2)
+        val (first, firstTransport) = roundTrip("/first")
+        firstTransport.sendGoAwayOnGracefulClose shouldBe false
+
+        // Wait for the production transport to end before sending the next request.
+        Await.result(firstTransport.terminated, 10.seconds) shouldBe Done
+
+        val (second, secondTransport) = roundTrip("/second")
+        second.clientPort should not be first.clientPort
+        secondTransport.sendGoAwayOnGracefulClose shouldBe false
+      } finally setup.shutdown()
+    }
+  }
+}
 class Http2PersistentClientPlaintextSpec extends Http2PersistentClientSpec(false)
 
 abstract class Http2PersistentClientSpec(tls: Boolean) extends PekkoSpecWithMaterializer(
