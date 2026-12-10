@@ -891,6 +891,75 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
   }
 
   "A websocket client" should {
+    "send a configured unsolicited Pong over TLS" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val hostname = "pekko.example.org"
+      val payload = ByteString(0x50, 0x00, 0x7F, 0x80, 0xFF)
+      val peer = TestSubscriber.probe[FrameEvent]()
+      val sendClose = Promise[FrameEvent]()
+      val serverSettings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext).bindSync { request =>
+            val flow = Flow.fromSinkAndSource(Sink.fromSubscriber(peer), Source.future(sendClose.future))
+            request.attribute(webSocketUpgrade).get.asInstanceOf[UpgradeToWebSocketLowLevel]
+              .handleFrames(flow, subprotocol = None, compressionEnabled = false)
+          }, timeout)
+
+      try {
+        val defaults = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val settings = defaults.withWebsocketSettings(defaults.websocketSettings
+          .withPeriodicKeepAliveMode("pong")
+          .withPeriodicKeepAliveMaxIdle(100.millis.dilated)
+          .withPeriodicKeepAliveData(() => payload))
+        val app = Flow.fromSinkAndSourceMat(Sink.ignore, Source.maybe[Message])(Keep.both)
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:${binding.localAddress.getPort}/"), app,
+          connectionContext = ExampleHttpContexts.exampleClientContext, settings = settings)
+
+        try {
+          val response = Await.result(upgrade, timeout)
+          response shouldBe a[ValidUpgrade]
+          response.response.status shouldBe StatusCodes.SwitchingProtocols
+
+          peer.within(timeout) {
+            // RFC 6455 sections 5.3, 5.5 and 5.5.3 allow an unsolicited Pong;
+            // a client control frame must still be masked and unfragmented.
+            val start = peer.requestNext() match {
+              case frame: FrameStart => frame
+              case other             => fail(s"Expected a client WebSocket frame start, got $other")
+            }
+            start.header.opcode shouldBe Protocol.Opcode.Pong
+            start.header.fin shouldBe true
+            start.header.length shouldBe payload.length.toLong
+            val mask = start.header.mask.getOrElse(fail("Expected a masked client Pong"))
+            var data = start.data
+            var complete = start.lastPart
+            while (!complete) peer.requestNext() match {
+              case FrameData(part, last) =>
+                data ++= part
+                complete = last
+              case other => fail(s"Expected the rest of the client Pong, got $other")
+            }
+            val decoded = ByteString.fromArray(data.zipWithIndex.map { case (octet, index) =>
+              (octet ^ (mask >>> (24 - (index % 4) * 8))).toByte
+            }.toArray)
+            decoded shouldBe payload
+          }
+
+          // Allow any already queued heartbeat while the peer starts normal close.
+          val _ = peer.request(Long.MaxValue)
+          sendClose.success(FrameEvent.closeFrame(Protocol.CloseCodes.Regular))
+          Await.result(incoming, timeout) shouldBe Done
+        } finally {
+          val _ = finish.trySuccess(None)
+          peer.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "answer a nonempty WebSocket Ping over TLS without application data on the client" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val hostname = "pekko.example.org"
@@ -952,6 +1021,102 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         finally {
           val _ = finish.trySuccess(None)
           peer.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "reply to a Ping over TLS while both directions have unfinished WebSocket messages" in
+    Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val hostname = "pekko.example.org"
+      val ping = ByteString("ping")
+      val peer = TestSubscriber.probe[FrameEvent]()
+      val sendInitial = Promise[List[FrameEvent]]()
+      val sendContinuation = Promise[FrameEvent]()
+      val sendClose = Promise[FrameEvent]()
+      val clientTail = Promise[ByteString]()
+      val serverSettings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings)
+          .enableHttps(ExampleHttpContexts.exampleServerContext).bindSync { request =>
+            val frames = Source.future(sendInitial.future).mapConcat(identity)
+              .concat(Source.future(sendContinuation.future)).concat(Source.future(sendClose.future))
+            val flow = Flow.fromSinkAndSource(Sink.fromSubscriber(peer), frames)
+            request.attribute(webSocketUpgrade).get.asInstanceOf[UpgradeToWebSocketLowLevel]
+              .handleFrames(flow, subprotocol = None, compressionEnabled = false)
+          }, timeout)
+
+      try {
+        val settings = ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
+        val binary = BinaryMessage(Source.single(ByteString("c")).concat(Source.future(clientTail.future)))
+        val outgoing = Source.single[Message](binary).concatMat(Source.maybe[Message])(Keep.right)
+        val received = Flow[Message].mapAsync(1)(_.asTextMessage.asScala.toStrict(timeout))
+          .toMat(TestSink[TextMessage.Strict]())(Keep.right)
+        val app = Flow.fromSinkAndSourceMat(received, outgoing)(Keep.both)
+        val (upgrade, (incoming, finish)) = Http().singleWebSocketRequest(
+          WebSocketRequest(s"wss://${hostname}:${binding.localAddress.getPort}/"), app,
+          connectionContext = ExampleHttpContexts.exampleClientContext, settings = settings)
+
+        try {
+          Await.result(upgrade, timeout) shouldBe a[ValidUpgrade]
+          peer.within(timeout) {
+            def readMaskedFrame(opcode: Protocol.Opcode): (Boolean, ByteString) = {
+              val start = peer.requestNext() match {
+                case frame: FrameStart => frame
+                case other             => fail(s"Expected a WebSocket frame start, got $other")
+              }
+              start.header.opcode shouldBe opcode
+              val mask = start.header.mask.getOrElse(fail(s"Expected a masked client $opcode"))
+              var data = start.data
+              while (data.size < start.header.length) peer.requestNext() match {
+                case FrameData(part, _) => data ++= part
+                case other              => fail(s"Expected more client $opcode payload, got $other")
+              }
+              data.size.toLong shouldBe start.header.length
+              val payload = ByteString.fromArray(data.zipWithIndex.map { case (octet, index) =>
+                (octet ^ (mask >>> (24 - (index & 3) * 8))).toByte
+              }.toArray)
+              (start.header.fin, payload)
+            }
+
+            val (firstFin, first) = readMaskedFrame(Protocol.Opcode.Binary)
+            firstFin shouldBe false
+            first shouldBe ByteString("c")
+            incoming.request(1)
+            // RFC 6455 sections 5.4 and 5.6 allow this split UTF-8 scalar and the interleaved Ping.
+            sendInitial.success(List(
+              FrameEvent.fullFrame(Protocol.Opcode.Text, None, ByteString("peer-") ++ ByteString(0xE2), fin = false),
+              FrameEvent.fullFrame(Protocol.Opcode.Ping, None, ping, fin = true)))
+
+            // Neither side can end its data message until the peer has read the Pong.
+            readMaskedFrame(Protocol.Opcode.Pong) shouldBe ((true, ByteString("ping")))
+            sendContinuation.success(
+              FrameEvent.fullFrame(Protocol.Opcode.Continuation, None, ByteString(0x82, 0xAC) ++ ByteString("-tail"),
+                fin = true))
+            clientTail.success(ByteString("lient-payload"))
+
+            var clientData = first
+            var clientFin = false
+            while (!clientFin) {
+              val (fin, data) = readMaskedFrame(Protocol.Opcode.Continuation)
+              clientData ++= data
+              clientFin = fin
+            }
+            clientData shouldBe ByteString("client-payload")
+            incoming.expectNext(TextMessage.Strict("peer-€-tail"))
+
+            finish.success(None)
+            val _ = readMaskedFrame(Protocol.Opcode.Close)
+            sendClose.success(FrameEvent.closeFrame(Protocol.CloseCodes.Regular))
+            incoming.request(1).expectComplete()
+          }
+        } finally {
+          val _ = clientTail.trySuccess(ByteString.empty)
+          val _ = finish.trySuccess(None)
+          try incoming.cancel()
+          finally peer.cancel()
         }
       } finally {
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
