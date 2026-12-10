@@ -25,7 +25,7 @@ import org.apache.pekko
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.coding.Coders._
-import pekko.http.scaladsl.coding.Encoder
+import pekko.http.scaladsl.coding.{ Decoder, Encoder }
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.ContentTypes.`application/octet-stream`
 import pekko.http.scaladsl.model.HttpCharsets._
@@ -35,7 +35,7 @@ import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers.{ Trailer => TrailerHeader, _ }
 import pekko.http.scaladsl.model.headers.HttpEncodings._
 import pekko.http.scaladsl.testkit.RouteTestTimeout
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -264,6 +264,54 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
       }
     }
 
+    "reject multiple modeled request codings without entering the inner route over HTTP/1.1" in {
+      val layered = Deflate.encodeAsync(helloGzipped).awaitResult(3.seconds.dilated)
+      val combined = List(RawHeader("Content-Encoding", "gzip, deflate"))
+      val repeated = List(RawHeader("Content-Encoding", "gzip"), RawHeader("Content-Encoding", "deflate"))
+      val cases = List(Gzip -> combined, Gzip.withMaxBytesPerChunk(1024) -> repeated)
+
+      for ((decoder, fields) <- cases) {
+        val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val inner: Route = context => {
+          invoked.set(true)
+          context.complete("accepted")
+        }
+        val route = extractRequest { request =>
+          val codings = request.headers.collect { case header: `Content-Encoding` => header.encodings }.flatten
+          codings shouldEqual Seq(gzip, deflate)
+          decodeRequestWith(decoder) { inner }
+        }
+
+        Post("/", layered).withHeaders(fields) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe UnsupportedMediaType
+          response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+          Some(Seq(HttpEncodingRange(gzip), identity.withQValue(0f)))
+          invoked.get() shouldBe false
+        }
+      }
+    }
+
+    "keep delegating to a custom decoder with the same name as a built-in decoder" in {
+      val layered = Deflate.encodeAsync(helloGzipped).awaitResult(3.seconds.dilated)
+      val delegated = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val custom = new Decoder {
+        override val encoding: HttpEncoding = gzip
+        override val maxBytesPerChunk: Int = Decoder.MaxBytesPerChunkDefault
+        override def withMaxBytesPerChunk(maxBytesPerChunk: Int): Decoder = this
+        override def decoderFlow = Flow[ByteString]
+        override def decodeMessage(message: HttpMessage): message.Self = {
+          delegated.set(true)
+          message.self
+        }
+      }
+
+      Post("/", layered) ~> `Content-Encoding`(gzip, deflate) ~> decodeRequestWith(custom) { yeah } ~> check {
+        status shouldBe OK
+        delegated.get() shouldBe true
+      }
+    }
+
     "advertise only the route's supported codings in their first spelling and drain the entity" in {
       val custom = HttpEncoding.custom("Example-Codec")
       val sameCoding = HttpEncoding.custom("example-codec")
@@ -422,6 +470,54 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         strictify(responseEntity) shouldEqual entity
       }
     }
+    "preserve an acceptable declared coding when another encoder is preferred over HTTP/1.1" in {
+      val text = ByteString("A selected body that can be sent as plain text or deflate.")
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val buffer = new java.io.ByteArrayOutputStream
+      // RFC 9110 section 8.4.1.2: the deflate content coding has a zlib wrapper.
+      val deflated = new java.util.zip.DeflaterOutputStream(buffer)
+      try deflated.write(text.toArray)
+      finally deflated.close()
+      val storedBytes = ByteString.fromArray(buffer.toByteArray)
+
+      val route = encodeResponseWith(Deflate, Gzip) {
+        parameter("body") {
+          case "stored" =>
+            complete(HttpResponse(
+              headers = List(RawHeader("Content-Encoding", "deflate")),
+              entity = HttpEntity(contentType, storedBytes)))
+          case _ => complete(HttpEntity(contentType, text))
+        }
+      }
+      // Both codings are acceptable, but gzip has the higher weight (RFC 9110 section 12.5.3).
+      val headers = List(`Accept-Encoding`(gzip, deflate.withQValue(0.4f)))
+      val timeout = 5.seconds.dilated
+      val http = Http()
+      val binding = http.newServerAt("127.0.0.1", 0).bind(route).awaitResult(timeout)
+      try {
+        def fetch(variant: String): (HttpResponse, ByteString) = {
+          val uri = Uri(s"http://127.0.0.1:${binding.localAddress.getPort}/?body=$variant")
+          val response = http.singleRequest(HttpRequest(uri = uri, headers = headers)).awaitResult(timeout)
+          val body = response.entity.toStrict(timeout).awaitResult(timeout).data
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.status shouldEqual OK
+          (response, body)
+        }
+
+        val (stored, received) = fetch("stored")
+        stored.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(deflate))
+        received shouldEqual storedBytes
+        val inflated = new java.util.zip.InflaterInputStream(new ByteArrayInputStream(received.toArray))
+        try ByteString.fromArray(inflated.readAllBytes()) shouldEqual text
+        finally inflated.close()
+
+        val (fresh, compressed) = fetch("fresh")
+        fresh.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(gzip))
+        val unzipped = new GZIPInputStream(new ByteArrayInputStream(compressed.toArray))
+        try ByteString.fromArray(unzipped.readAllBytes()) shouldEqual text
+        finally unzipped.close()
+      } finally binding.terminate(timeout).awaitResult(timeout + timeout)
+    }
     "correctly encode the chunk stream produced by a chunked response" in {
       val text = "This is a somewhat lengthy text that is being chunked by the autochunk directive!"
       val textChunks =
@@ -442,7 +538,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         Gzip.decode(bytes).awaitResult(1.second.dilated) should readAs(text)
       }
     }
-    "preserve a declared trailer on an HTTP/1.1 gzip response" in {
+    "preserve a declared trailer when decoding an HTTP/1.1 gzip response" in {
       val first = ByteString("report ")
       val second = ByteString("complete")
       val trailer = RawHeader("X-Report-State", "ready")
@@ -471,11 +567,14 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
             result.status shouldEqual OK
             result.protocol shouldEqual HttpProtocols.`HTTP/1.1`
             result should haveContentEncoding(gzip)
-            result.header[TrailerHeader] shouldEqual Some(declaration)
-            result.headers.exists(_.is(trailer.lowercaseName)) shouldBe false
-            result.entity match {
+            val decoded = decodeMessage(result)
+            decoded.headers.exists(_.is("content-encoding")) shouldBe false
+            // RFC 9110 section 6.5: keep retained trailer fields separate from the initial fields.
+            decoded.header[TrailerHeader].map(_.values) shouldEqual Some(Seq("X-Report-State"))
+            decoded.headers.exists(_.is("x-report-state")) shouldBe false
+            decoded.entity match {
               case chunked: HttpEntity.Chunked => chunked.chunks.runWith(Sink.seq)
-              case other                       => fail(s"Expected a chunked response entity, got $other")
+              case other                       => fail(s"Expected a decoded chunked response entity, got $other")
             }
           }
           .runWith(Sink.head)
@@ -488,8 +587,7 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         }
         parts.lastOption shouldEqual Some(terminal)
         parts.collect { case last: LastChunk => last } shouldEqual Seq(terminal)
-        val compressed = parts.foldLeft(ByteString.empty)(_ ++ _.data)
-        Gzip.decode(compressed).awaitResult(timeout) shouldEqual (first ++ second)
+        parts.foldLeft(ByteString.empty)(_ ++ _.data) shouldEqual ByteString("report complete")
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
     "preserve gzip response bytes across an empty stream element" in {
@@ -536,8 +634,10 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "response encoding negotiation for an optional Accept-Encoding field" should {
-    "distinguish an explicitly empty field from an omitted field over HTTP/1.1" in {
+    "distinguish an omitted field from requests that select identity over HTTP/1.1" in {
       val expectedBody = ByteString("Yeah!")
+      // RFC 9110 section 12.5.5: application-supplied selecting fields apply to both variants.
+      val vary = RawHeader("Vary", "Accept-Language, Accept-Encoding")
 
       def checkRequest(headers: Seq[HttpHeader], expectedFields: Seq[HttpHeader])(
           assertions: (HttpResponse, ByteString) => Unit): Unit = {
@@ -545,13 +645,16 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         val route = extractRequest { request =>
           receivedFields.trySuccess(request.headers.filter(_.is("accept-encoding")))
           // Put gzip first so the preference when any coding is acceptable is observable.
-          encodeResponseWith(Gzip, NoCoding) { yeah }
+          encodeResponseWith(Gzip, NoCoding) {
+            RespondWithDirectives.respondWithHeader(vary) { yeah }
+          }
         }
 
         checkWireResponse(headers, route) { (response, data) =>
           receivedFields.future.awaitResult(3.seconds.dilated) shouldEqual expectedFields
           response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
           response.status shouldEqual OK
+          response.headers.filter(_.is("vary")).map(_.value) shouldEqual List("Accept-Language, Accept-Encoding")
           assertions(response, data)
         }
       }
@@ -563,9 +666,106 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         finally decoded.close()
       }
 
-      checkRequest(List(RawHeader("Accept-Encoding", "")), List(`Accept-Encoding`())) { (response, data) =>
-        response.headers.exists(_.is("content-encoding")) shouldBe false
-        data shouldEqual expectedBody
+      // RFC 9110 section 12.5.3: excluding gzip still allows identity; a named identity overrides "*;q=0".
+      val identityCases = List(
+        "" -> `Accept-Encoding`(),
+        "gzip;q=0" -> `Accept-Encoding`(gzip.withQValue(0f)),
+        "*;q=0, identity;q=0.4" -> `Accept-Encoding`(HttpEncodingRange.`*`(0f), identity.withQValue(0.4f)))
+      for ((value, expectedField) <- identityCases) {
+        withClue(s"Accept-Encoding: '$value': ") {
+          checkRequest(List(RawHeader("Accept-Encoding", value)), List(expectedField)) { (response, data) =>
+            response.headers.exists(_.is("content-encoding")) shouldBe false
+            data shouldEqual expectedBody
+          }
+        }
+      }
+    }
+  }
+
+  "response coding for a transparent HEAD" should {
+    "preserve the GET coding selected for gzip or identity over HTTP/1.1" in {
+      val timeout = 5.seconds.dilated
+      val host = "127.0.0.1"
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      val expected = ByteString("report: ready")
+      val route = path("report") {
+        get { encodeResponseWith(Gzip, NoCoding) { complete(HttpEntity(contentType, expected)) } }
+      }
+      val settings = pekko.http.scaladsl.settings.ServerSettings(system)
+        .withEnableHttp2(false)
+        .withTransparentHeadRequests(true)
+      val binding = Http().newServerAt(host, 0).withSettings(settings).bind(route).awaitResult(timeout)
+      try {
+        val cases = for {
+          (encoding, coding) <- List("gzip;q=1, identity;q=0.4" -> Some(gzip), "identity;q=1, gzip;q=0.4" -> None)
+          method <- List(HttpMethods.HEAD, HttpMethods.GET)
+        } yield HttpRequest(method, "/report", headers = List(RawHeader("Accept-Encoding", encoding))) -> coding
+
+        val responses = Source(cases.map(_._1))
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1)(response => response.entity.toStrict(timeout).map(entity => response -> entity))
+          .runWith(Sink.seq)
+          .awaitResult(timeout)
+
+        responses.size shouldBe cases.size
+        // RFC 9110 section 9.3.2: HEAD preserves known GET metadata but does not send content.
+        for (((request, coding), (response, entity)) <- cases.zip(responses)) {
+          withClue(s"${request.method.value}, ${coding.map(_.value).getOrElse("identity")}: ") {
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.status shouldBe OK
+            entity.contentType shouldBe contentType
+            response.headers.filter(_.is("content-encoding")) shouldBe coding.map(`Content-Encoding`(_)).toList
+            if (request.method == HttpMethods.HEAD) entity.data shouldBe ByteString.empty
+            else if (coding.contains(gzip)) {
+              val decoded = new GZIPInputStream(new ByteArrayInputStream(entity.data.toArray))
+              try ByteString.fromArray(decoded.readAllBytes()) shouldBe expected
+              finally decoded.close()
+            } else entity.data shouldBe expected
+          }
+        }
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+  }
+
+  "response coding for a localized representation" should {
+    "preserve the selected language and body over HTTP/1.1" in {
+      val english = Language("en")
+      val frenchCanadian = Language("fr-CA")
+      val route = MiscDirectives.selectPreferredLanguage(english, frenchCanadian) { selected =>
+        encodeResponseWith(Gzip, NoCoding) {
+          val greeting = if (selected == frenchCanadian) "Allô!" else "Welcome!"
+          RespondWithDirectives.respondWithHeader(`Content-Language`(selected)) {
+            complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, greeting))
+          }
+        }
+      }
+
+      val identityPreferred = "identity;q=1, gzip;q=0.4"
+      val frenchPreferred = "fr;q=1, en;q=0.6"
+      // A language range may select a longer tag: RFC 9110 section 12.5.4 and RFC 4647 section 3.3.1.
+      val cases = List(
+        ("en;q=1, fr;q=0.6", identityPreferred, "en", "Welcome!", false),
+        (frenchPreferred, identityPreferred, "fr-ca", "Allô!", false),
+        (frenchPreferred, "gzip;q=1, identity;q=0.4", "fr-ca", "Allô!", true))
+      for ((language, encoding, expectedLanguage, expectedBody, compressed) <- cases) {
+        val headers = List(RawHeader("Accept-Language", language), RawHeader("Accept-Encoding", encoding))
+        checkWireResponse(headers, route) { (response, data) =>
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.status shouldEqual OK
+          response.headers.count(_.is("content-language")) shouldBe 1
+          response.header[`Content-Language`].map(_.value.toLowerCase(java.util.Locale.ROOT)) shouldBe
+          Some(expectedLanguage)
+          val payload = if (compressed) {
+            response.headers.filter(_.is("content-encoding")) shouldEqual List(`Content-Encoding`(gzip))
+            val decoded = new GZIPInputStream(new ByteArrayInputStream(data.toArray))
+            try ByteString.fromArray(decoded.readAllBytes())
+            finally decoded.close()
+          } else {
+            response.headers.exists(_.is("content-encoding")) shouldBe false
+            data
+          }
+          payload shouldEqual ByteString(expectedBody)
+        }
       }
     }
   }
