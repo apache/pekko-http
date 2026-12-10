@@ -472,6 +472,82 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "deliver a streamed session message and observe the server's normal Close over TCP" in {
+      val timeout = 5.seconds.dilated
+      val releaseCommands = Promise[Done]()
+      var ownedBinding = Option.empty[Http.ServerBinding]
+
+      def openCommands: Source[WebSocketCommand, pekko.NotUsed] =
+        Source.maybe[WebSocketCommand].mapMaterializedValue { completion =>
+          releaseCommands.future.foreach { _ =>
+            val _ = completion.trySuccess(None)
+          }(scala.concurrent.ExecutionContext.parasitic)
+          pekko.NotUsed
+        }
+
+      try Utils.assertAllStagesStopped {
+          val closeTimeout = 1.hour
+          val closeCode = Protocol.CloseCodes.Regular
+          val reason = "report sent"
+          val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+          val serverInputFinished = Promise[Done]()
+          val outgoing = Source(List(
+            WebSocketCommand.message(TextMessage(Source(List("final ", "report")))),
+            WebSocketCommand.close(closeCode, reason)))
+            .concat(openCommands)
+          val serverSettings = ServerSettings(system).withEnableHttp2(false)
+            .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+          val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+              request =>
+                WebSocketUpgrade.handleCommands(
+                  request.attribute(webSocketUpgrade).get,
+                  observedClose => {
+                    val _ = serverPeerClose.completeWith(observedClose)
+                    val incoming = Sink.ignore.mapMaterializedValue { finished =>
+                      val _ = serverInputFinished.completeWith(finished)
+                      pekko.NotUsed
+                    }
+                    Flow.fromSinkAndSource[Message, WebSocketCommand](incoming, outgoing)
+                  })
+            }, timeout)
+          ownedBinding = Some(binding)
+
+          within(5.seconds) {
+            val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/report")
+            val defaults = ClientConnectionSettings(system)
+            val clientSettings =
+              defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+            val (session, received) = openCommands
+              .viaMat(Http().webSocketClientSessionFlow(request, settings = clientSettings))(Keep.right)
+              .mapAsync(1) {
+                case text: TextMessage =>
+                  text.toStrict(timeout).map(_.text)(scala.concurrent.ExecutionContext.parasitic)
+                case other => fail(s"Expected the server's final text message, got $other")
+              }
+              .toMat(Sink.seq[String])(Keep.both)
+              .run()
+
+            Await.result(session.upgradeResponse, remainingOrDefault) shouldBe a[ValidUpgrade]
+            Await.result(received, remainingOrDefault) shouldBe Seq("final report")
+            val expectedClose = Some((Some(closeCode), reason))
+            val clientObservation = Await.result(session.peerClose, remainingOrDefault)
+            clientObservation.map(close => (close.code, close.reason)) shouldBe expectedClose
+            val serverObservation = Await.result(serverPeerClose.future, remainingOrDefault)
+            serverObservation.map(close => (close.code, close.reason)) shouldBe expectedClose
+            Await.result(serverInputFinished.future, remainingOrDefault) shouldBe Done
+            // Stop accepting new connections without terminating the session under test.
+            val _ = Await.result(binding.unbind(), remainingOrDefault)
+          }
+        }
+      finally {
+        // The completion signals and all-stages-stopped assertion above must precede this fallback cleanup.
+        val _ = releaseCommands.trySuccess(Done)
+        ownedBinding.foreach { binding =>
+          val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
     "finish TLS orderly after a normal Close on an HTTP/2-enabled listener" in Utils.assertAllStagesStopped {
       checkWssClose(pingBeforeClose = false)
     }

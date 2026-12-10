@@ -509,12 +509,27 @@ private[http] object WebSocket {
       if (cancelMessagesOnPeerClose)
         setHandler(bypassIn,
           new PassAlong(bypassIn) {
+            private var normalPeerCloseRequestedCancellation = false
+            private var protocolCloseStarted = false
+
             override def onPush(): Unit = {
               val event = grab(bypassIn)
-              // A controlled session owns the closing handshake even if an application source remains open.
-              if (event.isInstanceOf[PeerClosed] && !isClosed(messageIn)) cancel(messageIn)
+              event match {
+                case close: PeerClosed if !isClosed(messageIn) =>
+                  // The session owns the closing handshake even if the application source remains open.
+                  normalPeerCloseRequestedCancellation = !close.code.exists(Protocol.CloseCodes.isError)
+                  cancel(messageIn)
+                case _: ActivelyCloseWithCode =>
+                  protocolCloseStarted = true
+                case _ =>
+              }
               emit(messageOut, event, this)
             }
+
+            override def onUpstreamFinish(): Unit =
+              // Delayed application cancellation does not deliver another upstream-finish event.
+              if (normalPeerCloseRequestedCancellation && !protocolCloseStarted) complete(messageOut)
+              else super.onUpstreamFinish()
           })
       else setHandler(bypassIn, new PassAlong(bypassIn))
       setHandler(messageIn, new PassAlong(messageIn))
