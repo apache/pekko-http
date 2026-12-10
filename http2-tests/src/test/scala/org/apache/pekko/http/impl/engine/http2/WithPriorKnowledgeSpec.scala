@@ -13,10 +13,15 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import java.io.ByteArrayOutputStream
 import java.util.Base64
+import java.util.Random
+import java.util.zip.GZIPOutputStream
 
+import scala.annotation.tailrec
 import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.http.impl.engine.http2.FrameEvent.{ PingFrame, Setting, SettingsAckFrame, SettingsFrame }
@@ -25,18 +30,24 @@ import pekko.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   ContentTypes,
   HttpEntity,
   HttpMethods,
+  HttpProtocol,
   HttpProtocols,
   HttpRequest,
   HttpResponse,
   StatusCodes,
   Uri
 }
+import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings }
+import pekko.http.scaladsl.server.Directives._
+import pekko.http.scaladsl.server.Route
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.OverflowStrategy
-import pekko.stream.scaladsl.{ Keep, Source, Tcp }
+import pekko.stream.scaladsl.{ Compression, Keep, Source, Tcp }
 import pekko.stream.scaladsl.Sink
 import pekko.stream.testkit.TestPublisher
 import pekko.testkit.TestProbe
@@ -321,6 +332,134 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
         siblingTail.trySuccess(ByteString("CD"))
         try network.plainDataProbe.cancel()
         finally loopback.terminate(1.second).futureValue
+      }
+    }
+
+    for (batchDecodedBytes <- Seq(false, true)) {
+      s"deliver a gzip request across both receive windows (batch decoded bytes: $batchDecodedBytes)" in {
+        val connectionWindow = Http2Protocol.InitialWindowSize
+        val streamId = 1
+        val contentType = ContentTypes.`application/octet-stream`
+        val input = new Array[Byte](3 * 64 * 1024)
+        new Random(19L).nextBytes(input)
+        val expectedBody = ByteString.fromArray(input)
+        val compressedBytes = new ByteArrayOutputStream
+        Using.resource(new GZIPOutputStream(compressedBytes))(_.write(input))
+        val compressedBody = ByteString.fromArray(compressedBytes.toByteArray)
+        compressedBody.size - 1 should be > (2 * connectionWindow)
+
+        val firstDecoded = Promise[pekko.Done]()
+        val firstDelivered = Promise[pekko.Done]()
+        val requestSeen = Promise[(HttpProtocol, Boolean, HttpEncoding)]()
+        val bodySeen = Promise[ByteString]()
+        val coder = Coders.fromFlows(HttpEncodings.gzip, Compression.gzip,
+          max => {
+            val decode = Coders.Gzip.withMaxBytesPerChunk(max).decoderFlow.map { chunk =>
+              if (chunk.nonEmpty) firstDecoded.trySuccess(pekko.Done)
+              chunk
+            }
+            val deliver =
+              if (batchDecodedBytes)
+                decode.fold(Vector.empty[ByteString])(_ :+ _).mapConcat(chunks => chunks)
+              else decode
+            deliver.map { chunk =>
+              if (chunk.nonEmpty) firstDelivered.trySuccess(pekko.Done)
+              chunk
+            }
+          })
+
+        val route = extractRequest { request =>
+          requestSeen.trySuccess((request.protocol, request.entity.isStrict, request.encoding))
+          decodeRequestWith(coder) {
+            entity(as[ByteString]) { decoded =>
+              bodySeen.trySuccess(decoded)
+              complete(StatusCodes.NoContent)
+            }
+          }
+        }
+        val settings = ServerSettings(system).withEnableHttp2(true).mapHttp2Settings(
+          _.withMinCollectStrictEntitySize(0)
+            .withIncomingConnectionLevelBufferSize(connectionWindow)
+            .withIncomingStreamLevelBufferSize(connectionWindow))
+        val loopback = Http().newServerAt("127.0.0.1", 0).withSettings(settings)
+          .bind(Route.toFunction(route)).futureValue
+        val host = loopback.localAddress.getHostString
+        val port = loopback.localAddress.getPort
+        val toServer = TestPublisher.probe[ByteString]()
+        val network = new Http2FrameHpackSupport with WindowTracking {
+          override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+          override def sendBytes(bytes: ByteString): Unit = toServer.sendNext(bytes)
+        }
+
+        def sendBody(bytes: ByteString, endStream: Boolean): Unit = {
+          var remaining = bytes
+          while (remaining.nonEmpty) {
+            val available = network.remainingWindowForIncomingData(streamId)
+            if (available == 0) network.expectWindowUpdate()
+            else {
+              val size = available min Http2Protocol.InitialMaxFrameSize
+              val (chunk, rest) = remaining.splitAt(size)
+              network.sendDATA(streamId, endStream && rest.isEmpty, chunk)
+              remaining = rest
+            }
+          }
+        }
+
+        @tailrec def expectResponse(updatesLeft: Int): Unit = {
+          val frame = network.expectFrameHeader()
+          val payload = network.expectBytes(frame.payloadLength)
+          if (frame.frameType == FrameType.WINDOW_UPDATE && updatesLeft > 0) expectResponse(updatesLeft - 1)
+          else {
+            frame.frameType shouldBe FrameType.HEADERS
+            frame.streamId shouldBe streamId
+            frame.flags shouldBe (Flags.END_HEADERS | Flags.END_STREAM)
+            network.decodeHeadersToResponse(payload).status shouldBe StatusCodes.NoContent
+          }
+        }
+
+        try {
+          val connected = Source.fromPublisher(toServer)
+            .viaMat(Tcp(system).outgoingConnection(host, port))(Keep.right)
+            .toMat(network.sink)(Keep.left)
+            .run()
+          connected.futureValue.remoteAddress.getPort shouldBe port
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          val initial = network.expectSETTINGS()
+          val streamWindow = initial.settings.collectFirst {
+            case Setting(SETTINGS_INITIAL_WINDOW_SIZE, size) => size
+          }.getOrElse(Http2Protocol.InitialWindowSize)
+          streamWindow shouldBe connectionWindow
+          network.remainingWindowForIncomingDataOnConnection shouldBe connectionWindow
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          val fields = network.encodeHeaderPairs(Seq(
+            ":method" -> "POST", ":scheme" -> "http", ":authority" -> s"$host:$port", ":path" -> "/upload",
+            "content-type" -> contentType.toString, "content-encoding" -> "gzip"))
+          network.sendHEADERS(streamId, endStream = false, endHeaders = true, fields)
+          requestSeen.future.futureValue shouldBe (HttpProtocols.`HTTP/2.0`, false, HttpEncodings.gzip)
+
+          // RFC 9113 sections 5.2.1 and 6.9.1: credit applies to DATA payload bytes, not decoded bytes.
+          // Leave the request open until a prefix larger than both initial windows has crossed the wire.
+          val (prefix, lastByte) = compressedBody.splitAt(compressedBody.size - 1)
+          network.within(8.seconds) { sendBody(prefix, endStream = false) }
+          firstDecoded.future.futureValue shouldBe pekko.Done
+          if (batchDecodedBytes) firstDelivered.isCompleted shouldBe false
+          else firstDelivered.future.futureValue shouldBe pekko.Done
+          bodySeen.isCompleted shouldBe false
+
+          network.within(8.seconds) {
+            sendBody(lastByte, endStream = true)
+            expectResponse(updatesLeft = 16)
+          }
+          firstDelivered.future.futureValue shouldBe pekko.Done
+          bodySeen.future.futureValue shouldBe expectedBody
+          toServer.sendComplete()
+          network.plainDataProbe.expectComplete()
+        } finally {
+          try network.plainDataProbe.cancel()
+          finally loopback.terminate(1.second).futureValue
+        }
       }
     }
 
