@@ -308,8 +308,9 @@ A modeled `Link` preserves extension attributes such as `as=style` on a preload 
 such as `rel` still use their dedicated types. Extension names are normalized to lowercase, and values retain
 their original case. An attribute with no value is distinct from one with an explicitly empty value.
 
-Quote the media type in a `type` attribute, for example `type="text/css"`; a subsequent `as=style` is a separate
-link attribute. See [RFC 8288, section 3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+Quote the media type in a `type` attribute, as required by [RFC 8288, section 3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+With `type="text/css"; as=style`, `as` is a separate link attribute. Pekko HTTP also accepts the legacy unquoted form:
+with `type=text/css; as=style`, it parses `as` as a media-type parameter instead.
 
 @scala[Use `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` with `LinkValue`.
 Read an extension's value as an `Option[String]` with `valueOption`.]
