@@ -396,6 +396,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
             "content-type" -> "application/x-www-form-urlencoded"),
           data = Source.single(ByteString("q=cats")))
         request.method shouldBe HttpMethods.QUERY
+        request.entity.contentType.mediaType.value shouldBe "application/x-www-form-urlencoded"
       }
 
       // The ":scheme" pseudo-header field includes the scheme portion of

@@ -29,7 +29,31 @@ by the default @ref[RejectionHandler](../../rejections.md#the-rejectionhandler).
 The `QUERY` method is defined in [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008).
 It is a safe and idempotent method that requests the target resource to process the
 enclosed content and respond with the result. Unlike `GET`, the `QUERY` method expects
-a request body containing the query payload.
+a request body containing the query payload. An HTTP/1 or HTTP/2 Pekko HTTP server returns `400 Bad Request`
+before routing if the request has no usable `Content-Type`. Client request construction is unchanged;
+set the content type on the request entity. If the target's query format defines an empty representation,
+use @scala[`HttpEntity.empty(contentType)`]@java[`HttpEntities.create(contentType, ByteString.emptyByteString())`]
+to supply a type without sending content.
+
+The route decodes the payload according to its declared media type. It can return `415 Unsupported Media Type`
+for a type the resource does not support and use `Accept-Query` to advertise its supported formats.
+See [RFC 10008 §§2–2.1](https://www.rfc-editor.org/rfc/rfc10008.html#section-2).
+
+Direct route tests (`~>` in Scala and `TestRoute.run` in Java) start with a constructed request and
+do not run the server parser. For a local client/server exchange, use `~!>` in Scala
+(see @ref[Integration Testing Routes](../../testkit.md#integration-testing-routes)) or `TestRoute.runClientServer`
+in Java.
+
+## Conditional QUERY requests
+
+Use @ref[conditional](../cache-condition-directives/conditional.md) with the validators of the result selected
+for the query payload and negotiated representation. The directive does not select the result or compute its
+`ETag` or last modification date.
+
+When a last modification date is available, `If-Modified-Since` can produce a `304 Not Modified` response
+for `QUERY` when `If-None-Match` is absent, as illustrated in [RFC 10008 Appendix A.5](https://www.rfc-editor.org/rfc/rfc10008.html#appendix-A.5).
+A matching `If-None-Match` instead produces `412 Precondition Failed` for `QUERY`, in contrast to
+`304 Not Modified` for `GET` and `HEAD`.
 
 ## Example
 
