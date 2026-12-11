@@ -19,7 +19,7 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.http.scaladsl.coding._
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings }
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
 import pekko.stream.scaladsl.Flow
 import pekko.util.ByteString
 
@@ -80,7 +80,8 @@ trait CodingDirectives {
 
   /**
    * Decodes the incoming request using the given Decoder.
-   * If the request encoding doesn't match the request is rejected with an `UnsupportedRequestEncodingRejection`.
+   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
+   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
    *
    * @group coding
    */
@@ -107,6 +108,15 @@ trait CodingDirectives {
           if (flow.matchesSingleContentEncoding(request)) pass
           else reject(UnsupportedRequestEncodingRejection(flow.encoding))
         }
+      case _ if Decoder.isBuiltIn(decoder) =>
+        val encoding = decoder.encoding
+        val singleModeledContentCoding: Directive0 = extractRequest.flatMap { request =>
+          // Built-in request decoding removes the metadata after one transform. Reject a stack before it can be
+          // decoded only in part. Do not reinterpret raw fields or change direct decoder calls.
+          if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
+          else pass
+        }
+        requestEncodedWith(encoding) & singleModeledContentCoding
       case _ => requestEncodedWith(decoder.encoding)
     }
 
@@ -171,6 +181,17 @@ object CodingDirectives extends CodingDirectives {
 
   import BasicDirectives._
   import RouteDirectives._
+
+  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader]): Boolean = {
+    val iterator = headers.iterator
+    var codings = 0
+    while (codings < 2 && iterator.hasNext)
+      iterator.next() match {
+        case header: `Content-Encoding` => codings += header.encodings.size
+        case _                          =>
+      }
+    codings > 1
+  }
 
   private def _encodeResponse(encoders: Seq[Encoder]): Directive0 =
     BasicDirectives.extractRequest.flatMap { request =>

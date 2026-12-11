@@ -47,6 +47,10 @@ trait Decoder {
 object Decoder {
   val MaxBytesPerChunkDefault: Int = 65536
 
+  // Includes configured copies, without inferring a decoder's behavior from its coding name.
+  @InternalApi
+  private[scaladsl] def isBuiltIn(decoder: Decoder): Boolean = decoder.isInstanceOf[BuiltInResponseDecoder]
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader))
       message
