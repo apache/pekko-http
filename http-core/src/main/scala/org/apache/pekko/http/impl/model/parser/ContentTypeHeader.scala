@@ -23,6 +23,8 @@ import pekko.http.scaladsl.model._
 
 private[parser] trait ContentTypeHeader { this: Parser with CommonRules with CommonActions =>
 
+  protected def hasWireContentTypeTabs: Boolean
+
   // RFC 9110 sections 5.6.6 and 8.3.1: parameter slots may be empty.
   def `content-type` = rule {
     `media-type` ~ EOI ~>
@@ -46,11 +48,18 @@ private[parser] trait ContentTypeHeader { this: Parser with CommonRules with Com
         }
 
       case Seq((key, value), tail @ _*) if equalsAsciiCaseInsensitive(key, "charset") =>
-        contentType(main, sub, tail, Some(getCharset(value)), builder)
+        val charsetName = if (hasWireContentTypeTabs) value.replace('\t', ' ') else value
+        contentType(main, sub, tail, Some(getCharset(charsetName)), builder)
 
       case Seq(kvp, tail @ _*) =>
         val b = if (builder eq null) TreeMap.newBuilder[String, String] else builder
-        b += kvp
+        // A MIME multipart boundary, like a charset name, cannot contain HTAB. Keep the old interpretation.
+        val param =
+          if (hasWireContentTypeTabs && equalsAsciiCaseInsensitive(main, "multipart") &&
+            equalsAsciiCaseInsensitive(kvp._1, "boundary"))
+            kvp._1 -> kvp._2.replace('\t', ' ')
+          else kvp
+        b += param
         contentType(main, sub, tail, charset, b)
     }
 }
