@@ -14,10 +14,23 @@
 package org.apache.pekko.http.scaladsl.server.directives
 
 import org.apache.pekko
-import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, StatusCodes }
+import pekko.http.scaladsl.model.{
+  ContentType,
+  ContentTypes,
+  HttpCharsets,
+  HttpEntity,
+  HttpMethod,
+  HttpMethods,
+  HttpProtocols,
+  HttpRequest,
+  MediaTypes,
+  StatusCodes
+}
 import pekko.http.scaladsl.model.headers.Allow
 import pekko.http.scaladsl.server._
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.scaladsl.Source
+import pekko.util.ByteString
 
 class MethodDirectivesSpec extends RoutingSpec {
 
@@ -42,8 +55,6 @@ class MethodDirectivesSpec extends RoutingSpec {
   }
 
   "a 405 response" should {
-    import pekko.http.scaladsl.model.{ HttpMethod, HttpProtocols }
-
     "preserve an explicitly empty Allow on an HTTP/1.1 405 response" in {
       val disabledResource = path("disabled") {
         respondWithHeader(Allow()) {
@@ -67,6 +78,28 @@ class MethodDirectivesSpec extends RoutingSpec {
         ContentTypes.`application/octet-stream`,
         12345L,
         Source.empty))
+    }
+
+    "preserve GET representation metadata on a transparent HEAD over HTTP/1.1" in {
+      implicit val serverSettings: ServerSettings =
+        ServerSettings(system).withEnableHttp2(false).withTransparentHeadRequests(true)
+      val contentType = ContentType(MediaTypes.`text/plain`, HttpCharsets.`UTF-16LE`)
+      val route = path("report") {
+        get { complete(HttpEntity(contentType, "café")) }
+      }
+
+      // RFC 9110 sections 8.6 and 9.3.2: HEAD has no body but can advertise the GET byte length.
+      val getBytes = ByteString(0x63, 0, 0x61, 0, 0x66, 0, 0xE9, 0)
+      for ((request, expectedBody) <- List(Get("/report") -> getBytes, Head("/report") -> ByteString.empty))
+        withClue(s"${request.method.value} /report: ") {
+          request ~!> route ~> check {
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            status shouldBe StatusCodes.OK
+            responseEntity.contentType.toString shouldBe "text/plain; charset=UTF-16LE"
+            responseEntity.contentLengthOption shouldBe Some(8L)
+            responseEntity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expectedBody
+          }
+        }
     }
 
     "allow manual complete" in {

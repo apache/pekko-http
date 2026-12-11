@@ -192,8 +192,10 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         val route = getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
 
         val tag = Get() ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
           status shouldBe StatusCodes.OK
           responseAs[String] shouldBe body
+          header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
           header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
           header[ETag].getOrElse(fail("Expected an ETag for the file"))
         }
@@ -259,6 +261,36 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           header[ETag] shouldEqual Some(ETag(tag))
           header[`Content-Range`] shouldBe None
           responseAs[String] shouldEqual content
+        }
+      } finally file.delete()
+    }
+
+    "preserve a matching If-Range when an inner file route supplies the ETag" in {
+      val file = Files.createTempFile("pekkoHttpTest", null).toFile
+      try {
+        val content = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        writeAllText(content, file)
+        val route = mapSettings(_.withFileGetConditional(true)) {
+          conditional(DateTime(file.lastModified)) {
+            getFromFile(file)
+          }
+        }
+
+        val tag = Get() ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual content
+          header[ETag].map(_.etag).getOrElse(fail("Expected an ETag for the file"))
+        }
+        tag.weak shouldBe false
+
+        val range = Range(ByteRange(5, 9))
+        Get().withHeaders(range, `If-Range`(tag)) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.PartialContent
+          header[ETag] shouldEqual Some(ETag(tag))
+          header[`Content-Range`].map(_.value) shouldBe Some("bytes 5-9/26")
+          responseAs[String] shouldEqual "FGHIJ"
         }
       } finally file.delete()
     }
@@ -444,6 +476,67 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
     def checkDates(response: HttpResponse, lastModified: DateTime, date: DateTime): Unit = {
       response.headers.collect { case Date(value) => value } shouldBe Seq(date)
       response.headers.collect { case `Last-Modified`(value) => value } shouldBe Seq(lastModified)
+    }
+
+    "bound Date and Last-Modified for a future-dated static file over HTTP/1.1" in {
+      val http = Http()
+      val file = Files.createTempFile("pekko-http-future-mtime", ".txt")
+      val host = "127.0.0.1"
+      val timeout = routeTestTimeout.duration
+      val body = "A report copied from a host with a faster clock."
+      val expected = pekko.util.ByteString(body)
+      val start = java.time.Instant.now()
+
+      try {
+        writeAllText(body, file.toFile)
+        Files.setLastModifiedTime(file, FileTime.from(start.plusSeconds(86400)))
+        val fileTime = file.toFile.lastModified()
+        withClue("Future timestamp read back from the filesystem: ") {
+          fileTime should be > start.plusSeconds(3600).toEpochMilli
+        }
+
+        val binding = http.newServerAt(host, 0)
+          .withSettings(ServerSettings(system).withEnableHttp2(false))
+          .bind(getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`))
+          .awaitResult(timeout)
+        try {
+          // Allow for the existing one-second Date cache. The future file timestamp is far outside this window.
+          val earliestSecond = start.getEpochSecond - 3L
+
+          def exchange(request: HttpRequest, expectedStatus: StatusCode, expectedBody: pekko.util.ByteString)
+              : HttpResponse = {
+            val response = http.singleRequest(request).awaitResult(timeout)
+            val bytes = response.entity.toStrict(timeout).awaitResult(timeout).data
+            val latestSecond = java.time.Instant.now().getEpochSecond
+            response.protocol shouldBe `HTTP/1.1`
+            response.status shouldBe expectedStatus
+            bytes shouldBe expectedBody
+
+            response.headers.count(_.is("date")) shouldBe 1
+            val date = response.header[Date].getOrElse(fail("Expected Date on the wire")).date
+            (date.clicks / 1000L) should be >= earliestSecond
+            (date.clicks / 1000L) should be <= latestSecond
+
+            val lastModified = response.header[`Last-Modified`]
+            response.headers.count(_.is("last-modified")) shouldBe lastModified.size
+            // RFC 9110 section 8.8.2.1: the origin must not advertise a modification time after Date.
+            lastModified.foreach { header =>
+              (header.date.clicks / 1000L) should be >= earliestSecond
+              header.date.clicks should be <= date.clicks
+            }
+            response
+          }
+
+          val get = Get(s"http://$host:${binding.localAddress.getPort}/report.txt")
+          val original = exchange(get, StatusCodes.OK, expected)
+          original.header[`Last-Modified`].nonEmpty shouldBe true
+          val tag = original.header[ETag].getOrElse(fail("Expected the file's validator"))
+          // The tag is stable even if clipping the future modification time spans different HTTP-date seconds.
+          val revalidated = exchange(get.addHeader(`If-None-Match`(tag.etag)), StatusCodes.NotModified,
+            pekko.util.ByteString.empty)
+          revalidated.header[ETag] shouldBe Some(tag)
+        } finally binding.terminate(timeout).awaitResult(timeout + timeout)
+      } finally Files.deleteIfExists(file)
     }
 
     "reuse the automatic Date rendering within a clock second" in {
