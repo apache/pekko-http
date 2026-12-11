@@ -18,6 +18,7 @@ import java.util.Optional
 import java.util.concurrent.CompletionStage
 
 import scala.concurrent.Future
+import scala.jdk.CollectionConverters._
 import scala.jdk.FutureConverters._
 import scala.util.Try
 
@@ -25,6 +26,7 @@ import org.apache.pekko
 import pekko.actor.{ ActorSystem, ClassicActorSystemProvider, ExtendedActorSystem, ExtensionId, ExtensionIdProvider }
 import pekko.event.LoggingAdapter
 import pekko.http._
+import pekko.http.impl.engine.server.Http1Upgrade
 import pekko.http.impl.util.JavaMapping
 import pekko.http.impl.util.JavaMapping.HttpsConnectionContext
 import pekko.http.impl.util.JavaMapping.Implicits._
@@ -96,6 +98,21 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * @param port The port to bind to or `0` if the port should be automatically assigned.
    */
   def newServerAt(interface: String, port: Int): ServerBuilder = ServerBuilder(interface, port, system)
+
+  /**
+   * Creates a builder whose handler can accept a completed, bodyless HTTP/1.1 OPTIONS offer
+   * for a registered custom protocol with [[Http1ProtocolUpgrade.fromRequest]].
+   * An empty collection leaves custom upgrades disabled. Built-in upgrades use their usual paths.
+   *
+   * @since 2.1.0
+   */
+  def newServerAt(
+      interface: String,
+      port: Int,
+      http1UpgradeProtocols: java.lang.Iterable[? <: Http1UpgradeProtocol]): ServerBuilder = {
+    val protocols = http1UpgradeProtocols.asScala.iterator.map(_.asScala)
+    ServerBuilder(interface, port, system, Http1Upgrade.Registration.from(protocols))
+  }
 
   /**
    * Constructs a client layer stage using the configured default [[pekko.http.javadsl.settings.ClientConnectionSettings]].
