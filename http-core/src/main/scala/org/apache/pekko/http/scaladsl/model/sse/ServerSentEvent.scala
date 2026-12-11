@@ -18,10 +18,10 @@ package sse
 
 import java.nio.charset.StandardCharsets.UTF_8
 
-import scala.annotation.tailrec
 import scala.jdk.OptionConverters._
 
 import org.apache.pekko
+import pekko.http.impl.util.ByteStringOutputStream
 import pekko.http.javadsl.model
 import pekko.util.ByteString
 
@@ -56,30 +56,37 @@ object ServerSentEvent {
    * Creates a `ServerSentEvent`.
    *
    * @param data data, may span multiple lines
-   * @param retry reconnection delay in milliseconds
+   * @param retry positive reconnection delay in milliseconds
    */
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
 
-  private def noNewLine(s: String) = s.forall(c => c != '\n' && c != '\r')
+  private final class Field(name: String) {
+    private val prefix = name.getBytes(UTF_8)
 
-  // Public domain algorithm: http://graphics.stanford.edu/~seander/bithacks.html#RoundUpPowerOf2.
-  // We want powers of two both because they typically work better with the allocator, and because we want to minimize
-  // reallocations/buffer growth.
-  private def nextPowerOfTwoBiggerThan(n: Int) = {
-    var m = n - 1
-    m |= m >> 1
-    m |= m >> 2
-    m |= m >> 4
-    m |= m >> 8
-    m |= m >> 16
-    m + 1
+    def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
+      out.write(prefix)
+      out.write(bytes, start, end - start)
+      out.write('\n')
+    }
+
+    def write(out: ByteStringOutputStream, value: String): Unit = {
+      val encoded = value.getBytes(UTF_8)
+      write(out, encoded, 0, encoded.length)
+    }
   }
+
+  private val DataField = new Field("data:")
+  private val EventField = new Field("event:")
+  private val IdField = new Field("id:")
+  private val RetryField = new Field("retry:")
+
+  private def noNewLine(s: String) = s.forall(c => c != '\n' && c != '\r')
 }
 
 /**
  * Representation of a server-sent event. By default Pekko HTTP uses events with an empty data field as a heartbeat that is
- * ignored on reception. Set `pekko.http.sse.emit-empty-events` can be used to change that default behavior.
+ * ignored on reception. Set `pekko.http.sse.emit-empty-events` to change that default behavior.
  *
  * @param data data, may span multiple lines
  * @param eventType optional type, must not contain \n or \r
@@ -98,39 +105,45 @@ final case class ServerSentEvent(
   require(id.forall(noNewLine), "id must not contain \\n or \\r!")
   require(retry.forall(_ > 0), "retry must be a positive number!")
 
-  private[scaladsl] def encode = {
-    def s = { // Performance fun fact: change this to val and get an ~30% performance penalty!!!
-      // Why 8? "data:" == 5 + \n\n (1 data (at least) and 1 ending) == 2 and then we add 1 extra to allocate
-      //        a bigger memory slab than data.length since we're going to add data ("data:" + "\n") per line
-      // Why 7? "event:" + \n == 7 chars
-      // Why 4? "id:" + \n == 4 chars
-      // Why 17? "retry:" + \n + Integer.Max decimal places
-      val builder =
-        new StringBuilder(
-          nextPowerOfTwoBiggerThan(
-            8 + data.length + eventType.fold(0)(_.length + 7) + id.fold(0)(_.length + 4) + retry.fold(0)(_ => 17)))
-      @tailrec def appendData(s: String, index: Int = 0): Unit = {
-        @tailrec def addLine(index: Int): Int =
-          if (index >= s.length)
-            -1
-          else {
-            val c = s.charAt(index)
-            builder.append(c)
-            if (c == '\n') index + 1 else addLine(index + 1)
-          }
-        builder.append("data:")
-        addLine(index) match {
-          case -1 => builder.append('\n')
-          case i  => appendData(s, i)
+  /**
+   * Returns this event's UTF-8 `text/event-stream` bytes as used by the SSE marshaller,
+   * including the terminating blank line.
+   *
+   * @since 2.1.0
+   */
+  override def encode: ByteString = {
+    // Reuse the JDK's search for the common single-line payload.
+    if (eventType.isEmpty && id.isEmpty && retry.isEmpty && data.indexOf('\n') < 0) {
+      ByteString(s"data:$data\n\n", UTF_8)
+    } else {
+      // Estimate one data line and the optional fields without a separate sizing pass.
+      // Keep the Int-valued folds: their Scala 2.13 method signatures affect the default serialization UID.
+      val fieldFraming = (if (eventType.isDefined) 8 else 0) + (if (id.isDefined) 5 else 0)
+      val sizeHint =
+        8L + data.length + fieldFraming + eventType.fold(0)(_.length) + id.fold(0)(_.length) + retry.fold(0)(_ => 17)
+      val out = new ByteStringOutputStream(math.min(sizeHint, Int.MaxValue.toLong).toInt)
+
+      // In UTF-8 the ASCII field delimiters cannot occur inside a multibyte character.
+      // Encode the complete data once and reuse its slices without allocating a String per line.
+      val bytes = data.getBytes(UTF_8)
+      var start = 0
+      var i = 0
+      while (i < bytes.length) {
+        val b = bytes(i)
+        if (b == '\n') {
+          DataField.write(out, bytes, start, i)
+          start = i + 1
         }
+        i += 1
       }
-      appendData(data)
-      if (eventType.isDefined && eventType.get.nonEmpty) builder.append("event:").append(eventType.get).append('\n')
-      if (id.isDefined) builder.append("id:").append(id.get).append('\n')
-      if (retry.isDefined) builder.append("retry:").append(retry.get).append('\n')
-      builder.append('\n').toString
+      DataField.write(out, bytes, start, bytes.length)
+
+      if (eventType.isDefined && eventType.get.nonEmpty) EventField.write(out, eventType.get)
+      if (id.isDefined) IdField.write(out, id.get)
+      if (retry.isDefined) RetryField.write(out, retry.get.toString)
+      out.write('\n')
+      out.takeByteString()
     }
-    ByteString(s, UTF_8.name)
   }
 
   override def getData = data
