@@ -13,8 +13,32 @@
 
 package org.apache.pekko.http.javadsl.model.headers;
 
+import java.util.Optional;
+
 public abstract class LinkParam {
   public abstract String key();
 
   public abstract Object value();
+
+  /**
+   * Returns the textual value of an extension attribute, if supplied. An extension with an
+   * explicitly empty value returns a present Optional containing an empty string. Standard
+   * attributes and extensions without a value return an empty Optional; use {@link Extension} to
+   * distinguish an extension from a standard attribute.
+   *
+   * @since 2.1.0
+   */
+  public Optional<String> getExtensionValueOption() {
+    return Optional.empty();
+  }
+
+  /**
+   * The Java view of an extension attribute on a Link header.
+   *
+   * @since 2.1.0
+   */
+  public interface Extension {
+    /** Returns an empty Optional when the extension was supplied without a value. */
+    Optional<String> getExtensionValueOption();
+  }
 }

@@ -1235,6 +1235,46 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       """Link: </>; rev=http://example.net/foo""" =!=> """</>; rev="http://example.net/foo""""
     }
 
+    "Link extension attributes" in {
+      val expected = Link(Uri("/site.css"), LinkParams.rel("preload"), LinkParams.extension("as", "style"),
+        LinkParams.extension("x-enabled"), LinkParams.title("Styles"), LinkParams.extension("x-empty", ""),
+        LinkParams.extension("x-label", "team \"blue\""), LinkParams.extension("x-tag", "first"),
+        LinkParams.extension("x-tag", "second"))
+      val value =
+        """</site.css>; rel=preload; as=style; x-enabled; title="Styles"; x-empty=""; x-label="team \"blue\""; x-tag=first; x-tag=second"""
+
+      s"Link: $value" =!= expected.renderedTo(value)
+      s"Link: ${value.replace("as=style", "As = \"style\"")}" =!= expected.renderedTo(value)
+
+      val spaced = Link(Uri("/site.css"), LinkParams.rel("preload"), LinkParams.extension("x-label", "team  notes"))
+      HeaderParser.parseFull("link", "</site.css>; rel=preload; x-label=\"team  notes\"",
+        HeaderParser.DefaultSettings) shouldBe HeaderParser.Success(spaced)
+    }
+
+    "Link model keeps a bare extension after a media type hint" in {
+      val link = Link(LinkValue(Uri("/site.css"),
+        List(
+          LinkParams.rel("preload"), LinkParams.`type`(`text/css`),
+          LinkParams.extension("x-enabled"), LinkParams.extension("as", "style"))))
+
+      HttpHeader.parse("Link", link.value) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          parsed.values should have size 1
+          val params = parsed.values.head.params
+          params.map(_.key) shouldBe Seq("rel", "type", "x-enabled", "as")
+          params.head.value shouldBe "preload"
+          params(1).value match {
+            case mediaType: MediaType =>
+              mediaType.value shouldBe "text/css"
+              mediaType.params shouldBe empty
+            case other => fail(s"Expected a plain media type, got $other")
+          }
+          params.drop(2).collect { case p: LinkParams.Extension => p.valueOption } shouldBe Seq(None, Some("style"))
+        case other => fail(s"Expected a modeled Link without warnings, got $other")
+      }
+      link.value shouldBe """</site.css>; rel=preload; type="text/css"; x-enabled; as=style"""
+    }
+
     "Origin" in {
       "Origin: null" =!= Origin(Nil)
       "Origin: http://spray.io" =!= Origin("http://spray.io")
