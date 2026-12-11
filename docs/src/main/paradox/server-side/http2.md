@@ -124,6 +124,10 @@ header whose value cannot be parsed is rejected as well. A `Host` header that pa
 to the application as a modeled `Host` header in the request headers; it is not replaced with the value of
 `:authority`. A request without `:authority`, or with an empty one, is not compared.
 
+This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute
+request URI and sends an explicit `Host` header unchanged next to it, so a request whose explicit `Host` header names
+a different host or port than its URI is now rejected.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.

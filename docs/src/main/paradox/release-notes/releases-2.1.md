@@ -144,3 +144,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
   A `415` for an unsupported content type does not add this field. Update clients or tests that expect
   `400` for an unsupported request content coding. Custom rejection handlers still control their own responses.
+
+* The HTTP/2 server now rejects a request with `400 Bad Request` if it has both a non-empty `:authority` and a `Host`
+  header that names a different host or port, as recommended by
+  [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). This includes requests from the Pekko
+  HTTP client with an absolute URI and a different explicit `Host` header. See
+  @ref[HTTP/2](../server-side/http2.md)
+  ([PR1535](https://github.com/apache/pekko-http/pull/1535)).

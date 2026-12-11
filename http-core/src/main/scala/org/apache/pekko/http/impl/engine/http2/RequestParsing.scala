@@ -217,7 +217,6 @@ private[http2] object RequestParsing {
                 cookiesBuilder, true, headers, hostHeaders)
 
             case "host" =>
-              // remembered so that createRequest can compare it with ':authority' without scanning all headers again
               val header = OtherHeader.get(value)
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
                 cookies, true, headers += header, header :: hostHeaders)
