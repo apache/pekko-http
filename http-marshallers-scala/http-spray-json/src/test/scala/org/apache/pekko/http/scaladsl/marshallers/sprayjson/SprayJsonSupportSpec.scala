@@ -16,7 +16,7 @@ package org.apache.pekko.http.scaladsl.marshallers.sprayjson
 import scala.concurrent.{ Await, ExecutionContext }
 import scala.concurrent.duration._
 
-import spray.json.{ JsArray, JsString, JsValue }
+import spray.json.{ JsArray, JsNumber, JsObject, JsString, JsValue }
 import spray.json.RootJsonFormat
 
 import org.apache.pekko
@@ -71,6 +71,35 @@ class SprayJsonSupportSpec extends AnyWordSpec with Matchers with ScalaFutures w
       val example = Unmarshal(js).to[Example].futureValue
 
       example should ===(init)
+    }
+    "allow Unmarshalling from a sliced ByteString that is not compact" in {
+      val json = s"""{"username": "$TestString", "id": 12345, "score": -1.5e3}"""
+      val js = (ByteString("garbage") ++ ByteString(json) ++ ByteString("garbage")).compact.drop(7).dropRight(7)
+      js.isCompact should ===(false)
+
+      Unmarshal(js).to[JsValue].futureValue should ===(
+        JsObject("username" -> JsString(TestString), "id" -> JsNumber(12345), "score" -> JsNumber(-1500)))
+    }
+    "allow Unmarshalling from a ByteString made of several fragments" in {
+      val json = ByteString(s"""{"username": "$TestString", "id": 12345, "score": -1.5e3}""")
+      // split inside a multi-byte character and inside a number, each fragment has its own array
+      val js = json.grouped(5).map(group => ByteString(group.toArray)).foldLeft(ByteString.empty)(_ ++ _)
+      js.isCompact should ===(false)
+
+      Unmarshal(js).to[JsValue].futureValue should ===(
+        JsObject("username" -> JsString(TestString), "id" -> JsNumber(12345), "score" -> JsNumber(-1500)))
+    }
+  }
+
+  "SprayJsonByteStringParserInput" should {
+    "slice strings and char arrays at an offset" in {
+      val input = new SprayJsonByteStringParserInput(ByteString("xx£ﾖ12345yy").drop(1))
+
+      // "x£ﾖ12345yy": '£' is 2 bytes and 'ﾖ' is 3 bytes
+      input.length should ===(13)
+      input.sliceString(1, 6) should ===("£ﾖ")
+      input.sliceString(6, 11) should ===("12345")
+      new String(input.sliceCharArray(6, 11)) should ===("12345")
     }
   }
 }
