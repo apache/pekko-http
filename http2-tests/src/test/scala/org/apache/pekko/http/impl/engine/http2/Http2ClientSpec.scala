@@ -1677,8 +1677,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
           List("reports-client/3.1  (report viewer)")))
 
-      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
-        name in StreamTestKit.assertAllStagesStopped {
+      def checkRendered(defaultAgent: Option[`User-Agent`], requestAgent: Option[HttpHeader], expected: List[String]) =
+        StreamTestKit.assertAllStagesStopped {
           val setup = new TestSetup with NetProbes {
             override def settings = super.settings.withUserAgentHeader(defaultAgent)
           }
@@ -1695,6 +1695,17 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             setup.network.fromNet.sendComplete()
             setup.network.toNet.cancel()
           }
+        }
+
+      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
+        name in checkRendered(defaultAgent, requestAgent, expected)
+      }
+
+      "keep the configured default when the raw value does not parse as a User-Agent" in {
+        val rejected = RawHeader("User-Agent", "Reports Client, Edition 3")
+        EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+          occurrences = 1).intercept {
+          checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
         }
       }
     }

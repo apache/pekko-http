@@ -276,7 +276,9 @@ private[http2] object HttpMessageRendering {
               peerIdSeen = true
 
             case raw: RawHeader if !isServer && !isTrailer && raw.is("user-agent") =>
-              // Match HTTP/1.1's explicit override for a checked value, without re-rendering the caller's text.
+              // Preserve HTTP/2's existing fallback instead of accepting every raw value as HTTP/1.1 does.
+              // Beyond HTTP/2 field checks, require a parsed User-Agent with the leading product from RFC 9110 §10.1.5.
+              // Render accepted text verbatim rather than normalizing it through the model.
               val value = raw.value
               if (!HeaderCompression.hasIllegalChar(value) &&
                 !HeaderCompression.hasSurroundingWhitespace(value) &&
