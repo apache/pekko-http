@@ -139,6 +139,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
   The typed `Content-Encoding` header still requires at least one coding.
 
+* Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
+  `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
+  `Retry-After` handling are unchanged.
+
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.

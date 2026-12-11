@@ -499,6 +499,41 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Age: 3600" =!= Age(3600)
     }
 
+    "leading-zero modeled durations" - {
+      val values = Seq(
+        "000000000007" -> 7L,
+        "000000000000" -> 0L,
+        "7" -> 7L,
+        "0002147483647" -> Int.MaxValue.toLong,
+        "0002147483648" -> Int.MaxValue.toLong)
+
+      val fields = Seq[(String, String => String, Long => HttpHeader)](
+        ("Age", value => value, Age(_)),
+        ("Cache-Control", value => s"max-age=$value", seconds => `Cache-Control`(`max-age`(seconds))),
+        ("quoted Cache-Control", value => s"""max-age="$value"""", seconds => `Cache-Control`(`max-age`(seconds))),
+        ("Access-Control-Max-Age", value => value, `Access-Control-Max-Age`(_)),
+        ("Strict-Transport-Security", value => s"max-age=$value; includeSubDomains",
+          seconds =>
+            `Strict-Transport-Security`(seconds, includeSubDomains = true)),
+        ("Set-Cookie", value => s"session=example; Max-Age=$value; Path=/",
+          seconds =>
+            `Set-Cookie`(HttpCookie("session", "example", maxAge = Some(seconds), path = Some("/")))),
+        ("Retry-After", value => value, `Retry-After`(_)))
+
+      for ((label, fieldValue, expectedHeader) <- fields) {
+        s"preserve the value of $label" in {
+          for ((value, seconds) <- values) {
+            val expected = expectedHeader(seconds)
+            val input = fieldValue(value)
+            withClue(s"$label: $input: ") {
+              HttpHeader.parse(expected.name, input) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+              pekko.http.javadsl.model.HttpHeader.parse(expected.name, input) shouldBe expected
+            }
+          }
+        }
+      }
+    }
+
     "Allow" in {
       "Allow: " =!= Allow()
       "Allow: GET, PUT" =!= Allow(GET, PUT)

@@ -592,8 +592,10 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def ws(c: Char) = rule { c ~ OWS }
   def ws(s: String) = rule { s ~ OWS }
 
-  // parses a potentially long series of digits and extracts its Long value capping at Int.MaxValue in case of overflows
+  // RFC 9111 §1.2.2: leading zeros do not count toward the magnitude of a delta-seconds value.
+  // Skip them without copying, but leave one digit for the bounded capture when the value is zero.
   def longNumberCappedAtIntMaxValue = rule {
+    zeroOrMore('0' ~ &(DIGIT)) ~
     capture((1 to 11).times(DIGIT)) ~> (s => math.min(s.toLong, Int.MaxValue)) ~ zeroOrMore(DIGIT) ~ OWS
   }
 
