@@ -75,7 +75,7 @@ public class WSEchoTestClientApp {
       CompletionStage<List<String>> result =
           Http.get(system)
               .singleWebSocketRequest(
-                  WebSocketRequest.create("ws://echo.websocket.org"), echoClient, materializer)
+                  WebSocketRequest.create("wss://echo.websocket.org"), echoClient, materializer)
               .second();
 
       List<String> messages = result.toCompletableFuture().get(10, TimeUnit.SECONDS);

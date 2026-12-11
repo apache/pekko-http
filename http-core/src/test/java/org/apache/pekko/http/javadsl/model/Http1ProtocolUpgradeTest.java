@@ -58,10 +58,9 @@ class Http1ProtocolUpgradeTest {
     ActorSystem system = ActorSystem.create("http1-protocol-upgrade-java");
     try {
       // #typed-custom-http1-upgrade
-      ServerBuilder builder =
-          Http.get(system)
-              .newServerAt(
-                  "127.0.0.1", 0, List.of(Http1UpgradeProtocol.create("example-java", "3")));
+      Iterable<? extends Http1UpgradeProtocol> protocols =
+          List.of(Http1UpgradeProtocol.create("example-java", "3"));
+      ServerBuilder builder = Http.get(system).newServerAt("127.0.0.1", 0, protocols);
       // #typed-custom-http1-upgrade
       // #accept-custom-http1-upgrade
       Function<? super HttpRequest, Flow<ByteString, ByteString, NotUsed>> handler =

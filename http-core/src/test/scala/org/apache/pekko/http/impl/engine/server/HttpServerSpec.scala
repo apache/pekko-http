@@ -587,6 +587,34 @@ class HttpServerSpec extends PekkoSpec(
       }
     }
 
+    "publish ordered Connection options on an ordinary HTTP/1.1 request" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        // Let the parser consume both Connection fields before finishing the empty line in a separate chunk.
+        send(ByteString("GET /hello HTTP/1.1\r\nHost: example.com\r\n" +
+          "Connection: keep-alive\r\nUpgrade: example-protocol\r\nConnection: Upgrade\r\n\r"))
+        send(ByteString("\n"))
+        val request = expectRequest()
+        request.headers.collect { case connection: Connection => connection.tokens } shouldBe
+        Seq(Seq("keep-alive", "Upgrade"))
+        request.headers.map(_.lowercaseName).filter(name => name == "connection" || name == "upgrade") shouldBe
+        Seq("connection", "upgrade")
+        request.attribute(AttributeKeys.webSocketUpgrade) shouldBe None
+        simpleResponse()
+
+        // The next request on the same connection has one field line.
+        send("""GET /next HTTP/1.1
+               |Host: example.com
+               |Connection: keep-alive
+               |
+               |""")
+        val next = expectRequest()
+        next.uri.path shouldBe Uri.Path("/next")
+        next.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+        simpleResponse()
+      } finally shutdownBlueprint()
+    })
+
     "write the entire chunked response before closing when the application asks to close" in
     assertAllStagesStopped(new TestSetup {
       send("""GET /stream HTTP/1.1
