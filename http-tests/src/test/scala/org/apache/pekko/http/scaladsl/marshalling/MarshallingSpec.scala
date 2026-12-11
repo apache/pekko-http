@@ -17,10 +17,13 @@ import java.nio.charset.StandardCharsets
 
 import scala.collection.immutable
 import scala.collection.immutable.ListMap
+import scala.concurrent.Await
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpCharsets._
@@ -133,6 +136,62 @@ class MarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll w
     "eitherMarshaller should enable marshalling of Either[A, B]" in {
       marshal[Either[Array[Char], String]](Right("right")) shouldEqual HttpEntity("right")
       marshal[Either[Array[Char], String]](Left("left".toCharArray)) shouldEqual HttpEntity("left")
+    }
+  }
+
+  "Response negotiation" - {
+    "run the selected fixed marshaller when vendor parameter values differ only by case" in {
+      val vendor = MediaType.customBinary("application", "vnd.example", MediaType.NotCompressible)
+      def fixed(version: String): ToResponseMarshaller[Unit] = {
+        val ct = vendor.withParams(Map("version" -> version)).toContentType
+        Marshaller.withFixedContentType[Unit, HttpResponse](ct)(_ =>
+          HttpResponse(entity = HttpEntity(ct, ByteString(version))))
+      }
+      implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(fixed("A"), fixed("a"))
+      val http = Http()
+      val binding =
+        Await.result(http.newServerAt("127.0.0.1", 0).bind(req => Marshal(()).toResponseFor(req)), 5.seconds)
+      try {
+        val request = HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/",
+          headers = RawHeader("Accept", "application/vnd.example; version=a") :: Nil)
+        val entity = Await.result(http.singleRequest(request).flatMap(_.entity.toStrict(5.seconds)), 10.seconds)
+        entity.contentType.mediaType.params shouldBe Map("version" -> "a")
+        entity.data shouldBe ByteString("a")
+      } finally Await.result(binding.unbind(), 5.seconds)
+    }
+
+    "keep the winning open-charset media type and the negotiated charset" in {
+      val text = MediaType.customWithOpenCharset("text", "vnd.example")
+      def open(version: String): ToResponseMarshaller[Unit] = {
+        val mt = text.withParams(Map("version" -> version))
+        Marshaller.withOpenCharset[Unit, HttpResponse](mt) { (_, charset) =>
+          HttpResponse(entity = HttpEntity(mt.withCharset(charset), ByteString(version)))
+        }
+      }
+      implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(open("A"), open("a"))
+      val request = HttpRequest().withHeaders(
+        Accept(MediaRange(text.withParams(Map("version" -> "a")))),
+        `Accept-Charset`(HttpCharsetRange(`ISO-8859-1`)))
+      val entity = marshalToResponse((), request).entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.mediaType.params shouldBe Map("version" -> "a")
+      entity.contentType.charsetOption shouldBe Some(`ISO-8859-1`)
+      entity.data shouldBe ByteString("a")
+    }
+
+    "keep registration order for equally acceptable fixed and open alternatives" in {
+      val mt = `text/plain`
+      val ct = mt.withCharset(`UTF-8`)
+      val fixed = Marshaller.withFixedContentType[Unit, HttpResponse](ct)(_ =>
+        HttpResponse(entity = HttpEntity(ct, ByteString("fixed"))))
+      val open = Marshaller.withOpenCharset[Unit, HttpResponse](mt) { (_, charset) =>
+        HttpResponse(entity = HttpEntity(mt.withCharset(charset), ByteString("open")))
+      }
+      def body(first: ToResponseMarshaller[Unit], second: ToResponseMarshaller[Unit]): ByteString = {
+        implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(first, second)
+        marshalToResponse((), HttpRequest()).entity.asInstanceOf[HttpEntity.Strict].data
+      }
+      body(open, fixed) shouldBe ByteString("open")
+      body(fixed, open) shouldBe ByteString("fixed")
     }
   }
 
