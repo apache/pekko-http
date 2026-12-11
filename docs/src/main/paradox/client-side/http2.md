@@ -133,12 +133,16 @@ already dispatched on the old one: a request left without a response receives th
 The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
 connection completion deadline applies.
 
-On a direct connection, a graceful `GOAWAY` stops new request admission. While accepted work drains,
+On a direct connection, a graceful `GOAWAY` stops new request admission. While admitted responses drain,
 the client can keep the request input open so that stopping admission alone does not cut off a coupled
-response consumer. If a dispatched request is left without a final response, the direct connection
-still reports a connection-level failure. An application that couples entity consumption to that
-response stream can have its body processing interrupted by the failure. The drain deadline and
-explicit cancellation of the response stream or entity still apply.
+response consumer. A request already pulled from that input but not admitted to an HTTP/2 stream can
+be discarded without a response or a request-specific error. The response stream can therefore complete
+normally even when a request has no response.
+
+An admitted request left without final headers can still fail the connection's response stream, even if
+its initial `HEADERS` were still queued locally when retirement began. An application that couples
+entity consumption to the response stream can have its body processing interrupted by the failure.
+The drain deadline and explicit cancellation of the response stream or entity still apply.
 
 ### Adapting streaming responses
 
@@ -147,9 +151,10 @@ Complete the adapter's header result once, then hand off its entity as a separat
 completion, cancellation, or failure does not deliver a second response. Cancelling an entity stops
 consuming it; discarding it instead reads and drops its bytes.
 
-Connection retirement is not a request outcome. For a direct connection, settle only the callers still
-waiting for final headers when the outer response stream terminates. Keep entity consumption separate
-from that stream if a connection-level failure must not cancel work that already has a response.
+Connection retirement is not a request outcome. For a direct connection, settle any callers still
+waiting for final headers when the outer response stream terminates, including on normal completion.
+Keep entity consumption separate from that stream if a connection-level failure must not cancel work
+that already has a response.
 The managed client's `502 Bad Gateway` for a request without a response still carries its request
 association, but does not prove the request was unprocessed.
 
