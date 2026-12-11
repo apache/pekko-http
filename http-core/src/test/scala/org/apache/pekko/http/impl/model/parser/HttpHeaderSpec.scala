@@ -73,7 +73,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "validate leap-second calendar limits for Date and Retry-After" in {
+  "validate leap-second calendar limits for Date, Retry-After, and Expires" in {
     def assertRejected(name: String, value: String): Unit =
       withClue(s"$name: $value: ") {
         HttpHeader.parse(name, value) match {
@@ -97,7 +97,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
       "Sat, 31 Dec 2016 23:59:61 GMT")
     for {
-      name <- Seq("Date", "Retry-After")
+      name <- Seq("Date", "Retry-After", "Expires")
       value <- invalidLeapSeconds
     } assertRejected(name, value)
 
