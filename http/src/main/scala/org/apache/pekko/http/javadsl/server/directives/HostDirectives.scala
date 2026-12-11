@@ -29,7 +29,7 @@ import pekko.http.scaladsl.server.{ Directives => D }
 abstract class HostDirectives extends AttributeDirectives {
 
   /**
-   * Extracts the hostname part of the Host request header value.
+   * Extracts the host name from the request URI's authority, without the port.
    */
   def extractHost(inner: JFunction[String, Route]): Route = RouteAdapter {
     D.extractHost { host => inner.apply(host).delegate }

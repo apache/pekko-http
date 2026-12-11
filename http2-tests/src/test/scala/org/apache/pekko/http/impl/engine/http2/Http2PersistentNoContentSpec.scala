@@ -19,22 +19,25 @@ package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
 
+import scala.annotation.tailrec
 import scala.concurrent.Future
 
 import org.apache.pekko
+import pekko.http.impl.engine.http2.Http2Protocol.{ Flags, FrameType }
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{
   AttributeKey,
   HttpEntity,
+  HttpMethods,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
   StatusCodes
 }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
-import pekko.stream.testkit.scaladsl.StreamTestKit
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, Tcp }
+import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit.TestProbe
 import pekko.util.ByteString
@@ -102,6 +105,107 @@ class Http2PersistentNoContentSpec extends PekkoSpecWithMaterializer with ScalaF
         input.sendComplete()
         network.fromNet.sendComplete()
         output.expectComplete()
+      }
+    }
+
+    "accept representation lengths on HEAD and 304 responses and reuse the same TCP connection" in
+    StreamTestKit.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val (bound, connections) = Tcp().bind(host, 0).toMat(TestSink[Tcp.IncomingConnection]())(Keep.both).run()
+      val binding = bound.futureValue
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[HttpResponse]()
+      val path = "/cached"
+      val entityTag = "\"cached\""
+      val representationHeaders = Seq(RawHeader("content-length", "5"), RawHeader("etag", entityTag))
+      val body = ByteString("hello")
+
+      def sendRequest(id: Int, request: HttpRequest): Unit =
+        input.sendNext(request.addAttribute(requestId, RequestId(id)))
+
+      def readBody(response: HttpResponse, id: Int): ByteString = {
+        response.attribute(requestId) shouldBe Some(RequestId(id))
+        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue
+      }
+
+      class Peer extends Http2FrameHpackSupport {
+        val outgoing = TestPublisher.probe[ByteString]()
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+
+        def expectRequest(streamId: Int, method: String): Seq[(String, String)] = {
+          @tailrec def readHeaderBlock(): ByteString = {
+            val frame = expectFrameHeader()
+            val payload = expectBytes(frame.payloadLength)
+            if (frame.frameType == FrameType.WINDOW_UPDATE && frame.streamId == 0) readHeaderBlock()
+            else {
+              frame.frameType shouldBe FrameType.HEADERS
+              frame.streamId shouldBe streamId
+              frame.flags shouldBe (Flags.END_HEADERS | Flags.END_STREAM)
+              payload
+            }
+          }
+          val fields = decodeHeaders(readHeaderBlock())
+          fields should contain(":method" -> method)
+          fields should contain(":path" -> path)
+          fields
+        }
+
+        def sendResponse(streamId: Int, status: String, bytes: ByteString): Unit = {
+          sendHEADERS(streamId, endStream = false, RawHeader(":status", status) +: representationHeaders)
+          sendDATA(streamId, endStream = true, bytes)
+        }
+      }
+
+      try {
+        val flow = Http().connectionTo(host).toPort(binding.localAddress.getPort)
+          .managedPersistentHttp2WithPriorKnowledge()
+        Source.fromPublisher(input).via(flow).runWith(Sink.fromSubscriber(output))
+
+        connections.request(1)
+        output.request(3)
+        sendRequest(1, HttpRequest(method = HttpMethods.HEAD, uri = path))
+        val accepted = connections.expectNext()
+        val peer = new Peer
+        accepted.handleWith(Flow.fromSinkAndSource(peer.sink, Source.fromPublisher(peer.outgoing)))
+        try {
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.expectRequest(1, "HEAD")
+          peer.sendFrame(FrameEvent.SettingsFrame(Nil))
+          peer.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          sendRequest(2, HttpRequest(uri = path, headers = List(RawHeader("if-none-match", entityTag))))
+          peer.expectRequest(3, "GET") should contain("if-none-match" -> entityTag)
+
+          // RFC 9110 section 8.6 and RFC 9113 section 8.1.1: this length describes the
+          // representation a GET would carry, not the content-free HEAD or 304 response.
+          peer.sendResponse(3, "304", ByteString.empty)
+          peer.sendResponse(1, "200", ByteString.empty)
+
+          val responses = Seq(output.expectNext(), output.expectNext()).map(r => r.status -> r).toMap
+          responses.keySet shouldBe Set(StatusCodes.OK, StatusCodes.NotModified)
+          readBody(responses(StatusCodes.OK), 1) shouldBe ByteString.empty
+          readBody(responses(StatusCodes.NotModified), 2) shouldBe ByteString.empty
+
+          // The same accepted socket must receive another request, not a replacement connection.
+          sendRequest(3, HttpRequest(uri = path))
+          peer.expectRequest(5, "GET")
+          peer.sendResponse(5, "200", body)
+          val get = output.expectNext()
+          get.status shouldBe StatusCodes.OK
+          readBody(get, 3) shouldBe body
+
+          input.sendComplete()
+          output.expectComplete()
+        } finally {
+          try peer.outgoing.sendComplete()
+          finally peer.plainDataProbe.cancel()
+        }
+      } finally {
+        try output.cancel()
+        finally binding.unbind().futureValue
       }
     }
   }
