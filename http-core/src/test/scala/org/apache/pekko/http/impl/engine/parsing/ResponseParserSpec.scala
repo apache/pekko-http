@@ -53,6 +53,22 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
   s"The response parsing logic should (mode: $mode)" should {
     "properly parse" should {
 
+      "round up a Retry-After leap second in a 503 response without changing Date" in new Test {
+        val input = """HTTP/1.1 503 Service Unavailable
+          |Date: Sat, 31 Dec 2016 23:59:60 GMT
+          |Retry-After: Sat, 31 Dec 2016 23:59:60 GMT
+          |Content-Length: 0
+          |
+          |"""
+        collectBlocking(rawParse(GET, prep(input))) match {
+          case Seq(Right(response)) =>
+            response.status shouldBe ServiceUnavailable
+            response.header[Date] shouldBe Some(Date(DateTime(2016, 12, 31, 23, 59, 59)))
+            response.header[`Retry-After`] shouldBe Some(`Retry-After`(DateTime(2017, 1, 1)))
+          case other => fail(s"Expected one parsed response, got $other")
+        }
+      }
+
       "status reason: normalize standard status reasons containing non-line-ending controls" in new Test {
         val controls = (0 to 31).filterNot(Set(9, 10, 13)) :+ 127
         controls.foreach { code =>
@@ -266,6 +282,19 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD,
           HttpResponse(NotFound).addAttribute(AttributeKeys.representationContentLength, 0L))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      if (mode == "CRLF") {
+        "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
+          """HTTP/1.0 200 OK
+            |Content-Length: 0
+            |Connection: example-a
+            |Connection: keep-alive
+            |
+            |""" should parseTo(
+            HttpResponse(headers = List(Connection("example-a")), protocol = `HTTP/1.0`))
+          closeAfterResponseCompletion shouldEqual Seq(false)
+        }
       }
 
       "a response with one header, a body, but no Content-Length header" in new Test {

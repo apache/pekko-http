@@ -314,6 +314,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "publish ordered Connection options on an ordinary HTTP/1.1 response" in Utils.assertAllStagesStopped(
+        new TestSetup {
+          try {
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |X-Between: ordinary
+                           |Connection: example-option
+                           |Content-Length: 5
+                           |
+                           |hello""")
+
+            val response = expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.headers.collect { case connection: Connection => connection.tokens } shouldBe
+            Seq(Seq("keep-alive", "example-option"))
+            response.headers.map(_.lowercaseName) shouldBe Seq("connection", "x-between")
+            response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data shouldBe ByteString("hello")
+
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |Content-Length: 0
+                           |
+                           |""")
+            val next = expectResponse()
+            next.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+            next.entity.isKnownEmpty shouldBe true
+          } finally {
+            netOutSub.cancel()
+            responsesSub.cancel()
+          }
+        })
+
       "has a response with a chunked entity and Connection: close" in new TestSetup {
         sendStandardRequest()
 
@@ -1466,6 +1500,78 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    def withPendingStatus(settings: ClientConnectionSettings, allowsEntity: Boolean): ClientConnectionSettings = {
+      val pending = StatusCodes.custom(199, "Pending", "", isSuccess = false, allowsEntity = allowsEntity)
+      settings.withParserSettings(settings.parserSettings.withCustomStatusCodes(pending))
+    }
+
+    "wait for the final HTTP/1.1 response after a registered informational status" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = false)
+
+      val timeout = 3.seconds.dilated
+      requestsSub.sendNext(HttpRequest(method = HEAD, uri = "/report"))
+      expectWireData(
+        """HEAD /report HTTP/1.1
+          |Host: example.com
+          |User-Agent: pekko-http/test
+          |
+          |""")
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |X-Progress: preparing
+          |
+          |HTTP/1.1 200 OK
+          |Content-Length: 8
+          |
+          |""")
+
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.headers.exists(_.is("x-progress")) shouldBe false
+      headResponse.entity.contentLengthOption shouldEqual Some(8L)
+      headResponse.entity.dataBytes.runWith(Sink.seq).awaitResult(timeout) shouldBe empty
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Length: 5
+          |
+          |ready""")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("ready")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    "read the final HTTP/1.1 body after a registered informational status that allows an entity" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = true)
+
+      sendStandardRequest()
+      // The registered entity policy does not change the framing of a 1xx response.
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |
+          |HTTP/1.1 202 Accepted
+          |Content-Length: 4
+          |
+          |done""")
+
+      val response = expectResponse()
+      response.status shouldEqual StatusCodes.Accepted
+      val timeout = 3.seconds.dilated
+      response.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("done")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
     "reuse a connection after a HEAD response with chunked transfer metadata" in new TestSetup {
       val timeout = 3.seconds.dilated
       requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD, uri = "/report"))
@@ -1498,29 +1604,43 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
-    for ((token, body, advertised) <- List(("HEAD", "", Some(5L)), ("head", "hello", None))) {
-      s"interpret the case-sensitive custom method token '$token' on an HTTP/1.1 response" in new TestSetup {
-        requestsSub.sendNext(HttpRequest(method = HttpMethod.custom(token)))
-        expectWireData(
-          s"""$token / HTTP/1.1
-             |Host: example.com
-             |User-Agent: pekko-http/test
-             |Content-Length: 0
-             |
-             |""")
-        sendWireData(ByteString(s"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n$body"))
+    "preserve the advertised HEAD length across real HTTP/1.1 TCP" in StreamTestKit.assertAllStagesStopped {
+      val replies = Vector(
+        ("absent", StatusCodes.OK, Option.empty[Long]),
+        ("zero", StatusCodes.OK, Some(0L)),
+        ("positive", StatusCodes.NotFound, Some(27L)),
+        ("no-content", StatusCodes.NoContent, None))
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 4096))
+        .take(1)
+        .map { bytes =>
+          val (_, status, advertised) =
+            replies.find { case (path, _, _) => bytes.utf8String.startsWith(s"HEAD /$path HTTP/1.1\r\n") }
+              .getOrElse(fail("Expected one of the configured HEAD requests"))
+          val length = advertised.fold("")(value => s"Content-Length: $value\r\n")
+          // Even when Content-Length is present, a HEAD response has no body.
+          ByteString(s"HTTP/1.1 ${status.intValue} ${status.reason}\r\nConnection: close\r\n$length\r\n")
+        }
+      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).awaitResult(3.seconds.dilated)
 
-        val response = expectResponse()
-        response.status shouldEqual StatusCodes.OK
-        response.attribute(AttributeKeys.representationContentLength) shouldEqual advertised
-        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated) shouldEqual
-        ByteString(body)
+      try {
+        val http = pekko.http.scaladsl.Http()(system)
+        for ((path, status, advertised) <- replies) {
+          val client = http.outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort)
+          val response = Source.single(HttpRequest(HEAD, uri = s"/$path"))
+            .via(client).runWith(Sink.head).awaitResult(3.seconds.dilated)
 
-        requestsSub.sendComplete()
-        netOut.expectComplete()
-        closeNetworkInput()
-        responses.expectComplete()
-      }
+          response.status shouldBe status
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.attribute(AttributeKeys.representationContentLength) shouldBe advertised
+          response.entity.contentLengthOption shouldBe Some(advertised.getOrElse(0L))
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated) shouldBe
+          ByteString.empty
+          val javaResponse: pekko.http.javadsl.model.HttpResponse = response
+          javaResponse.getAttribute(pekko.http.javadsl.model.AttributeKeys.representationContentLength) shouldBe
+          java.util.Optional.ofNullable(advertised.map(Long.box).orNull)
+        }
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
     }
 
     List(

@@ -13,50 +13,54 @@
 
 package org.apache.pekko.http.impl.engine.ws
 
-import java.net.InetSocketAddress
-import java.util.{ Optional, Random }
+import java.io.BufferedInputStream
+import java.net.{ InetSocketAddress, ServerSocket }
+import java.nio.charset.StandardCharsets.US_ASCII
+import java.security.MessageDigest
 import java.util.concurrent.TimeoutException
 import java.util.zip.{ Deflater, Inflater }
+import java.util.{ Base64, Optional, Random }
 
-import com.typesafe.config.ConfigFactory
+import scala.concurrent.duration._
+import scala.concurrent.{ Future, Promise }
+import scala.util.Using
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ActorSystem
+import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
+import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
+import pekko.http.impl.util._
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, WebSocketRequest => JavaWebSocketRequest }
 import pekko.http.javadsl.{ Http => JavaHttp }
 import pekko.http.scaladsl.ClientTransport
-import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
-import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
-import pekko.http.scaladsl.model.ws.{ InvalidUpgradeResponse, WebSocketUpgradeResponse }
-import pekko.stream.{ ClosedShape, Materializer, SystemMaterializer }
-import pekko.stream.TLSProtocol._
-
-import scala.concurrent.{ Future, Promise }
-import scala.concurrent.duration._
-import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.headers.{
   Connection,
-  `Sec-WebSocket-Extensions`,
-  `Sec-WebSocket-Key`,
-  `Sec-WebSocket-Protocol`,
-  `Sec-WebSocket-Version`,
-  `User-Agent`,
   Host,
   HttpOrigin,
   Origin,
   ProductVersion,
   RawHeader,
-  WebSocketExtension
+  WebSocketExtension,
+  `Sec-WebSocket-Extensions`,
+  `Sec-WebSocket-Key`,
+  `Sec-WebSocket-Protocol`,
+  `Sec-WebSocket-Version`,
+  `User-Agent`
 }
 import pekko.http.scaladsl.model.ws._
+import pekko.http.scaladsl.model.ws.{ InvalidUpgradeResponse, WebSocketUpgradeResponse }
 import pekko.http.scaladsl.model.{ HttpHeader, Uri }
+import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl._
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber, Utils }
-import pekko.util.ByteString
+import pekko.stream.{ ClosedShape, Materializer, SystemMaterializer }
 import pekko.testkit._
-import pekko.http.impl.util._
+import pekko.util.ByteString
+
+import com.typesafe.config.ConfigFactory
 
 class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.websocket.log-frames = on") {
   "The client-side WebSocket implementation should" should {
@@ -524,6 +528,92 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    for (useJava <- List(false, true)) {
+      val api = if (useJava) "Java" else "Scala"
+      s"deliver the final message before an empty peer Close over TCP through the $api client" in
+      Utils.assertAllStagesStopped {
+        val timeout = 3.seconds.dilated
+        val host = "127.0.0.1"
+        Using.resource(new ServerSocket) { listener =>
+          listener.bind(new InetSocketAddress(host, 0))
+          listener.setSoTimeout(timeout.toMillis.toInt)
+          val target = s"ws://$host:${listener.getLocalPort}/ws"
+          val incoming = TestSubscriber.probe[Message]()
+          val finish = Promise[Option[Message]]()
+          val sink = Sink.fromSubscriber(incoming)
+          val source = Source.future(finish.future).mapConcat(_.toList)
+          val isValidUpgrade =
+            if (useJava) {
+              val handler =
+                Flow.fromSinkAndSource(sink.contramap[JavaMessage](_.asScala), source.map[JavaMessage](m => m))
+              val upgrade = JavaHttp.get(system).webSocketClientFlow(JavaWebSocketRequest.create(target))
+                .asScala.joinMat(handler)(Keep.left).run()
+              () => scala.jdk.javaapi.FutureConverters.asScala(upgrade).awaitResult(timeout).isValid
+            } else {
+              val (upgrade, _) = Http(system).singleWebSocketRequest(
+                WebSocketRequest(target), Flow.fromSinkAndSource(sink, source))
+              () => upgrade.awaitResult(timeout).isInstanceOf[ValidUpgrade]
+            }
+
+          try Using.resource(listener.accept()) { peer =>
+              peer.setSoTimeout(timeout.toMillis.toInt)
+              val input = new BufferedInputStream(peer.getInputStream)
+              val output = peer.getOutputStream
+              val headers = new StringBuilder
+              val endOfHeaders = "\r\n\r\n"
+              while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+                val next = input.read()
+                withClue("reading the client opening handshake: ") { next should be >= 0 }
+                headers.append(next.toChar)
+              }
+              headers.endsWith(endOfHeaders) shouldBe true
+              val keyHeader = "Sec-WebSocket-Key:"
+              val key = headers.result().linesIterator
+                .find(_.regionMatches(true, 0, keyHeader, 0, keyHeader.length))
+                .map(_.drop(keyHeader.length).trim)
+                .getOrElse(fail("The client opening handshake did not contain a WebSocket key"))
+              // Construct the fixture's RFC 6455 handshake independently of the production client's validator.
+              val accept = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1")
+                .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(US_ASCII)))
+              output.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+              s"Sec-WebSocket-Accept: $accept\r\n\r\n").getBytes(US_ASCII))
+              isValidUpgrade() shouldBe true
+
+              // RFC 6455 §5.5.1: an unmasked Text("x") followed by a Close with no status; TCP may split the bytes.
+              output.write(ByteString(0x81, 0x01, 0x78, 0x88, 0x00).toArray)
+              val text = incoming.requestNext().asTextMessage.asScala.toStrict(timeout).awaitResult(timeout)
+              text.text shouldBe "x"
+              incoming.request(1).expectComplete()
+              finish.success(None)
+
+              val header = input.readNBytes(2)
+              header.length shouldBe 2
+              (header(0) & 0xFF) shouldBe 0x88
+              (header(1) & 0x80) shouldBe 0x80
+              val length = header(1) & 0x7F
+              length should be <= 125
+              val mask = input.readNBytes(4)
+              mask.length shouldBe 4
+              val payload = input.readNBytes(length)
+              payload.length shouldBe length
+              // RFC 6455 §7.4.1: the local no-status value (1005) is never transmitted.
+              if (length != 0) {
+                length should be >= 2
+                val status = (((payload(0) ^ mask(0)) & 0xFF) << 8) | ((payload(1) ^ mask(1)) & 0xFF)
+                status shouldBe 1000
+              }
+
+              // Keep the socket open until after application completion and the client's masked Close.
+              peer.shutdownOutput()
+              input.read() shouldBe -1
+            }
+          finally {
+            val _ = finish.trySuccess(None)
+          }
+        }
+      }
+    }
+
     "retain the peer's Close reply when the client has opted into a custom completion Close" in {
       withCompletionCloseConnection { client =>
         client.open(client.startScalaRequest(optIn = true))
@@ -771,6 +861,40 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
         sendWSFrame(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
         expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+      }
+    }
+
+    "deliver a message after an upgrade with split Connection response fields" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            sendWireData("""HTTP/1.1 101 Switching Protocols
+                           |Upgrade: websocket
+                           |Sec-WebSocket-Accept: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=
+                           |Connection: keep-alive
+                           |Server: pekko-http/test
+                           |Connection: upgrade
+                           |
+                           |""")
+            val upgrade = response.futureValue
+            upgrade shouldBe a[ValidUpgrade]
+            val responseHeaders = upgrade.response.headers
+            val connectionTokens = responseHeaders.collect { case header: Connection => header.tokens }
+            connectionTokens shouldBe List(Seq("keep-alive", "upgrade"))
+            val expectedRelativeOrder = List("sec-websocket-accept", "connection", "server")
+            val headerNames = responseHeaders.map(_.lowercaseName)
+            headerNames.filter(expectedRelativeOrder.contains) shouldBe expectedRelativeOrder
+            sendWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            messagesIn.expectNext(TextMessage("hello"))
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+            closeNetworkInput()
+          }
+        }
       }
     }
 
