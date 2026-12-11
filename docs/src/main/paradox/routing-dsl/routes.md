@@ -54,6 +54,54 @@ function to be used with a `bindAndHandleXXX` call from the @ref[Core Server API
 Note: There is also an implicit conversion from @scala[@scaladoc[Route](org.apache.pekko.http.scaladsl.server.index#Route=org.apache.pekko.http.scaladsl.server.RequestContext=%3Escala.concurrent.Future[org.apache.pekko.http.scaladsl.server.RouteResult])]@java[@javadoc[Route](org.apache.pekko.http.javadsl.server.Route)] to @apidoc[Flow[HttpRequest, HttpResponse, Unit]] defined in the
 @apidoc[RouteResult] companion, which relies on `Route.toFlow`.
 
+## Binding a route with its runtime context
+
+Use `newContextualServerAt` and `bindWithHandlerFactory` when the route's initial request context should use the
+builder's materializer. The ordinary `newServerAt` and `ServerBuilder` API are unchanged.
+This includes the outer default exception and rejection handlers, not just the inner route. To also
+choose where the route is invoked, pass a @scala[`ExecutionContext`]@java[`Executor`].
+
+@@@ div { .group-scala }
+
+```scala
+val builder = Http().newContextualServerAt("127.0.0.1", 8080).withMaterializer(materializer)
+builder.bindWithHandlerFactory(Route.handlerFactory(route))
+// Or select the route executor explicitly:
+builder.bindWithHandlerFactory(applicationExecutionContext, Route.handlerFactory(route))
+```
+
+A pre-converted handler or flow, including one from the implicit route conversions, keeps the
+context chosen by that conversion. Those conversions continue to behave the same as
+`Route.toFunction` and `Route.toFlow`.
+
+@@@
+
+@@@ div { .group-java }
+
+```java
+ContextualServerBuilder builder = Http.get(system).newContextualServerAt("127.0.0.1", 8080)
+    .withMaterializer(materializer);
+builder.bindWithHandlerFactory(route.handlerFactory());
+// Or select the route executor explicitly:
+builder.bindWithHandlerFactory(applicationExecutor, route.handlerFactory());
+```
+
+The existing `builder.bind(route)` already supplies the builder's materializer to a Java route and
+does not add an execution step.
+
+@@@
+
+When converting a route independently of a server builder, pass both resources explicitly with
+@scala[`Route.toFunctionOn(route, materializer, applicationExecutionContext)`]@java[`route.functionOn(system, materializer, applicationExecutor)`].
+The returned handler schedules route entry on the supplied executor. Use the factory forms above
+when the server builder already owns this choice; combining both forms would schedule entry twice.
+
+The no-executor form uses the configured materializer's execution context in the request context and does not add
+a scheduling step to the handler. The explicit-executor form submits each invocation to the chosen
+executor and exposes it to route directives. It does not move transport I/O, change explicitly chosen
+dispatchers inside the route, or take ownership of the materializer or executor. See
+@ref[Contextual handler binding](../server-side/low-level-api.md#contextual-handler-binding) for custom framework adapters.
+
 <a id="requestcontext"></a>
 ## RequestContext
 
