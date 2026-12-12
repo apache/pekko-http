@@ -1643,6 +1643,45 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       } finally binding.unbind().awaitResult(3.seconds.dilated)
     }
 
+    "isolate HEAD metadata on a reused HTTP/1.1 socket" in StreamTestKit.assertAllStagesStopped {
+      val observed = TestProbe()
+      val ok = "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 4096))
+        .take(2)
+        .zipWithIndex
+        .map { case (bytes, index) =>
+          val line = bytes.utf8String.takeWhile(_ != '\r')
+          // The index starts at zero for each accepted socket.
+          observed.ref ! (index -> line)
+          if (line.startsWith("HEAD "))
+            ByteString(ok + "Content-Length: 27\r\n\r\n")
+          else
+            ByteString(ok + "Content-Length: 3\r\nConnection: close\r\n\r\nabc")
+        }
+      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).awaitResult(3.seconds.dilated)
+      try {
+        val address = binding.localAddress
+        val client = pekko.http.scaladsl.Http()(system).outgoingConnection(address.getHostString, address.getPort)
+        val responses = Source(List(HttpRequest(HEAD, uri = "/info"), HttpRequest(GET, uri = "/body")))
+          .via(client)
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map { body =>
+              (response.status, response.attribute(AttributeKeys.representationContentLength),
+                response.entity.contentLengthOption, body)
+            }
+          }
+          .completionTimeout(3.seconds.dilated)
+          .runWith(Sink.seq).awaitResult(5.seconds.dilated)
+
+        observed.expectMsg(0L -> "HEAD /info HTTP/1.1")
+        observed.expectMsg(1L -> "GET /body HTTP/1.1")
+        responses shouldBe Seq(
+          (StatusCodes.OK, Some(27L), Some(27L), ByteString.empty),
+          (StatusCodes.OK, None, Some(3L), ByteString("abc")))
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
+    }
+
     List(
       ("without Content-Length", StatusCodes.OK, Option.empty[Long]),
       ("with zero Content-Length", StatusCodes.OK, Some(0L)),
