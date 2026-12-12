@@ -53,7 +53,7 @@ import pekko.http.scaladsl.model.{
 import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.{ Attributes, Inlet, SinkShape }
-import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, Tcp }
 import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -336,6 +336,45 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       client.requests.expectCancellation()
     }
 
+    "deliver an accepted response and send reciprocal GOAWAY before TCP EOF" in assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val peer = Promise[Transport]()
+      val binding = Await.result(Tcp().bind(host, 0, halfClose = true).to(Sink.foreach { connection =>
+          val _ = peer.trySuccess(connection.handleWith(decodedPeer(settings)))
+        }).run(), 3.seconds)
+      val clientSettings =
+        settings.mapHttp2Settings(_.withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+      val client = Http().connectionTo(host).toPort(binding.localAddress.getPort)
+        .withClientConnectionSettings(clientSettings).http2WithPriorKnowledge()
+      val (requests, responses) = TestSource[HttpRequest]().via(client).toMat(TestSink[HttpResponse]())(Keep.both).run()
+      try {
+        responses.request(1)
+        requests.sendNext(HttpRequest(uri = "/tcp-drain"))
+        val transport = Await.result(peer.future, 3.seconds)
+        try {
+          val id = transport.startForRequest("/tcp-drain")
+          transport.peer.sendNext(retire(id))
+          transport.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+          val response = responses.expectNext()
+          response.status shouldBe StatusCodes.OK
+          val body = response.entity.dataBytes.runWith(TestSink[ByteString]())
+          body.request(1)
+          val payload = ByteString("accepted")
+          transport.peer.sendNext(DataFrame(id, endStream = true, payload))
+          body.expectNext(payload)
+          body.expectComplete()
+          // The body and the frame are observed independently; only GOAWAY-before-EOF is a wire ordering.
+          // Keep the peer writable so EOF comes from the client rather than the fixture.
+          expectReciprocalGoAwayBeforeClose(transport.wire)
+          responses.expectComplete()
+        } finally transport.peer.sendComplete()
+      } finally {
+        requests.sendComplete()
+        responses.cancel()
+        val _ = Await.result(binding.unbind(), 3.seconds)
+      }
+    }
+
     "drain a coupled direct response during graceful retirement without an unanswered request" in
     assertAllStagesStopped {
       val connections = TestProbe()
@@ -613,24 +652,27 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
 
   private def request(path: String): HttpRequest = HttpRequest(uri = s"https://example.invalid$path")
 
+  private def decodedPeer(settings: ClientConnectionSettings): Flow[ByteString, ByteString, Transport] = {
+    val parser = HttpHeaderParser(settings.parserSettings, system.log)
+    val http2 = settings.http2Settings
+    val frames = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
+    Http2Blueprint.hpackCoding(parser, settings.parserSettings, http2.maxHeaderListSize)
+      .atop(Http2Blueprint.framing(system.log, http2.maxFrameSize))
+      .reversed
+      .joinMat(frames)(Keep.right)
+      .mapMaterializedValue { case (wire, peer) => new Transport(wire, peer, decodedRequestPath = true) }
+  }
+
   // Exercise the public connection builder and the full byte stack; only the peer transport is in memory.
   private def publicHttp2Connection(connections: TestProbe) = {
     val transport = new ClientTransport {
       override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
           implicit system: ActorSystem): Flow[ByteString, ByteString, Future[OutgoingConnection]] = {
-        val parser = HttpHeaderParser(settings.parserSettings, system.log)
-        val http2 = settings.http2Settings
-        val frames = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-        Http2Blueprint.hpackCoding(parser, settings.parserSettings, http2.maxHeaderListSize)
-          .atop(Http2Blueprint.framing(system.log, http2.maxFrameSize))
-          .reversed
-          .joinMat(frames)(Keep.right)
-          .mapMaterializedValue {
-            case (wire, peer) =>
-              connections.ref ! new Transport(wire, peer, decodedRequestPath = true)
-              val address = InetSocketAddress.createUnresolved(host, port)
-              Future.successful(OutgoingConnection(new InetSocketAddress("127.0.0.1", 0), address))
-          }
+        decodedPeer(settings).mapMaterializedValue { peer =>
+          connections.ref ! peer
+          val address = InetSocketAddress.createUnresolved(host, port)
+          Future.successful(OutgoingConnection(new InetSocketAddress("127.0.0.1", 0), address))
+        }
       }
     }
     val clientSettings = settings.withTransport(transport)
