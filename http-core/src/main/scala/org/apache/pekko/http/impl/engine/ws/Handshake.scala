@@ -206,7 +206,9 @@ private[http] object Handshake {
         subprotocol.map(p => `Sec-WebSocket-Protocol`(Seq(p))).toList :::
         List(UpgradeHeader, ConnectionUpgradeHeader, accept) :::
         extensionHeaders :::
-        List(new WebSocketUpgradeResponseHeader(WebSocket.framing.join(frameHandler), accept))
+        List(new WebSocketUpgradeResponseHeader(
+          WebSocket.framing(settings.maxInboundFramePayloadLength).join(frameHandler),
+          accept))
 
       HttpResponse(StatusCodes.SwitchingProtocols, responseHeaders)
     }
