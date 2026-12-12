@@ -337,12 +337,20 @@ final class EventStreamParserOversizedSpec extends AsyncWordSpec with Matchers w
         }
     }
 
-    "count preserved empty data lines toward max-event-size" in {
-      val input = ByteString("data:\ndata:x\ndata:y\n\ndata:z\n\n")
+    "preserve an empty truncated event even when ordinary heartbeats are filtered" in {
+      val input = ByteString("data:\n\nevent:x\n\nevent:x\ndata:y\n\ndata:z\n\n")
       Source.single(input)
-        .via(EventStreamParser(64, 12, emitEmptyEvents = false, OversizedSseStrategy.Truncate))
+        .via(EventStreamParser(64, 9, emitEmptyEvents = false, OversizedSseStrategy.Truncate))
         .runWith(Sink.seq)
-        .map(_ shouldBe Vector(ServerSentEvent("\nx"), ServerSentEvent("z")))
+        .map(_ shouldBe Vector(ServerSentEvent("", eventType = Some("x")), ServerSentEvent("z")))
+    }
+
+    "count empty data fields within the event budget, including a data field without a colon" in {
+      val input = ByteString("data\ndata:x\ndata:y\n\ndata:\ndata:\ndata:y\n\ndata:z\n\n")
+      Source.single(input)
+        .via(EventStreamParser(64, 10, emitEmptyEvents = false, OversizedSseStrategy.Truncate))
+        .runWith(Sink.seq)
+        .map(_.map(_.data) shouldBe Vector("\nx", "\n", "z"))
     }
 
     "send oversized SSE events to dead letters and continue processing with DeadLetter strategy (max-event-size)" in {

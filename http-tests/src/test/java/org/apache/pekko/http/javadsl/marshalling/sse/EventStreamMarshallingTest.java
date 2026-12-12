@@ -56,7 +56,7 @@ public class EventStreamMarshallingTest extends JUnitJupiterRouteTest {
         new ServerSentEvent() {
           @Override
           public String getData() {
-            return "first\r second";
+            return "first\r\n second";
           }
 
           @Override
@@ -78,7 +78,7 @@ public class EventStreamMarshallingTest extends JUnitJupiterRouteTest {
     final TestRouteResult result = testRoute(route).run(GET("/"));
     result.assertMediaType(TEXT_EVENT_STREAM);
     result.assertEquals(
-        ByteString.fromString("data:first\ndata:  second\nevent:news\nid:42\n\n"),
+        ByteString.fromString("data:first\r\ndata: second\nevent:news\nid:42\n\n"),
         result.entityBytes(),
         "Custom events must not require a cast to the Scala model");
   }
