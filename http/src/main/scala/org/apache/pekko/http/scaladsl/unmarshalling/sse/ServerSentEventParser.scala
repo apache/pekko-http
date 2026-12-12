@@ -46,8 +46,10 @@ private object ServerSentEventParser {
 
     private var _size = 0
 
-    def appendData(value: String): Unit = {
-      _size += 5 + value.length
+    def appendData(value: String): Unit = appendData(value, Data.length + 1)
+
+    def appendData(value: String, prefixLength: Int): Unit = {
+      _size += prefixLength + value.length
       data :+= value
     }
 
@@ -71,6 +73,10 @@ private object ServerSentEventParser {
 
     def hasData: Boolean =
       data.nonEmpty
+
+    // A single empty data field is a heartbeat; two empty fields already represent a newline.
+    def shouldEmit(emitEmptyEvents: Boolean): Boolean =
+      hasData && (emitEmptyEvents || data.size > 1 || data.head.nonEmpty)
 
     def size: Int =
       _size
@@ -165,19 +171,20 @@ private final class ServerSentEventParser(
           }
           builder.reset()
         } else if (line.isEmpty) { // An event is terminated with a new line. Complete what has been collected and publish.
-          if (builder.hasData) { // Events without data are ignored according to the spec
+          if (builder.shouldEmit(emitEmptyEvents)) {
             val event = builder.build()
             push(out, event)
           } else pull(in)
           builder.reset()
         } else { // Size is under limit. keep building event
           line match {
-            case Id                                                    => builder.setId("")
-            case Field(Data, data) if data.nonEmpty || emitEmptyEvents => builder.appendData(data)
-            case Field(EventType, t) if t.nonEmpty                     => builder.setType(t)
-            case Field(Id, id)                                         => builder.setId(id)
-            case Field(Retry, s @ PosInt(r)) if r >= 0                 => builder.setRetry(r, s.length)
-            case _                                                     => // ignore according to spec
+            case Id                                    => builder.setId("")
+            case Data                                  => builder.appendData("", Data.length)
+            case Field(Data, data)                     => builder.appendData(data)
+            case Field(EventType, t) if t.nonEmpty     => builder.setType(t)
+            case Field(Id, id)                         => builder.setId(id)
+            case Field(Retry, s @ PosInt(r)) if r >= 0 => builder.setRetry(r, s.length)
+            case _                                     => // ignore according to spec
           }
           pull(in)
         }

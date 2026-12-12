@@ -20,7 +20,11 @@ package scaladsl
 package unmarshalling
 package sse
 
+import scala.concurrent.Future
+
 import org.apache.pekko
+import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.model.{ HttpEntity, HttpRequest, HttpResponse, MediaTypes }
 import pekko.http.scaladsl.model.sse.ServerSentEvent
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.util.ByteString
@@ -84,6 +88,36 @@ final class EventStreamParserCrlfSpec extends AsyncWordSpec with Matchers with B
           .via(EventStreamParser(maxLineSize, maxEventSize))
           .runWith(Sink.seq)
           .map(_ shouldBe Vector(ServerSentEvent("line1\nline2\nline3")))
+      }
+
+      "preserve empty data fields across HTTP chunks and apply the heartbeat policy after assembly" in {
+        val chunks = List(
+          ByteString(": comment\r\n\r\n\r\ndata\r\n\r\ndata:\r\n\r\nda"),
+          ByteString("ta\r\ndata: first\r\ndata:\r\ndata: second\r\ndata\r\n\r\n"),
+          ByteString("data:\r\ndata\r\n\r\ndata: next\r\n\r\n"),
+          ServerSentEvent("tail\n\nend").encode)
+        val http = Http()
+        http.newServerAt("127.0.0.1", 0).bindSync { _ =>
+          HttpResponse(entity = HttpEntity.Chunked.fromData(MediaTypes.`text/event-stream`, Source(chunks)))
+        }.flatMap { binding =>
+          def read(emitEmpty: Boolean) =
+            Source.single(HttpRequest())
+              .via(http.outgoingConnection("127.0.0.1", binding.localAddress.getPort))
+              .flatMapConcat(_.entity.dataBytes)
+              .via(EventStreamParser(maxLineSize, maxEventSize, emitEmptyEvents = emitEmpty))
+              .map(_.data)
+              .runWith(Sink.seq)
+
+          val nonempty = Vector("\nfirst\n\nsecond\n", "\n", "next", "tail\n\nend")
+          val checked = for {
+            filtered <- read(emitEmpty = false)
+            all <- read(emitEmpty = true)
+          } yield {
+            filtered shouldBe nonempty
+            all shouldBe (Vector("", "") ++ nonempty)
+          }
+          checked.transformWith(result => binding.unbind().flatMap(_ => Future.fromTry(result)))
+        }
       }
 
       "ignore comment lines with CRLF endings" in {
