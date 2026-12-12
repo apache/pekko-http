@@ -19,10 +19,17 @@ package org.apache.pekko.http.scaladsl.settings
 
 import java.time.temporal.ChronoUnit
 
-import org.apache.pekko
-import pekko.http.javadsl
-import pekko.testkit.PekkoSpec
+import com.typesafe.config.{ ConfigException, ConfigFactory }
 
+import org.apache.pekko
+import pekko.actor.ActorSystem
+import pekko.http.javadsl
+import pekko.http.scaladsl.{ ClientTransport, Http }
+import pekko.stream.scaladsl.Flow
+import pekko.testkit.PekkoSpec
+import pekko.util.ByteString
+
+import scala.concurrent.Future
 import scala.concurrent.duration._
 
 class Http2ClientSettingsSpec extends PekkoSpec {
@@ -55,6 +62,95 @@ class Http2ClientSettingsSpec extends PekkoSpec {
       val settings = Http2ClientSettings(config)
       settings.exposeZeroLengthResponseTrailers should ===(true)
       settings.getExposeZeroLengthResponseTrailers should ===(true)
+    }
+  }
+
+  "Http2ClientSettings send-goaway-on-graceful-close" should {
+    val path = "pekko.http.client.http2.send-goaway-on-graceful-close"
+
+    "only use the disabled default for an omitted key in a direct Config" in {
+      val config = system.settings.config.withoutPath(path)
+      config.hasPathOrNull(path) shouldBe false
+      Http2ClientSettings(config).sendGoAwayOnGracefulClose shouldBe false
+
+      val enabled = ConfigFactory.parseString(s"$path = on").withFallback(config)
+      Http2ClientSettings(enabled).sendGoAwayOnGracefulClose shouldBe true
+    }
+
+    "reject an explicitly null or wrongly typed option in a direct Config" in {
+      val defaults = system.settings.config
+      val nullValue = ConfigFactory.parseString(s"$path = null").withFallback(defaults)
+      val wrongType = ConfigFactory.parseString(s"$path = [true]").withFallback(defaults)
+      intercept[ConfigException.Null] { Http2ClientSettings(nullValue) }
+      intercept[ConfigException.WrongType] { Http2ClientSettings(wrongType) }
+    }
+
+    "default to false and accept an explicit opt-in" in {
+      Http2ClientSettings(system).sendGoAwayOnGracefulClose shouldBe false
+      Http2ClientSettings("pekko.http.client.http2.send-goaway-on-graceful-close = on")
+        .sendGoAwayOnGracefulClose shouldBe true
+    }
+
+    "set and read the option through the Java API" in {
+      val settings: javadsl.settings.Http2ClientSettings = Http2ClientSettings(system)
+      val enabled = settings.withSendGoAwayOnGracefulClose(true)
+      enabled.getSendGoAwayOnGracefulClose shouldBe true
+      enabled.withSendGoAwayOnGracefulClose(false).getSendGoAwayOnGracefulClose shouldBe false
+    }
+
+    "pass the opt-in to the transport through both direct connection builders" in {
+      val observed = Vector.newBuilder[(String, Int, Boolean)]
+      val transport = new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] = {
+          val _ = observed += ((host, port, settings.http2Settings.sendGoAwayOnGracefulClose))
+          Flow[ByteString].mapMaterializedValue(_ => fail("The builder must not materialize the transport"))
+        }
+      }
+
+      val scalaDefaults = ClientConnectionSettings(system).withTransport(transport)
+      val scalaSettings = scalaDefaults.mapHttp2Settings(_.withSendGoAwayOnGracefulClose(true))
+      val _ = Http().connectionTo("scala.example").toPort(8443).withClientConnectionSettings(scalaSettings).http2()
+
+      val javaDefaults = javadsl.settings.ClientConnectionSettings.create(system)
+        .withTransport(javadsl.ClientTransport.fromScala(transport))
+      val javaSettings = javaDefaults.withHttp2Settings(
+        javaDefaults.getHttp2Settings.withSendGoAwayOnGracefulClose(true))
+      val _ = javadsl.Http.get(system).connectionTo("java.example").toPort(8443)
+        .withClientConnectionSettings(javaSettings).http2()
+
+      observed.result() shouldBe Vector(("scala.example", 8443, true), ("java.example", 8443, true))
+      scalaDefaults.http2Settings.sendGoAwayOnGracefulClose shouldBe false
+      javaDefaults.getHttp2Settings.getSendGoAwayOnGracefulClose shouldBe false
+    }
+
+    "preserve the setting and its value semantics across ordinary copies" in {
+      val defaults = Http2ClientSettings(system)
+      val enabled = defaults.withSendGoAwayOnGracefulClose(true)
+      val copied = enabled.withMaxConcurrentStreams(17)
+      copied.sendGoAwayOnGracefulClose shouldBe true
+      copied.maxConcurrentStreams shouldBe 17
+      enabled shouldBe defaults.withSendGoAwayOnGracefulClose(true)
+      enabled.hashCode shouldBe defaults.withSendGoAwayOnGracefulClose(true).hashCode
+      enabled.withSendGoAwayOnGracefulClose(false) shouldBe defaults
+    }
+
+    "retain internal settings when opting in or out" in {
+      val first = new Http2InternalClientSettings {}
+      val second = new Http2InternalClientSettings {}
+      val defaults = Http2ClientSettings(system).withInternalSettings(first)
+      val enabled = defaults.withSendGoAwayOnGracefulClose(true)
+      enabled.internalSettings shouldBe Some(first)
+      enabled.withSendGoAwayOnGracefulClose(false).internalSettings shouldBe Some(first)
+      val replaced = enabled.withInternalSettings(second)
+      replaced.sendGoAwayOnGracefulClose shouldBe true
+      replaced.internalSettings shouldBe Some(second)
+      replaced.withSendGoAwayOnGracefulClose(false).internalSettings shouldBe Some(second)
+
+      val copied = enabled.asInstanceOf[Http2ClientSettings.Http2ClientSettingsImpl]
+        .copy(internalSettings = Some(second))
+      copied.sendGoAwayOnGracefulClose shouldBe true
+      copied.internalSettings shouldBe Some(second)
     }
   }
 

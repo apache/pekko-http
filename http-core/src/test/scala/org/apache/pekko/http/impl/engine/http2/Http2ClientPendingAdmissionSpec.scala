@@ -31,6 +31,7 @@ import pekko.actor.Cancellable
 import pekko.event.{ Logging, LoggingAdapter }
 import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
+  GoAwayFrame,
   ParsedHeadersFrame,
   PingFrame,
   Setting,
@@ -38,7 +39,7 @@ import pekko.http.impl.engine.http2.FrameEvent.{
   SettingsFrame
 }
 import pekko.http.impl.engine.http2.Http2ClientPendingAdmissionSpec.CompletionRegistrationScheduler
-import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
+import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
@@ -46,12 +47,20 @@ import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, HttpResponse, StatusCodes, Uri }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
-import pekko.stream.{ AbruptTerminationException, Attributes, Materializer, Outlet, SourceShape }
-import pekko.stream.scaladsl.{ Flow, Keep, Source }
+import pekko.stream.{
+  AbruptTerminationException,
+  ActorAttributes,
+  Attributes,
+  Materializer,
+  Outlet,
+  QueueOfferResult,
+  SourceShape
+}
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, OutHandler }
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
-import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestProbe }
+import pekko.testkit.{ CallingThreadDispatcher, EventFilter, ExplicitlyTriggeredScheduler, TestProbe }
 import pekko.util.ByteString
 
 object Http2ClientPendingAdmissionSpec {
@@ -88,7 +97,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       pekko.actor.provider = local
       pekko.daemonic = on
       pekko.scheduler.implementation = "${classOf[CompletionRegistrationScheduler].getName}"
-      # Use direct termination because this suite intentionally never advances scheduler time.
+      # Use direct termination: the scheduler only advances when a test explicitly moves the clock.
       pekko.coordinated-shutdown.run-by-actor-system-terminate = off
       pekko.coordinated-shutdown.run-by-jvm-shutdown-hook = off
       """) {
@@ -96,7 +105,84 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
   private val waitLimit = 5.seconds
 
   "An HTTP/2 client" should {
-    "resume a parked request after the first response body completes at a fixed peer limit" in assertAllStagesStopped {
+    "keep an admitted request alive until its registered graceful-close deadline" in assertAllStagesStopped {
+      val timeout = new FiniteDuration(17L, TimeUnit.SECONDS)
+      val scheduler = system.scheduler.asInstanceOf[CompletionRegistrationScheduler]
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(
+        _.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize)
+          .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize)
+          .withPingInterval(Duration.Zero).withCompletionTimeout(timeout).withSendGoAwayOnGracefulClose(true))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val demux = Http2Blueprint.clientDemux(settings.http2Settings, parser)
+      val parse = ResponseParsing.parseResponse(parser.createShallowCopy(), settings.parserSettings, Attributes.none)
+      val render = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering())
+
+      val frames = new LinkedBlockingQueue[FrameEvent]()
+      val response = Promise[HttpResponse]()
+      val wireEnd = Promise[(Long, Thread)]()
+      val responseEnd = Promise[(Long, Thread)]()
+      def recordEnd(result: Promise[(Long, Thread)])(event: scala.util.Try[Done]): Unit = {
+        val _ = result.complete(event.map(_ => (scheduler.currentTimeMs, Thread.currentThread())))
+      }
+      def nextFrame(): FrameEvent = {
+        val frame = frames.poll(waitLimit.toMillis, TimeUnit.MILLISECONDS)
+        assert(frame ne null, "no outgoing frame")
+        frame
+      }
+
+      val testMat = Materializer(system)
+      val wire = Flow[FrameEvent].map { frame => frames.put(frame); frame }.to(Sink.onComplete(recordEnd(wireEnd)))
+      val transport = Flow.fromSinkAndSourceMat(wire, Source.queue[FrameEvent](8))(Keep.right)
+      val (app, peer) = Source.fromGraph(new DemandObservedRequests(settings, system.log))
+        .viaMat(demux.joinMat(transport)(Keep.right))(Keep.both)
+        .map(parse).map { r =>
+          val _ = response.success(r); r
+        }
+        .to(Sink.onComplete(recordEnd(responseEnd)))
+        .withAttributes(ActorAttributes.dispatcher(CallingThreadDispatcher.Id)).run()(testMat)
+
+      try {
+        nextFrame() shouldBe a[SettingsFrame]
+        peer.offer(SettingsFrame(Nil)) shouldBe QueueOfferResult.Enqueued
+        nextFrame() shouldBe SettingsAckFrame(Nil)
+        peer.offer(SettingsAckFrame(Nil)) shouldBe QueueOfferResult.Enqueued
+        app.expectPull()
+        awaitWitness(app.deliver(HttpRequest(uri = Uri("https://witness.invalid/first")), false))
+        val firstId = expectRequest(nextFrame(), "/first")
+        app.expectPull()
+        val start = scheduler.currentTimeMs
+        scheduler.observingRegistration(timeout) { armed =>
+          awaitWitness(app.deliver(HttpRequest(uri = Uri("https://witness.invalid/remaining")), true))
+          awaitWitness(armed)
+        }
+        expectRequest(nextFrame(), "/remaining") should be > firstId
+        nextFrame() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
+
+        // Both streams are admitted. One still finishes normally just before the boundary.
+        scheduler.timePasses(timeout - 1.milli)
+        val bytes = ByteString("abc")
+        val ordinary = render(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, bytes))
+          .addAttribute(Http2.streamId, firstId))
+        peer.offer(ordinary.initialHeaders) shouldBe QueueOfferResult.Enqueued
+        val body = awaitWitness(response.future).entity.dataBytes.runFold(ByteString.empty)(_ ++ _)(testMat)
+        peer.offer(DataFrame(firstId, endStream = true, payload = bytes)) shouldBe QueueOfferResult.Enqueued
+        awaitWitness(body) shouldBe bytes
+        val marker = ByteString("boundary")
+        peer.offer(PingFrame(ack = false, data = marker)) shouldBe QueueOfferResult.Enqueued
+        nextFrame() shouldBe PingFrame(ack = true, data = marker)
+
+        // Fused terminal callbacks, not asynchronous subscriber notifications, stamp virtual time.
+        // The due timer and both callbacks must run on the thread advancing the clock.
+        val expectedEnd = (start + timeout.toMillis, Thread.currentThread())
+        EventFilter.info(start = "Timeout: Peer didn't finish in-flight requests.", occurrences = 1).intercept {
+          scheduler.timePasses(1.milli)
+          awaitWitness(wireEnd.future) shouldBe expectedEnd
+          awaitWitness(responseEnd.future) shouldBe expectedEnd
+        }
+      } finally testMat.shutdown()
+    }
+
+    def resumeParkedRequest(sendGoAway: Boolean): Unit = assertAllStagesStopped {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
       val settings = ClientConnectionSettings(system).mapHttp2Settings { h2 =>
         // Keep standard windows so the one-byte response does not emit window updates.
@@ -104,6 +190,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
           .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize)
           .withPingInterval(Duration.Zero)
           .withCompletionTimeout(completionMarker)
+          .withSendGoAwayOnGracefulClose(sendGoAway)
       }
       (settings.http2Settings.completionTimeout eq completionMarker) shouldBe true
 
@@ -167,6 +254,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
 
         val secondId = expectRequest(wire.expectNext(), "/second")
         (secondId > firstId) shouldBe true
+        if (sendGoAway) wire.expectNext() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
         val second = renderResponse(HttpResponse(status = StatusCodes.NoContent).addAttribute(Http2.streamId, secondId))
         second.initialHeaders.endStream shouldBe true
         peer.sendNext(second.initialHeaders)
@@ -180,6 +268,12 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         responses.cancel()
       }
     }
+
+    "resume a parked request after the first response body completes at a fixed peer limit" in
+    resumeParkedRequest(sendGoAway = false)
+
+    "send graceful GOAWAY after the last parked request headers" in
+    resumeParkedRequest(sendGoAway = true)
 
     "retire a parked entity after its connection materializer has stopped" in {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)

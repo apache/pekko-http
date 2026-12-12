@@ -189,6 +189,33 @@ decision with the user's policy before installing the combined callback.
 The field names and values passed to a custom policy are the outbound values; the policy
 does not change their representation or normalization.
 
+## Graceful close on a direct connection
+
+A connection created by `http2()` or `http2WithPriorKnowledge()` can notify the server when the application
+has finished sending requests. This is off by default. Enable it with
+`pekko.http.client.http2.send-goaway-on-graceful-close = on` in your configuration.
+To opt in for a single connection, pass the updated client connection settings to the builder:
+
+Scala
+:   @@snip[Http2Spec.scala](/docs/src/test/scala/docs/http/scaladsl/Http2Spec.scala) { #clientGracefulClose }
+
+Java
+:   @@snip[Http2Test.java](/docs/src/test/java/docs/http/javadsl/Http2Test.java) { #clientGracefulClose }
+
+Complete the request source normally when it has no more requests, for example by completing its materialized
+`SourceQueue`. The client queues one graceful HTTP/2 GOAWAY, after the HEADERS of any already-pulled request
+that is waiting for peer stream capacity. The existing `completion-timeout` starts when the request source
+completes; waiting for capacity does not extend it. Continue consuming the response stream and entities
+until requests already in flight finish.
+
+The GOAWAY `Last-Stream-ID` is `0`: it refers to streams opened by the server, not to this client's requests.
+The client disables server push, so it has no server-initiated streams to report. A later error GOAWAY does
+not increase this boundary ([RFC 9113 §6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8)).
+
+Cancelling the response stream or failing the request source does not trigger a graceful `GOAWAY(NO_ERROR)`.
+Existing failure handling, which can send an error GOAWAY, is unchanged. This setting does not apply to
+the managed persistent connection builders or configure how the client handles a peer's GOAWAY.
+
 ## Request-response ordering
 
 For HTTP/2 connections the responses are not guaranteed to arrive in the same order that the requests were emitted to

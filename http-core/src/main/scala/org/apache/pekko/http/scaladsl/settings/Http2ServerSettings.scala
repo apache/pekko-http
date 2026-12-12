@@ -584,6 +584,19 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   def completionTimeout: FiniteDuration
   def withCompletionTimeout(timeout: FiniteDuration): Http2ClientSettings = copy(completionTimeout = timeout)
 
+  /**
+   * Whether to send GOAWAY on normal request source completion for a direct HTTP/2 connection.
+   * In-flight requests can still complete within [[completionTimeout]]. Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  def sendGoAwayOnGracefulClose: Boolean = self.gracefulGoAwayEnabled
+
+  /** @since 2.1.0 */
+  override def withSendGoAwayOnGracefulClose(enabled: Boolean): Http2ClientSettings =
+    if (enabled == sendGoAwayOnGracefulClose) this
+    else copy(gracefulGoAwayEnabled = enabled)
+
   def baseConnectionBackoff: FiniteDuration
   def withBaseConnectionBackoff(backoff: FiniteDuration): Http2ClientSettings = copy(baseConnectionBackoff = backoff)
 
@@ -701,7 +714,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       internalSettings: Option[Http2InternalClientSettings],
       outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
       override val exposeZeroLengthResponseTrailers: Boolean,
-      sendAsteriskOptionsEnabled: Boolean)
+      sendAsteriskOptionsEnabled: Boolean,
+      gracefulGoAwayEnabled: Boolean)
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -754,7 +768,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, None, false, false)
+        internalSettings, None, false, false, false)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -785,7 +799,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
         internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled)
+        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled,
+        gracefulGoAwayEnabled = this.gracefulGoAwayEnabled)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -812,14 +827,15 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
           this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled): Http2ClientSettingsImpl =
+        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled,
+        gracefulGoAwayEnabled: Boolean = this.gracefulGoAwayEnabled): Http2ClientSettingsImpl =
       new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
         requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
         persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
         baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled)
+        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled, gracefulGoAwayEnabled)
   }
 
   private[http] object Http2ClientSettingsImpl
@@ -881,7 +897,10 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None, // no possibility to configure internal settings with config
       outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
-      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options")
+      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options"),
+      // A directly supplied Config can omit this opt-in; explicit invalid values still fail.
+      gracefulGoAwayEnabled = c.hasPathOrNull("send-goaway-on-graceful-close") &&
+        c.getBoolean("send-goaway-on-graceful-close")
     )
   }
 }
