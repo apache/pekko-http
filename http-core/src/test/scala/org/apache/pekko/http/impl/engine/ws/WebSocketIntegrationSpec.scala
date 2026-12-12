@@ -341,27 +341,17 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
 
     "send a Close reply before ending its TCP output without waiting for the close timeout" in
     Utils.assertAllStagesStopped {
-      checkPeerInitiatedClose(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true)) { input =>
-        // Unmasked final Close with status 1000 and no reason.
-        val close = ByteString(0x88, 0x02, 0x03, 0xE8)
-        ByteString(input.readNBytes(close.length)) shouldBe close
-      }
+      checkNormalCloseReply(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true))
     }
 
     "reply to a client Close without a status before ending its TCP output" in Utils.assertAllStagesStopped {
       // RFC 6455 §§5.3 and 5.5.1: the client still sends a mask key for a zero-length Close payload.
       val close = WSTestUtils.frameHeader(Protocol.Opcode.Close, length = 0L, fin = true,
         mask = Some(scala.util.Random.nextInt()))
-      checkPeerInitiatedClose(close) { input =>
-        // RFC 6455 §§5.5.1 and 7.4.1: an empty reply is legal, but 1005 must not go on the wire.
-        // Accept an empty reply or Pekko HTTP's normal 1000 reply, both final and unmasked.
-        val header = ByteString(input.readNBytes(2))
-        header should (be(ByteString(0x88, 0x00)).or(be(ByteString(0x88, 0x02))))
-        if (header(1) == 2) ByteString(input.readNBytes(2)) shouldBe ByteString(0x03, 0xE8)
-      }
+      checkNormalCloseReply(close)
     }
 
-    def checkPeerInitiatedClose(clientClose: ByteString)(checkReply: BufferedInputStream => Unit): Unit = {
+    def checkNormalCloseReply(clientClose: ByteString): Unit = {
       val timeout = 3.seconds.dilated
       // Make the close timeout much longer than the socket read budget, so it cannot cause the observed EOF.
       val defaults = ServerSettings(system)
@@ -380,7 +370,9 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
           ByteString(input.readNBytes(echo.length)) shouldBe echo
 
           output.write(clientClose.toArray)
-          checkReply(input)
+          // The RFC permits a status-free reply. Pekko HTTP replies with 1000 even when the peer omits the status.
+          val close = ByteString(0x88, 0x02, 0x03, 0xE8)
+          ByteString(input.readNBytes(close.length)) shouldBe close
 
           // The client's write side is still open, so EOF must come from the server.
           input.read() shouldBe -1
