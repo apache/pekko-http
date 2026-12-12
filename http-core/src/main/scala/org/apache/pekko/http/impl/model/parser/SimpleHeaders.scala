@@ -229,7 +229,7 @@ private[parser] trait SimpleHeaders {
     // The shared HTTP-date rule also accepts a bare '0' for compatibility.
     // Skip decimal padding while leaving at least one digit for the bounded parser.
     (zeroOrMore('0' ~ &(CharacterClasses.DIGIT)) ~ `delta-seconds` ~> (RetryAfterDuration(_)) |
-    `HTTP-date`                                                    ~> (RetryAfterDateTime(_))) ~ EOI ~> (`Retry-After`(_))
+    retryAfterDateValue                                            ~> (RetryAfterDateTime(_))) ~ EOI ~> (`Retry-After`(_))
   }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.4

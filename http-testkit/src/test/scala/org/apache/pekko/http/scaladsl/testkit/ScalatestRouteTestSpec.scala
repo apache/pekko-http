@@ -185,6 +185,22 @@ class ScalatestRouteTestSpec extends AnyFreeSpec with Matchers with ScalatestRou
       }
     }
 
+    "passing a synchronous route exception through to the function caller" in {
+      val failure = new IllegalStateException("thrown by the route")
+      val handler = RouteTest.toFunctionPassThroughExceptions(_ => throw failure)
+
+      val thrown = intercept[IllegalStateException](handler(Get()))
+      assert(thrown eq failure)
+    }
+
+    "preserving the route failure in the returned response future" in {
+      val failure = new IllegalStateException("returned by the route")
+      val handler = RouteTest.toFunctionPassThroughExceptions(_ => Future.failed(failure))
+
+      val response = handler(Get())
+      assert(response.failed.futureValue eq failure)
+    }
+
     "fail if testing a HEAD request with ~> and `transparent-head-request = on`" in {
       def runTest(): Unit = Head() ~> complete("Ok") ~> check {}
 

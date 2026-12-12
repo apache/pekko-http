@@ -127,6 +127,18 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      if (mode == "CRLF") {
+        "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
+          """GET / HTTP/1.0
+            |Connection: example-a
+            |Connection: keep-alive
+            |
+            |""" should parseTo(
+            HttpRequest(headers = List(Connection("example-a")), protocol = `HTTP/1.0`))
+          closeAfterResponseCompletion shouldEqual Seq(false)
+        }
+      }
+
       "with 3 headers and a body" in new Test {
         """POST /resource/yes HTTP/1.0
           |User-Agent: curl/7.19.7 xyz
