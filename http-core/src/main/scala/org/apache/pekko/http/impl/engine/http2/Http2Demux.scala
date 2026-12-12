@@ -626,6 +626,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           case None => false
         }
 
+      override def dispatchClientLocalReset(streamId: Int, code: ErrorCode,
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit =
+        if (!isClosed(substreamOut)) failureOutput.foreach { output =>
+          val cause = new Http2Compliance.Http2ProtocolStreamException(streamId, code,
+            s"Locally reset HTTP/2 stream [$streamId] before the final response: $code")
+          val _ = enqueueClientFailure(output(Http2LocalReset(streamId, cause, correlationAttributes)))
+        }
+
       private def enqueueClientFailure(failure: Out): Boolean = {
         queuedFailureResults += 1
         bufferedSubStreamOutput.push(failure)

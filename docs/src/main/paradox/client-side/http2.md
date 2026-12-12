@@ -221,10 +221,13 @@ Send each request together with a caller-defined context. Each result carries th
 even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
 Java uses a `Pair` with an `HttpResponseResult` result.
 
-Before the client receives final response headers, a peer reset produces a failure for that request. If an
-admitted request's upload source fails, the result carries the source's original exception without converting it
-to a peer-reset exception. Both failures carry the original request context. An actual HTTP response, including a
-non-success status such as `429`, is still a response result.
+Admission means the client has opened a stream for the request. Simply submitting a request, or waiting for a
+free stream, does not count. Before final response headers, a local or peer stream reset produces a failure with
+the original context. An upload-source failure retains the original exception. Informational responses do not
+settle the request. While the connection and result outlet remain open, each admitted request that reaches one
+of these outcomes or a final response has one result, delivered on demand. Cancelling the outlet stops delivery.
+
+An actual HTTP response, including a non-success status such as `429`, is still a response result.
 
 After a final response, the client does not emit a second result for that request. Read the response entity
 separately to observe body completion or failure. A connection-level failure can still fail the flow itself.

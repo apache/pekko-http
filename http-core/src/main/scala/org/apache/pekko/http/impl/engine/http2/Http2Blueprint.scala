@@ -75,6 +75,13 @@ private[http2] final case class Http2LocalUploadFailure(
 
 /** INTERNAL API */
 @InternalApi
+private[http2] final case class Http2LocalReset(
+    streamId: Int,
+    cause: Http2Compliance.Http2ProtocolStreamException,
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
+
+/** INTERNAL API */
+@InternalApi
 private[http2] trait ClientResponseBodyRecipient {
   def onBodyNotExposed(): Unit
 }

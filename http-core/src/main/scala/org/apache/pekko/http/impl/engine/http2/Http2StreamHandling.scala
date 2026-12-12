@@ -55,6 +55,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     false
   def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
       correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
+  def dispatchClientLocalReset(streamId: Int, code: ErrorCode, correlationAttributes: Map[AttributeKey[?], ?]): Unit =
+    ()
   def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
@@ -431,11 +433,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
-  def resetStream(streamId: Int, errorCode: ErrorCode): Unit = {
-    // Hand the RST_STREAM to the multiplexer first: closing the last stream can complete the connection once all
-    // outgoing data is flushed, and a frame pushed after that would be lost.
-    multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
-    updateState(streamId, _ => Closed, "resetStream") // force stream to be closed
+  def resetStream(streamId: Int, errorCode: ErrorCode): Unit =
+    updateState(streamId, closeOnLocalReset(_, streamId, errorCode), "resetStream")
+
+  private def closeOnLocalReset(state: StreamState, streamId: Int, code: ErrorCode): StreamState = {
+    // Queue the reset and the result before closing the last stream can complete the outlets or admit a sibling.
+    multiplexer.pushControlFrame(RstStreamFrame(streamId, code))
+    if (isClientResultAware) state match {
+      // Only these states still own a request result. Informational headers leave that ownership intact.
+      case waiting: OpenSendingData =>
+        waiting.cancelSending()
+        dispatchClientLocalReset(streamId, code, waiting.correlationAttributes)
+      case waiting: HalfClosedLocalWaitingForPeerStream =>
+        dispatchClientLocalReset(streamId, code, waiting.correlationAttributes)
+      case sending: Sending => sending.cancelSending() // Final headers already created the result.
+      case _                => // No outstanding result or sender.
+    }
+    Closed
   }
 
   /**
@@ -747,10 +761,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     def increaseWindow(delta: Int): StreamState = {
       if (outStream.increaseWindow(delta)) this
-      else {
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
-        Closed
-      }
+      else closeOnLocalReset(this, outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR)
     }
   }
 

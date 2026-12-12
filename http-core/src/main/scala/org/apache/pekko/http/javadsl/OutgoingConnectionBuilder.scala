@@ -101,8 +101,9 @@ trait OutgoingConnectionBuilder {
 
   /**
    * Opens one TLS HTTP/2 connection and returns final responses and the failures described below with their request contexts.
-   * Results can arrive out of order. Before final response headers, both a peer reset and an admitted request's
-   * upload-source failure can fail that request. An upload failure retains the source's original exception.
+   * Results can arrive out of order. Once the client opens a stream, a local or peer stream reset or an upload
+   * failure before final response headers produces a failure with that request's context. An upload failure retains
+   * the source's original exception. A request waiting for an available stream has not yet been admitted.
    * Requests are not automatically retried.
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
