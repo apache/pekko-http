@@ -33,11 +33,11 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.RequestParsing.parseHeaderPair
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.ContentLength
 import pekko.http.impl.engine.parsing.HttpHeaderParser
-import pekko.http.scaladsl.{ Http, Http2ClientConnection }
+import pekko.http.impl.engine.server.ServerTerminator
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
-import pekko.http.scaladsl.model.http2.{ Http2RetirementTimeoutException, PeerClosedStreamException }
 import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
@@ -62,13 +62,8 @@ import pekko.util.OptionVal
  * INTERNAL API
  */
 @InternalApi
-private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser,
-    observeRetirement: Boolean)
-    extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false,
-      observeRetirement) {
-
-  def this(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser) =
-    this(http2Settings, masterHttpHeaderParser, observeRetirement = false)
+private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+    extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
@@ -269,9 +264,9 @@ private[http2] object ConfigurablePing {
  */
 @InternalApi
 private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
-    initialRemoteSettings: Seq[Setting], upgraded: Boolean, isServer: Boolean, observeRetirement: Boolean = false)
+    initialRemoteSettings: Seq[Setting], upgraded: Boolean, isServer: Boolean)
     extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream],
-      Http2ConnectionControl] {
+      ServerTerminator] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
   val frameOut = Outlet[FrameEvent]("Demux.frameOut")
@@ -291,9 +286,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
   override def createLogicAndMaterializedValue(
-      inheritedAttributes: Attributes): (GraphStageLogic, Http2ConnectionControl) = {
+      inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
-        with GenericOutletSupport with StageLogging with LogHelper with Http2ConnectionControl {
+        with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
       logic =>
 
       import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout }
@@ -320,20 +315,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       private var terminating: Boolean = false
       private var clientReadClosed = false
       private val lastClientStreamId = if (isServer) 0 else ClientStreamIds.last(inheritedAttributes)
-      private val clientRetirement =
-        if (isServer) null
-        else if (observeRetirement) new ClientRetirement
-        else inheritedAttributes.get[ClientRetirement].orNull
-      override def retirementState: ClientRetirement =
-        if (clientRetirement eq null) throw new IllegalStateException("Client retirement observation was not enabled")
-        else clientRetirement
-
-      override def retirement: Future[Http2ClientConnection.Retirement] = retirementState.result
-
+      private val clientRetirement = if (isServer) null else inheritedAttributes.get[ClientRetirement].orNull
       private var retiringClientRequests = false
       private var closingClientStreams = false
       private var unansweredAtReadCompletion = false
-      private var clientPrefinalFailure: Throwable = null
       private var clientResponseAwaitingPull = false
       override def isClientReadClosed: Boolean = clientReadClosed
       private var lastIdBeforeTermination: Int = 0
@@ -378,27 +363,18 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         scheduleOnce(CompletionTimeout, delay)
       }
 
-      private def retirementExpiryCause: Option[Http2RetirementTimeoutException] =
+      private def retirementExpiryCause: Option[ClientRetirement.Timeout] =
         if (clientRetirement eq null) None else clientRetirement.deadlineExpiryCause
 
       private def connectionShutdownCause: Throwable =
         retirementExpiryCause.getOrElse(Http2StreamHandling.ConnectionWasAbortedException)
-
-      private def clientResponseFailureOr(cause: Throwable): Throwable =
-        if (clientPrefinalFailure eq null) cause else clientPrefinalFailure
-
-      private def markOrderedPrefinalResponseFailure(cause: Throwable): Throwable = {
-        if ((cause eq clientPrefinalFailure) && (clientRetirement ne null))
-          clientRetirement.markPrefinalResponseFailure(cause)
-        cause
-      }
 
       def frameOutFinished(): Unit = {
         val cause = connectionShutdownCause
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
-          bufferedSubStreamOutput.fail(clientResponseFailureOr(cause))
+          bufferedSubStreamOutput.fail(cause)
         // make sure we clean up/fail substreams with a custom failure before stage is canceled
         // and substream autoclean kicks in
         shutdownStreamHandling(cause)
@@ -502,17 +478,6 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         // Latch before handling the final headers can reenter the admission machinery.
         if (streamId == lastClientStreamId) retiringClientRequests = true
       }
-
-      override def onClientUploadFailedBeforeFinalHeaders(cause: Throwable): Unit =
-        if (observeRetirement && retiringClientRequests && (clientPrefinalFailure eq null))
-          clientPrefinalFailure = cause
-
-      override def onClientResetBeforeFinalHeaders(reset: RstStreamFrame): Boolean =
-        if (observeRetirement && retiringClientRequests) {
-          if (clientPrefinalFailure eq null)
-            clientPrefinalFailure = new PeerClosedStreamException(reset.streamId, reset.errorCode)
-          true
-        } else false
 
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
         val wasRetiring = retiringClientRequests
@@ -671,13 +636,13 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         completeStage()
       }
 
-      private def abortClientRetirement(cause: Http2RetirementTimeoutException): Unit = {
+      private def abortClientRetirement(cause: ClientRetirement.Timeout): Unit = {
         closingClientStreams = true
         // Headers we already pushed cannot be failed retroactively. An undrained entity is failed separately below.
         if (!isClosed(substreamOut) &&
-          ((clientPrefinalFailure ne null) || hasClientStreamsAwaitingFinalHeaders || unansweredAtReadCompletion ||
+          (hasClientStreamsAwaitingFinalHeaders || unansweredAtReadCompletion ||
           !bufferedSubStreamOutput.buffer.isEmpty))
-          bufferedSubStreamOutput.fail(markOrderedPrefinalResponseFailure(clientResponseFailureOr(cause)))
+          bufferedSubStreamOutput.fail(cause)
         shutdownStreamHandling(cause)
         completeStage()
       }
@@ -687,11 +652,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         if (clientReadClosed) {
           if (!closingClientStreams) {
             if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {
-              if (clientPrefinalFailure ne null) {
-                // Wait for retained entities and the next pull so a failure cannot overtake a pushed response.
-                if (activeStreamCount() == 0 && !clientResponseAwaitingPull)
-                  fail(substreamOut, markOrderedPrefinalResponseFailure(clientPrefinalFailure))
-              } else if (!unansweredAtReadCompletion) complete(substreamOut)
+              if (!unansweredAtReadCompletion) complete(substreamOut)
               // Failing a graph outlet can overtake an element just pushed to it. Let the response advance
               // before failing on more demand; the drain deadline also applies if no further demand arrives.
               else if (!clientResponseAwaitingPull)
@@ -710,13 +671,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           log.debug("Closing connection after all streams are done and all data has been flushed.")
           if (isServer)
             completeStage()
-          else if (clientPrefinalFailure ne null) {
-            if (!isClosed(substreamOut)) {
-              // Stop the wire lanes and use the same ordered response drain as for peer EOF.
-              if (!isClosed(frameIn)) cancel(frameIn)
-              finishClientRead()
-            }
-          } else if (!bufferedSubStreamOutput.completed) {
+          else if (!bufferedSubStreamOutput.completed) {
             cancel(frameIn)
             complete(frameOut)
             // On local retirement the request inlet can still be open. Its cancellation can stop a coupled
@@ -823,7 +778,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           abortClientReadDrain()
         case CompletionTimeout if retiringClientRequests =>
           val cause =
-            if (clientRetirement eq null) new Http2RetirementTimeoutException(completionTimeout)
+            if (clientRetirement eq null) new ClientRetirement.Timeout(completionTimeout)
             else clientRetirement.markDeadlineExpired()
           abortClientRetirement(cause)
         case CompletionTimeout if clientReadClosed =>

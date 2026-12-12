@@ -178,14 +178,7 @@ private[http] object Http2Blueprint {
    */
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] =
-    clientStackWithControl(settings, log, telemetry, connectionScheme, connectionAuthority, observeRetirement = false)
-      .mapMaterializedValue(_ => NotUsed)
-
-  private[http2] def clientStackWithControl(
-      settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
-      connectionScheme: String, connectionAuthority: Uri.Authority, observeRetirement: Boolean)
-      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, Http2ConnectionControl] = {
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
@@ -197,16 +190,9 @@ private[http] object Http2Blueprint {
         frameTypeThrottle(frameTypesForThrottle, http2Settings.frameTypeThrottleCost,
           http2Settings.frameTypeThrottleInterval, http2Settings.frameTypeThrottleBurst)
       else BidiFlow.identity[FrameEvent, FrameEvent]
-    val httpLayer = httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
-    val demux = BidiFlow.fromGraph(new Http2ClientDemux(http2Settings, masterHttpHeaderParser, observeRetirement))
-    val applicationLayer =
-      if (observeRetirement && (telemetry ne NoOpTelemetry)) {
-        DirectRetirementGuard.wrap(telemetry.client).atop(httpLayer).atopMat(demux) { (bind, control) =>
-          bind(control.retirementState)
-          control
-        }
-      } else telemetry.client.atop(httpLayer).atopKeepRight(demux)
-    applicationLayer.atop(
+    telemetry.client.atop(
+      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
+      clientDemux(http2Settings, masterHttpHeaderParser)).atop(
       FrameLogger.logFramesIfEnabled(http2Settings.logFrames)).atop( // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
         http2Settings.hpackPolicyOptions)).atop(

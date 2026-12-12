@@ -93,8 +93,8 @@ private[http2] final class ClientRequestRendering(
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new GraphStageLogic(shape) with InHandler with OutHandler {
-      private val render = new RequestRendering(settings, log, connectionScheme, connectionAuthority,
-        ClientStreamIds.last(inheritedAttributes))
+      private val render = new RequestRendering(settings, log, connectionScheme, connectionAuthority)
+      private val lastStreamId = ClientStreamIds.last(inheritedAttributes)
       private val renderRequest: HttpRequest => Http2SubStream =
         if (settings.http2Settings.exposeZeroLengthResponseTrailers)
           request => {
@@ -109,7 +109,7 @@ private[http2] final class ClientRequestRendering(
       override def onPull(): Unit =
         // A downstream buffer can request again before the demux admits the last rendered stream.
         // Stop allocating, but leave both termination and the retirement result to admission.
-        if (render.hasStreamId) pull(in)
+        if (render.hasStreamId(lastStreamId)) pull(in)
 
       override def onPush(): Unit = {
         val request = grab(in)
@@ -120,7 +120,7 @@ private[http2] final class ClientRequestRendering(
               case Supervision.Stop => failStage(ex)
               // Restarting the rendering operator must not restart physical connection numbering.
               case Supervision.Resume | Supervision.Restart =>
-                if (render.hasStreamId) pull(in)
+                if (render.hasStreamId(lastStreamId)) pull(in)
             }
         }
       }
@@ -131,20 +131,16 @@ private[http2] final class ClientRequestRendering(
 @InternalApi
 private[http2] class RequestRendering(
     settings: ClientConnectionSettings, val log: LoggingAdapter,
-    connectionScheme: String, connectionAuthority: Uri.Authority, lastStreamId: Int)
+    connectionScheme: String = "", connectionAuthority: Uri.Authority = Uri.Authority.Empty)
     extends MessageRendering[HttpRequest] {
-
-  def this(settings: ClientConnectionSettings, log: LoggingAdapter,
-      connectionScheme: String = "", connectionAuthority: Uri.Authority = Uri.Authority.Empty) =
-    this(settings, log, connectionScheme, connectionAuthority, ClientStreamIds.Last)
 
   private val sendAsteriskOptions = settings.http2Settings.sendAsteriskOptions
   private var nextClientStreamId = ClientStreamIds.First.toLong
 
-  def hasStreamId: Boolean = nextClientStreamId <= lastStreamId
+  def hasStreamId(last: Int): Boolean = nextClientStreamId <= last
 
   protected override def nextStreamId(r: HttpRequest): Int =
-    if (hasStreamId) nextClientStreamId.toInt
+    if (hasStreamId(ClientStreamIds.Last)) nextClientStreamId.toInt
     else throw new IllegalStateException("The HTTP/2 client connection has no local stream identifiers left")
 
   override def apply(request: HttpRequest): Http2SubStream = {

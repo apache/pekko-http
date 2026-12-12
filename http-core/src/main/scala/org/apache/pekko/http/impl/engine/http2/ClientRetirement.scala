@@ -22,38 +22,38 @@ import scala.concurrent.duration.{ Deadline, FiniteDuration }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.http.impl.engine.server.ServerTerminator
-import pekko.http.scaladsl.Http2ClientConnection
-import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
 import pekko.stream.Attributes
 
-/** INTERNAL API */
+/** INTERNAL API: the managed connection consumes exactly one outcome per physical connection. */
 @InternalApi
-private[http2] trait Http2ConnectionControl extends ServerTerminator {
-  def retirement: Future[Http2ClientConnection.Retirement]
-  def retirementState: ClientRetirement
+private[http2] object ClientRetirement {
+  sealed trait Outcome
+  case object StreamIdsExhausted extends Outcome
+  case object NotRetired extends Outcome
+
+  final class Timeout(timeout: FiniteDuration)
+      extends java.util.concurrent.TimeoutException(s"HTTP/2 client connection retirement timed out after [$timeout]")
+      with scala.util.control.NoStackTrace
 }
 
 /** INTERNAL API: shared only by the lanes of one physical connection. The codec owns the decision. */
 @InternalApi
 private[http2] final class ClientRetirement extends Attributes.Attribute {
-  private final class Exhaustion(val deadline: Deadline, val timeout: FiniteDuration) {
-    @volatile var prefinalResponseFailure: Throwable = null
-  }
+  private final class Exhaustion(val deadline: Deadline, val timeout: FiniteDuration)
 
-  private val signal = Promise[Http2ClientConnection.Retirement]()
+  private val signal = Promise[ClientRetirement.Outcome]()
   @volatile private var exhaustion: Exhaustion = null
-  @volatile private var expired: Http2RetirementTimeoutException = null
+  @volatile private var expired: ClientRetirement.Timeout = null
 
-  def result: Future[Http2ClientConnection.Retirement] = signal.future
+  def result: Future[ClientRetirement.Outcome] = signal.future
 
   def exhausted(deadline: Deadline, timeout: FiniteDuration): Unit = {
     exhaustion = new Exhaustion(deadline, timeout)
-    val _ = signal.trySuccess(Http2ClientConnection.StreamIdsExhausted)
+    val _ = signal.trySuccess(ClientRetirement.StreamIdsExhausted)
   }
 
   def stopped(): Unit = {
-    val _ = signal.trySuccess(Http2ClientConnection.NotRetired)
+    val _ = signal.trySuccess(ClientRetirement.NotRetired)
   }
 
   def deadline: Option[Deadline] = {
@@ -65,25 +65,14 @@ private[http2] final class ClientRetirement extends Attributes.Attribute {
 
   // The codec and a telemetry boundary may observe the same deadline in either order. Record the
   // cause before closing either lane so the codec can recover it even if telemetry redirects termination.
-  def markDeadlineExpired(): Http2RetirementTimeoutException = synchronized {
+  def markDeadlineExpired(): ClientRetirement.Timeout = synchronized {
     if (expired eq null) {
       val current = exhaustion
       if (current eq null) throw new IllegalStateException("Cannot expire retirement before stream ID exhaustion")
-      expired = new Http2RetirementTimeoutException(current.timeout)
+      expired = new ClientRetirement.Timeout(current.timeout)
     }
     expired
   }
 
-  def deadlineExpiryCause: Option[Http2RetirementTimeoutException] = Option(expired)
-
-  // Published only when the codec selects this exact error as the ordered response-lane terminal.
-  def markPrefinalResponseFailure(cause: Throwable): Unit = {
-    val current = exhaustion
-    if (current ne null) current.prefinalResponseFailure = cause
-  }
-
-  def prefinalResponseFailure: Option[Throwable] = {
-    val current = exhaustion
-    if (current eq null) None else Option(current.prefinalResponseFailure)
-  }
+  def deadlineExpiryCause: Option[ClientRetirement.Timeout] = Option(expired)
 }

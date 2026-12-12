@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2.client
 
 import java.util.concurrent.ThreadLocalRandom
+
 import scala.concurrent.duration.{ Duration, DurationLong, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.{ Failure, Success }
@@ -23,9 +24,7 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.{ ClientRetirement, ClientStreamIds, Http2Demux }
 import pekko.http.scaladsl.Http.OutgoingConnection
-import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
-import pekko.http.scaladsl.model.http2.Http2RetirementTimeoutException
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.TimerGraphStageLogic
@@ -59,11 +58,7 @@ private[http2] object PersistentConnection {
    *  * custom attribute contains internal error information
    */
   def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
-      settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] =
-    managedConnection(connectionFlow, settings, closeRequestLaneOnExhaustion = false)
-
-  private[http2] def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
-      settings: Http2ClientSettings, closeRequestLaneOnExhaustion: Boolean)
+      settings: Http2ClientSettings, closeRequestLaneOnExhaustion: Boolean = false)
       : Flow[HttpRequest, HttpResponse, NotUsed] =
     Flow.fromGraph(new Stage(connectionFlow,
       settings.maxPersistentAttempts match {
@@ -253,8 +248,8 @@ private[http2] object PersistentConnection {
           // Only this physical generation can stop its request lane.
           private val onExhaustion = getAsyncCallback[Unit](_ => retireForExhaustion())
           retirement.result.foreach {
-            case Http2ClientConnection.StreamIdsExhausted => onExhaustion.invoke(())
-            case Http2ClientConnection.NotRetired         =>
+            case ClientRetirement.StreamIdsExhausted => onExhaustion.invoke(())
+            case ClientRetirement.NotRetired         =>
           }(ExecutionContext.parasitic)
 
           responseIn.pull()
@@ -286,7 +281,7 @@ private[http2] object PersistentConnection {
           })
           def onDisconnected(
               cleanResponseCompletion: Boolean = false,
-              retirementTimeout: Option[Http2RetirementTimeoutException] = None): Unit = if (!disconnected) {
+              retirementTimeout: Option[ClientRetirement.Timeout] = None): Unit = if (!disconnected) {
             disconnected = true
             cancelTimer(MaxConnectionAgeReached)
             if (!closeRequestLaneOnExhaustion && exhaustionObserved) cancelTimer(TelemetryDrainDeadline(retirement))

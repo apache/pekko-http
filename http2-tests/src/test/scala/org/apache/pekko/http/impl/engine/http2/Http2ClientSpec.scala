@@ -40,7 +40,6 @@ import pekko.http.impl.util.LogByteStringTools
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.ClientTransport
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.client.RequestBuilding.Post
 import pekko.http.scaladsl.model._
@@ -1073,20 +1072,19 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
       val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
         .atop(BidiFlow.fromFlows(gate, Flow[Http2SubStream]))
-        .atopMat(BidiFlow.fromGraph(new Http2ClientDemux(settings.http2Settings, parser)))(Keep.right)
+        .atop(BidiFlow.fromGraph(new Http2ClientDemux(settings.http2Settings, parser)))
         .addAttributes(Attributes(ClientStreamIds.Limit(1)).and(Attributes(retirement)))
       val requests = TestPublisher.probe[HttpRequest]()
       val responses = TestSubscriber.probe[HttpResponse]()
       val framesIn = TestPublisher.probe[FrameEvent]()
       val framesOut = TestSubscriber.probe[FrameEvent]()
       val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
-      val control = Source.fromPublisher(requests)
-        .viaMat(client.join(peer))(Keep.right)
+      Source.fromPublisher(requests)
+        .via(client.join(peer))
         .to(Sink.fromSubscriber(responses))
         .run()
 
       try {
-        (control.retirement eq retirement.result) shouldBe true
         framesOut.requestNext() shouldBe a[SettingsFrame]
         framesIn.sendNext(SettingsFrame(Nil))
         framesIn.sendNext(SettingsAckFrame(Nil))
@@ -1095,7 +1093,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         requests.sendNext(Get("https://www.example.com/retire"))
         rendered.future.futureValue shouldBe 1
         // The final substream has been rendered, but cannot have entered the demux yet.
-        control.retirement.isCompleted shouldBe false
+        retirement.result.isCompleted shouldBe false
 
         admit.success(())
         val sent = framesOut.requestNext() match {
@@ -1105,7 +1103,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         sent.streamId shouldBe 1
         sent.endStream shouldBe true
         sent.keyValuePairs should contain(":path" -> "/retire")
-        control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+        retirement.result.futureValue shouldBe ClientRetirement.StreamIdsExhausted
 
         framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
           priorityInfo = None, headerParseErrorDetails = None))
