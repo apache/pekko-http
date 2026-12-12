@@ -80,6 +80,10 @@ It is recommended that you use the latest Pekko 1.x release with this release. P
 * Parsing a `Content-Length` header into the model keeps its exact value. A value of 19 digits or more was
   previously replaced with a smaller number, even when it fitted in a `Long`. A value above `Long.MaxValue`
   is now a parsing error ([PR2094](https://github.com/apache/pekko-http/pull/2094))
+* Deflate decoding: a zlib-wrapped `deflate` stream that ends before its compressed data is complete now fails
+  with a `java.util.zip.ZipException` at the end of the input. Previously the truncated input was decoded as far as
+  it went and the stream completed normally. Raw DEFLATE and gzip decoding are unchanged
+  ([PR2096](https://github.com/apache/pekko-http/pull/2096))
 
 ### Bug Fixes
 * Client: handle the framing of empty HTTP/1 `205 Reset Content` responses, so that an empty chunked `205` no
