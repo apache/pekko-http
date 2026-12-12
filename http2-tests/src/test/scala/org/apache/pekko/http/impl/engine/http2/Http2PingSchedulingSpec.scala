@@ -379,6 +379,43 @@ class Http2PingSchedulingSpec extends Http2SpecWithMaterializer("""
         } finally scheduler.resumePending()
       })
 
+    "keep the final retry boundary when a keepalive deadline expires before shutdown".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(1.second))
+
+        sendGet(1, "/accepted")
+        expectGet("/accepted")
+        user.requestIn.request(1)
+        try {
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          network.expectFrame(FrameType.PING, ByteFlag.Zero, 0, ConfigurablePing.Ping.data)
+          // The return path delays a valid acknowledgment and a request already sent by the peer.
+          val headers = network.encodeHeaderPairs(Seq(
+            ":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.test", ":path" -> "/in-flight"))
+          val inTransit = FrameRenderer.render(ConfigurablePing.Ping.copy(ack = true)) ++
+            FrameRenderer.render(HeadersFrame(3, endStream = true, endHeaders = true, headers, None))
+          val deadline = 1.second.fromNow
+          awaitAssert { deadline.isOverdue() shouldBe true }
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          val goAway = network.expect[GoAwayFrame]()
+          goAway.lastStreamId shouldBe 1
+          goAway.errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          network.sendBytes(inTransit)
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse(entity = "accepted"))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "200")
+          network.expectDATA(1, endStream = true, ByteString("accepted"))
+          val terminated = serverTerminator.terminate(10.seconds)
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          expectGracefulCompletion()
+          terminated.futureValue
+        } finally scheduler.resumePending()
+      })
+
     "use the last admitted stream ID when keepalive expires during the advisory".inAssertAllStagesStopped(
       new AdvisorySetup {
         override def advisoryTimeout: FiniteDuration = 10.seconds

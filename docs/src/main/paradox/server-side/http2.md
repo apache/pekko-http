@@ -151,8 +151,9 @@ all closed at the same time.
 
 ### Giving in-flight requests time to arrive
 
-By default, the first GOAWAY sets the final stream boundary. During a rolling shutdown, this can make a
-client retry a request it sent before seeing the GOAWAY if the server hasn't received the request yet.
+By default, graceful shutdown sends a single GOAWAY that sets the final stream boundary. During a rolling
+shutdown, this can make a client retry a request it sent before seeing the GOAWAY if the server hasn't
+received the request yet.
 To give in-flight requests a chance to reach the server before it sets the boundary, enable two-phase
 graceful shutdown for binding termination and maximum connection age:
 
@@ -174,6 +175,11 @@ The timeout covers sending the PING and waiting for its acknowledgment together.
 fixes the boundary without waiting for an acknowledgment. If the hard termination deadline would expire
 before or at the end of the advisory, the server fixes the boundary immediately so it can drain within the
 remaining time. The hard deadline still wins if the transport cannot write the final GOAWAY in time.
+With this option enabled, a final GOAWAY fixes the boundary even when it reports a connection error
+before graceful shutdown starts. If the transport remains open, requests already accepted below or at
+the boundary can still finish; later-arriving new streams are refused. This keeps the server from
+processing a request the peer was told it could retry.
+
 The advisory timeout must be finite and non-negative, unlike `max-connection-age-grace`, which also accepts
 `infinite`. Set the advisory timeout to `0s` (the default) to keep single-phase shutdown. This setting applies
 only to HTTP/2.
