@@ -81,6 +81,8 @@ trait CacheConditionDirectives {
    *
    * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
    * for the specification's precondition evaluation order.
+   * OPTIONS ignores request preconditions per https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1
+   * but still gets the response's validator headers from this directive.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -107,10 +109,33 @@ trait CacheConditionDirectives {
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
+        // The first modeled field was already compared. Only combine additional concrete tag lists.
+        def matchesAdditionalTagRanges(name: String, tag: EntityTag, weakComparison: Boolean): Boolean = {
+          val fields = request.headers.iterator
+          var seenFirst = false
+          var matched = false
+          while (fields.hasNext) {
+            val field = fields.next()
+            if (field.is(name)) {
+              val range = field match {
+                case `If-Match`(range: EntityTagRange.Default)      => range
+                case `If-None-Match`(range: EntityTagRange.Default) => range
+                case _                                              => return false
+              }
+              if (!seenFirst) seenFirst = true
+              else if (!matched) matched = matchesRange(tag, range, weakComparison)
+            }
+          }
+          matched
+        }
+
         def step1(): Route =
           header[`If-Match`] match {
             case Some(`If-Match`(im)) if eTag.isDefined =>
-              if (matchesRange(eTag.get, im, weakComparison = false)) step3() else complete412()
+              val tag = eTag.get
+              val matched = matchesRange(tag, im, weakComparison = false) ||
+                matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
+              if (matched) step3() else complete412()
             case _ => step2()
           }
         def step2(): Route =
@@ -121,7 +146,10 @@ trait CacheConditionDirectives {
         def step3(): Route =
           header[`If-None-Match`] match {
             case Some(`If-None-Match`(inm)) if eTag.isDefined =>
-              if (!matchesRange(eTag.get, inm, weakComparison = true)) step5()
+              val tag = eTag.get
+              val matched = matchesRange(tag, inm, weakComparison = true) ||
+                matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
+              if (!matched) step5()
               else if (isGetOrHead) complete304()
               else complete412()
             case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
@@ -154,7 +182,8 @@ trait CacheConditionDirectives {
           else step6()
         def step6(): Route = addResponseHeaders(route)
 
-        step1()
+        if (method.value == OPTIONS.value) step6()
+        else step1()
       }
     }
   }
