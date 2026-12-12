@@ -84,22 +84,6 @@ private[pekko] final case class WebSocketSettingsImpl(
     this(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData, logFrames,
       compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, None, Long.MaxValue)
 
-  def this(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]) =
-    this(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData, logFrames,
-      compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
-      Long.MaxValue)
-
   def copy(
       randomFactory: () => Random,
       periodicKeepAliveMode: String,
@@ -142,22 +126,6 @@ private[pekko] final case class WebSocketSettingsImpl(
       openingTimeout: Duration): WebSocketSettingsImpl =
     new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
       logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
-      maxInboundFramePayloadLength)
-
-  def copy(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]): WebSocketSettingsImpl =
-    copy(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData, logFrames,
-      compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
       maxInboundFramePayloadLength)
 
   def copy(
@@ -256,22 +224,6 @@ private[pekko] object WebSocketSettingsImpl { // on purpose not extending Settin
       openingTimeout: Duration): WebSocketSettingsImpl =
     new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
       logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout)
-
-  // Preserve the factory descriptor introduced with clientCompletionClose.
-  def apply(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]): WebSocketSettingsImpl =
-    new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
-      logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose)
 
   private val OpeningTimeoutValidation = "websocket opening-timeout must be infinite or > 0 and at most 1 hour"
 

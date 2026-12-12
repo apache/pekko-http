@@ -21,7 +21,7 @@ import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ ConfigurationException, Done }
 import pekko.actor.ActorSystem
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util.PekkoSpecWithMaterializer
@@ -63,11 +63,29 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
       WebSocketSettingsImpl.client(oldClientConfig).maxInboundFramePayloadLength shouldBe Long.MaxValue
     }
 
-    "retain the configured value when copied by legacy settings methods" in {
-      val settings = ServerSettings(system).websocketSettings.withMaxInboundFramePayloadLength(512)
-        .asInstanceOf[WebSocketSettingsImpl]
-      settings.withLogFrames(true).maxInboundFramePayloadLength shouldBe 512L
-      settings.copy(
+    "enforce the 125-byte minimum for the setter and both configuration paths" in {
+      val key = "max-inbound-frame-payload-length"
+      val client = ClientConnectionSettings(system).websocketSettings
+      client.withMaxInboundFramePayloadLength(125L).maxInboundFramePayloadLength shouldBe 125L
+      intercept[IllegalArgumentException](client.withMaxInboundFramePayloadLength(124L)).getMessage should include(key)
+
+      val clientKey = s"pekko.http.client.websocket.$key"
+      val serverKey = s"pekko.http.server.websocket.$key"
+      ClientConnectionSettings(s"$clientKey = 125").websocketSettings.maxInboundFramePayloadLength shouldBe 125L
+      ServerSettings(s"$serverKey = 125").websocketSettings.maxInboundFramePayloadLength shouldBe 125L
+      intercept[ConfigurationException](ClientConnectionSettings(s"$clientKey = 124")).getMessage should include(key)
+      intercept[ConfigurationException](ServerSettings(s"$serverKey = 124")).getMessage should include(key)
+    }
+
+    "retain the limit and client completion Close when copying settings" in {
+      val server = ServerSettings(system).websocketSettings.withMaxInboundFramePayloadLength(512L)
+      server.withLogFrames(true).maxInboundFramePayloadLength shouldBe 512L
+
+      val client = ClientConnectionSettings(system).websocketSettings
+      val limitFirst = client.withMaxInboundFramePayloadLength(512L).withClientCompletionClose(1001, "leaving")
+      val closeFirst = client.withClientCompletionClose(1001, "leaving").withMaxInboundFramePayloadLength(512L)
+      val settings = closeFirst.asInstanceOf[WebSocketSettingsImpl]
+      val legacyCopy = settings.copy(
         settings.randomFactory,
         settings.periodicKeepAliveMode,
         settings.periodicKeepAliveMaxIdle,
@@ -77,7 +95,12 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         settings.receiveIdleTimeout,
         settings.sendIdleTimeout,
         settings.closeTimeout,
-        settings.openingTimeout).maxInboundFramePayloadLength shouldBe 512L
+        settings.openingTimeout)
+      for (updated <- List(limitFirst, closeFirst, legacyCopy)) {
+        updated.maxInboundFramePayloadLength shouldBe 512L
+        updated.clientCompletionCloseCode shouldBe Some(1001)
+        updated.clientCompletionCloseReason shouldBe Some("leaving")
+      }
     }
 
     "stream an ordinary frame at the limit without waiting for its full payload" in {
@@ -176,6 +199,7 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         inside(serverObservedClose.future.failed.futureValue) {
           case close: PeerClosedConnectionException => close.closeCode shouldBe 1009
         }
+        // This observes cancellation of the application producer, not a TCP read EOF.
         send.expectCancellation()
       } finally binding.terminate(1.second).futureValue
     }
