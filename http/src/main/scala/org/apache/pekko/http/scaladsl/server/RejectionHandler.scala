@@ -18,7 +18,6 @@ import scala.collection.immutable
 import scala.reflect.ClassTag
 
 import org.apache.pekko
-import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.Handshake
 import pekko.http.scaladsl.marshalling.ToResponseMarshallable
 import pekko.http.scaladsl.model._
@@ -204,11 +203,14 @@ object RejectionHandler {
       .handleAll[MethodRejection] { rejections => ctx =>
         {
           val methods = rejections.map(_.supported)
-          val allowedMethods =
-            if (ctx.request.attributes.contains(HttpAttributes.TransparentHeadRequests) &&
-              methods.contains(HttpMethods.GET) && !methods.exists(_.name == HttpMethods.HEAD.name))
+          // RFC 9110 section 15.5.6: the default 405 advertises methods the resource can serve.
+          val allowedMethods = ctx match {
+            case impl: RequestContextImpl
+                if impl.transparentHeadRequests && methods.contains(HttpMethods.GET) &&
+                !methods.exists(_.name == HttpMethods.HEAD.name) =>
               methods :+ HttpMethods.HEAD
-            else methods
+            case _ => methods
+          }
           rejectRequestEntityAndComplete((MethodNotAllowed, List(Allow(allowedMethods)),
             "HTTP method not allowed, supported methods: " + allowedMethods.iterator.map(_.name).mkString(", ")))(ctx)
         }

@@ -45,6 +45,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
   before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.
 
+* Rendered `Accept` wildcard media ranges place the quality weight after all media-range parameters, as
+  recommended by [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  Receiving either parameter order remains supported.
+
 * For HTTP/1.1 `OPTIONS *`, the server now builds the effective URI from the request's Host field with an empty
   path and query, as specified by [RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3).
   The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
@@ -77,6 +81,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
+* The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
+  zlib-wrapped member has not finished. This applies when decoding requests or responses.
+  The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
+  and `gzip` decoding are unchanged by this check ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
+
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
@@ -90,6 +99,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
+
+* With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
+  for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
+  listener is unchanged ([RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2)).
 
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
@@ -105,8 +118,17 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   Cookie expiry parsing and canonical date rendering are unchanged.
 
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
-  second on the same day (for example, `23:59:60` becomes `23:59:59`). The public `DateTime` type and
-  the interpretation of other date-valued fields, including cookie expiry, are unchanged.
+  second on the same day (for example, `23:59:60` becomes `23:59:59`).
+
+* For an absolute `Retry-After`, the parser accepts `23:59:60` on the last day of any calendar
+  month from 1972 onward, without checking whether a leap second occurred. It validates the
+  original date and weekday, then uses midnight on the following day to avoid shortening the
+  requested wait. If rounding would move the deadline into year 10000, the absolute date cannot
+  be modeled. As with ordinary HTTP dates, the calendar result can exceed `DateTime.MaxValue`
+  (`2199-12-31T23:59:59Z`). `DateTime.plus` and `DateTime.minus` throw `IllegalArgumentException`
+  if their calculated epoch millisecond value falls outside the narrower range from
+  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays, other date-valued fields such
+  as cookie expiry, and the public `DateTime` type are unchanged.
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)

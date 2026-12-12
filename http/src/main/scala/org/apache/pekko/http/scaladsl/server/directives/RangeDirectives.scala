@@ -15,7 +15,6 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
-import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -69,7 +68,8 @@ trait RangeDirectives {
 
       def indexRange(entityLength: Long)(range: ByteRange): IndexRange =
         range match {
-          case ByteRange.Slice(start, end)    => new IndexRange(start, math.min(end + 1, entityLength))
+          case ByteRange.Slice(start, end) =>
+            new IndexRange(start, ByteRangeEnd.exclusiveOffset(end, entityLength))
           case ByteRange.FromOffset(first)    => new IndexRange(first, entityLength)
           case ByteRange.Suffix(suffixLength) => new IndexRange(math.max(0, entityLength - suffixLength), entityLength)
         }
@@ -139,12 +139,15 @@ trait RangeDirectives {
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
           mapRouteResultWithPF {
-            case Complete(HttpResponse(OK, headers, entity, protocol)) =>
+            case Complete(response @ HttpResponse(OK, headers, entity, _)) =>
               universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
                   ranges.filter(satisfiable(length)) match {
-                    case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case Nil              => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case _ if length == 0 =>
+                      // An empty representation has no byte interval to send.
+                      ctx.complete(response)
                     case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
                     case satisfiableRanges     =>
                       ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
@@ -157,12 +160,11 @@ trait RangeDirectives {
         }
 
       def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
-        if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
+        if (ctx.request.method == HttpMethods.GET && !ctx.request.isTranslatedHeadRequest) ctx.request.header[Range]
+        else None
 
       extract(rangeHeaderOfGetRequests).flatMap {
-        // A wire HEAD can reach the GET route, but only a GET request has range semantics (RFC 9110 section 14.2).
-        case Some(Range(RangeUnits.Bytes, ranges))
-            if !ctx.request.attributes.contains(HttpAttributes.RewrittenHeadRequest) =>
+        case Some(Range(RangeUnits.Bytes, ranges)) =>
           if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
           else reject(TooManyRangesRejection(rangeCountLimit))
         case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
@@ -173,4 +175,9 @@ trait RangeDirectives {
 object RangeDirectives extends RangeDirectives {
   private val respondWithAcceptByteRangesHeader: Directive0 =
     RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
+}
+
+private[directives] object ByteRangeEnd {
+  def exclusiveOffset(inclusiveEnd: Long, representationLength: Long): Long =
+    if (inclusiveEnd < representationLength) inclusiveEnd + 1L else representationLength
 }

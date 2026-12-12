@@ -36,6 +36,11 @@ Java
 
 See the API documentation of @apidoc[HttpRequest] for more information on how to customize your requests.
 
+When sending `TE: trailers` on HTTP/1.1, include `TE` as a token in the `Connection` header
+([RFC 9110 §10.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.4)). Pekko HTTP does not
+add this token automatically. If you send `TE: trailers` over HTTP/2, omit the `Connection` header
+([RFC 9113 §8.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2)).
+
 ## Processing responses
 
 When you receive a response, you can use the @ref[Marshalling](../common/marshalling.md) API to convert the response entity into an object:

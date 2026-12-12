@@ -72,12 +72,8 @@ private[http2] object RequestParsing {
         case Some(remoteAddress) => map.updated(AttributeKeys.remoteAddress, remoteAddress)
         case None                => map
       }
-      if (serverSettings.transparentHeadRequests) HttpAttributes.withTransparentHeadRequests(map)
-      else map
+      map
     }
-    val rewrittenHeadBaseAttributes =
-      if (serverSettings.transparentHeadRequests) HttpAttributes.withRewrittenHeadRequest(baseAttributes)
-      else baseAttributes
 
     { subStream =>
       def createRequest(
@@ -103,11 +99,6 @@ private[http2] object RequestParsing {
 
         val entity = subStream.createEntity(contentLength, contentType)
 
-        // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
-        // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
-        val rewriteHead = serverSettings.transparentHeadRequests && method == HttpMethods.HEAD
-        val effectiveMethod = if (rewriteHead) HttpMethods.GET else method
-
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
           case Uri.Path.Segment("*", Uri.Path.Empty) => true
@@ -121,13 +112,13 @@ private[http2] object RequestParsing {
         }
         val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
         val uri = Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
-        val requestAttributes = if (rewriteHead) rewrittenHeadBaseAttributes else baseAttributes
-        val streamAttributes = requestAttributes.updated(Http2.streamId, subStream.streamId)
+        val streamAttributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
         // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
         val attributes =
           if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
 
-        new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        HttpRequest.fromServer(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`,
+          serverSettings.transparentHeadRequests)
       }
 
       @tailrec
