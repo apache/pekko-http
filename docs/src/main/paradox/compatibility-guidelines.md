@@ -37,8 +37,6 @@ Scala
     org.apache.pekko.http.scaladsl.unmarshalling.sse.EventStreamUnmarshalling
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#managedPersistentHttp2
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#managedPersistentHttp2WithPriorKnowledge
-    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
-    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     ```
 
 Java
@@ -52,8 +50,6 @@ Java
     org.apache.pekko.http.javadsl.model.RequestResponseAssociation
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#managedPersistentHttp2WithPriorKnowledge
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#managedPersistentHttp2
-    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
-    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     ```    
 
 #### pekko-http-caching
@@ -79,6 +75,8 @@ Scala
     org.apache.pekko.http.scaladsl.ClientTransport
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsClient
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     org.apache.pekko.http.scaladsl.settings.PoolImplementation
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#transport
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withTransport
@@ -108,6 +106,8 @@ Java
     org.apache.pekko.http.javadsl.ClientTransport
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#appendHostOverride

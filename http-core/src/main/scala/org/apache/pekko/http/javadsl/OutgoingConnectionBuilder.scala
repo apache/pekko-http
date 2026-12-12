@@ -100,7 +100,7 @@ trait OutgoingConnectionBuilder {
   def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed]
 
   /**
-   * Opens one TLS HTTP/2 connection and returns each final response or per-request failure with its original context.
+   * Opens one TLS HTTP/2 connection and returns final responses and the failures described below with their request contexts.
    * Results can arrive out of order. Before final response headers, both a peer reset and an admitted request's
    * upload-source failure can fail that request. An upload failure retains the source's original exception.
    * Requests are not automatically retried.

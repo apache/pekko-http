@@ -216,9 +216,9 @@ requests using other schemes also no longer send URI userinfo in `:authority`. T
 ## Per-request results on a direct connection
 
 Use `http2WithResult()` for TLS or `http2WithPriorKnowledgeAndResult()` for cleartext HTTP/2
-when the same connection carries multiple requests and the caller needs a separate outcome for each request.
-When using these methods, send each request together with a caller-defined context. The result carries that
-same context, even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
+to correlate responses and the stream failures described below on a multiplexed connection.
+Send each request together with a caller-defined context. Each result carries that same context,
+even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
 Java uses a `Pair` with an `HttpResponseResult` result.
 
 Before the client receives final response headers, a peer reset produces a failure for that request. If an
