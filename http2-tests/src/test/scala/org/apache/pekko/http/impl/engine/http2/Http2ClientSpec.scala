@@ -1654,13 +1654,20 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
       })
 
-      val uploadResultTrailer = RawHeader("x-upload-result", "complete")
+      case class UploadStopCase(
+          action: String,
+          cancelUnread: Boolean = false,
+          closePeerFirst: Boolean = false,
+          trailer: Option[RawHeader] = None,
+          finishUploadFirst: Boolean = false)
       Seq(
-        ("read the complete response", false, false, None),
-        ("cancel the unread response", true, false, None),
-        ("read the complete response after peer EOF", false, true, None),
-        ("read the complete response with trailing fields", false, false, Some(uploadResultTrailer))).foreach {
-        case (action, cancelUnread, closePeerFirst, trailer) =>
+        UploadStopCase("read the complete response"),
+        UploadStopCase("cancel the unread response", cancelUnread = true),
+        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response with trailing fields",
+          trailer = Some(RawHeader("x-upload-result", "complete"))),
+        UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
+        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
           s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
             val frames = Http2FrameProbe()
             val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
@@ -1741,8 +1748,15 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               // RFC 9113 section 8.1: a trailing HEADERS with END_STREAM can complete the response before NO_ERROR.
               trailer.foreach(field => network.sendHEADERS(uploadId, endStream = true, Seq(field)))
               network.remainingWindowForIncomingDataOnConnection shouldBe window - expected.size
-              network.sendFrame(RstStreamFrame(uploadId, ErrorCode.NO_ERROR))
-              upload.expectCancellation()
+              val uploadStop = RstStreamFrame(uploadId, ErrorCode.NO_ERROR)
+              if (finishUploadFirst) {
+                // The server chose to stop an open upload. Let its stop cross the client's final DATA in transit.
+                // Observing END_STREAM on the wire, not just completing the publisher, fixes the ordering.
+                upload.sendComplete()
+                network.expectDATA(uploadId, endStream = true, ByteString.empty)
+              }
+              network.sendFrame(uploadStop)
+              if (!finishUploadFirst) upload.expectCancellation()
 
               // Check progress while the body is still unread. Record any premature connection credit, but defer its
               // assertion so that stock code can fail the independently observed body result first.
@@ -1825,7 +1839,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               }
             }
           }
-      }
+        }
 
       "assemble split response trailers before completing the entity over TCP" in StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
