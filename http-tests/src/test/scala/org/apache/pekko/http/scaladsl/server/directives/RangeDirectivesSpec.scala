@@ -24,6 +24,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
@@ -45,8 +46,10 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
     lazy val requestOrder = mapSettings(_.withPreserveRangeRequestOrder(true)) & wrs
 
     def checkMultipartRanges(ranged: Directive0, requested: Range, entity: UniversalEntity)(
-        expected: (ContentRange, String)*): Unit =
-      Get() ~> addHeader(requested) ~> ranged(complete(entity)) ~> check {
+        expected: (ContentRange, String)*): Unit = {
+      implicit val wireTimeout: RouteTestTimeout = RouteTestTimeout(testKitSettings.DefaultTimeout.duration)
+      Get() ~> addHeader(requested) ~!> ranged(complete(entity)) ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
         status shouldEqual PartialContent
         header[`Content-Range`] shouldBe None
         val parts = responseAs[Multipart.ByteRanges].toStrict(testKitSettings.DefaultTimeout.duration).futureValue
@@ -55,6 +58,7 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
           part.contentRange -> part.entity.data.utf8String
         } shouldEqual expected
       }
+    }
 
     "return an Accept-Ranges(bytes) header for GET requests" in {
       Get() ~> { wrs { complete("any") } } ~> check {
