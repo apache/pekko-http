@@ -57,6 +57,10 @@ This includes both a `404 Not Found` response and a `101 Switching Protocols` re
 Use @scala[`WebSocketUpgradeResponse.response`]@java[`WebSocketUpgradeResponse.response()`] to inspect the status and
 parsed headers. The response entity is empty even if the server sent a body.
 
+If the connection closes or fails before a complete upgrade response arrives, the upgrade result fails with
+@scala[@scaladoc[WebSocketUpgradeConnectionException](org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgradeConnectionException)]@java[@javadoc[WebSocketUpgradeConnectionException](org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgradeConnectionException)].
+A transport failure is available as the exception's cause.
+
 @@@ note
 Make sure to read and understand the section about [Half-Closed WebSockets](#half-closed-client-websockets) as the behavior
 when using WebSockets for one-way communication may not be what you would expect.
