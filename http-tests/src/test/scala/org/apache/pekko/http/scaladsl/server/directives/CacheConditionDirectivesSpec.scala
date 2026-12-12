@@ -190,6 +190,23 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "keep the first modeled decision when an application mixes raw and modeled lines of the same field" in {
+      // Use the application request model: the default wire parser would model all these valid field values.
+      def statusFor(fields: HttpHeader*): StatusCode =
+        Get().withHeaders(fields.toList) ~> taggedAndTimestamped ~> check { status }
+
+      val old = EntityTag("old")
+      val rawMatch = RawHeader("If-Match", "\"another\"")
+      statusFor(`If-Match`(old), `If-Match`(tag)) shouldEqual OK
+      statusFor(`If-Match`(old), `If-Match`(tag), rawMatch) shouldEqual PreconditionFailed
+      statusFor(`If-Match`(tag), `If-Match`(old), rawMatch) shouldEqual OK
+
+      val rawNoneMatch = RawHeader("If-None-Match", "\"another\"")
+      statusFor(`If-None-Match`(old), `If-None-Match`(tag)) shouldEqual NotModified
+      statusFor(`If-None-Match`(old), `If-None-Match`(tag), rawNoneMatch) shouldEqual OK
+      statusFor(`If-None-Match`(tag), `If-None-Match`(old), rawNoneMatch) shouldEqual NotModified
+    }
+
     "apply repeated modeled tag lists on GET, HEAD, and PUT" in {
       val unrelated = EntityTagRange(EntityTag("previous"), EntityTag("older"))
       val strongMatch = EntityTagRange(EntityTag("another"), tag)
