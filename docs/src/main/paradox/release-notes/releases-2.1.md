@@ -45,13 +45,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
   before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.
 
-* Server marshalling now matches `Accept` media-range `charset` parameters against a textual response's
-  declared charset, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
-  This includes custom fixed encodings that explicitly render a charset parameter. Open-charset alternatives
-  use the charset already selected by the existing logic, without searching for a different one. If no
-  representation is selected and an open alternative's selected charset has no matching range, its prior
-  eligible fallback remains available. A matching zero-weight range is still an exclusion. This does not
-  change the separate `Accept-Charset` defaults or add a charset to types such as `application/json`.
+* Rendered `Accept` wildcard media ranges place the quality weight after all media-range parameters, as
+  recommended by [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  Receiving either parameter order remains supported.
+
+* Server marshalling now matches `Accept` media-range `charset` parameters for fixed alternatives
+  constructed with `mediaType.withCharset(...)`, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  `ContentNegotiator.qValueFor`, how open marshallers choose a charset, and the defaults for the separate
+  `Accept-Charset` header are unchanged.
 
 * For HTTP/1.1 `OPTIONS *`, the server now builds the effective URI from the request's Host field with an empty
   path and query, as specified by [RFC 9112 §3.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.3).
@@ -85,10 +86,20 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
+* The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
+  zlib-wrapped member has not finished. This applies when decoding requests or responses.
+  The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
+  and `gzip` decoding are unchanged by this check ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
+
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
+
+* Valid repeated `Connection` field lines in an HTTP/1.1 request or response now appear as one modeled
+  header with all options in received order. Previously applications could see only the first modeled field line.
+  Connection lifetime is unchanged. HTTP/1.0 still exposes the first modeled field line, while its
+  connection handling continues to use all the received options. Other HTTP versions are unchanged.
 
 * An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
   even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
@@ -113,8 +124,17 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   Cookie expiry parsing and canonical date rendering are unchanged.
 
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
-  second on the same day (for example, `23:59:60` becomes `23:59:59`). The public `DateTime` type and
-  the interpretation of other date-valued fields, including cookie expiry, are unchanged.
+  second on the same day (for example, `23:59:60` becomes `23:59:59`).
+
+* For an absolute `Retry-After`, the parser accepts `23:59:60` on the last day of any calendar
+  month from 1972 onward, without checking whether a leap second occurred. It validates the
+  original date and weekday, then uses midnight on the following day to avoid shortening the
+  requested wait. If rounding would move the deadline into year 10000, the absolute date cannot
+  be modeled. As with ordinary HTTP dates, the calendar result can exceed `DateTime.MaxValue`
+  (`2199-12-31T23:59:59Z`). `DateTime.plus` and `DateTime.minus` throw `IllegalArgumentException`
+  if their calculated epoch millisecond value falls outside the narrower range from
+  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays, other date-valued fields such
+  as cookie expiry, and the public `DateTime` type are unchanged.
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
