@@ -83,6 +83,150 @@ For further (custom) certificate checks, you can access the `javax.net.ssl.SSLSe
 At this point dynamic renegotiation of the certificates to be used is not implemented. For details see [issue #18351](https://github.com/akka/akka/issues/18351)
 and some preliminary work in [PR #19787](https://github.com/akka/akka/pull/19787).
 
+<a id="ml-kem"></a>
+## ML-KEM key exchange
+
+A hybrid ML-KEM key exchange for TLS 1.3 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)), such as
+`X25519MLKEM768`, protects recorded traffic against being decrypted later by a quantum computer.
+
+Whether you need to do anything depends on the TLS implementation (the JSSE provider) of your Java runtime, not only
+on its major version. JDK 27 supports the hybrid groups and prefers `X25519MLKEM768` by default
+([JEP 527](https://openjdk.org/jeps/527)), and some vendors ship the same support in update releases of earlier JDKs.
+If your runtime supports them, the plain `ConnectionContext.httpsServer` and `ConnectionContext.httpsClient` are all
+you need.
+
+If it does not, which includes the JDK 17 baseline of Apache Pekko HTTP, you can use another JSSE provider.
+Apache Pekko HTTP accepts the `SSLContext` or `SSLEngine` of any provider, so this needs no additional
+Apache Pekko HTTP module. The examples below for [Bouncy Castle](#ml-kem-bouncy-castle) and
+[Conscrypt](#ml-kem-conscrypt) are complete and can be copied into your project. They are run as tests in the
+Apache Pekko HTTP build, with the versions of the libraries named below. They work with the server, the client,
+HTTP/1.1 and HTTP/2.
+
+Only the key exchange changes with these examples. Certificates and their signatures are the ones in your key store.
+
+<a id="ml-kem-bouncy-castle"></a>
+### Bouncy Castle
+
+[Bouncy Castle](https://www.bouncycastle.org/) has a TLS implementation (BCJSSE) that is written in Java and supports
+the hybrid groups `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`. Add its TLS and provider artifacts to
+your project. The examples are tested with version $bouncycastle.version$:
+
+@@dependency [sbt,Gradle,Maven] {
+  group="org.bouncycastle"
+  artifact="bctls-jdk18on"
+  version="$bouncycastle.version$"
+  group2="org.bouncycastle"
+  artifact2="bcprov-jdk18on"
+  version2="$bouncycastle.version$"
+}
+
+Copy this @scala[object]@java[class] into your project:
+
+Scala
+:  @@snip [BouncyCastleTls.scala](/docs/src/test/scala/docs/http/scaladsl/BouncyCastleTls.scala) { #bouncy-castle }
+
+Java
+:  @@snip [BouncyCastleTls.java](/docs/src/test/java/docs/http/javadsl/BouncyCastleTls.java) { #bouncy-castle }
+
+and use it to create the @apidoc[HttpsConnectionContext] for the server and the client:
+
+Scala
+:  @@snip [MlKemTlsExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/MlKemTlsExamplesSpec.scala) { #bouncy-castle-usage }
+
+Java
+:  @@snip [MlKemTlsExamplesDocTest.java](/docs/src/test/java/docs/http/javadsl/MlKemTlsExamplesDocTest.java) { #bouncy-castle-usage }
+
+#### Choosing the named groups
+
+The list of named groups and the `tls13Only` flag give you two policies:
+
+ * **Prefer ML-KEM.** With @scala[`PreferMlKemGroups`]@java[`PREFER_ML_KEM_GROUPS`] and `tls13Only` off, the
+   example server selects an ML-KEM group whenever the client offers one that the server has enabled and the
+   connection uses TLS 1.3. A client without ML-KEM, or one that only supports TLS 1.2, can still connect and then
+   uses a classical key exchange. A client with this policy only advertises a preference: it offers the ML-KEM
+   groups first, and a server that supports them may still select a classical group that both sides have enabled.
+   This policy is therefore not a guarantee that ML-KEM is used.
+ * **Require ML-KEM.** With @scala[`MlKemGroups`]@java[`ML_KEM_GROUPS`] and `tls13Only` on, the handshake with any
+   peer that does not support TLS 1.3 with one of the ML-KEM groups fails. This is the policy to use, on the server
+   or on the client, when you need the guarantee.
+
+The order of the list matters, and it works differently on the two sides:
+
+ * The server decides which group is used. By default, Bouncy Castle selects the first group of the *client's* list
+   that the server also accepts, so a server that merely lists the ML-KEM groups first does not prefer them. The
+   example server calls `setUseNamedGroupsOrder(true)`, which makes it select the first group of *its own* list that
+   the client supports. Keep this call if the order of your list is meant as a preference.
+ * The client offers its groups in the order of the list, and the server chooses. A client cannot force a group other
+   than by offering nothing else.
+
+A list of named groups does not restrict the TLS version. The hybrid groups are only defined for TLS 1.3, and a
+TLS 1.2 connection never uses them. Listing only ML-KEM groups is therefore not a guarantee by itself: set
+`tls13Only` as well when you want to require ML-KEM.
+
+#### Things to be aware of
+
+ * Create the key managers with the `KeyManagerFactory` of Bouncy Castle, as the example does. With an `SSLContext`
+   of Bouncy Castle and key managers of the JDK's own TLS provider, handshakes work for RSA keys and fail for EC keys.
+ * By default, Bouncy Castle only matches a host name against the subject alternative names of a certificate, in line
+   with [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html). A certificate that only carries the host name in its
+   common name is rejected by the client. Bouncy Castle documents a system property that restores the legacy
+   behaviour; the example does not set or override it.
+ * The client example enables endpoint identification, which is what verifies the host name of the server. The
+   `ConnectionContext.httpsClient` variant that takes a function does not do this for you.
+ * The example does not register the Bouncy Castle providers with `java.security.Security`, so the rest of the
+   process keeps using the providers of the JDK. The Bouncy Castle providers still read the system and security
+   properties that Bouncy Castle documents, such as `jdk.tls.namedGroups`, so their policy is not independent of the
+   configuration of the process.
+ * Bouncy Castle does not report which group a connection negotiated. To check your deployment, connect with a
+   client that does, or with one that only offers the group you expect.
+
+<a id="ml-kem-conscrypt"></a>
+### Conscrypt
+
+[Conscrypt](https://github.com/google/conscrypt) is a JSSE provider backed by the native BoringSSL library, and an
+alternative when performance matters. Recent versions offer `X25519MLKEM768` and prefer it by default, on the server
+and on the client. The examples are tested with version $conscrypt.version$:
+
+@@dependency [sbt,Gradle,Maven] {
+  group="org.conscrypt"
+  artifact="conscrypt-openjdk-uber"
+  version="$conscrypt.version$"
+}
+
+Copy this @scala[object]@java[class] into your project:
+
+Scala
+:  @@snip [ConscryptTls.scala](/docs/src/test/scala/docs/http/scaladsl/ConscryptTls.scala) { #conscrypt }
+
+Java
+:  @@snip [ConscryptTls.java](/docs/src/test/java/docs/http/javadsl/ConscryptTls.java) { #conscrypt }
+
+and use it to create the @apidoc[HttpsConnectionContext] for the server and the client:
+
+Scala
+:  @@snip [MlKemTlsExamplesSpec.scala](/docs/src/test/scala/docs/http/scaladsl/MlKemTlsExamplesSpec.scala) { #conscrypt-usage }
+
+Java
+:  @@snip [MlKemTlsExamplesDocTest.java](/docs/src/test/java/docs/http/javadsl/MlKemTlsExamplesDocTest.java) { #conscrypt-usage }
+
+#### Things to be aware of
+
+ * Create the trust managers with the `TrustManagerFactory` of Conscrypt, as the example does. With the trust
+   managers of the JDK's own provider, TLS 1.3 handshakes fail.
+ * By default, the tested version of Conscrypt only matches a host name against the subject alternative names of a
+   certificate, like Bouncy Castle does. The client example leaves endpoint identification enabled and does not
+   change this default. A hybrid key exchange does not replace this check: the server is still authenticated by its
+   certificate.
+ * This example uses the default groups of Conscrypt, which prefer ML-KEM and do not require it: a peer that only
+   offers classical groups still connects. The example cannot set a policy for a single `SSLEngine` on JDK 17,
+   because the standard API for that, `SSLParameters.setNamedGroups`, needs JDK 20 or later.
+ * Separately from that API, the tested version of Conscrypt reads the `jdk.tls.namedGroups` system property when
+   an engine has no groups of its own, on any JDK. That is a setting for the whole process. It also affects any
+   other JSSE provider in the process that honors the property, and providers are not required to, so it is a
+   deployment decision rather than something an example can set for you.
+ * `conscrypt-openjdk-uber` contains native code for several platforms. See the Conscrypt documentation for the
+   artifacts of single platforms and for the JVM options that native code needs on recent JDKs.
+
 ## Further reading
 
 The topic of properly configuring HTTPS for your web server is an always changing one,
