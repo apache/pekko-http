@@ -2615,6 +2615,56 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
       })
 
+    for ((policy, isolatedStreams, expectedCredit) <- Seq(
+        ("without receive isolation", 0, 48 * 1024),
+        ("with receive isolation", 1, 96 * 1024))) {
+      s"replenish shared credit while a request body waits $policy" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(128 * 1024)
+              .withIncomingStreamLevelBufferSize(64 * 1024)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val request = HttpRequest(HttpMethods.POST, "https://example.org/paused")
+          val chunk = ByteString("a" * 16384)
+          network.sendRequestHEADERS(1, request, endStream = false)
+          val paused = user.expectRequest()
+          network.sendDATA(1, endStream = false, chunk)
+          network.expectWindowUpdate()
+          network.sendDATA(1, endStream = true, chunk)
+          network.remainingWindowForIncomingDataOnConnection shouldBe 96 * 1024
+
+          network.sendRequestHEADERS(3, request.withUri("https://example.org/active"), endStream = false)
+          val active = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          network.sendDATA(3, endStream = false, chunk)
+          active.expectBytes(chunk)
+          network.sendDATA(3, endStream = false, chunk)
+          active.expectBytes(chunk)
+          network.expectWindowUpdate() // stream 3
+          network.sendDATA(3, endStream = true, chunk)
+          active.expectBytes(chunk)
+          active.expectComplete()
+
+          // 32 KiB is still buffered. Only the opt-in policy refills at half of the 96 KiB free.
+          user.emitResponse(3, HttpResponse())
+          if (isolatedStreams == 1) network.expectWindowUpdate()
+          network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+          network.remainingWindowForIncomingDataOnConnection shouldBe expectedCredit
+
+          val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+          resumed.expectBytes(chunk ++ chunk)
+          resumed.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          if (isolatedStreams == 0) network.expectWindowUpdate()
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
     for ((policy, isolatedStreams, expectedStreamCredit) <- Seq(
         ("without receive isolation", 0, 256 * 1024),
         ("with receive isolation", 1, 192 * 1024))) {
