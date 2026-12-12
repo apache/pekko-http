@@ -556,17 +556,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?],
       collectedData: ByteString,
       extraInitialWindow: Int,
-      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingData {
-
-    private var ignoredHeaderSectionSeen = false
-
-    private def continueCollecting(data: ByteString, extraSendWindow: Int, receiveWindow: Int)
-        : CollectingIncomingData = {
-      val next = copy(
-        collectedData = data, extraInitialWindow = extraSendWindow, outstandingStreamWindow = receiveWindow)
-      if (ignoredHeaderSectionSeen) next.ignoredHeaderSectionSeen = true
-      next
-    }
+      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize,
+      private var ignoredHeaderSectionSeen: Boolean = false) extends ReceivingData {
 
     override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
       val remainingWindow = outstandingStreamWindow - dataFrame.sizeInWindow
@@ -583,7 +574,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             dispatchCollectedStream(dataFrame.streamId, headers, newData, nextWindow, correlationAttributes,
               OpenReceivingDataFirst(_, extraInitialWindow))
           else
-            continueCollecting(newData, extraInitialWindow, nextWindow)
+            copy(collectedData = newData, outstandingStreamWindow = nextWindow)
         }
       }
     }
@@ -614,7 +605,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override protected def incrementWindow(delta: Int): StreamState =
-      continueCollecting(collectedData, extraInitialWindow + delta, outstandingStreamWindow)
+      copy(extraInitialWindow = extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit =
       totalBufferedData -= collectedData.length
