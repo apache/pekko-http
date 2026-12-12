@@ -115,6 +115,9 @@ The client also completes the observer in these cases:
 - The client receives a normal end of input from the peer while an admitted request still has responses
   to drain. This applies to direct and managed connections. If the read-drain deadline discards a queued
   response, the client completes its observer and only hints already offered can drain.
+- On a direct connection, the peer cancels a streaming upload with `RST_STREAM(CANCEL)` after a 103
+  has been delivered and before final response headers arrive. This completes the observer without
+  ending the connection.
 - An admitted streaming request's entity publisher fails before the final response. Direct and managed clients
   still offer earlier accepted hints if the response parser can drain them.
 - The managed client exhausts connection attempts and returns `503 Service Unavailable` for a request it
@@ -122,7 +125,7 @@ The client also completes the observer in these cases:
 
 Completion stops new hints and lets queued hints drain on demand. The observer and normal response stream
 run independently; there is no guarantee about when one delivers a hint or response relative to the other.
-Other endings, such as a stream reset, a transport failure, or a drain cut short, can leave the observer open.
+For other endings, such as transport failure or a drain cut short, do not rely on automatic completion.
 Complete or cancel it in application cleanup when needed. Calling `complete()` again is safe; cancelling
 discards queued hints. Neither action ends the request. The client does not fetch the links or merge hints
 into the final response.

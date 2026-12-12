@@ -370,34 +370,51 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
-    "deliver two Early Hints before the final response over TCP" in StreamTestKit.assertAllStagesStopped {
-      val frames = Http2FrameProbe()
-      val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
-      val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
-      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
+    def withEarlyHintsTcp(
+        check: (NetworkSide, UserSide, TestSubscriber.Probe[EarlyHints], EarlyHintsObserver) => Unit): Unit =
+      StreamTestKit.assertAllStagesStopped {
+        val frames = Http2FrameProbe()
+        val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
 
-      val hints = TestSubscriber.probe[EarlyHints]()
-      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
-      val requests = TestPublisher.probe[HttpRequest]()
-      val responses = TestSubscriber.probe[HttpResponse]()
-      val remote = binding.localAddress
-      val client = Http().connectionTo(remote.getHostString).toPort(remote.getPort).http2WithPriorKnowledge()
-      val connection = Source.fromPublisher(requests).viaMat(client)(Keep.right)
-        .toMat(Sink.fromSubscriber(responses))(Keep.left).run()
-      try {
-        val connected = connection.futureValue.remoteAddress
-        connected.getHostString shouldBe remote.getHostString
-        connected.getPort shouldBe remote.getPort
-        network.expectBytes(Http2Protocol.ClientConnectionPreface)
-        network.expectSETTINGS()
-        network.sendFrame(SettingsFrame(Nil))
-        network.sendFrame(SettingsAckFrame(Nil))
-        network.expectSettingsAck()
+        val hints = TestSubscriber.probe[EarlyHints]()
+        val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = TestSubscriber.probe[HttpResponse]()
+        val remote = binding.localAddress
+        val client = Http().connectionTo(remote.getHostString).toPort(remote.getPort).http2WithPriorKnowledge()
+        try {
+          val connection = Source.fromPublisher(requests).viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responses))(Keep.left).run()
+          val connected = connection.futureValue.remoteAddress
+          connected.getHostString shouldBe remote.getHostString
+          connected.getPort shouldBe remote.getPort
+          network.expectBytes(Http2Protocol.ClientConnectionPreface)
+          network.expectSETTINGS()
+          network.sendFrame(SettingsFrame(Nil))
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
 
+          check(network, new UserSide(requests, responses), hints, observer)
+        } finally {
+          try hints.cancel()
+          finally {
+            try responses.cancel()
+            finally {
+              try network.plainDataProbe.cancel()
+              finally binding.unbind().futureValue
+            }
+          }
+        }
+      }
+
+    "deliver two Early Hints before the final response over TCP" in {
+      withEarlyHintsTcp { (network, user, hints, observer) =>
         hints.request(3)
-        responses.request(2)
+        user.responseIn.request(2)
         val streamId = 1
-        requests.sendNext(Get("/early-hints").addAttribute(EarlyHintsObserver.attributeKey, observer))
+        user.emitRequest(Get("/early-hints").addAttribute(EarlyHintsObserver.attributeKey, observer))
         val requestFields = network.decodeHeaders(network.expectHeaderBlock(streamId)).toMap
         (requestFields should contain).allOf(":method" -> "GET", ":scheme" -> "http", ":path" -> "/early-hints")
 
@@ -414,7 +431,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         // The observer has delivered both hints before the peer is allowed to send any final headers.
         network.sendHEADERS(streamId, endStream = false,
           Seq(RawHeader(":status", "200"), RawHeader("link", "</final.css>; rel=stylesheet")))
-        val response = responses.expectNext()
+        val response = user.responseIn.expectNext()
         response.protocol shouldBe HttpProtocols.`HTTP/2.0`
         response.status shouldBe StatusCodes.OK
         response.headers.filter(_.is("link")).map(_.value) shouldBe Seq("</final.css>; rel=stylesheet")
@@ -423,17 +440,37 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         network.sendDATA(streamId, endStream = true, ByteString("final over TCP"))
         response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString("final over TCP")
-        requests.sendComplete()
-        responses.expectComplete()
-      } finally {
-        try hints.cancel()
-        finally {
-          try responses.cancel()
-          finally {
-            try network.plainDataProbe.cancel()
-            finally binding.unbind().futureValue
-          }
-        }
+        user.requestOut.sendComplete()
+        user.responseIn.expectComplete()
+      }
+    }
+
+    "complete the Early Hints observer when the peer cancels a streaming upload over TCP" in {
+      withEarlyHintsTcp { (network, user, hints, observer) =>
+        val upload = TestPublisher.probe[ByteString]()
+        val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+        val link = "</upload.css>; rel=preload"
+        hints.request(2)
+        user.responseIn.request(1)
+        user.emitRequest(Post("/upload", entity).addAttribute(EarlyHintsObserver.attributeKey, observer))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "103"), RawHeader("link", link)))
+        hints.expectNext().headers.map(h => h.lowercaseName -> h.value) shouldBe Seq("link" -> link)
+
+        // The request is still streaming. Only the stream reset should complete this observer.
+        val chunk = ByteString("upload")
+        upload.sendNext(chunk)
+        network.expectDATA(1, endStream = false, chunk)
+        network.sendRST_STREAM(1, ErrorCode.CANCEL)
+        upload.expectCancellation()
+        hints.expectComplete()
+
+        user.emitRequest(Get("/next"))
+        network.expectDecodedResponseHEADERSPairs(3) should contain(":path" -> "/next")
+        network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "204")))
+        user.responseIn.expectNext().status shouldBe StatusCodes.NoContent
+        user.requestOut.sendComplete()
+        user.responseIn.expectComplete()
       }
     }
 
