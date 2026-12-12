@@ -15,9 +15,11 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import java.io.{ ByteArrayOutputStream, File }
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
-import java.nio.file.Files
-import java.nio.file.attribute.FileTime
+import java.nio.file.{ Files, OpenOption }
+import java.nio.file.attribute.{ FileAttribute, FileTime }
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.zip.GZIPOutputStream
 
 import scala.concurrent.duration._
@@ -342,17 +344,31 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally Files.deleteIfExists(path)
     }
 
-    "stop streaming ordered file ranges when the response body is cancelled" in {
+    "close the single ordered file range channel on response cancellation" in {
       val path = Files.createTempFile("pekkoHttpTest", ".txt")
       val stored = ByteString("ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(16384))
       val high = 65536
       val end = 393215
       val requested = Range(ByteRange(high, end), ByteRange(0, 15))
-      val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(path.toFile))
+      val channels = new ConcurrentLinkedQueue[FileChannel]()
+      // Keep the real file and reads; observe the exact channel acquired by the route.
+      val recordingPath = new MockFileChannelPath {
+        override protected def openFileChannel(
+            options: java.util.Set[? <: OpenOption], attrs: Seq[FileAttribute[?]]): FileChannel = {
+          val channel = FileChannel.open(path, options, attrs: _*)
+          channels.add(channel)
+          channel
+        }
+      }
+      val file = new File(path.toString) {
+        override def toPath: java.nio.file.Path = recordingPath
+      }
+      val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
       try {
         Files.write(path, stored.toArray)
         Get() ~> addHeader(requested) ~> route ~> check {
           status shouldEqual StatusCodes.PartialContent
+          channels.isEmpty shouldBe true
           assertAllStagesStopped {
             val out = chunksStream.map(_.data).runWith(TestSink[ByteString]())
             try {
@@ -360,10 +376,17 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
               out.expectNext().utf8String should include(s"Content-Range: bytes $high-$end/${stored.size}")
               val firstBytes = out.expectNext()
               firstBytes shouldEqual stored.slice(high, high + firstBytes.size)
+              channels.size() shouldBe 1
+              channels.element().isOpen shouldBe true
             } finally out.cancel()
           }
+          channels.size() shouldBe 1
+          channels.element().isOpen shouldBe false
         }
-      } finally Files.deleteIfExists(path)
+      } finally {
+        channels.forEach(_.close())
+        Files.deleteIfExists(path)
+      }
     }
 
     "properly handle zero-byte files" in {
