@@ -22,6 +22,7 @@ import java.net.Socket
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.util.LinkedHashMap
 
+import scala.collection.immutable.TreeMap
 import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Using
@@ -58,6 +59,20 @@ class Http1ContentDispositionSpec extends PekkoSpecWithMaterializer {
     "derive an extended filename from a mixed-case Scala filename parameter" in {
       val automatic = `Content-Disposition`(ContentDispositionTypes.attachment, Map("FiLeNaMe" -> "€ rates.txt"))
       check(automatic, """attachment; filename="? rates.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt""")
+    }
+
+    "honor filename keys from a Scala map with case-insensitive ordering" in {
+      val params =
+        TreeMap("FiLeNaMe" -> "100% complete.txt")(Ordering.comparatorToOrdering(String.CASE_INSENSITIVE_ORDER))
+      val disposition = `Content-Disposition`(ContentDispositionTypes.attachment, params)
+      check(disposition, """attachment; filename="100? complete.txt"; filename*=UTF-8''100%25%20complete.txt""")
+      disposition.params.keys.toList shouldBe List("FiLeNaMe")
+    }
+
+    "not synthesize a filename from a differently named parameter with an equivalent map key" in {
+      val params = TreeMap("document" -> "100% complete.txt")(Ordering.by[String, Int](_.length))
+      check(`Content-Disposition`(ContentDispositionTypes.attachment, params),
+        """attachment; document="100% complete.txt"""")
     }
 
     "preserve a mixed-case Java extended filename and order its fallback first" in {

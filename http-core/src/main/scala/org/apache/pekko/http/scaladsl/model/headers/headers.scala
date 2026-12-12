@@ -544,20 +544,27 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
   def renderValue[R <: Rendering](r: R): r.type = {
     import Rendering.{ contentDispositionFilenameSafeChars => safeChars }
     r ~~ dispositionType
-    val exactFilename = params.get("filename")
-    val hasExactExtendedFilename = params.contains("filename*")
+    // Match the stored wire spelling, not a caller-defined comparison (e.g. a case-insensitive TreeMap).
+    // The parser's naturally ordered TreeMap and standard equality-based maps need no conversion.
+    val bySpelling = if (r.isMultipartHeaderBlock) params
+    else params match {
+      case tree: TreeMap[String, String] if tree.ordering eq Ordering.String => params
+      case _                                                                 => Map.from(params)
+    }
+    val exactFilename = bySpelling.get("filename")
+    val hasExactExtendedFilename = bySpelling.contains("filename*")
     val exactFilenameCount = (if (exactFilename.isDefined) 1 else 0) + (if (hasExactExtendedFilename) 1 else 0)
-    // Skip the alias lookup when there are no missing keys to find, or no other keys to check.
     val renderedParams =
-      if (exactFilenameCount == 2 || params.size == exactFilenameCount || r.isMultipartHeaderBlock)
-        params
-      else `Content-Disposition`.canonicalFilenameParams(params)
-    val filename = if (renderedParams eq params) exactFilename else renderedParams.get("filename")
+      if (exactFilenameCount == 2 || bySpelling.size == exactFilenameCount || r.isMultipartHeaderBlock)
+        bySpelling
+      else `Content-Disposition`.canonicalFilenameParams(bySpelling)
+    val filename = if (renderedParams eq bySpelling) exactFilename else renderedParams.get("filename")
     val hasExtendedFilename =
-      if (renderedParams eq params) hasExactExtendedFilename else renderedParams.contains("filename*")
+      if (renderedParams eq bySpelling) hasExactExtendedFilename else renderedParams.contains("filename*")
     val addExtendedFilename = !hasExtendedFilename && filename.exists(!safeChars.matchesAll(_))
     val withExtParams =
       if (addExtendedFilename) renderedParams.updated("filename*", filename.get)
+      else if (renderedParams eq bySpelling) params
       else renderedParams
     // it is advised that "filename" should occur first - https://tools.ietf.org/html/rfc6266#appendix-D
     val withExtParamsSorted =
