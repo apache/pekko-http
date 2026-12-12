@@ -118,10 +118,9 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   }
 
   /**
-   * Decodes the incoming request if it is encoded with one of the given
-   * encoders. If the request encoding doesn't match one of the given encoders
-   * the request is rejected with an `UnsupportedRequestEncodingRejection`.
-   * If no decoders are given the default encoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+   * Decodes the incoming request with one of the given decoders. An empty list uses the same
+   * default decoders and legacy `x-gzip` handling as [[decodeRequest]]. With an explicit list,
+   * a non-empty request with an unmatched coding is rejected with an `UnsupportedRequestEncodingRejection`.
    */
   def decodeRequestWith(coders: java.lang.Iterable[Coder], inner: Supplier[Route]): Route = RouteAdapter {
     D.decodeRequestWith(coders.asScala.map(_._underlyingScalaCoder).toSeq: _*) {
@@ -130,9 +129,10 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   }
 
   /**
-   * Decompresses the incoming request if it is `gzip` or `deflate` compressed.
-   * Uncompressed requests are passed through untouched.
-   * If the request encoded with another encoding the request is rejected with an `UnsupportedRequestEncodingRejection`.
+   * Decompresses gzip- or deflate-compressed requests. The legacy name `x-gzip` is also accepted
+   * when it is the only coding in a single modeled `Content-Encoding` field.
+   * Uncompressed requests are passed through untouched. A non-empty request with an unsupported coding
+   * is rejected with an `UnsupportedRequestEncodingRejection`.
    */
   def decodeRequest(inner: Supplier[Route]): Route = RouteAdapter {
     D.decodeRequest {
