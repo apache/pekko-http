@@ -82,17 +82,18 @@ object MediaRange {
     params.get(name) match {
       case Some(value)                  => valueMatches(value)
       case None if forAcceptNegotiation =>
-        // With no exact key to disambiguate aliases, all matching spellings must agree.
+        // Without an exact key, require at least one matching spelling and reject the first value mismatch.
+        // Scan directly to avoid a filter adapter on this fallback path.
         val entries = params.iterator
-        var matched = false
+        var foundMatchingName = false
         while (entries.hasNext) {
           val (key, value) = entries.next()
           if (CharUtils.equalsAsciiCaseInsensitive(name, key)) {
             if (!valueMatches(value)) return false
-            matched = true
+            foundMatchingName = true
           }
         }
-        matched
+        foundMatchingName
       case None => false
     }
   }
