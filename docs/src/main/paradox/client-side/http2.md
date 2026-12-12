@@ -119,6 +119,45 @@ opening a stream. No additional requests are pulled while waiting for capacity.
 The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
 or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
 
+## Peer-initiated connection retirement
+
+After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
+or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
+See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+
+After the old connection's response side drains, the managed client can send new requests on a replacement
+connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
+already dispatched on the old one: a request left without a response receives the usual
+`502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
+The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
+connection completion deadline applies.
+
+On a direct connection, a graceful `GOAWAY` stops new request admission. While admitted responses drain,
+the client can keep the request input open so that stopping admission alone does not cut off a coupled
+response consumer. A request already pulled from that input but not admitted to an HTTP/2 stream can
+be discarded without a response or a request-specific error. The response stream can therefore complete
+normally even when a request has no response.
+
+An admitted request left without final headers can still fail the connection's response stream, even if
+its initial `HEADERS` were still queued locally when retirement began. An application that couples
+entity consumption to the response stream can have its body processing interrupted by the failure.
+The drain deadline and explicit cancellation of the response stream or entity still apply.
+
+### Adapting streaming responses
+
+Use a `RequestResponseAssociation` to match each final response to the caller that submitted its request.
+Complete the adapter's header result once, then hand off its entity as a separate stream. A body
+completion, cancellation, or failure does not deliver a second response. Cancelling an entity stops
+consuming it; discarding it instead reads and drops its bytes.
+
+Connection retirement is not a request outcome. For a direct connection, settle any callers still
+waiting for final headers when the outer response stream terminates, including on normal completion.
+Keep entity consumption separate from that stream if a connection-level failure must not cancel work
+that already has a response.
+The managed client's `502 Bad Gateway` for a request without a response still carries its request
+association, but does not prove the request was unprocessed.
+
 ## Consuming responses after the peer closes
 
 When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still

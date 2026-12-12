@@ -31,6 +31,7 @@ import pekko.actor.Cancellable
 import pekko.event.{ Logging, LoggingAdapter }
 import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
+  GoAwayFrame,
   ParsedHeadersFrame,
   PingFrame,
   Setting,
@@ -49,6 +50,7 @@ import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
 import pekko.stream.{ AbruptTerminationException, Attributes, Materializer, Outlet, SourceShape }
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, OutHandler }
+import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestProbe }
@@ -175,6 +177,80 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         response.entity.isKnownEmpty shouldBe true
         responses.expectComplete()
         wire.expectComplete()
+      } finally {
+        wire.cancel()
+        responses.cancel()
+      }
+    }
+
+    "release a parked request once while its accepted sibling completes during graceful retirement" in
+    assertAllStagesStopped {
+      val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
+      val settings = ClientConnectionSettings(system).mapHttp2Settings { h2 =>
+        h2.withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize)
+          .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize)
+          .withPingInterval(Duration.Zero)
+          .withCompletionTimeout(completionMarker)
+      }
+      (settings.http2Settings.completionTimeout eq completionMarker) shouldBe true
+
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val parseResponse = ResponseParsing.parseResponse(parser.createShallowCopy(), settings.parserSettings,
+        Attributes.none)
+      val demux = Http2Blueprint.clientDemux(settings.http2Settings, parser)
+      val renderResponse = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering())
+      val peerTransport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
+      val ((app, (terminator, (wire, peer))), responses) =
+        Source.fromGraph(new DemandObservedRequests(settings, system.log))
+          .viaMat(demux.joinMat(peerTransport)(Keep.both))(Keep.both)
+          .map(parseResponse)
+          .toMat(TestSink[HttpResponse]())(Keep.both)
+          .run()
+
+      val upload = TestPublisher.probe[ByteString]()
+      val bodyMaterializations = new AtomicInteger()
+      val body = Source.fromPublisher(upload).mapMaterializedValue { materialized =>
+        val _ = bodyMaterializations.incrementAndGet()
+        materialized
+      }
+      val waiting = HttpRequest(method = HttpMethods.POST, uri = Uri("https://witness.invalid/waiting"),
+        entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, body))
+
+      try {
+        wire.request(8)
+        responses.request(1)
+        wire.expectNext() shouldBe a[SettingsFrame]
+
+        app.expectPull()
+        awaitWitness(app.deliver(HttpRequest(uri = Uri("https://witness.invalid/first")), false))
+        val acceptedId = expectRequest(wire.expectNext(), "/first")
+        app.expectPull()
+
+        val cap = Vector(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1))
+        peer.sendNext(SettingsFrame(cap))
+        wire.expectNext() shouldBe SettingsAckFrame(cap)
+        peer.sendNext(SettingsAckFrame(Nil))
+
+        val scheduler = system.scheduler.asInstanceOf[CompletionRegistrationScheduler]
+        scheduler.observingRegistration(completionMarker) { armed =>
+          awaitWitness(app.deliver(waiting, true))
+          awaitWitness(armed)
+        }
+        bodyMaterializations.get shouldBe 0
+
+        peer.sendNext(GoAwayFrame(acceptedId, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty))
+        // Releasing the waiting body must not depend on finishing the already accepted request.
+        upload.expectSubscription().expectCancellation()
+
+        val response = renderResponse(HttpResponse(status = StatusCodes.NoContent)
+          .addAttribute(Http2.streamId, acceptedId))
+        peer.sendNext(response.initialHeaders)
+        responses.expectNext().status shouldBe StatusCodes.NoContent
+        responses.expectComplete()
+        wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
+        wire.expectComplete()
+        awaitWitness(terminator.terminate(1.second)(ExecutionContext.parasitic)) shouldBe Http.HttpConnectionTerminated
+        bodyMaterializations.get shouldBe 1
       } finally {
         wire.cancel()
         responses.cancel()
