@@ -522,7 +522,18 @@ private[http] object HttpServerBluePrint {
               val response0 = grab(httpResponseIn)
               val response =
                 if (response0.entity.isStrict) response0 // response stream cannot fail
-                else response0.mapEntity { e =>
+                else if ((response0.status eq StatusCodes.ResetContent) &&
+                  response0.entity.isChunked && response0.entity.isKnownEmpty &&
+                  requestStart.protocol == HttpProtocols.`HTTP/1.1` &&
+                  requestStart.method != HttpMethods.CONNECT &&
+                  HttpMethods.getForKey(requestStart.method.value).exists(_ eq requestStart.method)) {
+                  // Wrapping the empty source would lose isKnownEmpty, but leaving it chunked would not
+                  // select the renderer's strict-empty path. The renderer emits a zero length for an
+                  // ordinary response and omits it for HEAD. Neither has a transfer-coded body.
+                  response0.withHeadersAndEntity(
+                    response0.headers.filterNot(_.is("transfer-encoding")),
+                    HttpEntity.empty(response0.entity.contentType))
+                } else response0.mapEntity { e =>
                   val (newEntity, fut) = HttpEntity.captureTermination(e)
                   fut.onComplete {
                     case Failure(ex) =>

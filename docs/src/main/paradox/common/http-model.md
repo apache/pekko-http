@@ -289,6 +289,9 @@ A HEAD response can still carry [`Content-Length`](https://www.rfc-editor.org/rf
 response. In Pekko HTTP, @scala[*HttpEntity.Default*]@java[*HttpEntityDefault*] and
 @scala[*HttpEntity.Chunked*]@java[*HttpEntityChunked*] can represent these headers without sending a body.
 
+When an HTTP/1.1 handler returns `205 Reset Content` with a chunked entity backed by `Source.empty`,
+a GET response uses `Content-Length: 0`; a HEAD response omits that header. Neither sends a body.
+
 For an incoming HTTP/1.1 `200 OK` response to HEAD, a positive `Content-Length` is available through
 @scala[`entity.contentLengthOption`]@java[`entity.getContentLengthOption()`] without any body bytes.
 If that header is absent or explicitly zero, both cases produce an empty entity with length zero.
