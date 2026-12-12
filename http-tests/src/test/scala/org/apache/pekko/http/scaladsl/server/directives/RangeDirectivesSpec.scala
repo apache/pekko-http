@@ -21,6 +21,7 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
@@ -123,6 +124,62 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       Get() ~> addHeader(Range(ByteRange.suffix(100))) ~> completeWithRangedBytes(10) ~> check {
         responseAs[Array[Byte]] shouldEqual bytes(10)
       }
+    }
+
+    "preserve response metadata in a single-range HTTP/1.1 response" in {
+      val timeout = 5.seconds.dilated
+      val fullResponse = HttpResponse(
+        headers = List(
+          `Cache-Control`(CacheDirectives.`max-age`(120)),
+          ETag("asset-v1"),
+          Expires(DateTime(2037, 1, 1)),
+          `Content-Location`(Uri("/variants/asset")),
+          RawHeader("Vary", "Accept-Language")),
+        entity = HttpEntity(ContentTypes.`application/octet-stream`, ByteString("ABCDEFGHIJ")))
+      val route = withRangeSupport { complete(fullResponse) }
+      val request = Get("/asset")
+      val cases = List(
+        (request, OK, ByteString("ABCDEFGHIJ"), List.empty[String]),
+        (request.withHeaders(Range(ByteRange(2, 4))), PartialContent, ByteString("CDE"), List("bytes 2-4/10")))
+
+      // RFC 9110 section 15.3.7: a 206 carries these fields when the corresponding 200 sends them.
+      val expectedMetadata = List(
+        "cache-control" -> "max-age=120",
+        "etag" -> "\"asset-v1\"",
+        "expires" -> "Thu, 01 Jan 2037 00:00:00 GMT",
+        "content-location" -> "/variants/asset")
+
+      val host = "127.0.0.1"
+      val http = Http()
+      val binding = http.newServerAt(host, 0).bind(route).awaitResult(timeout)
+      try {
+        val replies = Source(cases.map(_._1))
+          .via(http.connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1)(reply => reply.entity.toStrict(timeout).map(entity => reply -> entity.data))
+          .runWith(Sink.seq)
+          .awaitResult(timeout)
+
+        replies should have size 2
+        for (((_, expectedStatus, expectedBytes, expectedRanges), (reply, received)) <- cases.zip(replies)) {
+          val headers = reply.headers
+          reply.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          reply.status shouldEqual expectedStatus
+          received shouldEqual expectedBytes
+          reply.entity.contentLengthOption shouldEqual Some(expectedBytes.length.toLong)
+          headers.filter(_.is("content-range")).map(_.value) shouldEqual expectedRanges
+
+          headers.count(_.is("date")) shouldEqual 1
+          reply.header[Date] should not be empty
+          for ((name, value) <- expectedMetadata) {
+            withClue(s"$name: ") {
+              headers.filter(_.is(name)).map(_.value) shouldEqual List(value)
+            }
+          }
+          val varyValues = headers.filter(_.is("vary")).map(_.value)
+          varyValues should have size 1
+          varyValues.head.equalsIgnoreCase("Accept-Language") shouldBe true
+        }
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
 
     "ignore an unknown range unit over HTTP/1.1 while still serving a known byte range" in {
