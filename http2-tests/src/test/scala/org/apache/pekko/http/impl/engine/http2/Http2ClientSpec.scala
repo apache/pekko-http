@@ -1723,6 +1723,193 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
       })
 
+      case class UploadStopCase(
+          action: String,
+          cancelUnread: Boolean = false,
+          closePeerFirst: Boolean = false,
+          trailer: Option[RawHeader] = None,
+          finishUploadFirst: Boolean = false)
+      Seq(
+        UploadStopCase("read the complete response"),
+        UploadStopCase("cancel the unread response", cancelUnread = true),
+        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response with trailing fields",
+          trailer = Some(RawHeader("x-upload-result", "complete"))),
+        UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
+        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
+          s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
+            val frames = Http2FrameProbe()
+            val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+            val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+            val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0, halfClose = true).futureValue
+            val requests = TestPublisher.probe[HttpRequest]()
+            val responses = TestSubscriber.probe[HttpResponse]()
+            val upload = TestPublisher.probe[ByteString]()
+            val window = Http2Protocol.InitialWindowSize
+            // Keep more than one chunk in the demux even if the cancelling subscription prefetches a chunk.
+            val chunkSize = if (cancelUnread) 1024 else window
+            val defaults = ClientConnectionSettings(system)
+            val settings = defaults.withHttp2Settings(defaults.http2Settings
+              .withIncomingConnectionLevelBufferSize(window)
+              .withIncomingStreamLevelBufferSize(window)
+              .withRequestEntityChunkSize(chunkSize)
+              .withCompletionTimeout(5.seconds))
+            val address = binding.localAddress
+            val authority = s"${address.getHostString}:${address.getPort}"
+            val client = Http().connectionTo(address.getHostString)
+              .toPort(address.getPort)
+              .withClientConnectionSettings(settings)
+              .http2WithPriorKnowledge()
+            val connection = Source.fromPublisher(requests)
+              .viaMat(client)(Keep.right)
+              .toMat(Sink.fromSubscriber(responses))(Keep.left)
+              .run()
+
+            var peerStarted = false
+            var peerWriteFinished = false
+            def finishPeerWrite(): Unit = {
+              network.fromNet.sendComplete()
+              peerWriteFinished = true
+            }
+
+            try {
+              val remote = connection.futureValue.remoteAddress
+              remote.getHostString shouldBe address.getHostString
+              remote.getPort shouldBe address.getPort
+              network.expectBytes(Http2Protocol.ClientConnectionPreface)
+              network.expectSETTINGS()
+              peerStarted = true
+              network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+              network.sendFrame(SettingsAckFrame(Nil))
+              network.expectSettingsAck()
+
+              val uploadId = 1
+              val requestEntity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+              requests.sendNext(Post("/upload", requestEntity))
+              val uploadFields = network.decodeHeaders(network.expectHeaderBlock(uploadId, endStream = false)).toMap
+              (uploadFields should contain).allOf(
+                ":method" -> "POST", ":scheme" -> "http", ":authority" -> authority, ":path" -> "/upload")
+              upload.expectRequest()
+              val uploadPrefix = ByteString("upload started")
+              upload.sendNext(uploadPrefix)
+              var sent = ByteString.empty
+              network.within(5.seconds) {
+                while (sent.size < uploadPrefix.size) {
+                  val (end, bytes) = network.expectDATAFrame(uploadId)
+                  end shouldBe false
+                  sent ++= bytes
+                }
+              }
+              sent shouldBe uploadPrefix
+
+              // This response does not depend on the remainder of the upload. Keep its entity unmaterialized
+              // until we see the peer's RFC 9113 section 8.1 upload stop take effect.
+              val initialHeaders = Seq(RawHeader(":status", "200")) ++
+                trailer.map(field => RawHeader("trailer", field.name))
+              network.sendHEADERS(uploadId, endStream = false, initialHeaders)
+              val response = responses.requestNext()
+              response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+              response.status shouldBe StatusCodes.OK
+              val parts = Vector('a', 'b', 'c').map(c => ByteString(Array.fill(12 * 1024)(c.toByte)))
+              val expected = parts.foldLeft(ByteString.empty)(_ ++ _)
+              parts.init.foreach(part => network.sendDATA(uploadId, endStream = false, part))
+              network.sendDATA(uploadId, endStream = trailer.isEmpty, parts.last)
+              // RFC 9113 section 8.1: a trailing HEADERS with END_STREAM can complete the response before NO_ERROR.
+              trailer.foreach(field => network.sendHEADERS(uploadId, endStream = true, Seq(field)))
+              network.remainingWindowForIncomingDataOnConnection shouldBe window - expected.size
+              val uploadStop = RstStreamFrame(uploadId, ErrorCode.NO_ERROR)
+              if (finishUploadFirst) {
+                // The server chose to stop an open upload. Let its stop cross the client's final DATA in transit.
+                // Observing END_STREAM on the wire, not just completing the publisher, fixes the ordering.
+                upload.sendComplete()
+                network.expectDATA(uploadId, endStream = true, ByteString.empty)
+              }
+              network.sendFrame(uploadStop)
+              if (!finishUploadFirst) upload.expectCancellation()
+
+              // Check progress while the body is still unread. Record any premature connection credit, but defer its
+              // assertion so that stock code can fail the independently observed body result first.
+              val ping = ByteString("drain-ok")
+              network.sendFrame(PingFrame(ack = false, ping))
+              val earlyCredit = network.expect[FrameEvent]() match {
+                case WindowUpdateFrame(0, increment) =>
+                  network.expect[FrameEvent]() shouldBe PingFrame(ack = true, ping)
+                  increment
+                case ack: PingFrame =>
+                  ack shouldBe PingFrame(ack = true, ping)
+                  0
+                case other => fail(s"Expected a PING acknowledgement, got $other")
+              }
+              def readResponse(): Unit = trailer match {
+                case None =>
+                  response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
+                case Some(field) =>
+                  response.headers.exists(_.is(field.lowercaseName)) shouldBe false
+                  val chunks = response.entity match {
+                    case Chunked(_, parts) => parts.runWith(Sink.seq).futureValue
+                    case other             => fail(s"Expected a chunked entity, got ${other.getClass.getSimpleName}")
+                  }
+                  val last = LastChunk(extension = "", List(field))
+                  chunks.collect { case chunk: LastChunk => chunk } shouldBe Seq(last)
+                  chunks.last shouldBe last
+                  chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
+              }
+
+              if (closePeerFirst) {
+                // Complete the peer's TCP write side, then observe the production client close its
+                // request/response flow and TCP write side before the entity is materialized.
+                network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+                finishPeerWrite()
+                requests.expectCancellation()
+                responses.expectComplete()
+                network.plainDataProbe.expectComplete()
+                readResponse()
+                earlyCredit shouldBe 0
+              } else {
+                if (cancelUnread) {
+                  earlyCredit shouldBe 0
+                  val body = response.entity.dataBytes.withAttributes(Attributes.inputBuffer(1, 1))
+                    .runWith(TestSink[ByteString]()(system.classicSystem))
+                  body.ensureSubscription()
+                  val unread = ByteString("unread!!")
+                  network.sendFrame(PingFrame(ack = false, unread))
+                  network.expect[FrameEvent]() shouldBe PingFrame(ack = true, unread)
+                  // No application demand was sent. Cancel with the rest of the body still buffered.
+                  body.cancel()
+                } else {
+                  readResponse()
+                  earlyCredit shouldBe 0
+                }
+                // The first frame after the application releases the body must restore only the connection credit.
+                network.expect[FrameEvent]() shouldBe WindowUpdateFrame(0, expected.size)
+
+                // After either reading or cancelling the response, this socket is still reusable.
+                val nextId = 3
+                requests.sendNext(Get("/next"))
+                val nextFields = network.decodeHeaders(network.expectHeaderBlock(nextId)).toMap
+                (nextFields should contain).allOf(
+                  ":method" -> "GET", ":scheme" -> "http", ":authority" -> authority, ":path" -> "/next")
+                network.sendHEADERS(nextId, endStream = true, Seq(RawHeader(":status", "204")))
+                responses.requestNext().status shouldBe StatusCodes.NoContent
+                requests.sendComplete()
+                responses.expectComplete()
+                finishPeerWrite()
+                network.plainDataProbe.expectComplete()
+              }
+            } finally {
+              try {
+                if (peerStarted && !peerWriteFinished) finishPeerWrite()
+              } finally {
+                try responses.cancel()
+                finally {
+                  try network.plainDataProbe.cancel()
+                  finally binding.unbind().futureValue
+                }
+              }
+            }
+          }
+        }
+
       "assemble split response trailers before completing the entity over TCP" in StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
         val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
