@@ -252,6 +252,7 @@ private[http] final class HttpRequestParser(
                   continueExpectationActive, closeAfterResponseCompletion)
               }
 
+            requestStart.rawRequestTarget = Some(uriBytes)
             emit(requestStart)
           }
 
