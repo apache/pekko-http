@@ -113,6 +113,16 @@ described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.htm
 stops sending the rest of the request. Request data that was received but not read is discarded in either case, and
 it no longer counts against the connection-level flow-control window.
 
+## Request methods
+
+An otherwise valid request whose method is neither built in nor registered in the server's parser settings
+receives `501 Not Implemented`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
+This response is produced before the request is dispatched to the application.
+
+Built-in and registered methods still have to pass HTTP/2 request parsing and request-target validation
+before the request reaches the application. If the selected resource does not support a recognized method,
+the default routing rejection handler can return `405 Method Not Allowed` with an `Allow` header.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
