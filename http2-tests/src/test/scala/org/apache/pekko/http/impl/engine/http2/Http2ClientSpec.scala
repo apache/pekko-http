@@ -74,6 +74,7 @@ import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
+import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
 import org.scalatest.concurrent.Eventually
@@ -1676,6 +1677,31 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           List("reports-client/3.1  (report viewer)")),
         ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
           List("reports-client/3.1  (report viewer)")))
+
+      "apply a raw User-Agent only to its own request on one HTTP/2 TCP connection" in
+      StreamTestKit.assertAllStagesStopped {
+        val received = TestProbe()
+        val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+          val agents = request.headers.collect { case header if header.is("user-agent") => header.value }.toList
+          received.ref ! ((request.uri.path.toString, request.protocol, agents))
+          Future.successful(HttpResponse(StatusCodes.NoContent))
+        }.futureValue
+        try {
+          val client = Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(ClientConnectionSettings(system).withUserAgentHeader(Some(configured)))
+            .http2WithPriorKnowledge()
+          val requests = List(
+            HttpRequest(uri = "/explicit").addHeader(RawHeader("uSeR-aGeNt", "FieldNotes/2.0 (viewer)")),
+            HttpRequest(uri = "/default"))
+          Source(requests).via(client).runWith(Sink.seq).futureValue.map(_.status) shouldBe
+          Seq(StatusCodes.NoContent, StatusCodes.NoContent)
+          received.receiveN(2).toSet shouldBe Set(
+            ("/explicit", HttpProtocols.`HTTP/2.0`, List("FieldNotes/2.0 (viewer)")),
+            ("/default", HttpProtocols.`HTTP/2.0`, List("configured-client/1.0")))
+        } finally {
+          val _ = binding.unbind().futureValue
+        }
+      }
 
       def checkRendered(defaultAgent: Option[`User-Agent`], requestAgent: Option[HttpHeader], expected: List[String]) =
         StreamTestKit.assertAllStagesStopped {
