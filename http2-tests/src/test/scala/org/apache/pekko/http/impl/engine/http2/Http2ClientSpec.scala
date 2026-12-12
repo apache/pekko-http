@@ -1551,6 +1551,91 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             throw cause
         }
       }
+      "admit one queued request per successive increase of the peer stream limit over TCP" in
+      StreamTestKit.assertAllStagesStopped {
+        val caller = AttributeKey[SimpleRequestResponseAttribute[String]]("peer-stream-limit-caller")
+        val requests = List((1, 1, "/request-1"), (2, 3, "/request-2"), (3, 5, "/request-3")).map {
+          case (limit, streamId, path) =>
+            (limit, streamId, Get(path).addAttribute(caller, SimpleRequestResponseAttribute(path)))
+        }
+        val allOffered = Promise[Unit]()
+        val admitted = requests.map { case (_, _, request) => request -> Promise[Unit]() }.toMap
+        val requestOut = TestPublisher.probe[HttpRequest]()
+        val responseIn = TestSubscriber.probe[HttpResponse]()
+        val frames = Http2FrameProbe()
+        val peer = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        val peerFlow = Flow.fromSinkAndSource(peer.sink, Source.fromPublisher(peer.fromNet))
+        val binding = Tcp(system).bindAndHandle(peerFlow, "127.0.0.1", 0).futureValue
+
+        val maxConcurrentStreams = SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS
+
+        try {
+          val address = binding.localAddress
+          val client = Http().connectionTo(address.getHostString).toPort(address.getPort).http2WithPriorKnowledge()
+          val connection = Source.fromPublisher(requestOut)
+            .map { request =>
+              if (request == requests.last._3) allOffered.success(())
+              request
+            }
+            .buffer(requests.size, OverflowStrategy.backpressure)
+            .map { request =>
+              admitted(request).success(())
+              request
+            }
+            .viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responseIn))(Keep.left)
+            .run()
+          val remote = connection.futureValue.remoteAddress
+          remote.getHostString shouldBe address.getHostString
+          remote.getPort shouldBe address.getPort
+
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.sendSETTING(maxConcurrentStreams, 1)
+          peer.sendFrame(SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          requests.foreach { case (_, _, request) => requestOut.sendNext(request) }
+          allOffered.future.futureValue(Timeout(remainingOrDefault), Interval(10.millis))
+
+          for ((limit, streamId, request) <- requests) {
+            if (limit > 1) {
+              peer.sendSETTING(maxConcurrentStreams, limit)
+              // Pekko puts the ACK on the wire before the HEADERS newly enabled by this update.
+              peer.expectSettingsAck()
+            }
+            val fields = peer.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+            (fields should contain).allOf(":method" -> "GET", ":path" -> request.uri.path.toString)
+
+            // This update changes nothing. Its ACK is a checkpoint for the local request-admission probes.
+            peer.sendFrame(SettingsFrame(Nil))
+            peer.expectSettingsAck()
+            requests.foreach { case (requiredLimit, _, candidate) =>
+              admitted(candidate).isCompleted shouldBe (requiredLimit <= limit)
+            }
+          }
+
+          // All three request halves have ended, but no response has closed an occupied slot yet.
+          for ((_, streamId, request) <- requests.reverse) {
+            peer.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+            val response = responseIn.requestNext()
+            response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            response.status shouldBe StatusCodes.OK
+            response.attribute(caller) shouldBe Some(SimpleRequestResponseAttribute(request.uri.path.toString))
+            response.entity.isKnownEmpty shouldBe true
+          }
+          requestOut.sendComplete()
+          responseIn.expectComplete()
+          peer.fromNet.sendComplete()
+          peer.plainDataProbe.expectComplete()
+        } finally {
+          try responseIn.cancel()
+          finally {
+            try peer.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
+      }
       "decreasing SETTINGS_MAX_CONCURRENT_STREAMS should keep backpressure outgoing streams until limit is respected".inAssertAllStagesStopped(
         new TestSetup(
           Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 3)) with NetProbes {
