@@ -44,6 +44,10 @@ ignores `Range`. If this call was not supplied the relevant validator (an entity
 time for the date form), it leaves `Range` unchanged. For example, `conditional(lastModified) { getFromFile(file) }`
 still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
 
+For `GET` and `HEAD`, when evaluating a modeled `If-Unmodified-Since` with a known `Last-Modified`, the
+directive compares those dates without using the current time as an additional cutoff. This does not
+change the handling of `If-Modified-Since` or `If-Range`.
+
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.
 
