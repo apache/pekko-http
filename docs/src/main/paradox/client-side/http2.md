@@ -213,6 +213,30 @@ The `:authority` pseudo-header carries only the selected host and optional port.
 requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
 requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
 
+## Per-request results on a direct connection
+
+Use `http2WithResult()` for TLS or `http2WithPriorKnowledgeAndResult()` for cleartext HTTP/2
+to correlate responses and the stream failures described below on a multiplexed connection.
+Send each request together with a caller-defined context. Each result carries that same context,
+even when responses arrive out of order. Scala uses a tuple with a `Try[HttpResponse]` result;
+Java uses a `Pair` with an `HttpResponseResult` result.
+
+Admission means the client has opened a stream for the request. Simply submitting a request, or waiting for a
+free stream, does not count. Before final response headers, a local or peer stream reset produces a failure with
+the original context. An upload-source failure retains the original exception. Informational responses do not
+settle the request. While the connection and result outlet remain open, each admitted request that reaches one
+of these outcomes or a final response has one result, delivered on demand. Cancelling the outlet stops delivery.
+
+An actual HTTP response, including a non-success status such as `429`, is still a response result.
+
+After a final response, the client does not emit a second result for that request. Read the response entity
+separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
+
+These methods do not retry requests. A caller that implements retries must decide whether a request can be
+safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
+support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
+if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
+
 ## Server-wide OPTIONS requests
 
 By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI
