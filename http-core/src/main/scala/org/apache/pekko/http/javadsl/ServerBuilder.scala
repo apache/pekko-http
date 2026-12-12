@@ -15,7 +15,7 @@ package org.apache.pekko.http.javadsl
 
 import java.util.concurrent.CompletionStage
 
-import scala.concurrent.ExecutionContext
+import scala.concurrent.{ ExecutionContext, Future }
 import scala.jdk.FutureConverters._
 
 import org.apache.pekko
@@ -26,6 +26,7 @@ import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.javadsl.settings.ServerSettings
 import pekko.http.scaladsl
+import pekko.http.scaladsl.ServerBuilder.BindingAwareHandler
 import pekko.http.scaladsl.util.FastFuture
 import pekko.http.scaladsl.{ model => sm }
 import pekko.japi.function.Function
@@ -179,11 +180,16 @@ object ServerBuilder {
     def enableHttps(newContext: HttpsConnectionContext): ServerBuilder = copy(context = newContext)
     def withMaterializer(newMaterializer: Materializer): ServerBuilder = copy(materializer = newMaterializer)
 
-    def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] =
+    def bind(handler: Function[HttpRequest, CompletionStage[HttpResponse]]): CompletionStage[ServerBinding] = {
+      val bindingHandler: sm.HttpRequest => Future[sm.HttpResponse] = handler match {
+        case aware: BindingAwareHandler => aware.forBinding(settings.asScala)
+        case _                          => request => handler(request).asScala.map(_.asScala)
+      }
       http.bindAndHandleAsyncImpl(
-        handler.apply(_).asScala.map(_.asScala),
+        bindingHandler,
         interface, port, context.asScala, settings.asScala, parallelism = 0, log = log)(materializer)
         .map(new ServerBinding(_)).asJava
+    }
 
     def bind(handlerProvider: HandlerProvider): CompletionStage[ServerBinding] = {
       val handler = handlerProvider match {

@@ -141,7 +141,7 @@ trait CacheConditionDirectives {
             }
           } else step5()
         def step5(): Route =
-          if (method == GET && header[Range].isDefined)
+          if (method == GET && !isTranslatedHeadRequest && header[Range].isDefined)
             header[`If-Range`] match {
               case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
                 innerRouteWithRangeHeaderFilteredOut

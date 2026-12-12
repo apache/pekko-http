@@ -19,9 +19,10 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.actor.ClassicActorSystemProvider
 import pekko.annotation.InternalApi
+import pekko.http.scaladsl.ServerBuilder.BindingAwareHandler
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.server.directives.BasicDirectives
-import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings }
+import pekko.http.scaladsl.settings.{ ParserSettings, RoutingSettings, ServerSettings }
 import pekko.http.scaladsl.util.FastFuture._
 import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.stream.scaladsl.Flow
@@ -80,7 +81,11 @@ object Route {
    */
   @InternalApi
   private[pekko] def toFunction(route: Route, materializer: Materializer)(
-      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] = {
+      implicit system: ClassicActorSystemProvider): HttpRequest => Future[HttpResponse] =
+    toRouteHandler(route, materializer)
+
+  private[http] def toRouteHandler(route: Route, materializer: Materializer)(
+      implicit system: ClassicActorSystemProvider): RouteHandler = {
     val routingLog = RoutingLog(system.classicSystem.log)
     val routingSettings = RoutingSettings(system)
     val parserSettings = ParserSettings.forServer
@@ -92,19 +97,37 @@ object Route {
         .tapply(_ => route)
     }
 
-    createAsyncHandler(sealedRoute, routingLog, routingSettings, parserSettings)(system.classicSystem.dispatcher,
+    new RouteHandler(sealedRoute, routingLog, routingSettings, parserSettings, transparentHeadRequests = false)(
+      system.classicSystem.dispatcher,
       materializer)
   }
 
   private[pekko] def createAsyncHandler(sealedRoute: Route, routingLog: RoutingLog, routingSettings: RoutingSettings,
       parserSettings: ParserSettings)(
-      implicit ec: ExecutionContextExecutor, mat: Materializer): HttpRequest => Future[HttpResponse] = {
-    request =>
-      sealedRoute(new RequestContextImpl(request, routingLog.requestLog(request), routingSettings, parserSettings)).fast
-        .map {
-          case RouteResult.Complete(response) => response
-          case RouteResult.Rejected(rejected) =>
-            throw new IllegalStateException(s"Unhandled rejections '$rejected', unsealed RejectionHandler?!")
-        }
+      implicit ec: ExecutionContextExecutor, mat: Materializer): HttpRequest => Future[HttpResponse] =
+    new RouteHandler(sealedRoute, routingLog, routingSettings, parserSettings, transparentHeadRequests = false)
+
+  private[http] final class RouteHandler(
+      sealedRoute: Route,
+      routingLog: RoutingLog,
+      routingSettings: RoutingSettings,
+      parserSettings: ParserSettings,
+      transparentHeadRequests: Boolean)(
+      implicit ec: ExecutionContextExecutor, mat: Materializer)
+      extends (HttpRequest => Future[HttpResponse]) with BindingAwareHandler {
+
+    override def forBinding(settings: ServerSettings): RouteHandler =
+      if (settings.transparentHeadRequests == transparentHeadRequests) this
+      else new RouteHandler(sealedRoute, routingLog, routingSettings, parserSettings, settings.transparentHeadRequests)
+
+    override def apply(request: HttpRequest): Future[HttpResponse] = {
+      val ctx = new RequestContextImpl(request, routingLog.requestLog(request), routingSettings, parserSettings,
+        transparentHeadRequests)
+      sealedRoute(ctx).fast.map {
+        case RouteResult.Complete(response) => response
+        case RouteResult.Rejected(rejected) =>
+          throw new IllegalStateException(s"Unhandled rejections '$rejected', unsealed RejectionHandler?!")
+      }
+    }
   }
 }

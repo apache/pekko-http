@@ -167,15 +167,13 @@ private[http] object HttpServerBluePrint {
 
         override def onPush(): Unit = grab(in) match {
           case RequestStart(method, uri, protocol, attrs, hdrs, entityCreator, _, _) =>
-            val effectiveMethod = if (method == HttpMethods.HEAD && settings.transparentHeadRequests) HttpMethods.GET
-            else method
-
             val entity = createEntity(entityCreator).withSizeLimit(settings.parserSettings.maxContentLength)
-            val httpRequest = HttpRequest(effectiveMethod, uri, hdrs, entity, protocol)
-              .withAttributes(
-                if (protocol == HttpProtocols.`HTTP/1.0` && attrs.contains(ExplicitHttp10Close)) attrs -
-                ExplicitHttp10Close
-                else attrs)
+            val attributes =
+              if (protocol == HttpProtocols.`HTTP/1.0` && attrs.contains(ExplicitHttp10Close)) attrs -
+              ExplicitHttp10Close
+              else attrs
+            val httpRequest = HttpRequest.fromServer(method, uri, hdrs, attributes, entity, protocol,
+              settings.transparentHeadRequests)
 
             val effectiveHttpRequest = if (settings.remoteAddressAttribute) {
               remoteAddressOpt.fold(httpRequest) { remoteAddress =>

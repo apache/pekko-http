@@ -99,11 +99,6 @@ private[http2] object RequestParsing {
 
         val entity = subStream.createEntity(contentLength, contentType)
 
-        // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
-        // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
-        val effectiveMethod =
-          if (method == HttpMethods.HEAD && serverSettings.transparentHeadRequests) HttpMethods.GET else method
-
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
           case Uri.Path.Segment("*", Uri.Path.Empty) => true
@@ -122,7 +117,8 @@ private[http2] object RequestParsing {
         val attributes =
           if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
 
-        new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`)
+        HttpRequest.fromServer(method, uri, headers.result(), attributes, entity, HttpProtocols.`HTTP/2.0`,
+          serverSettings.transparentHeadRequests)
       }
 
       @tailrec

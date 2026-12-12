@@ -160,7 +160,8 @@ trait RangeDirectives {
         }
 
       def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
-        if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
+        if (ctx.request.method == HttpMethods.GET && !ctx.request.isTranslatedHeadRequest) ctx.request.header[Range]
+        else None
 
       extract(rangeHeaderOfGetRequests).flatMap {
         case Some(Range(RangeUnits.Bytes, ranges)) =>

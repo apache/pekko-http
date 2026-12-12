@@ -200,10 +200,20 @@ object RejectionHandler {
         val schemes = rejections.map(_.supported).mkString(", ")
         rejectRequestEntityAndComplete((BadRequest, "Uri scheme not allowed, supported schemes: " + schemes))
       }
-      .handleAll[MethodRejection] { rejections =>
-        val (methods, names) = rejections.map(r => r.supported -> r.supported.name).unzip
-        rejectRequestEntityAndComplete((MethodNotAllowed, List(Allow(methods)),
-          "HTTP method not allowed, supported methods: " + names.mkString(", ")))
+      .handleAll[MethodRejection] { rejections => ctx =>
+        {
+          val methods = rejections.map(_.supported)
+          // RFC 9110 section 15.5.6: the default 405 advertises methods the resource can serve.
+          val allowedMethods = ctx match {
+            case impl: RequestContextImpl
+                if impl.transparentHeadRequests && methods.contains(HttpMethods.GET) &&
+                !methods.exists(_.name == HttpMethods.HEAD.name) =>
+              methods :+ HttpMethods.HEAD
+            case _ => methods
+          }
+          rejectRequestEntityAndComplete((MethodNotAllowed, List(Allow(allowedMethods)),
+            "HTTP method not allowed, supported methods: " + allowedMethods.iterator.map(_.name).mkString(", ")))(ctx)
+        }
       }
       .handle {
         case AuthorizationFailedRejection =>

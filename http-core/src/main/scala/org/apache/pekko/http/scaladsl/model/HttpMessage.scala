@@ -336,14 +336,19 @@ object HttpMessage {
 /**
  * The immutable model HTTP request model.
  */
-final class HttpRequest(
+final class HttpRequest private[http] (
     val method: HttpMethod,
     val uri: Uri,
     val headers: Seq[HttpHeader],
     val attributes: Map[AttributeKey[?], ?],
     val entity: RequestEntity,
-    val protocol: HttpProtocol)
+    val protocol: HttpProtocol,
+    private[http] val isTranslatedHeadRequest: Boolean)
     extends jm.HttpRequest with HttpMessage {
+
+  def this(method: HttpMethod, uri: Uri, headers: Seq[HttpHeader], attributes: Map[AttributeKey[?], ?],
+      entity: RequestEntity, protocol: HttpProtocol) =
+    this(method, uri, headers, attributes, entity, protocol, isTranslatedHeadRequest = false)
 
   HttpRequest.verifyUri(uri)
   require(entity.isKnownEmpty || method.isEntityAccepted,
@@ -424,7 +429,8 @@ final class HttpRequest(
       headers: Seq[HttpHeader] = headers,
       attributes: Map[AttributeKey[?], ?] = attributes,
       entity: RequestEntity = entity,
-      protocol: HttpProtocol = protocol) = new HttpRequest(method, uri, headers, attributes, entity, protocol)
+      protocol: HttpProtocol = protocol) =
+    new HttpRequest(method, uri, headers, attributes, entity, protocol, isTranslatedHeadRequest)
 
   override def hashCode(): Int = {
     var result = HashCode.SEED
@@ -460,6 +466,21 @@ final class HttpRequest(
 }
 
 object HttpRequest {
+
+  // The handler sees GET, but range handling must use the wire method (RFC 9110 section 14.2).
+  // Keep this transport detail out of public request attributes, equality and hashCode.
+  private[http] def fromServer(
+      wireMethod: HttpMethod,
+      uri: Uri,
+      headers: Seq[HttpHeader],
+      attributes: Map[AttributeKey[?], ?],
+      entity: RequestEntity,
+      protocol: HttpProtocol,
+      transparentHeadRequests: Boolean): HttpRequest = {
+    val rewriteHead = wireMethod == HttpMethods.HEAD && transparentHeadRequests
+    new HttpRequest(if (rewriteHead) HttpMethods.GET else wireMethod, uri, headers, attributes, entity, protocol,
+      rewriteHead)
+  }
 
   /**
    * Determines the effective request URI. For HTTP/1.1 target URI reconstruction, see
