@@ -314,6 +314,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "publish ordered Connection options on an ordinary HTTP/1.1 response" in Utils.assertAllStagesStopped(
+        new TestSetup {
+          try {
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |X-Between: ordinary
+                           |Connection: example-option
+                           |Content-Length: 5
+                           |
+                           |hello""")
+
+            val response = expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.headers.collect { case connection: Connection => connection.tokens } shouldBe
+            Seq(Seq("keep-alive", "example-option"))
+            response.headers.map(_.lowercaseName) shouldBe Seq("connection", "x-between")
+            response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data shouldBe ByteString("hello")
+
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |Content-Length: 0
+                           |
+                           |""")
+            val next = expectResponse()
+            next.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+            next.entity.isKnownEmpty shouldBe true
+          } finally {
+            netOutSub.cancel()
+            responsesSub.cancel()
+          }
+        })
+
       "has a response with a chunked entity and Connection: close" in new TestSetup {
         sendStandardRequest()
 
@@ -1238,6 +1272,45 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "send the request body after Early Hints and Continue, before the final response" in new TestSetup {
+        val request = HttpRequest(POST, uri = "/upload", headers = List(Expect.`100-continue`), entity = "sample")
+        requestsSub.sendNext(request)
+        expectWireData(
+          """POST /upload HTTP/1.1
+            |Expect: 100-continue
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 6
+            |
+            |""")
+
+        sendWireData("HTTP/1.1 103 Early Hints\nLink: </preview.css>; rel=preload\n\n")
+        sendWireData("HTTP/1.1 100 Continue\n\n")
+
+        // The actual upload must reach the transport before a final response is sent.
+        expectWireData("sample")
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Date: Tue, 01 Dec 2026 10:00:00 GMT
+            |Content-Length: 6
+            |Link: </report.css>; rel=preload
+            |
+            |stored""")
+
+        val response = expectResponse()
+        response.status shouldBe StatusCodes.OK
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.headers.filter(_.is("link")).map(_.value) shouldBe List("</report.css>; rel=preload")
+        val body = response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated)
+        body shouldBe ByteString("stored")
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
       "have a default entity and receive a `100 Continue` response" in new TestSetup {
         val entityParts = List("ABC", "DE", "FGH").map(ByteString(_))
         requestsSub.sendNext(HttpRequest(POST, headers = List(Expect.`100-continue`),
@@ -1420,6 +1493,78 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       headResponse.status shouldEqual StatusCodes.OK
       headResponse.entity.contentLengthOption shouldEqual Some(9L)
       headResponse.entity.dataBytes.runWith(Sink.seq).awaitResult(3.seconds.dilated) shouldBe empty
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    def withPendingStatus(settings: ClientConnectionSettings, allowsEntity: Boolean): ClientConnectionSettings = {
+      val pending = StatusCodes.custom(199, "Pending", "", isSuccess = false, allowsEntity = allowsEntity)
+      settings.withParserSettings(settings.parserSettings.withCustomStatusCodes(pending))
+    }
+
+    "wait for the final HTTP/1.1 response after a registered informational status" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = false)
+
+      val timeout = 3.seconds.dilated
+      requestsSub.sendNext(HttpRequest(method = HEAD, uri = "/report"))
+      expectWireData(
+        """HEAD /report HTTP/1.1
+          |Host: example.com
+          |User-Agent: pekko-http/test
+          |
+          |""")
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |X-Progress: preparing
+          |
+          |HTTP/1.1 200 OK
+          |Content-Length: 8
+          |
+          |""")
+
+      val headResponse = expectResponse()
+      headResponse.status shouldEqual StatusCodes.OK
+      headResponse.headers.exists(_.is("x-progress")) shouldBe false
+      headResponse.entity.contentLengthOption shouldEqual Some(8L)
+      headResponse.entity.dataBytes.runWith(Sink.seq).awaitResult(timeout) shouldBe empty
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Content-Length: 5
+          |
+          |ready""")
+
+      val getResponse = expectResponse()
+      getResponse.status shouldEqual StatusCodes.OK
+      getResponse.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("ready")
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
+    }
+
+    "read the final HTTP/1.1 body after a registered informational status that allows an entity" in new TestSetup {
+      override def settings = withPendingStatus(super.settings, allowsEntity = true)
+
+      sendStandardRequest()
+      // The registered entity policy does not change the framing of a 1xx response.
+      sendWireData(
+        """HTTP/1.1 199 Pending
+          |
+          |HTTP/1.1 202 Accepted
+          |Content-Length: 4
+          |
+          |done""")
+
+      val response = expectResponse()
+      response.status shouldEqual StatusCodes.Accepted
+      val timeout = 3.seconds.dilated
+      response.entity.toStrict(timeout).awaitResult(timeout).data shouldEqual ByteString("done")
 
       requestsSub.sendComplete()
       netOut.expectComplete()

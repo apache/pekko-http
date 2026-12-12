@@ -42,6 +42,17 @@ Pool settings can be overridden on a [per-target-host](#per-host-overrides) basi
 
 @@snip [reference.conf](/http-core/src/main/resources/reference.conf) { #pool-settings }
 
+### Retrying Streaming Requests
+
+On a retry, the pool can materialize an eligible streaming request's original `Source` again. It does not buffer the
+body for replay. Keep automatic retries enabled only if the source can safely produce the same bytes on each
+materialization. For a one-shot source, set `pekko.http.host-connection-pool.max-retries = 0` or pass
+@apidoc[ConnectionPoolSettings] with `withMaxRetries(0)` to a pool API or `Http.singleRequest`.
+
+Not receiving a response does not prove that the original request was never applied. The pool does not automatically
+retry non-idempotent methods such as `POST` or retry a request because its already returned final response's entity
+fails. Connection backoff delays new connection attempts, not reuse of an existing connection.
+
 ## Per Host Overrides
 
 Settings can be overridden on a per-host basis by creating a list of `host-patterns` together with overridden settings
