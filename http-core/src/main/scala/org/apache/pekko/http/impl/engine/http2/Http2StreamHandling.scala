@@ -190,7 +190,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
-  /** Called by Http2ServerDemux when a stream comes in from the user-handler */
+  /** Called only for a locally committed client stream, before initial headers can leave this stage. */
+  def onOutgoingClientStreamCommitted(streamId: Int): Unit = ()
+
+  /** Called when a stream comes in from the user-handler. */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
     // representation length a GET would have received (section 8.6).
@@ -206,6 +209,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
     if (streamFor(stream.streamId) != Closed) {
+      if (!isServer) onOutgoingClientStreamCommitted(stream.streamId)
       multiplexer.pushControlFrame(stream.initialHeaders)
       val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
@@ -401,8 +405,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     case _ =>
   }
 
+  def hasClientStreamsAwaitingFinalHeaders: Boolean = streamStates.valuesIterator.exists {
+    case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream => true
+    case _                                                           => false
+  }
+
   /** Called to cleanup any state when the connection is torn down */
-  def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
+  def shutdownStreamHandling(): Unit = shutdownStreamHandling(Http2StreamHandling.ConnectionWasAbortedException)
+
+  def shutdownStreamHandling(cause: Throwable): Unit =
+    updateAllStates({ state => state.shutdown(cause); Closed }, "shutdownStreamHandling")
 
   def resetStream(streamId: Int, errorCode: ErrorCode): Unit = {
     // Hand the RST_STREAM to the multiplexer first: closing the last stream can complete the connection once all
@@ -586,7 +598,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       throw new IllegalStateException(s"incomingStreamPulled not supported in state $stateName")
 
     /** Called to cleanup any state when the connection is torn down */
-    def shutdown(): Unit = ()
+    final def shutdown(): Unit = shutdown(Http2StreamHandling.ConnectionWasAbortedException)
+
+    def shutdown(cause: Throwable): Unit = ()
   }
 
   case object Idle extends StreamState {
@@ -711,9 +725,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override def handleOutgoingFailed(cause: Throwable): StreamState = Closed
 
-    abstract override def shutdown(): Unit = {
+    abstract override def shutdown(cause: Throwable): Unit = {
       outStream.cancelStream()
-      super.shutdown()
+      super.shutdown(cause)
     }
 
     def applyInitialWindowDelta(delta: Int): Boolean = outStream.increaseWindow(delta)
@@ -735,7 +749,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           Some(OpenReceivingNoContent(outStream)))
       case w: WindowUpdateFrame =>
         handleWindowUpdate(w)
-      case r: RstStreamFrame =>
+      case _: RstStreamFrame =>
         outStream.cancelStream()
         Closed
       case _ =>
@@ -925,9 +939,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       afterBufferEvent
     }
 
-    override def shutdown(): Unit = {
-      buffer.shutdown()
-      super.shutdown()
+    override def shutdown(cause: Throwable): Unit = {
+      buffer.fail(cause)
+      super.shutdown(cause)
     }
 
     def incrementWindow(delta: Int): StreamState
@@ -1144,14 +1158,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         s"remaining connection window space now $outstandingConnectionLevelWindow, total buffered: $totalBufferedData")
     }
 
-    /**
-     * Tears the incoming side of the stream down. Everything still buffered is dropped here, so it has to be released
-     * from the connection-level accounting like on the other discard paths: the stream-level flow control error in
-     * `onDataFrame` resets a single stream and leaves the connection running, so anything kept counted there would
-     * stall the whole connection for good.
-     */
-    def shutdown(): Unit = fail(Http2StreamHandling.ConnectionWasAbortedException)
+    private def shutdown(): Unit = fail(Http2StreamHandling.ConnectionWasAbortedException)
 
+    // Drop all buffered bytes from connection-level accounting, even for a single failed stream.
     def fail(cause: Throwable): Unit = {
       discardBuffer()
       trailingHeaders = None

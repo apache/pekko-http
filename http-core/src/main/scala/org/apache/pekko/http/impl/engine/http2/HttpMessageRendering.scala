@@ -13,19 +13,22 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
-import java.util.concurrent.atomic.AtomicInteger
-
 import scala.collection.immutable.VectorBuilder
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
+import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Host, `Raw-Request-URI` }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
+import pekko.stream.ActorAttributes.SupervisionStrategy
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, Supervision }
 import pekko.util.OptionVal
 
 /** INTERNAL API */
@@ -65,14 +68,87 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
 
 /** INTERNAL API */
 @InternalApi
+private[http2] object ClientStreamIds {
+  final val First = 1
+  final val Last = Int.MaxValue
+
+  /** Internal materialization seam for exercising the same admission path with ordinary stream IDs. */
+  final case class Limit(last: Int) extends Attributes.Attribute {
+    require(last >= First && (last & 1) == 1, "The last client stream ID must be positive and odd")
+  }
+
+  def last(attributes: Attributes): Int = attributes.get[Limit].fold(Last)(_.last)
+}
+
+/** INTERNAL API */
+@InternalApi
+private[http2] final class ClientRequestRendering(
+    settings: ClientConnectionSettings, log: LoggingAdapter,
+    connectionScheme: String, connectionAuthority: Uri.Authority)
+    extends GraphStage[FlowShape[HttpRequest, Http2SubStream]] {
+
+  private val in = Inlet[HttpRequest]("Http2ClientRequestRendering.in")
+  private val out = Outlet[Http2SubStream]("Http2ClientRequestRendering.out")
+  override val shape: FlowShape[HttpRequest, Http2SubStream] = FlowShape(in, out)
+
+  override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+    new GraphStageLogic(shape) with InHandler with OutHandler {
+      private val render = new RequestRendering(settings, log, connectionScheme, connectionAuthority)
+      private val lastStreamId = ClientStreamIds.last(inheritedAttributes)
+      private val renderRequest: HttpRequest => Http2SubStream =
+        if (settings.http2Settings.exposeZeroLengthResponseTrailers)
+          request => {
+            val stream = render(request)
+            if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream
+          }
+        else render
+      private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
+
+      setHandlers(in, out, this)
+
+      override def onPull(): Unit =
+        // A downstream buffer can request again before the demux admits the last rendered stream.
+        // Stop allocating, but leave both termination and the retirement result to admission.
+        if (render.hasStreamId(lastStreamId)) pull(in)
+
+      override def onPush(): Unit = {
+        val request = grab(in)
+        try push(out, renderRequest(request))
+        catch {
+          case NonFatal(ex) =>
+            decider(ex) match {
+              case Supervision.Stop => failStage(ex)
+              // Restarting the rendering operator must not restart physical connection numbering.
+              case Supervision.Resume | Supervision.Restart =>
+                if (render.hasStreamId(lastStreamId)) pull(in)
+            }
+        }
+      }
+    }
+}
+
+/** INTERNAL API */
+@InternalApi
 private[http2] class RequestRendering(
     settings: ClientConnectionSettings, val log: LoggingAdapter,
     connectionScheme: String = "", connectionAuthority: Uri.Authority = Uri.Authority.Empty)
     extends MessageRendering[HttpRequest] {
 
   private val sendAsteriskOptions = settings.http2Settings.sendAsteriskOptions
-  private val streamId = new AtomicInteger(1)
-  protected override def nextStreamId(r: HttpRequest): Int = streamId.getAndAdd(2)
+  private var nextClientStreamId = ClientStreamIds.First.toLong
+
+  def hasStreamId(last: Int): Boolean = nextClientStreamId <= last
+
+  protected override def nextStreamId(r: HttpRequest): Int =
+    if (hasStreamId(ClientStreamIds.Last)) nextClientStreamId.toInt
+    else throw new IllegalStateException("The HTTP/2 client connection has no local stream identifiers left")
+
+  override def apply(request: HttpRequest): Http2SubStream = {
+    // Retain the same next ID when a request does not produce a substream, including on supervised drops.
+    val rendered = super.apply(request)
+    nextClientStreamId += 2L
+    rendered
+  }
 
   protected override def initialHeaderPairs(request: HttpRequest): VectorBuilder[(String, String)] = {
     val headerPairs = new VectorBuilder[(String, String)]()

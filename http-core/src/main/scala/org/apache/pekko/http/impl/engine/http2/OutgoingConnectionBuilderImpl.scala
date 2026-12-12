@@ -87,29 +87,39 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         clientConnectionSettings, log)
     }
 
-    override def http2(): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
+    override def http2(): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+      connectHttp2(Http2(system.classicSystem))
+
+    private def connectHttp2(implementation: Http2Ext): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
       // http/2 tls
       val port = this.port.getOrElse(443)
-      Http2(system.classicSystem).outgoingConnection(host, port,
+      implementation.outgoingConnection(host, port,
         connectionContext.getOrElse(Http(system.classicSystem).defaultClientHttpsContext), clientConnectionSettings,
         log)
     }
 
-    override def managedPersistentHttp2(): Flow[HttpRequest, HttpResponse, NotUsed] =
-      PersistentConnection.managedConnection(
-        http2(),
-        clientConnectionSettings.http2Settings)
+    override def managedPersistentHttp2(): Flow[HttpRequest, HttpResponse, NotUsed] = {
+      val implementation = Http2(system.classicSystem)
+      PersistentConnection.managedConnection(connectHttp2(implementation), clientConnectionSettings.http2Settings,
+        closeRequestLaneOnExhaustion = implementation.telemetry eq NoOpTelemetry)
+    }
 
-    override def http2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
+    override def http2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+      connectHttp2PriorKnowledge(Http2(system.classicSystem))
+
+    private def connectHttp2PriorKnowledge(
+        implementation: Http2Ext): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
       // http/2 Prior Knowledge plaintext
-      Http2(system.classicSystem).outgoingConnectionPriorKnowledge(host, port.getOrElse(80), clientConnectionSettings,
+      implementation.outgoingConnectionPriorKnowledge(host, port.getOrElse(80), clientConnectionSettings,
         log)
     }
 
-    override def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed] =
-      PersistentConnection.managedConnection(
-        http2WithPriorKnowledge(),
-        clientConnectionSettings.http2Settings)
+    override def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed] = {
+      val implementation = Http2(system.classicSystem)
+      PersistentConnection.managedConnection(connectHttp2PriorKnowledge(implementation),
+        clientConnectionSettings.http2Settings,
+        closeRequestLaneOnExhaustion = implementation.telemetry eq NoOpTelemetry)
+    }
 
     override private[pekko] def toJava: JOutgoingConnectionBuilder = new JavaAdapter(this)
   }

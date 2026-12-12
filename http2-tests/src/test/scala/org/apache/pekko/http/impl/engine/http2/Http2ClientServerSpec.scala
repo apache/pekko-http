@@ -24,10 +24,11 @@ import scala.util.Using
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.ActorSystem
 import pekko.http.impl.engine.HttpIdleTimeoutException
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
-import pekko.http.scaladsl.{ ConnectionContext, Http }
+import pekko.http.scaladsl.{ ClientTransport, ConnectionContext, Http }
 import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   headers,
@@ -57,10 +58,12 @@ import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.{ StreamTcpException, TLSClosing }
+import pekko.stream.{ ActorAttributes, Attributes, Inlet, SinkShape, StreamTcpException, Supervision, TLSClosing }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS }
+import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, InHandler }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
+import pekko.stream.testkit.scaladsl.TestSource
 import pekko.testkit.EventFilter
 import pekko.testkit.TestProbe
 import pekko.util.ByteString
@@ -1224,4 +1227,208 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
     // server-side
     def expectServerRequest(): ServerRequest = serverRequestProbe.expectMsgType[ServerRequest]
   }
+
+  "HTTP/2 client local admission retirement" should {
+    for ((lastStreamId, tls) <- Seq((1, false), (3, false), (3, true))) {
+      s"deliver every admitted response through a coupled application with limit $lastStreamId and TLS=$tls" in {
+        val http = Http()
+        val observedRequests = TestProbe()
+        val observedResponses = TestProbe()
+        val writerCompleted = Promise[Done]()
+        val pending = Vector.newBuilder[Promise[HttpResponse]]
+        val tail = Promise[ByteString]()
+        val serverSettings = ServerSettings(system).withEnableHttp2(true).mapTimeouts(_.withIdleTimeout(Duration.Inf))
+        val bindingBuilder = http.newServerAt("127.0.0.1", 0).withSettings(serverSettings)
+        val binding =
+          (if (tls) bindingBuilder.enableHttps(ExampleHttpContexts.exampleServerContext) else bindingBuilder).bind {
+            request =>
+              val reply = Promise[HttpResponse]()
+              observedRequests.ref ! ServerRequest(request, reply)
+              reply.future
+          }.futureValue
+
+        try {
+          val transport = new ClientTransport {
+            override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+                implicit actorSystem: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+              Flow[ByteString].watchTermination { (_, completion) =>
+                val _ = writerCompleted.completeWith(completion)
+              }.viaMat(ClientTransport.TCP.connectTo("127.0.0.1", port, settings)(actorSystem))(Keep.right)
+          }
+          val settings = ClientConnectionSettings(system).withIdleTimeout(Duration.Inf)
+            .withStreamCancellationDelay(Duration.Zero)
+            .withTransport(transport)
+            .mapHttp2Settings(_.withCompletionTimeout(30.seconds))
+          val connectionBuilder = http.connectionTo(if (tls) "pekko.example.org" else "127.0.0.1")
+            .toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(settings)
+          val base =
+            if (tls) connectionBuilder.withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+              .http2()
+            else connectionBuilder.http2WithPriorKnowledge()
+          val connection = base.addAttributes(Attributes(ClientStreamIds.Limit(lastStreamId)))
+          val (((requestOne, stop), requests), control) =
+            Flow.fromSinkAndSourceCoupledMat(retirementResponseSink(observedResponses), TestSource[HttpRequest]())(
+              Keep.both)
+              .joinMat(connection)(Keep.both).run()
+
+          def admit(path: String, id: Int): ServerRequest = {
+            requests.sendNext(HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path)))
+            val observed = observedRequests.expectMsgType[ServerRequest]
+            pending += observed.promise
+            observed.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            observed.request.uri.path.toString shouldBe path
+            observed.request.attribute(Http2.streamId) shouldBe Some(id)
+            observed
+          }
+
+          try {
+            requestOne().futureValue shouldBe Done
+            control.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort
+            val earlier = if (lastStreamId == 3) Some(admit("/earlier", 1)) else None
+            val last = admit("/last", lastStreamId)
+            val firstBytes = ByteString("first ")
+            val lastBytes = ByteString("last")
+            last.sendResponse(HttpResponse(StatusCodes.Accepted,
+              entity =
+                HttpEntity(ContentTypes.`application/octet-stream`,
+                  Source.single(firstBytes).concat(Source.future(tail.future)))))
+
+            val streamed = observedResponses.expectMsgType[HttpResponse]
+            streamed.status shouldBe StatusCodes.Accepted
+            streamed.attribute(requestIdAttr) shouldBe Some(RequestId("/last"))
+            streamed.entity.isChunked shouldBe true
+            val body = streamed.entity.toStrict(3.seconds)
+            tail.success(lastBytes)
+            body.futureValue.data shouldBe (firstBytes ++ lastBytes)
+
+            earlier.foreach { request =>
+              request.sendResponse(HttpResponse(StatusCodes.NoContent,
+                headers = List(headers.RawHeader("x-reply", "earlier response"))))
+              // In this healthy connection the last active stream ends before its response is requested.
+              // Observe the write lane ending before pulling the buffered no-content response; this
+              // independent lifecycle probe cannot distinguish ordinary completion from cancellation.
+              writerCompleted.future.futureValue(timeout(3.seconds)) shouldBe Done
+              requestOne().futureValue shouldBe Done
+              val response = observedResponses.expectMsgType[HttpResponse]
+              response.status shouldBe StatusCodes.NoContent
+              response.attribute(requestIdAttr) shouldBe Some(RequestId("/earlier"))
+              response.header("x-reply").map(_.value) shouldBe Some("earlier response")
+              response.entity.isKnownEmpty shouldBe true
+            }
+            // The producer is still open. Only successful output completion may shut down the coupled application.
+            observedResponses.expectMsg(Done)
+            requests.expectCancellation()
+          } finally stop()
+        } finally {
+          tail.trySuccess(ByteString.empty)
+          pending.result().foreach(_.trySuccess(HttpResponse()))
+          binding.terminate(1.second).futureValue(timeout(3.seconds))
+        }
+      }
+    }
+
+    for ((mode, directive) <- Seq("Resume" -> Supervision.Resume, "Restart" -> Supervision.Restart)) {
+      s"keep stream IDs and drain admitted responses after a local rendering failure under $mode" in {
+        import system.dispatcher
+
+        val http = Http()
+        val observed = TestProbe()
+        val dropped = Promise[Supervision.Directive]()
+        val firstReply = Promise[HttpResponse]()
+        val finalReply = Promise[HttpResponse]()
+        val failure = new IllegalStateException("application header value unavailable")
+        // This local application callback fails before any bytes from the dropped request can reach the peer.
+        val localHeader = new headers.CustomHeader {
+          override def name: String = "X-Local"
+          override def value: String = throw failure
+          override def renderInRequests: Boolean = true
+          override def renderInResponses: Boolean = false
+        }
+
+        val serverSettings = ServerSettings(system).withEnableHttp2(true)
+        val binding = http.newServerAt("127.0.0.1", 0).withSettings(serverSettings).bind { request =>
+          val path = request.uri.path.toString
+          observed.ref ! ((request.protocol, path, request.attribute(Http2.streamId)))
+          path match {
+            case "/first" => firstReply.future
+            case "/last"  => finalReply.future
+            case _        => Future.successful(HttpResponse(StatusCodes.NotFound))
+          }
+        }.futureValue
+
+        def request(path: String): HttpRequest =
+          HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path))
+
+        try {
+          val supervision = ActorAttributes.supervisionStrategy {
+            case ex if ex eq failure =>
+              val _ = dropped.trySuccess(directive)
+              directive
+            case _ => Supervision.Stop
+          }
+          val connection = http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .http2WithPriorKnowledge()
+            .addAttributes(Attributes(ClientStreamIds.Limit(3)).and(supervision))
+          val ((requests, _), responses) = TestSource[HttpRequest]()
+            .viaMat(connection)(Keep.both)
+            .mapAsync(1) { response =>
+              response.entity.toStrict(3.seconds).map { entity =>
+                (response.attribute(requestIdAttr), response.status, entity.data)
+              }
+            }
+            .toMat(Sink.seq)(Keep.both).run()
+
+          requests.sendNext(request("/first"))
+          observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/first", Some(1)))
+          requests.sendNext(request("/drop").addHeader(localHeader))
+          dropped.future.futureValue shouldBe directive
+
+          requests.sendNext(request("/last"))
+          observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/last", Some(3)))
+          responses.isCompleted shouldBe false
+          requests.sendComplete()
+
+          firstReply.success(HttpResponse(entity = "first response"))
+          finalReply.success(HttpResponse(StatusCodes.Accepted, entity = "last response"))
+          responses.futureValue should contain theSameElementsAs Seq(
+            (Some(RequestId("/first")), StatusCodes.OK, ByteString("first response")),
+            (Some(RequestId("/last")), StatusCodes.Accepted, ByteString("last response")))
+        } finally {
+          firstReply.trySuccess(HttpResponse(StatusCodes.NoContent))
+          finalReply.trySuccess(HttpResponse(StatusCodes.NoContent))
+          binding.terminate(1.second).futureValue
+        }
+      }
+    }
+
+  }
+
+  private def retirementResponseSink(observer: TestProbe)
+      : Sink[HttpResponse, (() => Future[Done], () => Unit)] =
+    // Avoid a publisher boundary with prefetch: only this callback starts response demand.
+    Sink.fromGraph(new GraphStageWithMaterializedValue[SinkShape[HttpResponse], (() => Future[Done], () => Unit)] {
+      private val input = Inlet[HttpResponse]("RetirementResponseSink.in")
+      override val shape: SinkShape[HttpResponse] = SinkShape(input)
+
+      override def createLogicAndMaterializedValue(attributes: Attributes)
+          : (GraphStageLogic, (() => Future[Done], () => Unit)) = {
+        final class Logic extends GraphStageLogic(shape) with InHandler {
+          val requestOne = getAsyncCallback[Unit](_ => pull(input))
+          val stop = getAsyncCallback[Unit](_ => completeStage())
+          setHandler(input, this)
+          override def onPush(): Unit = observer.ref ! grab(input)
+          override def onUpstreamFinish(): Unit = {
+            observer.ref ! Done
+            completeStage()
+          }
+          override def onUpstreamFailure(ex: Throwable): Unit = {
+            observer.ref ! scala.util.Failure(ex)
+            failStage(ex)
+          }
+        }
+        val logic = new Logic
+        (logic, (() => logic.requestOne.invokeWithFeedback(()), () => logic.stop.invoke(())))
+      }
+    })
 }
