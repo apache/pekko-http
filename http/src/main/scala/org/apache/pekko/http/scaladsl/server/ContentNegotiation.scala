@@ -14,6 +14,7 @@
 package org.apache.pekko.http.scaladsl.server
 
 import org.apache.pekko
+import pekko.http.impl.util.CharUtils.equalsAsciiCaseInsensitive
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpCharsets.`UTF-8`
@@ -165,6 +166,62 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
       case x => mtn.qValueFor(x.mediaType)
     }
 
+  private final class CharsetMediaRange(val range: MediaRange, val charsets: List[String], val quality: Float)
+
+  private def isCharsetParameter(name: String): Boolean =
+    equalsAsciiCaseInsensitive(name, "charset")
+
+  private def charsetName(name: String): String =
+    HttpCharsets.getForKeyCaseInsensitive(name).fold(name)(_.value)
+
+  private lazy val charsetMediaRanges: Option[List[CharsetMediaRange]] = {
+    val ranges = mtn.acceptedMediaRanges
+    if (ranges.exists { range =>
+        val params = range.params
+        params.nonEmpty && params.keysIterator.exists(isCharsetParameter)
+      })
+      Some(ranges.map { range =>
+        val params = range.params
+        val charsets = params.iterator.collect { case (name, value) if isCharsetParameter(name) => charsetName(value) }
+          .toList
+        // Keep the original precedence. For a wildcard, test the non-charset parameters with the existing matcher.
+        val mediaRange =
+          if (charsets.isEmpty || range.isInstanceOf[MediaRange.One]) range
+          else range.withParams(params.filterNot { case (name, _) => isCharsetParameter(name) })
+        new CharsetMediaRange(mediaRange, charsets, range.qValue)
+      })
+    else None
+  }
+
+  private def matchingCharsetRange(
+      mediaType: MediaType,
+      declaredCharset: HttpCharset,
+      ranges: List[CharsetMediaRange]): Option[CharsetMediaRange] = {
+    lazy val registered = HttpCharsets.getForKeyCaseInsensitive(declaredCharset.value)
+    def matchesCharset(name: String): Boolean = {
+      val preferred = registered.getOrElse(declaredCharset)
+      equalsAsciiCaseInsensitive(name, preferred.value) ||
+      // Registered instances already had all their aliases normalized when collecting the ranges.
+      ((registered.orNull ne declaredCharset) &&
+      declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias))))
+    }
+    ranges.find { entry =>
+      MediaRange.Negotiation.matches(entry.range, mediaType) && entry.charsets.forall(matchesCharset)
+    }
+  }
+
+  // Keep the public score unchanged. Only selection of an already declared charset uses media-range charset.
+  private def selectionQuality(alternative: Alternative): Float = alternative match {
+    case Alternative.ContentType(ct: ContentType.WithCharset) =>
+      charsetMediaRanges match {
+        case Some(ranges) =>
+          val mediaQuality = matchingCharsetRange(ct.mediaType, ct.charset, ranges).fold(0f)(_.quality)
+          math.min(mediaQuality, csn.qValueFor(ct.charset))
+        case None => qValueFor(alternative)
+      }
+    case alt => qValueFor(alt)
+  }
+
   /**
    * Picks the best of the given content alternatives given the preferences
    * the client indicated in the request's `Accept` and `Accept-Charset` headers.
@@ -178,7 +235,7 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
   def pickContentType(alternatives: List[Alternative]): Option[ContentType] = {
     lazy val openCharset = csn.pickBest
     alternatives
-      .map(alt => alt -> qValueFor(alt))
+      .map(alt => alt -> selectionQuality(alt))
       .sortBy(-_._2)
       .iterator
       .takeWhile(_._2 > 0f)

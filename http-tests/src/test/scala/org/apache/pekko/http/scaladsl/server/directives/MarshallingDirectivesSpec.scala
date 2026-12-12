@@ -31,6 +31,7 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.unmarshalling._
 import pekko.testkit.EventFilter
+import pekko.util.ByteString
 
 import org.scalatest.Inside
 
@@ -229,6 +230,104 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           contentType.charsetOption shouldEqual Some(`UTF-8`)
           responseAs[pekko.util.ByteString] shouldEqual pekko.util.ByteString(expectedBody)
         }
+      }
+    }
+
+    "negotiate declared character sets in Accept media ranges over HTTP/1.1" in {
+      val flowed = `text/plain`.withParams(Map("format" -> "flowed"))
+      val utf8 = flowed.withCharset(`UTF-8`)
+      val latin1 = flowed.withCharset(`ISO-8859-1`)
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)),
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+
+      val utf8Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      val latin1Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      for (range <- List("Text/Plain", "text/*")) {
+        val accept = RawHeader("Accept", s"""$range; ChArSeT="LaTiN1";q=0.8, $range;q=0.4""")
+        Get().addHeader(accept) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual latin1
+          responseAs[ByteString] shouldEqual latin1Bytes
+        }
+      }
+
+      val format = RawHeader("Accept",
+        "text/*;charset=ISO-8859-1;format=fixed;q=0.9, text/*;charset=ISO-8859-1;format=flowed;q=0.3, text/*;q=0.7")
+      val charset = RawHeader("Accept", "text/plain;charset=ISO-8859-1;q=0.8, text/plain;q=0.4")
+      val acceptCharset = RawHeader("Accept-Charset", "UTF-8, ISO-8859-1;q=0")
+      val controlHeaders = List(
+        List(format),
+        List(charset, acceptCharset),
+        List(RawHeader("Accept", "text/plain")))
+      for (fields <- controlHeaders) {
+        Get().withHeaders(fields) ~!> route ~> check {
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual utf8
+          responseAs[ByteString] shouldEqual utf8Bytes
+        }
+      }
+    }
+
+    "prefer the explicit UTF-8 CSV representation for a charset-bearing Accept field over HTTP/1.1" in {
+      val latin1 = `text/csv`.withCharset(`ISO-8859-1`)
+      val utf8 = `text/csv`.withCharset(`UTF-8`)
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)),
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+
+      Get().addHeader(RawHeader("Accept", "text/csv; charset=utf-8")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual utf8
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      }
+      Get().addHeader(RawHeader("Accept", "text/csv")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual latin1
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+      Get().addHeader(RawHeader("Accept", "text/csv; charset=iso-8859-1;q=0, text/csv;q=0.8")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual utf8
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      }
+    }
+
+    "honor charset aliases declared by a fixed representation over HTTP/1.1" in {
+      val utf16be = `text/csv`.withCharset(HttpCharset.custom("UTF-16BE", "csUTF16BE"))
+      val utf8 = ContentTypes.`text/csv(UTF-8)`
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf16be)((s: String) => HttpEntity(utf16be, s)),
+        Marshaller.withFixedContentType(utf8)((s: String) => HttpEntity(utf8, s)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+      val utf16beBytes = ByteString.fromArray(Array[Byte](0, 0x63, 0, 0x61, 0, 0x66, 0, 0xE9.toByte))
+      val utf8Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      val cases = List(
+        ("text/csv; charset=csUtF16BE, text/csv; charset=utf-8;q=0.5", utf16be, utf16beBytes),
+        ("text/csv; charset=UTF-16BE, text/csv; charset=utf-8;q=0.5", utf16be, utf16beBytes),
+        ("text/csv", utf16be, utf16beBytes),
+        ("text/csv; charset=utf-8", utf8, utf8Bytes))
+      for ((accept, expectedType, expectedBytes) <- cases) {
+        Get().addHeader(RawHeader("Accept", accept)) ~!> route ~> check {
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual expectedType
+          responseAs[ByteString] shouldEqual expectedBytes
+        }
+      }
+    }
+
+    "retain unparameterized JSON representation behavior when Accept names a charset over HTTP/1.1" in {
+      val json = ContentTypes.`application/json`
+      val marshaller = Marshaller.withFixedContentType(json)((value: String) => HttpEntity(json, value))
+      val route = complete(StatusCodes.OK, """{"version":1}""")(marshaller)
+
+      Get().addHeader(RawHeader("Accept", "application/json;charset=UTF-8")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual json
+        responseAs[String] shouldEqual """{"version":1}"""
       }
     }
 
