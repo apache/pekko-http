@@ -33,4 +33,11 @@ public class ServerSentEventEncoderTest {
         ServerSentEventEncoder.encode(
             ServerSentEvent.create("ok", "status", "7"), " keep\r\nnext"));
   }
+
+  @Test
+  public void preserveTheOrdinaryEventEncodingAfterTheComment() {
+    assertEquals(
+        ByteString.fromString(":note\ndata: leading\n\n"),
+        ServerSentEventEncoder.encode(ServerSentEvent.create(" leading"), "note"));
+  }
 }

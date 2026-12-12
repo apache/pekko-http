@@ -41,11 +41,15 @@ Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
 - @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds
 
-For direct use, @scala[`event.encode`]@java[`event.encode()`] returns a `ByteString` containing one
-complete UTF-8 record, including the terminating blank line. It preserves leading spaces and encodes
-CR, LF, and CRLF in the payload as logical line breaks. Concatenate records or map a source of events
-to bytes when integrating with another streaming API. To serve an HTTP response, prefer the marshaller
-below; it uses the same encoder and sets the media type.
+For direct use, @scala[`event.encode`]@java[`event.encode()`] returns the UTF-8 `ByteString` that the
+SSE marshaller would write for this event, including the terminating blank line. You can concatenate
+the bytes or map a source of events to bytes when integrating with another streaming API. To serve an
+HTTP response, prefer the marshaller below; it uses the same encoder and sets the media type.
+
+For a comment-only keepalive that does not dispatch an EventSource message, use
+`ServerSentEventEncoder.encodeComment("")`. Use `ServerSentEventEncoder.encode(event, comment)` to
+prefix an ordinary event with a comment in the same record. The event bytes are unchanged, including
+for the existing empty-data `heartbeat`. The application schedules and sends these bytes.
 
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.
@@ -236,5 +240,3 @@ setting `max-line-size = 0` and `max-event-size = 0` to disable limits entirely,
 Notice that if you are looking for a resilient way to permanently subscribe to an event stream,
 Apache Pekko Connectors provides the [EventSource](https://pekko.apache.org/docs/pekko-connectors/current/sse.html) 
 connector which reconnects automatically with the id of the last seen event.
-
-To emit a comment-only keepalive without dispatching a message to a browser, use `ServerSentEventEncoder.encodeComment("")`. The same encoder can attach a comment and a data event in one record with `ServerSentEventEncoder.encode(event, comment)`. The existing `heartbeat` remains an empty data event. The caller supplies the stream and determines its keepalive interval.

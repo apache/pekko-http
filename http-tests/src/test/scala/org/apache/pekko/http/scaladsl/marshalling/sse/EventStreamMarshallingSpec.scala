@@ -43,7 +43,7 @@ final class EventStreamMarshallingSpec extends AnyWordSpec with Matchers with Ro
       Get() ~> route ~> check {
         mediaType shouldBe `text/event-stream`
         Await.result(responseEntity.dataBytes.runWith(Sink.seq), 3.seconds) shouldBe
-        Seq(ByteString("data:1\n\n"), ByteString("data:2\ndata:  3\n\n"))
+        Seq(ByteString("data:1\n\n"), ByteString("data:2\r\ndata: 3\n\n"))
       }
     }
   }

@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import scala.jdk.OptionConverters._
 
 import org.apache.pekko
+import pekko.http.impl.util.ByteStringOutputStream
 import pekko.http.javadsl.model
 import pekko.util.ByteString
 
@@ -55,10 +56,30 @@ object ServerSentEvent {
    * Creates a `ServerSentEvent`.
    *
    * @param data data, may span multiple lines
-   * @param retry non-negative reconnection delay in milliseconds
+   * @param retry positive reconnection delay in milliseconds
    */
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
+
+  private final class Field(name: String) {
+    private val prefix = name.getBytes(UTF_8)
+
+    def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
+      out.write(prefix)
+      out.write(bytes, start, end - start)
+      out.write('\n')
+    }
+
+    def write(out: ByteStringOutputStream, value: String): Unit = {
+      val encoded = value.getBytes(UTF_8)
+      write(out, encoded, 0, encoded.length)
+    }
+  }
+
+  private val DataField = new Field("data:")
+  private val EventField = new Field("event:")
+  private val IdField = new Field("id:")
+  private val RetryField = new Field("retry:")
 
   private def noNewLine(s: String) = s.forall(c => c != '\n' && c != '\r')
 }
@@ -70,7 +91,7 @@ object ServerSentEvent {
  * @param data data, may span multiple lines
  * @param eventType optional type, must not contain \n or \r
  * @param id optional id, must not contain \n or \r
- * @param retry optional non-negative reconnection delay in milliseconds
+ * @param retry optional reconnection delay in milliseconds
  */
 final case class ServerSentEvent(
     data: String,
@@ -82,37 +103,46 @@ final case class ServerSentEvent(
 
   require(eventType.forall(noNewLine), "eventType must not contain \\n or \\r!")
   require(id.forall(noNewLine), "id must not contain \\n or \\r!")
-  require(retry.forall(_ >= 0), "retry must be a non-negative number!")
+  require(retry.forall(_ > 0), "retry must be a positive number!")
 
   /**
-   * Encodes this event as one UTF-8 `text/event-stream` record, including its terminating blank line.
-   * CRLF, CR and LF in the data are encoded as logical line breaks.
+   * Returns this event's UTF-8 `text/event-stream` bytes as used by the SSE marshaller,
+   * including the terminating blank line.
    *
    * @since 2.1.0
    */
   override def encode: ByteString = {
-    if (eventType.isEmpty && id.isEmpty && retry.isEmpty &&
-      !data.startsWith(" ") && data.indexOf('\n') < 0 && data.indexOf('\r') < 0) {
-      ByteString("data:" + data + "\n\n", UTF_8)
+    // Reuse the JDK's search for the common single-line payload.
+    if (eventType.isEmpty && id.isEmpty && retry.isEmpty && data.indexOf('\n') < 0) {
+      ByteString(s"data:$data\n\n", UTF_8)
     } else {
-      // Size for one data line and the optional fields without scanning the payload twice.
+      // Estimate one data line and the optional fields without a separate sizing pass.
       // Keep the Int-valued folds: their Scala 2.13 method signatures affect the default serialization UID.
       val fieldFraming = (if (eventType.isDefined) 8 else 0) + (if (id.isDefined) 5 else 0)
       val sizeHint =
         8L + data.length + fieldFraming + eventType.fold(0)(_.length) + id.fold(0)(_.length) + retry.fold(0)(_ => 17)
-      val builder = new java.lang.StringBuilder(math.min(sizeHint, Int.MaxValue.toLong).toInt)
-      ServerSentEventLineEncoding.appendLines(builder, "data:", data, preserveLeadingSpace = true)
-      if (eventType.isDefined && eventType.get.nonEmpty) {
-        builder.append("event:")
-        ServerSentEventLineEncoding.appendValue(builder, eventType.get, 0, eventType.get.length,
-          preserveLeadingSpace = true)
+      val out = new ByteStringOutputStream(math.min(sizeHint, Int.MaxValue.toLong).toInt)
+
+      // In UTF-8 the ASCII field delimiters cannot occur inside a multibyte character.
+      // Encode the complete data once and reuse its slices without allocating a String per line.
+      val bytes = data.getBytes(UTF_8)
+      var start = 0
+      var i = 0
+      while (i < bytes.length) {
+        val b = bytes(i)
+        if (b == '\n') {
+          DataField.write(out, bytes, start, i)
+          start = i + 1
+        }
+        i += 1
       }
-      if (id.isDefined) {
-        builder.append("id:")
-        ServerSentEventLineEncoding.appendValue(builder, id.get, 0, id.get.length, preserveLeadingSpace = true)
-      }
-      if (retry.isDefined) builder.append("retry:").append(retry.get).append('\n')
-      ByteString(builder.append('\n').toString, UTF_8)
+      DataField.write(out, bytes, start, bytes.length)
+
+      if (eventType.isDefined && eventType.get.nonEmpty) EventField.write(out, eventType.get)
+      if (id.isDefined) IdField.write(out, id.get)
+      if (retry.isDefined) RetryField.write(out, retry.get.toString)
+      out.write('\n')
+      out.takeByteString()
     }
   }
 

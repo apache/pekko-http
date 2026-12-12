@@ -57,44 +57,20 @@ private[http] object ServerSentEventCommentEncoding {
   private def commentBytes(comment: String, endOfRecord: Boolean): ByteString = {
     val sizeHint = math.min(comment.length.toLong + (if (endOfRecord) 3 else 2), Int.MaxValue.toLong)
     val builder = new java.lang.StringBuilder(sizeHint.toInt)
-    ServerSentEventLineEncoding.appendLines(builder, ":", comment, preserveLeadingSpace = false)
-    if (endOfRecord) builder.append('\n')
-    ByteString(builder.toString, UTF_8)
-  }
-}
-
-/** INTERNAL API */
-@InternalApi
-private[sse] object ServerSentEventLineEncoding {
-  def appendValue(
-      builder: java.lang.StringBuilder,
-      value: String,
-      start: Int,
-      end: Int,
-      preserveLeadingSpace: Boolean): Unit = {
-    // EventSource removes one optional ASCII space after a field's colon, but comments are not fields.
-    if (preserveLeadingSpace && start < end && value.charAt(start) == ' ') builder.append(' ')
-    builder.append(value, start, end).append('\n')
-  }
-
-  def appendLines(
-      builder: java.lang.StringBuilder,
-      prefix: String,
-      text: String,
-      preserveLeadingSpace: Boolean): Unit = {
+    // CRLF is one line ending. Prefix every comment line, including a trailing empty one.
     var start = 0
     var i = 0
-    while (i < text.length) {
-      val c = text.charAt(i)
-      if (c == '\r' || c == '\n') {
-        builder.append(prefix)
-        appendValue(builder, text, start, i, preserveLeadingSpace)
-        if (c == '\r' && i + 1 < text.length && text.charAt(i + 1) == '\n') i += 1
+    while (i < comment.length) {
+      val ch = comment.charAt(i)
+      if (ch == '\r' || ch == '\n') {
+        builder.append(':').append(comment, start, i).append('\n')
+        if (ch == '\r' && i + 1 < comment.length && comment.charAt(i + 1) == '\n') i += 1
         start = i + 1
       }
       i += 1
     }
-    builder.append(prefix)
-    appendValue(builder, text, start, text.length, preserveLeadingSpace)
+    builder.append(':').append(comment, start, comment.length).append('\n')
+    if (endOfRecord) builder.append('\n')
+    ByteString(builder.toString, UTF_8)
   }
 }
