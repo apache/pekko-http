@@ -24,12 +24,19 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.Http2Demux
 import pekko.http.scaladsl.Http.OutgoingConnection
-import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EarlyHintsObserver,
+  HttpRequest,
+  HttpResponse,
+  RequestResponseAssociation,
+  StatusCodes
+}
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.TimerGraphStageLogic
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler, StageLogging }
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, StreamTcpException }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, StreamTcpException, SubscriptionWithCancelException }
 import pekko.util.PrettyDuration
 
 /** INTERNAL API */
@@ -66,7 +73,52 @@ private[http2] object PersistentConnection {
       settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter))
 
   private class AssociationTag extends RequestResponseAssociation
+  private final class EarlyHintsAssociationTag(private var observer: EarlyHintsObserver) extends AssociationTag {
+    private var receivedEarlyHints = false
+
+    def markReceived(expected: EarlyHintsObserver): Unit = synchronized {
+      if (observer eq expected) receivedEarlyHints = true
+    }
+
+    def detach(expected: EarlyHintsObserver): Boolean = synchronized {
+      if (observer eq expected) {
+        observer = null
+        true
+      } else false
+    }
+
+    def takeIfReceived(): EarlyHintsObserver = synchronized {
+      if (receivedEarlyHints) {
+        val result = observer
+        observer = null
+        result
+      } else null
+    }
+  }
   private val associationTagKey = AttributeKey[AssociationTag]("PersistentConnection.associationTagKey")
+
+  private[http2] def hasManagedAssociation(attributes: Map[AttributeKey[?], ?]): Boolean =
+    attributes.get(associationTagKey) match {
+      case Some(_: AssociationTag) => true
+      case _                       => false
+    }
+
+  // An actual 103 proves admission when the physical connection has not already claimed the observer.
+  private[client] def markEarlyHintsReceived(attributes: Map[AttributeKey[?], ?], observer: EarlyHintsObserver): Unit =
+    attributes.get(associationTagKey) match {
+      case Some(tag: EarlyHintsAssociationTag) => tag.markReceived(observer)
+      case _                                   =>
+    }
+
+  // Only the admitted stream's owner can take the observer. The existing managed result keeps its association.
+  private[http2] def takeAdmittedEarlyHintsObserver(
+      attributes: Map[AttributeKey[?], ?], observer: EarlyHintsObserver): Boolean =
+    attributes.get(associationTagKey) match {
+      case Some(tag: EarlyHintsAssociationTag) => tag.detach(observer)
+      case Some(_: AssociationTag)             => false
+      case _                                   => true // direct connection owns the request observer
+    }
+
   private val errorResponse =
     HttpResponse(
       StatusCodes.BadGateway,
@@ -171,10 +223,14 @@ private[http2] object PersistentConnection {
               if (isAvailable(requestIn)) {
                 // fail the triggering request before failing the stream
                 val request = grab(requestIn)
+                request.attribute(EarlyHintsObserver.attributeKey).foreach { candidate =>
+                  val observer = EarlyHintsObserver.materializedObserverOrNull(candidate)
+                  if (observer ne null) observer.complete()
+                }
                 val response = HttpResponse(
                   StatusCodes.ServiceUnavailable,
                   entity = s"Connection failed after $maxAttempts attempts")
-                  .withAttributes(request.attributes)
+                  .withAttributes(request.attributes - EarlyHintsObserver.attributeKey)
                 emit(responseOut, response,
                   () => failStage(new RuntimeException(s"Connection failed after $maxAttempts attempts", cause)))
               } else {
@@ -219,6 +275,7 @@ private[http2] object PersistentConnection {
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse]) extends State {
           private var ongoingRequests: Map[AssociationTag, Map[AttributeKey[?], RequestResponseAssociation]] = Map.empty
+          private var hasEarlyHintsAssociations = false
           private var retiring = false
           private var disconnected = false
 
@@ -302,6 +359,7 @@ private[http2] object PersistentConnection {
                 override def onPush(): Unit = () // keep at most one next request in the inlet slot for reconnection
                 override def onUpstreamFinish(): Unit = ()
                 override def onUpstreamFailure(ex: Throwable): Unit = {
+                  completeObserversWithReceivedEarlyHints()
                   responseIn.cancel()
                   failStage(ex)
                 }
@@ -309,12 +367,21 @@ private[http2] object PersistentConnection {
           }
 
           private def dispatchRequest(req: HttpRequest): Unit = {
-            val tag = new AssociationTag
+            val observer = req.attributes.get(EarlyHintsObserver.attributeKey) match {
+              case Some(candidate) => EarlyHintsObserver.materializedObserverOrNull(candidate)
+              case _               => null
+            }
+            val tag: AssociationTag =
+              if (observer eq null) new AssociationTag
+              else {
+                hasEarlyHintsAssociations = true
+                new EarlyHintsAssociationTag(observer)
+              }
             // Some cross-compilation woes here:
             // Explicit type ascription is needed to make both 2.12 and 2.13 compile.
             ongoingRequests = ongoingRequests.updated(tag,
               req.attributes.collect({
-                case (key, value: RequestResponseAssociation) => key -> value
+                case (key, value: RequestResponseAssociation) if key != EarlyHintsObserver.attributeKey => key -> value
               }: PartialFunction[(AttributeKey[?], Any), (AttributeKey[?], RequestResponseAssociation)]))
             requestOut.push(req.addAttribute(associationTagKey, tag))
           }
@@ -328,12 +395,25 @@ private[http2] object PersistentConnection {
           // which to timeout if the stage completion stalls.
           override def onUpstreamFinish(): Unit = requestOut.complete()
 
+          // Only this connection's still-owned requests with a parsed 103 are eligible.
+          private def completeObserversWithReceivedEarlyHints(): Unit =
+            if (!disconnected && hasEarlyHintsAssociations)
+              ongoingRequests.keysIterator.foreach {
+                case tag: EarlyHintsAssociationTag =>
+                  val observer = tag.takeIfReceived()
+                  if (observer ne null) observer.complete()
+                case _ =>
+              }
+
           override def onUpstreamFailure(ex: Throwable): Unit = {
+            completeObserversWithReceivedEarlyHints()
             requestOut.fail(ex)
             responseIn.cancel()
             failStage(ex)
           }
           override def onDownstreamFinish(cause: Throwable): Unit = {
+            if (cause eq SubscriptionWithCancelException.NoMoreElementsNeeded)
+              completeObserversWithReceivedEarlyHints()
             requestOut.complete()
             responseIn.cancel()
             super.onDownstreamFinish(cause)

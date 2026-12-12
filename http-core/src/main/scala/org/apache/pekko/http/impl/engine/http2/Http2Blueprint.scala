@@ -191,8 +191,7 @@ private[http] object Http2Blueprint {
           http2Settings.frameTypeThrottleInterval, http2Settings.frameTypeThrottleBurst)
       else BidiFlow.identity[FrameEvent, FrameEvent]
     telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(http2Settings, masterHttpHeaderParser)).atop(
+      clientHttpAndDemux(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
       FrameLogger.logFramesIfEnabled(http2Settings.logFrames)).atop( // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
         http2Settings.hpackPolicyOptions)).atop(
@@ -208,7 +207,23 @@ private[http] object Http2Blueprint {
 
   def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] = {
+      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
+    clientModelLayer(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+      .mapMaterializedValue(_ => NotUsed)
+
+  private[http2] def clientHttpAndDemux(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      log: LoggingAdapter, connectionScheme: String, connectionAuthority: Uri.Authority)
+      : BidiFlow[HttpRequest, FrameEvent, FrameEvent, HttpResponse, ServerTerminator] =
+    clientModelLayer(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+      .atopMat(new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser, trackEarlyHintsOffers = true)) {
+        (parser, demux) =>
+          parser.attach(demux.earlyHintsHandoff)
+          demux
+      }
+
+  private def clientModelLayer(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      log: LoggingAdapter, connectionScheme: String, connectionAuthority: Uri.Authority)
+      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, EarlyHintsDelivery.ParserLifetime] = {
     val exposeTrailers = settings.http2Settings.exposeZeroLengthResponseTrailers
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
       if (exposeTrailers)
@@ -218,13 +233,13 @@ private[http] object Http2Blueprint {
         }
       else (renderer, request) => (renderer, renderer(request))
 
-    BidiFlow.fromFlows(
+    BidiFlow.fromFlowsMat(
       Flow[HttpRequest].statefulMap(() =>
         new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None),
-      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
+      Flow.fromGraph(new ResponseParsing.ParseStage(attrs => {
         val headerParser = masterHttpHeaderParser.createShallowCopy()
         ResponseParsing.parseResponse(headerParser, settings.parserSettings, attrs, exposeTrailers)
-      }.filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+      })).filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))(Keep.right)
   }
 
   def idleTimeoutIfConfigured(timeout: Duration): BidiFlow[ByteString, ByteString, ByteString, ByteString, NotUsed] =
