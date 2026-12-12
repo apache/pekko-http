@@ -239,7 +239,8 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         notModified.initialHeaders.endStream shouldBe true
         notModified.trailingHeaders.isEmpty shouldBe true
         contentLength(notModified) shouldBe empty
-        notModified.correlationAttributes.get(Http2.notModifiedRepresentationLength) shouldBe expected
+        val advertised = notModified.correlationAttributes.get(Http2.notModifiedRepresentationLength)
+        advertised shouldBe expected.map(SimpleRequestResponseAttribute(_))
       }
 
       val get = nativeRequest(HttpMethods.GET)

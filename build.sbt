@@ -33,7 +33,15 @@ ThisBuild / javafmtSortImports := false
 ThisBuild / JupiterKeys.junitJupiterVersion := "6.1.3"
 ThisBuild / JupiterKeys.junitPlatformVersion := "6.1.3"
 
-addCommandAlias("checkCodeStyle", "scalafmtCheckAll; scalafmtSbtCheck; javafmtCheckAll; +headerCheckAll")
+// The Scalafix fixture and test projects are deliberately not in the root aggregation.
+addCommandAlias(
+  "checkLicenseHeaders",
+  Seq(
+    "http-scalafix-test-input / headerCheckAll",
+    "http-scalafix-test-output / headerCheckAll",
+    "http-scalafix-tests / headerCheckAll",
+    "+headerCheckAll").mkString("; "))
+addCommandAlias("checkCodeStyle", "scalafmtCheckAll; scalafmtSbtCheck; javafmtCheckAll; checkLicenseHeaders")
 addCommandAlias("applyCodeStyle", "+headerCreateAll; scalafmtAll; scalafmtSbt; javafmtAll")
 addCommandAlias(name = "sortImports", value = ";scalafixEnable; scalafixAll OrganizeImports; scalafmtAll")
 
@@ -347,12 +355,13 @@ lazy val httpScalafixRules =
 
 lazy val httpScalafixTestInput =
   Project(id = "http-scalafix-test-input", base = file("http-scalafix/scalafix-test-input"))
+    // Put the license header before the Scalafix rule comment in each input fixture.
     // These are exact input/output fixtures for migration rules, not production imports.
     .settings(Compile / scalafix / unmanagedSources := Seq.empty)
     .dependsOn(http)
     .addPekkoModuleDependency("pekko-stream", "", PekkoCoreDependency.default)
     .enablePlugins(NoPublish, NoScala3)
-    .disablePlugins(MimaPlugin, HeaderPlugin /* because it gets confused about metaheader required for tests */ )
+    .disablePlugins(MimaPlugin)
     .settings(
       addCompilerPlugin(scalafixSemanticdb),
       scalacOptions ++= List(
@@ -368,7 +377,7 @@ lazy val httpScalafixTestOutput =
     .dependsOn(http)
     .addPekkoModuleDependency("pekko-stream", "", PekkoCoreDependency.default)
     .enablePlugins(NoPublish, NoScala3)
-    .disablePlugins(MimaPlugin, HeaderPlugin /* because it gets confused about metaheader required for tests */ )
+    .disablePlugins(MimaPlugin)
 
 lazy val httpScalafixTests =
   Project(id = "http-scalafix-tests", base = file("http-scalafix/scalafix-tests"))

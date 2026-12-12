@@ -106,13 +106,13 @@ trait CacheConditionDirectives {
       lastModified: Option[DateTime],
       representationLength: Long): Directive0 = {
     require(representationLength >= 0L, "representationLength must be non-negative")
-    conditionalImpl(eTag, lastModified, Some(representationLength))
+    conditionalImpl(eTag, lastModified, Some(SimpleRequestResponseAttribute(representationLength)))
   }
 
   private def conditionalImpl(
       eTag: Option[EntityTag],
       lastModified: Option[DateTime],
-      representationLength: Option[Long]): Directive0 = {
+      representationLength: Option[SimpleRequestResponseAttribute[Long]]): Directive0 = {
     def addResponseHeaders: Directive0 =
       mapResponse(_.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList))
 

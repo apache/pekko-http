@@ -103,6 +103,16 @@ For this reason the approach is known as HTTP/2 with
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
 
+## Malformed requests
+
+A request that is malformed, for example because a header field value contains a character that is not allowed or
+because it has more than one `content-length` header, is answered with a `400 Bad Request` response on its stream.
+The connection and its other streams are not affected. If the client has not finished sending the request by the time
+that response has been sent, the server then resets the stream with an `RST_STREAM` frame of type `PROTOCOL_ERROR`, as
+described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1.1), so that the client
+stops sending the rest of the request. Request data that was received but not read is discarded in either case, and
+it no longer counts against the connection-level flow-control window.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
@@ -111,6 +121,15 @@ restore a positive window. A settings change that makes any stream window exceed
 connection with `FLOW_CONTROL_ERROR`, as required by [RFC 9113 section 6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2).
 An overflow caused by a stream-specific `WINDOW_UPDATE` still affects only that stream. These rules also
 apply to the HTTP/2 client and do not change HTTP/1.1 fallback behavior.
+
+On receive, both the application data and any padding in a DATA frame count toward its HTTP/2 flow-control
+windows. Padding and its length field are discarded before delivering the entity and do not count toward
+the HTTP Content-Length. See [RFC 9113 §6.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.1).
+
+Discarding padding can cause Pekko HTTP to check for a window update before the application consumes any entity
+bytes. Connection and stream updates use their respective configured buffer sizes as targets. The existing policy
+replenishes credit only when outstanding credit plus buffered entity bytes is below half the target. When it does,
+it raises that sum to the target rather than refunding the exact number of discarded padding bytes.
 
 ## Known representation size on a 304 response
 
