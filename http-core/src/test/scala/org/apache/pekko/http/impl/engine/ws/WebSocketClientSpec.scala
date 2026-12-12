@@ -1461,8 +1461,13 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         }
     }
 
-    Seq("without interim responses" -> false, "after Early Hints" -> true).foreach {
-      case (scenario, sendEarlyHints) =>
+    val earlyHints = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+    val processing = "HTTP/1.1 102 Processing\r\nX-Opening-Result: processing\r\n\r\n"
+    Seq(
+      "without interim responses" -> "",
+      "after Early Hints" -> earlyHints,
+      "after Processing and Early Hints" -> (processing + earlyHints)).foreach {
+      case (scenario, interim) =>
         s"receive an ordinary WebSocket message over TCP $scenario" in Utils.assertAllStagesStopped {
           val timeout = 3.seconds.dilated
           val host = "127.0.0.1"
@@ -1479,9 +1484,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
                 val output = peer.getOutputStream
                 val switchingProtocols = tcpUpgradeResponse(input, "X-Opening-Result: complete\r\n")
                 val message = WSTestUtils.frame(Protocol.Opcode.Text, ByteString("hello"), fin = true, mask = false)
-                // RFC 6455 §4.1 / RFC 9110 §15.2: a 103 is still an HTTP response, not a protocol switch.
-                if (sendEarlyHints)
-                  output.write("HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n".getBytes(US_ASCII))
+                if (interim.nonEmpty) output.write(interim.getBytes(US_ASCII))
                 output.write((switchingProtocols ++ message).toArray)
 
                 val response = upgrade.awaitResult(timeout)

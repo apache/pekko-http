@@ -15,8 +15,8 @@ package org.apache.pekko.http.impl.engine.ws
 
 import java.util.concurrent.TimeoutException
 
-import scala.concurrent.duration.FiniteDuration
 import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.concurrent.duration.FiniteDuration
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -158,11 +158,11 @@ private[http] object WebSocketClientBlueprint {
             new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
               override def handleInformationalResponses = false
 
-              // RFC 6455 §4.1 and RFC 9110 §15.2: Early Hints are still HTTP. They do not complete the
-              // opening handshake or contribute headers to the subsequent Switching Protocols response.
+              // RFC 9110 §15.2 and RFC 6455 §4.1: only 101 switches protocols. Ignore other HTTP/1.1
+              // interim responses and their fields, leaving the 101 for the WebSocket handshake validator.
               override protected def ignoreBodylessInformationalResponse(status: StatusCode, protocol: HttpProtocol)
                   : Boolean =
-                status == StatusCodes.EarlyHints && protocol == HttpProtocols.`HTTP/1.1`
+                status != StatusCodes.SwitchingProtocols && protocol == HttpProtocols.`HTTP/1.1`
 
               override protected def parseMessage(input: ByteString, offset: Int): StateResult =
                 if (hasPendingResponse) super.parseMessage(input, offset)
