@@ -98,8 +98,9 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 * An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
   even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
-  `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
-  still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
+  `close` and `keep-alive`, `close` takes precedence ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
+  A direct HTTP/1.0 connection now also closes after the response when the client did not send
+  `Connection: keep-alive`, even if the application requests keep-alive in its response.
 
 * When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This

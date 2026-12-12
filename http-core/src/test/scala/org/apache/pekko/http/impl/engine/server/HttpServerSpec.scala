@@ -19,6 +19,7 @@ import pekko.event.LoggingAdapter
 import pekko.http.{ IllegalRequestContext, ParsingErrorHandler }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.ServerLayer
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.HttpMethods._
@@ -36,7 +37,9 @@ import pekko.testkit._
 import pekko.util.ByteString
 import org.scalatest.Inside
 
-import java.net.{ InetAddress, InetSocketAddress }
+import java.io.{ BufferedReader, InputStreamReader }
+import java.net.{ InetAddress, InetSocketAddress, Socket }
+import java.nio.charset.StandardCharsets.US_ASCII
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
@@ -1440,6 +1443,51 @@ class HttpServerSpec extends PekkoSpec(
         shutdownBlueprint()
       })
 
+    for (clientKeepAlive <- Seq(false, true)) {
+      s"honor HTTP/1.0 keep-alive negotiation over TCP (client keep-alive = $clientKeepAlive)" in
+      assertAllStagesStopped {
+        val timeout = 5.seconds.dilated
+        val binding = Http().newServerAt("127.0.0.1", 0)
+          .bindSync(request =>
+            HttpResponse(
+              headers = Connection("keep-alive") :: Nil,
+              entity = request.uri.path.toString,
+              protocol = request.protocol))
+          .awaitResult(timeout)
+
+        val socket = new Socket()
+        try {
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val input = new BufferedReader(new InputStreamReader(socket.getInputStream, US_ASCII))
+          val output = socket.getOutputStream
+          val requestConnection = if (clientKeepAlive) "Connection: keep-alive\r\n" else ""
+          val responseConnection = Vector(if (clientKeepAlive) "Connection: Keep-Alive" else "Connection: close")
+
+          def exchange(path: String): Unit = {
+            output.write(s"GET $path HTTP/1.0\r\nHost: example.com\r\n$requestConnection\r\n".getBytes(US_ASCII))
+            output.flush()
+
+            input.readLine() shouldBe "HTTP/1.0 200 OK"
+            val fields =
+              Iterator.continually(input.readLine()).takeWhile(line => line != null && line.nonEmpty).toVector
+            val connectionField = "Connection:"
+            fields.filter(_.regionMatches(true, 0, connectionField, 0, connectionField.length)) shouldBe
+            responseConnection
+            fields should contain(s"Content-Length: ${path.length}")
+            Vector.fill(path.length)(input.read()) shouldBe path.iterator.map(_.toInt).toVector
+          }
+
+          exchange("/first")
+          if (clientKeepAlive) exchange("/second")
+          else input.read() shouldBe -1 // Only the server closes; the client output is still open.
+        } finally {
+          try socket.close()
+          finally binding.terminate(1.second.dilated).awaitResult(timeout)
+        }
+      }
+    }
+
     "fail an HTTP/1.0 request with 400 if no default-host-header is set" in assertAllStagesStopped(new TestSetup {
       send("""GET /abc HTTP/1.0
              |
@@ -1581,7 +1629,7 @@ class HttpServerSpec extends PekkoSpec(
         closeNetworkInput()
       })
 
-    "preserve a keep-alive response for an HTTP/1.0 request without an explicit close" in
+    "close an HTTP/1.0 connection when only the response asks for keep-alive" in
     assertAllStagesStopped(new TestSetup {
       send("""GET / HTTP/1.0
              |Host: example.com
@@ -1595,12 +1643,13 @@ class HttpServerSpec extends PekkoSpec(
         """HTTP/1.0 200 OK
           |Server: pekko-http/test
           |Date: XXXX
-          |Connection: Keep-Alive
+          |Connection: close
           |Content-Type: text/plain; charset=UTF-8
           |Content-Length: 4
           |
           |done""")
-      shutdownBlueprint()
+      expectNetworkClose()
+      closeNetworkInput()
     })
 
     "add `Connection: close` to early responses" in assertAllStagesStopped(new TestSetup {
