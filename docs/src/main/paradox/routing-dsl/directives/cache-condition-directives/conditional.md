@@ -52,12 +52,15 @@ shapes retain the existing decision based on the first modeled line, if any.
 
 `If-Match` uses strong comparison and takes precedence over `If-Unmodified-Since`; `If-None-Match` uses
 weak comparison and takes precedence over `If-Modified-Since`.
-If an `If-None-Match` tag matches, the directive returns `304 Not Modified` for GET and HEAD and
-`412 Precondition Failed` for other methods. An unsatisfied `If-Match` returns `412 Precondition Failed`.
+When these preconditions are evaluated, a matching `If-None-Match` returns `304 Not Modified` for GET
+and HEAD or `412 Precondition Failed` for other methods. An unsatisfied `If-Match` returns `412 Precondition Failed`.
+
+For OPTIONS, the directive skips precondition evaluation and calls the inner route. It still adds the
+usual default validator headers. See [RFC 9110, Section 13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
 
 For QUERY, call `conditional` after selecting the query result. Its ETag must describe that result
 after any content negotiation, not the request URI alone. See
 [RFC 10008, Section 2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6).
 
-The directive does not reparse raw conditional headers. Standalone wildcard and unavailable-validator
-handling are unchanged.
+The directive does not reparse raw conditional headers. For methods whose preconditions are evaluated,
+standalone wildcard and unavailable-validator handling are unchanged.
