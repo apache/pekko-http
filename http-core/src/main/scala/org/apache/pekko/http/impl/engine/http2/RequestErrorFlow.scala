@@ -17,7 +17,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.RequestParsing.ParseRequestResult
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
@@ -27,6 +27,17 @@ import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
  */
 @InternalApi
 private[http2] object RequestErrorFlow {
+
+  /**
+   * Marks the `400 Bad Request` response generated for a malformed request. RFC 9113 section 8.1.1 makes a malformed
+   * request a stream error of type `PROTOCOL_ERROR` and allows a response to be sent before the stream is reset, so
+   * the stream handling resets the stream after this response if the peer has not finished its request by then.
+   *
+   * It is a `RequestResponseAssociation` only so that `ResponseRendering` passes it on with the rendered response.
+   */
+  object MalformedRequest extends RequestResponseAssociation
+
+  val MalformedRequestKey = AttributeKey[MalformedRequest.type]("x-http2-malformed-request")
 
   private val _bidiFlow = BidiFlow.fromGraph(new RequestErrorFlow)
   def apply(): BidiFlow[HttpResponse, HttpResponse, ParseRequestResult, HttpRequest, NotUsed] = _bidiFlow
@@ -60,7 +71,10 @@ private[http2] final class RequestErrorFlow
           grab(requestIn) match {
             case RequestParsing.OkRequest(request)         => push(requestOut, request)
             case RequestParsing.BadRequest(info, streamId) =>
-              respondWithoutDispatch(HttpResponse(StatusCodes.BadRequest, entity = info.summary), streamId)
+              respondWithoutDispatch(
+                HttpResponse(StatusCodes.BadRequest, entity = info.summary)
+                  .addAttribute(RequestErrorFlow.MalformedRequestKey, RequestErrorFlow.MalformedRequest),
+                streamId)
             case RequestParsing.MethodNotImplemented(streamId) =>
               respondWithoutDispatch(HttpResponse(StatusCodes.NotImplemented, entity = "Unsupported HTTP method"),
                 streamId)
