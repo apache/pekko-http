@@ -38,7 +38,8 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
   // Accept-Query uses Structured Fields syntax (RFC 9651): media types may appear
   // as tokens (application/json) or quoted strings ("application/jsonpath").
   def `accept-query` = rule {
-    listStart ~ zeroOrMore(`accept-query-media-range-decl`).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Accept-Query`(_))
+    zeroOrMore(' ') ~ zeroOrMore(`accept-query-media-range-decl`).separatedBy(OWS ~ ',' ~ OWS) ~ OWS ~ EOI ~>
+    (`Accept-Query`(_))
   }
 
   def `accept-query-media-range-decl` = rule {
@@ -65,7 +66,7 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
   }
 
   def `accept-query-param` = rule {
-    ';' ~ OWS ~ `sf-key` ~ '=' ~ `sf-param-value` ~> ((_, _))
+    ';' ~ zeroOrMore(' ') ~ `sf-key` ~ '=' ~ `sf-param-value` ~> ((_, _))
   }
 
   def `sf-param-value`: Rule1[String] = rule {
@@ -77,11 +78,11 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
   }
 
   def `sf-token`: Rule1[String] = rule {
-    capture((ALPHA | '*') ~ zeroOrMore(tchar | ':' | '/')) ~ OWS
+    capture((ALPHA | '*') ~ zeroOrMore(tchar | ':' | '/'))
   }
 
   def `sf-string`: Rule1[String] = rule {
-    DQUOTE ~ clearSB() ~ `sf-string-content` ~ push(sb.toString) ~ DQUOTE ~ OWS
+    DQUOTE ~ clearSB() ~ `sf-string-content` ~ push(sb.toString) ~ DQUOTE
   }
 
   private def `sf-string-content`: Rule0 =

@@ -45,7 +45,9 @@ time for the date form), it leaves `Range` unchanged. For example, `conditional(
 still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
 
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
-it produces and on responses from the inner route.
+it produces and on responses from the inner route, except for successful `PUT` responses.
+On a successful `PUT`, the inner route may supply a validator only if the submitted representation data was saved unchanged
+and the validator describes the new representation. See [RFC 9110, Section 9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
 
 If the corresponding `200 OK` carries `Vary` or `Cache-Control`, add those fields outside `conditional` so they
 also appear on its `304 Not Modified` response. A header directive inside `conditional` is skipped when the
