@@ -79,6 +79,20 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "keep the origin-clock cutoff for If-Modified-Since with or without a passing If-Match" in {
+      val future = `If-Modified-Since`(DateTime(2100, 1, 1))
+      for (preconditions <- List(List(future), List(`If-Match`.`*`, future))) {
+        Get().withHeaders(preconditions) ~> taggedAndTimestamped ~> check {
+          status shouldBe OK
+          headers should contain theSameElementsAs responseHeaders
+        }
+      }
+      Get() ~> `If-Match`.`*` ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
+        status shouldBe NotModified
+        headers should contain theSameElementsAs responseHeaders
+      }
+    }
+
     "return PreconditionFailed for matched but unsafe resources" in {
       Put() ~> `If-None-Match`(tag) ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual PreconditionFailed
