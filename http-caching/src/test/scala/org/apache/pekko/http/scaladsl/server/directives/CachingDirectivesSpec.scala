@@ -81,6 +81,48 @@ class CachingDirectivesSpec extends AnyWordSpec with Matchers with ScalatestRout
       }
     }
 
+    "bypass cached results for split and combined no-cache request fields over HTTP/1.1" in {
+      val revision = new java.util.concurrent.atomic.AtomicReference("cached revision")
+      val reads = new java.util.concurrent.atomic.AtomicInteger
+      val route = cache(routeCache, simpleKeyer) {
+        complete {
+          val _ = reads.incrementAndGet()
+          revision.get()
+        }
+      }
+      val timeout = 5.seconds.dilated
+      val http = pekko.http.scaladsl.Http()
+      val binding = http.newServerAt("127.0.0.1", 0).bind(route).awaitResult(timeout)
+      try {
+        val uri = Uri(s"http://127.0.0.1:${binding.localAddress.getPort}/revision")
+        def fetch(headers: RawHeader*): pekko.util.ByteString = {
+          val response = http.singleRequest(Get(uri).withHeaders(headers.toList)).awaitResult(timeout)
+          val body = response.entity.toStrict(timeout).awaitResult(timeout).data
+          response.status.intValue shouldBe 200
+          response.protocol.value shouldBe "HTTP/1.1"
+          body
+        }
+
+        val cached = pekko.util.ByteString("cached revision")
+        fetch() shouldBe cached
+        revision.set("split revision")
+        val maxAge = RawHeader("Cache-Control", "max-age=60")
+        fetch(maxAge) shouldBe cached
+        reads.get() shouldBe 1
+
+        // RFC 9110 sections 5.2 and 5.3 give split and comma-combined Cache-Control the same field value.
+        fetch(maxAge, RawHeader("Cache-Control", "no-cache")) shouldBe pekko.util.ByteString("split revision")
+        reads.get() shouldBe 2
+
+        revision.set("combined revision")
+        fetch(RawHeader("Cache-Control", "max-age=60, no-cache")) shouldBe pekko.util.ByteString("combined revision")
+        reads.get() shouldBe 3
+
+        fetch() shouldBe cached
+        reads.get() shouldBe 3
+      } finally binding.terminate(timeout).awaitResult(timeout + timeout)
+    }
+
     "key opted-in QUERY results by target, payload and declared media type" in {
       type Key = (Uri, ContentType, ByteString)
       val keyer: PartialFunction[RequestContext, Key] =

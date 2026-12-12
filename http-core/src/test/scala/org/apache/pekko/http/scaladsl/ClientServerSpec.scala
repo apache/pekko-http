@@ -13,17 +13,19 @@
 
 package org.apache.pekko.http.scaladsl
 
-import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter }
+import java.io.{ BufferedReader, BufferedWriter, InputStreamReader, OutputStreamWriter, StringWriter }
 import java.net.{ BindException, Socket }
+import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.{ KeyStore, SecureRandom }
 import java.util.concurrent.TimeoutException
-import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.{ AtomicLong, AtomicReference }
 import javax.net.ssl.{ SNIMatcher, SNIServerName, SSLContext, SSLEngine, TrustManagerFactory }
 
 import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, Future, Promise }
-import scala.util.{ Success, Try }
+import scala.jdk.CollectionConverters._
+import scala.util.{ Success, Try, Using }
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
@@ -55,18 +57,201 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
   import system.dispatcher
 
   "The HTTP/1.1 connection" should {
-    "finish a bodyless 304 before sending another GET on the same connection" in Utils.assertAllStagesStopped {
+    "coordinate Expect: 100-continue before an HTTP/1.1 upload sends its body" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val binding = Http().newServerAt(host, 0).bind { request =>
+        if (request.headers.exists(h => h.is("x-upload-mode") && h.value == "allow"))
+          request.entity.toStrict(timeout).map(entity => HttpResponse(entity = entity))
+        else Future.successful(HttpResponse(StatusCodes.Forbidden, entity = "upload denied"))
+      }.awaitResult(timeout)
+
+      def withUpload(mode: String)(verify: (BufferedReader, BufferedWriter) => Unit): Unit =
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val reader = new BufferedReader(new InputStreamReader(socket.getInputStream, US_ASCII))
+          val writer = new BufferedWriter(new OutputStreamWriter(socket.getOutputStream, US_ASCII))
+          writer.write(
+            s"POST /upload HTTP/1.1\r\nHost: $host\r\nExpect: 100-continue\r\nX-Upload-Mode: $mode\r\n" +
+            "Content-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\n")
+          writer.flush()
+          verify(reader, writer)
+        }
+
+      def expectHead(reader: BufferedReader, status: Int): Unit = {
+        reader.readLine() should startWith(s"HTTP/1.1 $status ")
+        val headerEnd = Iterator.continually(reader.readLine()).find(line => line == null || line.isEmpty)
+        headerEnd shouldBe Some("")
+      }
+
+      def readToClose(reader: BufferedReader): String = {
+        val body = new StringWriter()
+        val _ = reader.transferTo(body)
+        body.toString
+      }
+
+      try {
+        // No request body or client EOF is needed for a final response determined by the headers.
+        withUpload("deny") { (reader, _) =>
+          expectHead(reader, 403)
+          readToClose(reader) shouldBe "upload denied"
+        }
+        withUpload("allow") { (reader, writer) =>
+          expectHead(reader, 100)
+          writer.write("report")
+          writer.flush()
+          expectHead(reader, 200)
+          readToClose(reader) shouldBe "report"
+        }
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
+    "reuse an HTTP/1.1 TCP connection after a bodyless 304" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
       val etag = headers.ETag("edition-1")
       val condition = headers.`If-None-Match`(etag.etag)
       val get = HttpRequest(GET, "/edition")
       val expectedBody = ByteString("current edition")
 
-      val handler = Flow[HttpRequest].map { request =>
+      val binding = Http().newServerAt(host, 0).bindSync { request =>
         if (request.header[headers.`If-None-Match`].contains(condition))
           HttpResponse(status = StatusCodes.NotModified, headers = List(etag))
         else
           HttpResponse(headers = List(etag), entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, expectedBody))
+      }.awaitResult(timeout)
+
+      try {
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = Source.fromPublisher(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+        try {
+          val first = responses.pull()
+          requests.sendNext(get.addHeader(condition))
+          val (notModified, emptyBody) = first.awaitResult(timeout).get
+          notModified.status shouldBe StatusCodes.NotModified
+          notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          notModified.header[headers.ETag] shouldBe Some(etag)
+          emptyBody shouldBe ByteString.empty
+
+          // RFC 9112 section 6.3: the 304 ends at the headers and has no message body.
+          // Send the next request on this connection only once the first entity has completed.
+          val second = responses.pull()
+          requests.sendNext(get)
+          val (ok, body) = second.awaitResult(timeout).get
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          body shouldBe expectedBody
+
+          requests.sendComplete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
+    "finish a 304 with a selected representation length without consuming the next response" in
+    Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val metadata =
+        "Date: Thu, 25 Aug 2011 09:10:29 GMT\r\n" +
+        "ETag: \"edition-1\"\r\n" +
+        "Vary: Accept-Encoding\r\n" +
+        "Content-Location: /edition\r\n" +
+        "Cache-Control: max-age=120\r\n" +
+        "Expires: Thu, 25 Aug 2011 09:12:29 GMT\r\n"
+      // The first reply has no payload. Its length describes the selected representation in the second reply.
+      val notModifiedWire = ByteString("HTTP/1.1 304 Not Modified\r\nContent-Length: 15\r\n" + metadata + "\r\n")
+      val okWire = ByteString("HTTP/1.1 200 OK\r\nContent-Length: 15\r\n" + metadata + "\r\ncurrent edition")
+
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), 4096))
+        .zipWithIndex
+        .map { case (bytes, index) =>
+          val lines = bytes.utf8String.linesIterator
+          lines.next() shouldBe "GET /edition HTTP/1.1"
+          val validators = lines.collect {
+            case line if line.takeWhile(_ != ':').equalsIgnoreCase("If-None-Match") =>
+              line.drop("If-None-Match:".length).trim
+          }.toList
+          index match {
+            case 0L =>
+              validators shouldBe List("\"edition-1\"")
+              notModifiedWire
+            case 1L =>
+              validators shouldBe Nil
+              okWire
+            case _ => fail("Expected only two requests on this TCP connection")
+          }
+        }
+
+      val expectedMetadata = List(
+        "date" -> "Thu, 25 Aug 2011 09:10:29 GMT",
+        "etag" -> "\"edition-1\"",
+        "vary" -> "Accept-Encoding",
+        "content-location" -> "/edition",
+        "cache-control" -> "max-age=120",
+        "expires" -> "Thu, 25 Aug 2011 09:12:29 GMT")
+      def verifyMetadata(response: HttpResponse): Unit =
+        expectedMetadata.foreach { case (name, value) =>
+          withClue(s"$name on ${response.status}: ") {
+            response.headers.filter(_.is(name)).map(_.value) shouldBe Seq(value)
+          }
+        }
+
+      val binding = Tcp(system).bindAndHandle(peer, host, 0, idleTimeout = timeout).awaitResult(timeout)
+      try {
+        val (requests, responses) = Source.queue[HttpRequest](1)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .toMat(Sink.queue[(HttpResponse, ByteString)]())(Keep.both)
+          .run()
+
+        try {
+          val request = HttpRequest(GET, "/edition")
+          val validator = headers.`If-None-Match`(headers.ETag("edition-1").etag)
+          requests.offer(request.addHeader(validator)) shouldBe QueueOfferResult.Enqueued
+          val (notModified, emptyBody) = responses.pull().awaitResult(timeout).get
+          notModified.status shouldBe StatusCodes.NotModified
+          notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          emptyBody shouldBe ByteString.empty
+          verifyMetadata(notModified)
+
+          // Demand the complete first entity before giving the socket peer a second request to answer.
+          requests.offer(request) shouldBe QueueOfferResult.Enqueued
+          val (ok, body) = responses.pull().awaitResult(timeout).get
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          body shouldBe ByteString("current edition")
+          verifyMetadata(ok)
+
+          requests.complete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally {
+        val _ = binding.unbind().awaitResult(timeout)
+      }
+    }
+
+    "preserve cache metadata and the entity on ordinary responses" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val expiresAt = DateTime(2030, 8, 25, 9, 12, 29)
+      val freshness: List[HttpHeader] = List(
+        headers.`Cache-Control`(headers.CacheDirectives.`max-age`(120)), headers.Expires(expiresAt))
+
+      val handler = Flow[HttpRequest].map { request =>
+        val responseHeaders = if (request.uri.path == Uri.Path("/cached")) Age(0L) :: freshness else freshness
+        HttpResponse(headers = responseHeaders, entity = "current edition")
       }
       val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
       val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
@@ -79,25 +264,166 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         .runWith(Sink.queue[(HttpResponse, ByteString)]())
 
       try {
-        val first = responses.pull()
-        requests.sendNext(get.addHeader(condition))
-        val (notModified, emptyBody) = first.awaitResult(timeout).get
-        notModified.status shouldBe StatusCodes.NotModified
-        notModified.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        notModified.header[headers.ETag] shouldBe Some(etag)
-        emptyBody shouldBe ByteString.empty
-
-        // Send the next request only after the first entity stream completed.
-        val second = responses.pull()
-        requests.sendNext(get)
-        val (ok, body) = second.awaitResult(timeout).get
-        ok.status shouldBe StatusCodes.OK
-        ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
-        body shouldBe expectedBody
+        for ((uri, expectedAge) <- List("/cached" -> Some(0L), "/direct" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[Age].map(_.deltaSeconds) shouldBe expectedAge
+          response.headers.count(_.is("age")) shouldBe expectedAge.size
+          response.header[headers.`Cache-Control`].map(_.directives) shouldBe
+          Some(Seq(headers.CacheDirectives.`max-age`(120)))
+          response.header[headers.Expires].map(_.date) shouldBe Some(expiresAt)
+          body shouldBe ByteString("current edition")
+        }
 
         requests.sendComplete()
         responses.pull().awaitResult(timeout) shouldBe None
       } finally responses.cancel()
+    }
+
+    "combine modeled Accept-Query fields while preserving raw lines over HTTP/1.1" in Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val host = "127.0.0.1"
+      val advertised = List(
+        headers.`Accept-Query`(MediaTypes.`text/xml`),
+        Age(0),
+        headers.`Accept-Query`(MediaTypes.`application/json`),
+        headers.Trailer(Seq("ETag")))
+      val terminal = LastChunk(trailer = List(headers.ETag(headers.EntityTag("reports-v1"))))
+      val chunks = Source[ChunkStreamPart](List(Chunk("query ready"), terminal))
+      val binding = Http().newServerAt(host, 0)
+        .withSettings(ServerSettings(system).withEnableHttp2(false))
+        .bindSync(_ =>
+          HttpResponse(
+            headers = advertised,
+            entity = Chunked(ContentTypes.`text/plain(UTF-8)`, chunks)))
+        .awaitResult(timeout)
+      try {
+        val defaultSettings = ClientConnectionSettings(system)
+        val connection = Http().connectionTo(host).toPort(binding.localAddress.getPort)
+        def receive(settings: ClientConnectionSettings): (HttpResponse, ByteString, Seq[HttpHeader]) =
+          Source.single(HttpRequest(GET, "/reports"))
+            .via(connection.withClientConnectionSettings(settings).http())
+            .mapAsync(1) { response =>
+              response.entity match {
+                case chunked: Chunked =>
+                  chunked.chunks.runWith(Sink.seq).map {
+                    case Seq(data: Chunk, LastChunk("", trailers)) => (response, data.data, trailers)
+                    case other                                     => fail(s"Expected a data chunk followed by a terminal chunk, got $other")
+                  }
+                case other => fail(s"Expected a chunked response entity, got $other")
+              }
+            }
+            .runWith(Sink.head)
+            .awaitResult(timeout)
+
+        val (response, body, trailers) = receive(defaultSettings)
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.status shouldBe StatusCodes.OK
+        val combinedValue = "text/xml, application/json"
+        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some(combinedValue)
+        val modeledHeaders = response.headers[headers.`Accept-Query`]
+        modeledHeaders.size shouldBe 1
+        val formats = modeledHeaders.flatMap(_.mediaRanges).map(_.value)
+        formats shouldBe List("text/xml", "application/json")
+        val javaHeaders = response.getHeaders(classOf[pekko.http.javadsl.model.headers.AcceptQuery]).asScala
+        javaHeaders.map(_.value()).toList shouldBe List(combinedValue)
+        val relevantHeaders = response.headers
+          .filter(h => h.is("accept-query") || h.is("age"))
+          .map(h => h.lowercaseName -> h.value)
+        relevantHeaders shouldBe List("accept-query" -> combinedValue, "age" -> "0")
+        response.headers.exists(_.is("etag")) shouldBe false
+        body shouldBe ByteString("query ready")
+        trailers.map(h => h.lowercaseName -> h.value) shouldBe List("etag" -> "\"reports-v1\"")
+        trailers.head shouldBe a[headers.ETag]
+
+        val unmodeledParser = defaultSettings.parserSettings.withModeledHeaderParsing(false)
+        val (unmodeled, unmodeledBody, unmodeledTrailers) =
+          receive(defaultSettings.withParserSettings(unmodeledParser))
+        unmodeled.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        unmodeled.status shouldBe StatusCodes.OK
+        unmodeled.headers[headers.`Accept-Query`] shouldBe empty
+        val rawValues = unmodeled.headers.filter(_.is("accept-query")).map {
+          case h: headers.RawHeader => h.value
+          case other                => fail(s"Expected a raw Accept-Query header, got $other")
+        }
+        rawValues shouldBe List("text/xml", "application/json")
+        unmodeled.headers.exists(_.is("etag")) shouldBe false
+        unmodeledBody shouldBe ByteString("query ready")
+        unmodeledTrailers.map(h => h.lowercaseName -> h.value) shouldBe List("etag" -> "\"reports-v1\"")
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
+    "send server-wide OPTIONS and then GET over the same HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val received = TestProbe()
+      val binding = Http().newServerAt(host, 0)
+        .withSettings(ServerSettings(system)
+          .withEnableHttp2(false)
+          .withRawRequestUriHeader(true)
+          .withRemoteAddressAttribute(true))
+        .bindSync { request =>
+          received.ref ! request
+          if (request.method == OPTIONS)
+            HttpResponse(headers = List(headers.Allow(GET, OPTIONS)), entity = "server capabilities")
+          else HttpResponse(entity = "current report")
+        }
+        .awaitResult(timeout)
+      val port = binding.localAddress.getPort
+
+      try {
+        val ((requests, connection), responses) = Source.queue[HttpRequest](1)
+          .viaMat(Http().connectionTo(host).toPort(port).http())(Keep.both)
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+          }
+          .toMat(Sink.queue[(HttpResponse, ByteString)]())(Keep.both)
+          .run()
+
+        def exchange(request: HttpRequest): (HttpResponse, ByteString) = {
+          requests.offer(request) shouldBe QueueOfferResult.Enqueued
+          responses.pull().awaitResult(timeout).get
+        }
+
+        try {
+          // RFC 9112 sections 3.2.4 and 3.3: emit the literal target; reconstruct an empty path and query.
+          val (options, capabilities) = exchange(HttpRequest(OPTIONS, Uri("*")))
+          val optionsRequest = received.expectMsgType[HttpRequest](timeout)
+          val clientAddress = connection.awaitResult(timeout).localAddress
+          clientAddress.getPort should be > 0
+          val expectedRemote = Some(RemoteAddress.IP(clientAddress.getAddress, Some(clientAddress.getPort)))
+          optionsRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          optionsRequest.method shouldBe OPTIONS
+          optionsRequest.uri.toString shouldBe s"http://$host:$port"
+          optionsRequest.header[Host] shouldBe Some(Host(host, port))
+          optionsRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("*")
+          options.status shouldBe StatusCodes.OK
+          options.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          options.header[headers.Allow].map(_.methods.toSet) shouldBe Some(Set(GET, OPTIONS))
+          capabilities shouldBe ByteString("server capabilities")
+
+          val (ok, report) = exchange(HttpRequest(GET, "/report?view=full"))
+          val getRequest = received.expectMsgType[HttpRequest](timeout)
+          getRequest.attribute(AttributeKeys.remoteAddress) shouldBe expectedRemote
+          getRequest.method shouldBe GET
+          getRequest.uri.toString shouldBe s"http://$host:$port/report?view=full"
+          getRequest.header[headers.`Raw-Request-URI`].map(_.uri) shouldBe Some("/report?view=full")
+          ok.status shouldBe StatusCodes.OK
+          ok.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          ok.header[headers.Allow] shouldBe None
+          report shouldBe ByteString("current report")
+
+          requests.complete()
+          responses.pull().awaitResult(timeout) shouldBe None
+        } finally responses.cancel()
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
     }
 
     "preserve request data chunk extensions over HTTP/1.1" in Utils.assertAllStagesStopped {
@@ -128,6 +454,92 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         response.status shouldBe StatusCodes.OK
         received.future.futureValue shouldBe chunks
       } finally binding.terminate(3.seconds.dilated).futureValue
+    }
+
+    "preserve a quoted HTTP/1.1 request chunk extension before a declared trailer" in {
+      val timeout = 5.seconds.dilated
+      val received = Promise[(HttpRequest, Seq[ChunkStreamPart])]()
+      val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        request.entity match {
+          case entity: Chunked =>
+            entity.chunks.runWith(Sink.seq).map { parts =>
+              received.success((request, parts))
+              HttpResponse(StatusCodes.NoContent)
+            }
+          case _ => Future.failed(new IllegalStateException("Expected a chunked request"))
+        }
+      }.awaitResult(timeout)
+
+      try {
+        Using.resource(new Socket()) { socket =>
+          socket.connect(binding.localAddress, timeout.toMillis.toInt)
+          socket.setSoTimeout(timeout.toMillis.toInt)
+          val wireRequest =
+            "POST /chunk-extensions HTTP/1.1\r\n" +
+            "Host: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: upload-result\r\nConnection: close\r\n\r\n" +
+            "5;label=\"spring; \\\"menu\\\"\";part=first\r\nfresh\r\n" +
+            "0\r\nupload-result: complete\r\n\r\n"
+          val output = socket.getOutputStream
+          output.write(wireRequest.getBytes(US_ASCII))
+          output.flush()
+
+          // The server responds after consuming the complete entity, without a client write EOF.
+          val statusLine = "HTTP/1.1 204 No Content\r\n"
+          new String(socket.getInputStream.readNBytes(statusLine.length), US_ASCII) shouldBe statusLine
+        }
+
+        val (incoming, parts) = received.future.awaitResult(timeout)
+        incoming.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        incoming.header[headers.Trailer].map(_.values) shouldBe Some(Seq("upload-result"))
+        incoming.headers.exists(_.is("upload-result")) shouldBe false
+        parts shouldBe List(
+          Chunk(ByteString("fresh"), """label="spring; \"menu\"";part=first"""),
+          LastChunk(trailer = List(headers.RawHeader("upload-result", "complete"))))
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
+    "round-trip an absolute Retry-After date on a 503 response" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val retryAfter = headers.`Retry-After`(DateTime(2026, 12, 10, 12, 34, 56))
+      val handler = Flow[HttpRequest].map { _ =>
+        HttpResponse(StatusCodes.ServiceUnavailable, headers = List(retryAfter), entity = "scheduled maintenance")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val rendered = new AtomicReference[ByteString](ByteString.empty)
+      val observeResponseBytes = Flow[ByteString].map { bytes =>
+        val _ = rendered.getAndUpdate(previous => previous ++ bytes)
+        bytes
+      }
+
+      val transport = BidiFlow.fromFlows(Flow[ByteString], observeResponseBytes)
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.atop(transport).join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(body => (response, body))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        val next = responses.pull()
+        requests.sendNext(HttpRequest(uri = "/service"))
+        val (response, body) = next.awaitResult(timeout).get
+
+        rendered.get().utf8String should include("\r\nRetry-After: Thu, 10 Dec 2026 12:34:56 GMT\r\n")
+        response.status shouldBe StatusCodes.ServiceUnavailable
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        val date = response.header[headers.`Retry-After`].map(_.delaySecondsOrDateTime).collect {
+          case headers.RetryAfterDateTime(at) => (at.year, at.month, at.day, at.hour, at.minute, at.second)
+        }
+        date shouldBe Some((2026, 12, 10, 12, 34, 56))
+        body.utf8String shouldBe "scheduled maintenance"
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
     }
 
     "preserve the order of repeated list-valued fields in an HTTP/1.1 POST" in Utils.assertAllStagesStopped {
@@ -196,6 +608,42 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
           (StatusCodes.OK, HttpProtocols.`HTTP/1.1`, name)
         }
       } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
+    "preserve application-selected Accept-Ranges advice over HTTP/1.1" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val advice = Map(
+        Uri.Path("/bytes") -> headers.`Accept-Ranges`(headers.RangeUnits.Bytes),
+        Uri.Path("/none") -> headers.`Accept-Ranges`())
+
+      val handler = Flow[HttpRequest].map { request =>
+        HttpResponse(headers = advice.get(request.uri.path).toList, entity = "Report ready")
+      }
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(handler)
+      val client = Http().clientLayer(Host("example.com")).atop(TLSPlacebo())
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = Source.fromPublisher(requests)
+        .via(client.join(server))
+        .mapAsync(1) { response =>
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+        }
+        .runWith(Sink.queue[(HttpResponse, ByteString)]())
+
+      try {
+        for ((uri, expected) <- List("/bytes" -> Some("bytes"), "/none" -> Some("none"), "/omitted" -> None)) {
+          val next = responses.pull()
+          requests.sendNext(HttpRequest(GET, uri))
+          val (response, body) = next.awaitResult(timeout).get
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.status shouldBe StatusCodes.OK
+          response.header[headers.`Accept-Ranges`].map(_.value) shouldBe expected
+          response.headers.filter(_.is("accept-ranges")).map(_.value) shouldBe expected.toList
+          body shouldBe ByteString("Report ready")
+        }
+
+        requests.sendComplete()
+        responses.pull().awaitResult(timeout) shouldBe None
+      } finally responses.cancel()
     }
 
     "preserve GET response bodies on a connection reused for HEAD" in Utils.assertAllStagesStopped {

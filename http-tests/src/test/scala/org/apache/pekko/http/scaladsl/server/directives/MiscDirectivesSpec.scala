@@ -247,6 +247,37 @@ class MiscDirectivesSpec extends RoutingSpec {
   }
 
   "the withoutSizeLimit directive" should {
+    "let an innermost limit re-enable verification for streamed entities" in {
+      val route = Route.seal {
+        withSizeLimit(3) {
+          withoutSizeLimit {
+            withSizeLimit(4) {
+              entity(as[String]) { text => complete(text) }
+            }
+          }
+        }
+      }
+
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      for (knownLength <- List(true, false)) withClue(s"known length: $knownLength: ") {
+        def streamedEntity(text: String): RequestEntity = {
+          val bytes = ByteString(text)
+          val parts = Source(List(bytes.take(2), bytes.drop(2)))
+          if (knownLength) HttpEntity.Default(contentType, bytes.length.toLong, parts)
+          else HttpEntity.Chunked.fromData(contentType, parts)
+        }
+
+        Post("/", streamedEntity("abcd")) ~> route ~> check {
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual "abcd"
+        }
+        Post("/", streamedEntity("abcde")) ~> route ~> check {
+          status shouldEqual StatusCodes.ContentTooLarge
+          responseAs[String] should include("exceeded size limit (4 bytes)")
+        }
+      }
+    }
+
     "skip request entity size verification" in {
       val route =
         withSizeLimit(500) {

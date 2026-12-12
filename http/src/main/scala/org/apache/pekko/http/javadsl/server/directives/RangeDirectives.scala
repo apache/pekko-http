@@ -46,7 +46,7 @@ abstract class RangeDirectives extends PathDirectives {
    *
    * @since 2.1.0
    */
-  final def withQueryRangeSupport(inner: Supplier[Route]): Route = RouteAdapter {
+  final def withQueryRangeSupport(inner: Supplier[? <: Route]): Route = RouteAdapter {
     D.withQueryRangeSupport() { inner.get.delegate }
   }
 
@@ -56,7 +56,7 @@ abstract class RangeDirectives extends PathDirectives {
    *
    * @since 2.1.0
    */
-  final def withQueryRangeSupport(lastModifiedIsStrong: Boolean, inner: Supplier[Route]): Route = RouteAdapter {
+  final def withQueryRangeSupport(lastModifiedIsStrong: Boolean, inner: Supplier[? <: Route]): Route = RouteAdapter {
     D.withQueryRangeSupport(lastModifiedIsStrong) { inner.get.delegate }
   }
 }

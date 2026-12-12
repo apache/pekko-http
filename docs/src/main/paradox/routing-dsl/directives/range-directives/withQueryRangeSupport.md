@@ -30,8 +30,8 @@ def withQueryRangeSupport(lastModifiedIsStrong: Boolean = false): Directive0
 @@@ div { .group-java }
 
 ```java
-Route withQueryRangeSupport(Supplier<Route> inner)
-Route withQueryRangeSupport(boolean lastModifiedIsStrong, Supplier<Route> inner)
+Route withQueryRangeSupport(Supplier<? extends Route> inner)
+Route withQueryRangeSupport(boolean lastModifiedIsStrong, Supplier<? extends Route> inner)
 ```
 
 @@@

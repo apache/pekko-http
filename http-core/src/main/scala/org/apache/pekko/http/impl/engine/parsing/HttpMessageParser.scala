@@ -300,17 +300,17 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       if (errorInfo eq null) {
         headerParser.resultHeader match {
           case EmptyHeader =>
-            val trailers = if (headers.isEmpty) Nil else headerParser.parseResponseFields(headers.reverse)
             val lastChunk =
-              if (extension.isEmpty && trailers.isEmpty) HttpEntity.LastChunk
-              else HttpEntity.LastChunk(extension, trailers)
+              if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk
+              else HttpEntity.LastChunk(extension, headers.reverse)
             emit(EntityChunk(lastChunk))
             emit(MessageEnd)
             setCompletionHandling(CompletionOk)
             if (isLastMessage) terminate()
             else startNewMessage(input, lineEnd)
           case header if headerCount < settings.maxHeaderCount =>
-            parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
+            val trailer = headerParser.preserveLegacyResponseTrailerField(header)
+            parseTrailer(extension, lineEnd, trailer :: headers, headerCount + 1)
           case _ => failEntityStream(
               s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
         }

@@ -9,8 +9,8 @@
 
 # extractHost
 
-Extract the hostname part of the `Host` request header and expose it as a `String` extraction
-to its inner route.
+Extract the host name from the request URI's authority (without the port) and expose it as a `String` to the inner route.
+On HTTP/2, this works when the peer sends `:authority` without a separate `Host` header.
 
 @@@ div { .group-scala }
 

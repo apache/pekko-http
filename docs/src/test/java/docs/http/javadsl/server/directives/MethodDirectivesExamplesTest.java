@@ -13,6 +13,8 @@
 
 package docs.http.javadsl.server.directives;
 
+import java.util.function.Supplier;
+
 import org.junit.jupiter.api.Test;
 
 import org.apache.pekko.http.javadsl.model.DateTime;
@@ -166,7 +168,8 @@ public class MethodDirectivesExamplesTest extends JUnitJupiterRouteTest {
 
   @Test
   public void testQueryRange() {
-    final Route route = withQueryRangeSupport(() -> complete("abcdef"));
+    final Supplier<? extends Route> innerRoute = () -> complete("abcdef");
+    final Route route = withQueryRangeSupport(innerRoute);
 
     testRoute(route)
         .run(
@@ -180,8 +183,8 @@ public class MethodDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void testQueryRangeWithStrongLastModified() {
     final DateTime lastModified = DateTime.create(2025, 1, 1, 0, 0, 0);
-    final Route route =
-        conditional(lastModified, () -> withQueryRangeSupport(true, () -> complete("abcdef")));
+    final Supplier<? extends Route> innerRoute = () -> complete("abcdef");
+    final Route route = conditional(lastModified, () -> withQueryRangeSupport(true, innerRoute));
 
     testRoute(route)
         .run(
