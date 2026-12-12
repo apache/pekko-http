@@ -177,6 +177,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called only for a locally committed client stream, before initial headers can leave this stage. */
   def onOutgoingClientStreamCommitted(streamId: Int): Unit = ()
 
+  /** Called before a locally failed client upload loses its pre-final-response stream state. */
+  def onClientUploadFailedBeforeFinalHeaders(cause: Throwable): Unit = ()
+
+  /** Returns true when an observed retiring client handles a peer reset before response headers. */
+  def onClientResetBeforeFinalHeaders(reset: RstStreamFrame): Boolean = false
+
   /** Called when a stream comes in from the user-handler. */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
@@ -653,12 +659,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           Some(OpenReceivingNoContent(outStream)))
       case w: WindowUpdateFrame =>
         handleWindowUpdate(w)
-      case _: RstStreamFrame =>
+      case r: RstStreamFrame =>
+        val _ = onClientResetBeforeFinalHeaders(r)
         outStream.cancelStream()
         Closed
       case _ =>
         outStream.cancelStream()
         receivedUnexpectedFrame(event)
+    }
+
+    override def handleOutgoingFailed(cause: Throwable): StreamState = {
+      if (!isServer) onClientUploadFailedBeforeFinalHeaders(cause)
+      super.handleOutgoingFailed(cause)
     }
 
     override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
@@ -668,7 +680,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
-      case _ =>
+      case r: RstStreamFrame if onClientResetBeforeFinalHeaders(r) => Closed
+      case _                                                       =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes,
           Some(HalfClosedLocalReceivingNoContent(event.streamId)))
     }

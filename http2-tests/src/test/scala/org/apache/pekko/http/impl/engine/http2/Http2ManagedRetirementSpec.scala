@@ -17,6 +17,7 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import java.net.InetSocketAddress
 import java.util.concurrent.{ ThreadFactory, TimeUnit }
 import java.util.concurrent.atomic.{ AtomicInteger, AtomicReference }
 
@@ -27,24 +28,28 @@ import org.apache.pekko
 import pekko.{ Done, NotUsed }
 import pekko.actor.{ ActorRef, ActorSystem, Cancellable, LightArrayRevolverScheduler }
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.http2.FrameEvent.{ SettingsAckFrame, SettingsFrame }
 import pekko.http.impl.util.PekkoSpecWithMaterializer
-import pekko.http.scaladsl.{ ClientTransport, Http }
+import pekko.http.scaladsl.{ ClientTransport, Http, Http2ClientConnection }
 import pekko.http.scaladsl.model.{
   AttributeKey,
   ContentTypes,
   HttpEntity,
   HttpMethods,
+  HttpProtocols,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
   StatusCodes
 }
+import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet, OverflowStrategy, QueueOfferResult, SystemMaterializer }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, Tcp }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
-import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
-import pekko.testkit.{ TestKit, TestProbe }
+import pekko.stream.testkit.TestPublisher
+import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink, TestSource }
+import pekko.testkit.{ EventFilter, TestKit, TestProbe }
 import pekko.util.ByteString
 
 import com.typesafe.config.{ Config, ConfigFactory }
@@ -451,6 +456,54 @@ class Http2ManagedTelemetryRetirementSpec extends Http2ManagedRetirementSpecBase
       }
     }
 
+    for (holdBeyondCutoff <- Seq(false, true)) {
+      s"bound the direct telemetry response at the codec deadline with held response $holdBeyondCutoff" in {
+        Http2(system).telemetry shouldBe a[RetirementTestTelemetry]
+        val observed = TestProbe()
+        val entered = Promise[Done]()
+        val release = Promise[Done]()
+        val token = ResponseGate(entered, release.future)
+        val binding = Http().newServerAt("127.0.0.1", 0).bindSync { request =>
+          observed.ref ! (request.protocol, request.uri.path.toString, request.attribute(Http2.streamId))
+          if (holdBeyondCutoff) HttpResponse(StatusCodes.NoContent)
+          else HttpResponse(StatusCodes.Accepted, entity = "original")
+        }.futureValue
+
+        try {
+          val settings = ClientConnectionSettings(system)
+            .mapHttp2Settings(_.withCompletionTimeout(if (holdBeyondCutoff) 2.seconds else 10.seconds))
+          val connect = Http2ClientConnection.http2WithPriorKnowledge(
+            Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+              .withClientConnectionSettings(settings)).get
+            .addAttributes(Attributes(ClientStreamIds.Limit(1)))
+          val ((requests, control), responses) = TestSource[HttpRequest]()
+            .viaMat(connect)(Keep.both)
+            .toMat(TestSink[HttpResponse]())(Keep.both).run()
+          try {
+            responses.request(1)
+            requests.sendNext(HttpRequest(uri = "/direct-telemetry").addAttribute(responseGate, token))
+            observed.expectMsg((HttpProtocols.`HTTP/2.0`, "/direct-telemetry", Some(1)))
+            control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+            entered.future.futureValue shouldBe Done
+            if (holdBeyondCutoff) {
+              // The actual codec finished this ordinary 204; telemetry still owns its modeled response.
+              responses.within(10.seconds) { responses.expectError() } shouldBe a[ClientRetirement.Timeout]
+              release.success(Done)
+            } else {
+              release.success(Done)
+              val delivered = responses.expectNext()
+              delivered.status shouldBe StatusCodes.Accepted
+              (delivered.attribute(responseGate).get eq token) shouldBe true
+              delivered.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString("original")
+            }
+          } finally responses.cancel()
+        } finally {
+          val _ = release.trySuccess(Done)
+          binding.terminate(1.second).futureValue(timeout(5.seconds))
+        }
+      }
+    }
+
     for (ageRetiresFirst <- Seq(false, true)) {
       s"bound an undelivered telemetry response when ageRetiresFirst=$ageRetiresFirst" in {
         val handled = TestProbe()
@@ -502,6 +555,118 @@ class Http2ManagedTelemetryRetirementSpec extends Http2ManagedRetirementSpecBase
           release.trySuccess(Done)
           binding.terminate(1.second).futureValue
         }
+      }
+    }
+  }
+}
+
+/** Both directions are independent; the ordered response mapper can pull with one response already held. */
+class ParallelRetirementTestTelemetry(system: ActorSystem) extends RetirementTestTelemetry(system) {
+  import Http2ManagedRetirementSpec._
+
+  private[http2] val responseInputEnded = Promise[Done]()
+
+  override def client: BidiFlow[HttpRequest, HttpRequest, HttpResponse, HttpResponse, NotUsed] = {
+    implicit val ec: ExecutionContext = system.dispatcher
+    val responses = Flow[HttpResponse]
+      .watchTermination { (_, ended) =>
+        val _ = responseInputEnded.completeWith(ended)
+        NotUsed
+      }
+      .mapAsync(2) { response =>
+        response.attribute(responseGate) match {
+          case Some(gate) =>
+            val _ = gate.entered.trySuccess(Done)
+            gate.permit.map(_ => response)
+          case None => Future.successful(response)
+        }
+      }
+    BidiFlow.fromFlows(Flow[HttpRequest], responses)
+  }
+}
+
+class Http2DirectParallelTelemetryRetirementSpec extends PekkoSpecWithMaterializer(
+      "pekko.http.http2-telemetry-class = org.apache.pekko.http.impl.engine.http2.ParallelRetirementTestTelemetry") {
+  import Http2ManagedRetirementSpec._
+
+  "Direct HTTP/2 retirement with asynchronous telemetry" should {
+    "drain an earlier response held in parallel telemetry before reporting a local upload failure" in
+    StreamTestKit.assertAllStagesStopped {
+      val telemetry = Http2(system).telemetry.asInstanceOf[ParallelRetirementTestTelemetry]
+      val frames = Http2FrameProbe()
+      val fromPeer = TestPublisher.probe[ByteString]()
+      val peer = new Http2FrameHpackSupport {
+        override def frameProbeDelegate: Http2FrameProbe = frames
+        override def sendBytes(bytes: ByteString): Unit = fromPeer.sendNext(bytes)
+      }
+      val transport = new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit actorSystem: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+          Flow.fromSinkAndSource(frames.sink, Source.fromPublisher(fromPeer)).mapMaterializedValue { _ =>
+            Future.successful(Http.OutgoingConnection(new InetSocketAddress(0),
+              InetSocketAddress.createUnresolved(host, port)))
+          }
+      }
+      val settings = ClientConnectionSettings(system).withTransport(transport)
+        .withIdleTimeout(Duration.Inf)
+        .withStreamCancellationDelay(Duration.Zero)
+        .mapHttp2Settings(_.withCompletionTimeout(30.seconds))
+      val client = Http2ClientConnection.http2WithPriorKnowledge(
+        Http().connectionTo("example.test").withClientConnectionSettings(settings)).get
+        .addAttributes(Attributes(ClientStreamIds.Limit(3)))
+      val ((requests, control), responses) = TestSource[HttpRequest]()
+        .viaMat(client)(Keep.both)
+        .toMat(TestSink[HttpResponse]())(Keep.both).run()
+      val entered = Promise[Done]()
+      val release = Promise[Done]()
+      val token = ResponseGate(entered, release.future)
+      val prefix = ByteString("ordinary upload")
+      val uploadTail = Promise[ByteString]()
+      val failure = new IllegalStateException("application stopped the upload")
+
+      try {
+        peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+        peer.expectSETTINGS()
+        peer.sendFrame(SettingsFrame(Nil))
+        peer.sendFrame(SettingsAckFrame(Nil))
+        peer.expectSettingsAck()
+
+        responses.request(1)
+        requests.sendNext(HttpRequest(uri = "/healthy").addAttribute(responseGate, token))
+        peer.expectDecodedResponseHEADERSPairs(1).toMap should contain(":method" -> "GET")
+        val entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`,
+          Source.single(prefix).concat(Source.future(uploadTail.future)))
+        requests.sendNext(HttpRequest(HttpMethods.POST, "/upload", entity = entity))
+        peer.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap should contain(":method" -> "POST")
+        peer.expectDATAFrame(3) shouldBe (false -> prefix)
+        control.retirement.futureValue shouldBe Http2ClientConnection.StreamIdsExhausted
+
+        peer.sendHEADERS(1, endStream = true,
+          Seq(RawHeader(":status", "204"), RawHeader("x-retirement-result", "healthy")))
+        entered.future.futureValue shouldBe Done
+        EventFilter[IllegalStateException](pattern = "Substream 3 failed with .*", occurrences = 1).intercept {
+          val _ = uploadTail.failure(failure)
+          peer.expectRST_STREAM(3, Http2Protocol.ErrorCode.INTERNAL_ERROR)
+        }
+        peer.expectComplete()
+        // The guard must close the provider's input normally: failing it would discard the pending mapAsync result.
+        telemetry.responseInputEnded.future.futureValue shouldBe Done
+        release.isCompleted shouldBe false
+
+        release.success(Done)
+        val earlier = responses.expectNext()
+        earlier.status shouldBe StatusCodes.NoContent
+        earlier.header("x-retirement-result").map(_.value) shouldBe Some("healthy")
+        (earlier.attribute(responseGate).get eq token) shouldBe true
+        responses.request(1)
+        (responses.expectError() eq failure) shouldBe true
+      } finally {
+        release.trySuccess(Done)
+        uploadTail.trySuccess(ByteString.empty)
+        requests.sendComplete()
+        responses.cancel()
+        fromPeer.sendComplete()
+        frames.plainDataProbe.cancel()
       }
     }
   }

@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 import scala.util.{ Failure, Success }
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ Done, NotUsed }
 import pekko.actor.{
   ActorSystem,
   ClassicActorSystemProvider,
@@ -47,11 +47,11 @@ import pekko.http.scaladsl.model.headers.{ Connection, RawHeader, Upgrade, Upgra
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
+import pekko.http.scaladsl.{ ConnectionContext, Http, Http2ClientConnection, HttpsConnectionContext }
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
-import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
 import pekko.stream.{ IgnoreComplete, Materializer }
 import pekko.util.ByteString
 
@@ -267,9 +267,20 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   }
 
   def outgoingConnection(host: String, port: Int, connectionContext: HttpsConnectionContext,
-      clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
-      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    // TODO find an alternative way to do this
+      settings: ClientConnectionSettings, log: LoggingAdapter)
+      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    outgoingTls(host, port, connectionContext, settings,
+      Http2Blueprint.clientStack(settings, log, telemetry, "https", connectionAuthority(host, port, "https")))(
+      Keep.right)
+
+  def outgoingConnectionWithRetirement(host: String, port: Int, connectionContext: HttpsConnectionContext,
+      settings: ClientConnectionSettings, log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    outgoingTls(host, port, connectionContext, settings, retirementStack(host, port, "https", settings, log))(
+      (control, connection) => new Http2ClientConnection(connection, control.retirement))
+
+  private def outgoingTls[M, R](host: String, port: Int, connectionContext: HttpsConnectionContext,
+      settings: ClientConnectionSettings, http: BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, M])(
+      combine: (M, Future[OutgoingConnection]) => R): Flow[HttpRequest, HttpResponse, R] = {
     def createEngine(): SSLEngine = {
       val engine = connectionContext.engineCreator(Some((host, port)))
       engine.setUseClientMode(true)
@@ -277,32 +288,36 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       engine
     }
 
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
-      connectionAuthority(host, port, "https")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
-      Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLS(createEngine _, closing = TLSClosing.eagerClose))
-
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+    outgoing(host, port, settings, http, TLS(createEngine _, closing = TLSClosing.eagerClose))(combine)
   }
 
-  def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings,
-      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
-      connectionAuthority(host, port, "http")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
-      Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLSPlacebo())
+  def outgoingConnectionPriorKnowledge(host: String, port: Int, settings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    outgoing(host, port, settings,
+      Http2Blueprint.clientStack(settings, log, telemetry, "http", connectionAuthority(host, port, "http")),
+      TLSPlacebo())(Keep.right)
 
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+  def outgoingConnectionPriorKnowledgeWithRetirement(host: String, port: Int, settings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    outgoing(host, port, settings, retirementStack(host, port, "http", settings, log), TLSPlacebo())(
+      (control, connection) => new Http2ClientConnection(connection, control.retirement))
+
+  private def retirementStack(host: String, port: Int, scheme: String, settings: ClientConnectionSettings,
+      log: LoggingAdapter): BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, Http2ConnectionControl] =
+    Http2Blueprint.clientStackWithControl(settings, log, telemetry, scheme, connectionAuthority(host, port, scheme),
+      observeRetirement = true)
+
+  private def outgoing[M, R](host: String, port: Int, settings: ClientConnectionSettings,
+      http: BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, M],
+      tls: BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed])(
+      combine: (M, Future[OutgoingConnection]) => R): Flow[HttpRequest, HttpResponse, R] = {
+    val stack = http.addAttributes(prepareClientAttributes(host, port))
+      .atop(Http2Blueprint.unwrapTls)
+      .atop(LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes))
+      .atop(tls)
+
+    stack.joinMat(settings.transport.connectTo(host, port, settings)(system.classicSystem))(combine)
+      .addAttributes(Http.cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
   }
 
   // the port is left out when it is the scheme's default, as a `Host` header for the same target would leave it out

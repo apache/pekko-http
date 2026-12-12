@@ -116,8 +116,28 @@ Local stream identifiers cannot be reused, so a connection stops accepting new r
 local stream. It keeps serving previously admitted responses within the configured `completion-timeout`.
 A request buffered by the application is not necessarily admitted to the connection.
 
-On an ordinary direct connection, the application owns the next connection. Its materialized value stays
-unchanged. A response already delivered can still have an entity that fails if the drain times out.
+The ordinary direct connection builders retain their original materialized values.
+To observe local retirement, pass the configured connection builder to
+`Http2ClientConnection.http2(builder)` for TLS or `Http2ClientConnection.http2WithPriorKnowledge(builder)`
+for cleartext. The factory returns a flow in a Scala `Option` or Java `Optional`.
+For a builder other than one supplied by Pekko HTTP it returns empty before materialization.
+Each materialization exposes separate connection and retirement outcomes.
+The retirement future reports `StreamIdsExhausted` (Java: `STREAM_IDS_EXHAUSTED`) when the connection stops
+admitting requests without waiting for the responses to complete. Other causes of closure report
+`NotRetired` (Java: `NOT_RETIRED`). Neither value substitutes for the response or entity outcome.
+
+At the retirement deadline the observed direct connection fails the response stream if a final response is still
+outstanding or queued for downstream demand. The failure is `java.util.concurrent.TimeoutException` unless an
+earlier failure before final headers was already recorded for the retirement-aware connection.
+With the retirement-aware direct builders, the same deadline also bounds delivery of final responses held by
+custom telemetry that forwards the responses with their attributes. Delivery here means the response leaving
+the connection's response outlet, not completion of any subsequent application callback. This adds no response
+stage to the existing direct builders or to connections with no custom telemetry.
+
+If a retiring connection has not received final headers for a stream and its upload fails or the peer resets it,
+the retirement-aware direct connection reports that failure after delivering any already-queued successful
+responses that can drain within the deadline. A response already delivered remains successful as a response:
+an entity that has not drained can report failure separately.
 
 Managed connections report their usual `502 Bad Gateway` for requests dispatched to the retiring connection
 for which no final response was delivered. A request still waiting to be dispatched can use the replacement

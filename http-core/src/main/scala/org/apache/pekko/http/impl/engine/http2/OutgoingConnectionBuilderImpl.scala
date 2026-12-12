@@ -28,6 +28,7 @@ import pekko.http.javadsl.{ OutgoingConnectionBuilder => JOutgoingConnectionBuil
 import pekko.http.scaladsl.ConnectionContext
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.OutgoingConnection
+import pekko.http.scaladsl.Http2ClientConnection
 import pekko.http.scaladsl.HttpsConnectionContext
 import pekko.http.scaladsl.OutgoingConnectionBuilder
 import pekko.http.scaladsl.model.HttpRequest
@@ -51,6 +52,23 @@ private[pekko] object OutgoingConnectionBuilderImpl {
       log = system.classicSystem.log,
       system = system,
       usingHttp2 = false)
+
+  // Only the built-in builder can bind the observer to the physical demux. Decide
+  // when selecting the flow, not when an application first materializes or uses it.
+  def observing(builder: OutgoingConnectionBuilder, priorKnowledge: Boolean)
+      : Option[Flow[HttpRequest, HttpResponse, Http2ClientConnection]] =
+    builder match {
+      case b: Impl => Some(if (priorKnowledge) b.http2WithPriorKnowledgeAndRetirement() else b.http2WithRetirement())
+      case _       => None
+    }
+
+  def observingJava(builder: JOutgoingConnectionBuilder, priorKnowledge: Boolean)
+      : Option[JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, javadsl.Http2ClientConnection]] =
+    builder match {
+      case b: JavaAdapter =>
+        Some(if (priorKnowledge) b.http2WithPriorKnowledgeAndRetirement() else b.http2WithRetirement())
+      case _ => None
+    }
 
   private final case class Impl(
       host: String,
@@ -98,6 +116,13 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         log)
     }
 
+    def http2WithRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] = {
+      val port = this.port.getOrElse(443)
+      Http2(system.classicSystem).outgoingConnectionWithRetirement(host, port,
+        connectionContext.getOrElse(Http(system.classicSystem).defaultClientHttpsContext), clientConnectionSettings,
+        log)
+    }
+
     override def managedPersistentHttp2(): Flow[HttpRequest, HttpResponse, NotUsed] = {
       val implementation = Http2(system.classicSystem)
       PersistentConnection.managedConnection(connectHttp2(implementation), clientConnectionSettings.http2Settings,
@@ -113,6 +138,10 @@ private[pekko] object OutgoingConnectionBuilderImpl {
       implementation.outgoingConnectionPriorKnowledge(host, port.getOrElse(80), clientConnectionSettings,
         log)
     }
+
+    def http2WithPriorKnowledgeAndRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+      Http2(system.classicSystem).outgoingConnectionPriorKnowledgeWithRetirement(
+        host, port.getOrElse(80), clientConnectionSettings, log)
 
     override def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed] = {
       val implementation = Http2(system.classicSystem)
@@ -153,6 +182,15 @@ private[pekko] object OutgoingConnectionBuilderImpl {
     override def http2()
         : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, CompletionStage[javadsl.OutgoingConnection]] =
       javaFlow(actual.http2())
+
+    def http2WithRetirement()
+        : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, javadsl.Http2ClientConnection] =
+      javaFlowKeepMatVal(actual.http2WithRetirement().mapMaterializedValue(new javadsl.Http2ClientConnection(_)))
+
+    def http2WithPriorKnowledgeAndRetirement()
+        : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, javadsl.Http2ClientConnection] =
+      javaFlowKeepMatVal(actual.http2WithPriorKnowledgeAndRetirement()
+        .mapMaterializedValue(new javadsl.Http2ClientConnection(_)))
 
     override def withCustomHttpsConnectionContext(
         httpsConnectionContext: javadsl.HttpsConnectionContext): JOutgoingConnectionBuilder =
