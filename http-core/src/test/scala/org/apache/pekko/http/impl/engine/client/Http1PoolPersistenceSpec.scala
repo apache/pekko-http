@@ -19,6 +19,9 @@ package org.apache.pekko.http.impl.engine.client
 
 import java.util.concurrent.atomic.AtomicInteger
 
+import scala.concurrent.{ Future, Promise }
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
@@ -38,9 +41,6 @@ import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.testkit._
 import pekko.util.ByteString
 
-import scala.concurrent.{ Future, Promise }
-import scala.concurrent.duration._
-
 class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
   import system.dispatcher
 
@@ -51,18 +51,21 @@ class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
     }
 
     "reuse the connection after fully consuming a chunked upload" in {
-      // The renderer terminates this finite upload when the data source completes.
+      // The server must receive the request before the client can finish its entity.
+      val suffix = Promise[ByteString]()
       val upload = HttpEntity.Chunked.fromData(
         ContentTypes.`application/octet-stream`,
-        Source(List(ByteString("draft "), ByteString("update"))))
-      checkReuseAfterUpload(upload, StatusCodes.OK, "draft saved", expectChunked = true)
+        Source.single(ByteString("draft ")).concat(Source.future(suffix.future)))
+      checkReuseAfterUpload(upload, StatusCodes.OK, "draft saved", expectChunked = true,
+        onUploadStarted = () => { val _ = suffix.success(ByteString("update")) })
     }
 
     def checkReuseAfterUpload(
         uploadEntity: RequestEntity,
         uploadStatus: StatusCode,
         uploadReply: String,
-        expectChunked: Boolean): Unit = {
+        expectChunked: Boolean,
+        onUploadStarted: () => Unit = () => ()): Unit = {
       val http = Http()
       val host = "127.0.0.1"
       val timeout = 5.seconds.dilated
@@ -72,7 +75,9 @@ class Http1PoolPersistenceSpec extends PekkoSpecWithMaterializer {
       def handleRequest(request: HttpRequest): Future[HttpResponse] =
         (request.method, request.uri.path.toString) match {
           case (POST, "/draft") =>
-            request.entity.toStrict(timeout).map { entity =>
+            val uploaded = request.entity.toStrict(timeout)
+            onUploadStarted()
+            uploaded.map { entity =>
               receivedUpload.success((request.entity.isChunked, entity.data))
               HttpResponse(uploadStatus, entity = uploadReply)
             }
