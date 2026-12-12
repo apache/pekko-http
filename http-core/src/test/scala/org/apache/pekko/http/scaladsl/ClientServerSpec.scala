@@ -260,7 +260,8 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
         value: String,
         expectedKeys: Seq[String],
         expectedMediaParams: Map[String, String],
-        expectedExtensions: Seq[(String, Option[String])]): Unit = Utils.assertAllStagesStopped {
+        expectedExtensions: Seq[(String, Option[String])],
+        expectedType: (String, String) = ("text", "css")): Unit = Utils.assertAllStagesStopped {
       val host = "127.0.0.1"
       val timeout = 3.seconds.dilated
       val link = headers.RawHeader("Link", value)
@@ -278,7 +279,7 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
             params.head.value shouldBe "preload"
             params.collect {
               case headers.LinkParams.`type`(mediaType) => (mediaType.mainType, mediaType.subType, mediaType.params)
-            } shouldBe Seq(("text", "css", expectedMediaParams))
+            } shouldBe Seq((expectedType._1, expectedType._2, expectedMediaParams))
             params.collect {
               case extension: headers.LinkParams.Extension => extension.key -> extension.valueOption
             } shouldBe expectedExtensions
@@ -292,6 +293,11 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
     "parse the quoted Link type and its following extension over HTTP/1.1 TCP" in {
       checkLinkType("""</site.css>; rel=preload; type="text/css"; as=style""",
         Seq("rel", "type", "as"), Map.empty, Seq("as" -> Some("style")))
+    }
+
+    "parse a quoted MIME boundary before a Link extension over HTTP/1.1 TCP" in {
+      checkLinkType("""</site.css>; rel=preload; type="multipart/mixed; boundary=\"spring fair\""; as=fetch""",
+        Seq("rel", "type", "as"), Map("boundary" -> "spring fair"), Seq("as" -> Some("fetch")), ("multipart", "mixed"))
     }
 
     "preserve the legacy unquoted Link type interpretation over HTTP/1.1 TCP" in {

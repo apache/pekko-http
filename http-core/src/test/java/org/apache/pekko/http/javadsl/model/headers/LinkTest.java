@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.util.Map;
 import java.util.Optional;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.MediaType;
@@ -103,6 +104,22 @@ public class LinkTest {
     assertFalse(params.hasNext());
 
     assertEquals("</site.css>; rel=preload; type=\"text/css\"; as=style", link.value());
+  }
+
+  @Test
+  public void nestedQuotedMediaParameterRendersWithOrWithoutAFollowingExtension() {
+    var mediaType = MediaTypes.customMultipart("mixed", Map.of("boundary", "spring fair"));
+    var target = Uri.create("/calendar");
+    var rel = LinkParams.rel("alternate");
+    var type = LinkParams.type(mediaType);
+    var literal =
+        "</calendar>; rel=alternate; type=\"multipart/mixed; boundary=\\\"spring fair\\\"\"";
+
+    assertEquals(literal, Link.create(LinkValue.create(target, rel, type)).value());
+    assertEquals(
+        literal + "; as=fetch",
+        Link.create(LinkValue.create(target, rel, type, LinkParams.extension("as", "fetch")))
+            .value());
   }
 
   private static void assertExtension(LinkParam param, String key, Optional<String> value) {

@@ -64,7 +64,7 @@ final case class LinkValue(uri: Uri, params: Seq[LinkParam]) extends jm.headers.
     if (hasFollowingParam) {
       // The legacy unquoted media-type grammar can consume the next parameter's semicolon.
       param match {
-        case p: LinkParams.`type` => r ~~ "type=\"" ~~ p.mediaType.value ~~ '"'
+        case p: LinkParams.`type` => r ~~ "type=" ~~#! p.mediaType.value
         case _                    => param.render(r)
       }
     } else param.render(r)
@@ -228,7 +228,7 @@ object LinkParams {
 
     def render[R <: Rendering](r: R): r.type = {
       r ~~ "type="
-      if (reserved.matchesAny(mediaType.value)) r ~~ '"' ~~ mediaType.value ~~ '"' else r ~~ mediaType.value
+      if (reserved.matchesAny(mediaType.value)) r ~~#! mediaType.value else r ~~ mediaType.value
     }
   }
 }
