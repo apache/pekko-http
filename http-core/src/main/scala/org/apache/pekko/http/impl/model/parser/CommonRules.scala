@@ -101,8 +101,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
   // ******************************************************************************************
 
+  // Do not extend freshness when DateTime cannot represent the leap second (RFC 9111 §4.2).
   def `expires-date`: Rule1[DateTime] = rule {
-    (`HTTP-date` | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
+    (parseHttpDate(PreviousSecond) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
   // ******************************************************************************************
