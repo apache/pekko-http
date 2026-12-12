@@ -195,12 +195,18 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
 
   private def matchingCharsetRange(
       mediaType: MediaType,
-      declaredCharsetName: String,
+      declaredCharset: HttpCharset,
       ranges: List[CharsetMediaRange]): Option[CharsetMediaRange] = {
-    lazy val declaredCharset = charsetName(declaredCharsetName)
+    lazy val registered = HttpCharsets.getForKeyCaseInsensitive(declaredCharset.value)
+    def matchesCharset(name: String): Boolean = {
+      val preferred = registered.getOrElse(declaredCharset)
+      equalsAsciiCaseInsensitive(name, preferred.value) ||
+      // Registered instances already had all their aliases normalized when collecting the ranges.
+      ((registered.orNull ne declaredCharset) &&
+      declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias))))
+    }
     ranges.find { entry =>
-      MediaRange.Negotiation.matches(entry.range, mediaType) &&
-      (entry.charsets.isEmpty || entry.charsets.forall(equalsAsciiCaseInsensitive(_, declaredCharset)))
+      MediaRange.Negotiation.matches(entry.range, mediaType) && entry.charsets.forall(matchesCharset)
     }
   }
 
@@ -209,7 +215,7 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
     case Alternative.ContentType(ct: ContentType.WithCharset) =>
       charsetMediaRanges match {
         case Some(ranges) =>
-          val mediaQuality = matchingCharsetRange(ct.mediaType, ct.charset.value, ranges).fold(0f)(_.quality)
+          val mediaQuality = matchingCharsetRange(ct.mediaType, ct.charset, ranges).fold(0f)(_.quality)
           math.min(mediaQuality, csn.qValueFor(ct.charset))
         case None => qValueFor(alternative)
       }

@@ -296,6 +296,29 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
       }
     }
 
+    "honor charset aliases declared by a fixed representation over HTTP/1.1" in {
+      val utf16be = `text/csv`.withCharset(HttpCharset.custom("UTF-16BE", "csUTF16BE"))
+      val utf8 = ContentTypes.`text/csv(UTF-8)`
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf16be)((s: String) => HttpEntity(utf16be, s)),
+        Marshaller.withFixedContentType(utf8)((s: String) => HttpEntity(utf8, s)))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+      val utf16beBytes = ByteString.fromArray(Array[Byte](0, 0x63, 0, 0x61, 0, 0x66, 0, 0xE9.toByte))
+      val utf8Bytes = ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte))
+      val cases = List(
+        ("text/csv; charset=csUtF16BE, text/csv; charset=utf-8;q=0.5", utf16be, utf16beBytes),
+        ("text/csv; charset=UTF-16BE, text/csv; charset=utf-8;q=0.5", utf16be, utf16beBytes),
+        ("text/csv", utf16be, utf16beBytes),
+        ("text/csv; charset=utf-8", utf8, utf8Bytes))
+      for ((accept, expectedType, expectedBytes) <- cases) {
+        Get().addHeader(RawHeader("Accept", accept)) ~!> route ~> check {
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual expectedType
+          responseAs[ByteString] shouldEqual expectedBytes
+        }
+      }
+    }
+
     "retain unparameterized JSON representation behavior when Accept names a charset over HTTP/1.1" in {
       val json = ContentTypes.`application/json`
       val marshaller = Marshaller.withFixedContentType(json)((value: String) => HttpEntity(json, value))
