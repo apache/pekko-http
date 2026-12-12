@@ -27,6 +27,7 @@ import pekko.http.scaladsl.model.headers.{
   `Accept-Ranges`,
   ByteRange,
   `Content-Range`,
+  ETag,
   EntityTag,
   `If-Range`,
   Range,
@@ -84,6 +85,7 @@ class Http2TransparentHeadRangeSpec extends PekkoSpecWithMaterializer with Scala
           requests.sendNext(HttpRequest(method, uri = "/document", headers = requestHeaders))
           val response = responses.expectNext()
           response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          response.header[ETag] shouldBe Some(ETag(EntityTag("current")))
           response.header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
           response
         }
@@ -97,6 +99,12 @@ class Http2TransparentHeadRangeSpec extends PekkoSpecWithMaterializer with Scala
         }
 
         try {
+          val full = roundTrip(HttpMethods.GET, Nil)
+          full.status shouldBe StatusCodes.OK
+          full.header[`Content-Range`] shouldBe None
+          full.entity.toStrict(deadline).futureValue(Timeout(deadline)).data shouldBe ByteString("0123456789")
+          observed.expectMsg((HttpMethods.GET, None, None))
+
           checkHead(None)
           checkHead(Some(stale))
 
