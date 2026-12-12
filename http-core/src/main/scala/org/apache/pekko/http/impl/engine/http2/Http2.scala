@@ -328,6 +328,10 @@ private[http] object Http2 extends ExtensionId[Http2Ext] with ExtensionIdProvide
    */
   val streamId = AttributeKey[Int]("x-http2-stream-id")
 
+  // Only an opted-in 304 carries this through MessageRendering's existing association filter.
+  val notModifiedRepresentationLength =
+    AttributeKey[SimpleRequestResponseAttribute[Long]]("http2-not-modified-representation-length")
+
   override def get(system: ActorSystem): Http2Ext = super.get(system)
   override def get(system: ClassicActorSystemProvider): Http2Ext = super.get(system)
   def apply()(implicit system: ClassicActorSystemProvider): Http2Ext = super.apply(system)

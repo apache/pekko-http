@@ -22,7 +22,14 @@ import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.PeerClosedStreamException
-import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EntityStreamException,
+  ErrorInfo,
+  HttpEntity,
+  HttpMethods,
+  SimpleRequestResponseAttribute
+}
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
 import pekko.stream.scaladsl.{ Sink, Source }
@@ -55,8 +62,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def flowController: IncomingFlowController = IncomingFlowController.default(settings)
 
-  private def isHeadRequest(frame: ParsedHeadersFrame): Boolean =
-    frame.keyValuePairs.exists { case (name, value) => name == ":method" && (value eq HttpMethods.HEAD) }
+  private def originalMethod(frame: ParsedHeadersFrame): AnyRef = {
+    val fields = frame.keyValuePairs
+    val index = fields.indexWhere(_._1 == ":method")
+    if (index < 0) null else fields(index)._2
+  }
 
   /**
    * Tries to generate demand of SubStreams on the inlet from the user handler. The
@@ -192,17 +202,20 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
+    val response =
+      if (isServer && outgoing.correlationAttributes.nonEmpty) withNotModifiedRepresentationLength(outgoing)
+      else outgoing
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
     // representation length a GET would have received (section 8.6).
     val stream =
-      if (headRequestStreamIds.remove(outgoing.streamId)) {
+      if (headRequestStreamIds.remove(response.streamId)) {
         val headResponse =
-          if (outgoing.hasEntity) {
-            outgoing.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
-            outgoing.withoutData
-          } else outgoing
+          if (response.hasEntity) {
+            response.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+            response.withoutData
+          } else response
         omitZeroHeadContentLength(headResponse)
-      } else outgoing
+      } else response
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
     if (streamFor(stream.streamId) != Closed) {
@@ -237,6 +250,30 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     val zeroIndex = pairs.indexWhere { case (name, value) => name == "content-length" && value == "0" }
     if (zeroIndex < 0) outgoing
     else outgoing.copy(initialHeaders = headers.copy(keyValuePairs = pairs.patch(zeroIndex, Nil, 1)))
+  }
+
+  private def withNotModifiedRepresentationLength(response: Http2SubStream): Http2SubStream = {
+    val headers = response.initialHeaders
+    // A route may have replaced the 304 after the directive ran. ResponseRendering writes :status first.
+    if (!headers.endStream || headers.keyValuePairs.isEmpty || headers.keyValuePairs.head._2 != "304") return response
+    val marker = Http2.notModifiedRepresentationLength
+    response.correlationAttributes.get(marker) match {
+      case Some(SimpleRequestResponseAttribute(length: Long)) =>
+        // A replayed upgrade request has no native HEADERS, so it never enters the native GET state.
+        val awaitingNativeResponse = streamStates.getOrNull(response.streamId) match {
+          case _: WaitingForNativeGet    => true
+          case s: OpenReceivingDataFirst => s.waiting.isInstanceOf[WaitingForNativeGet]
+          case _                         => false
+        }
+        val selectedHeaders =
+          if (awaitingNativeResponse)
+            // RFC 9110, section 8.6: use the selected 200 representation's size, not the 304 entity's size.
+            headers.copy(keyValuePairs =
+              headers.keyValuePairs.filterNot(_._1 == "content-length") :+ ("content-length" -> length.toString))
+          else headers
+        response.copy(initialHeaders = selectedHeaders, correlationAttributes = response.correlationAttributes - marker)
+      case _ => response
+    }
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
@@ -293,7 +330,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case s: OpenReceivingDataFirst =>
           if (overflowsWithInitialWindow(s.extraInitialWindow)) overflow = true
           s
-        case s: HalfClosedRemoteWaitingForOutgoingStream =>
+        case s: WaitingForResponse =>
           if (overflowsWithInitialWindow(s.extraInitialWindow)) overflow = true
           s
         case x => x
@@ -424,6 +461,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * HalfClosedLocalWaitingForPeerStream      |          client <- HalfClosedLocal, our stream side done, waiting for peer HEADERS
    *   * HalfClosedLocal                          | server | client <- HalfClosedLocal, all HEADERS sent, sent our endStream = true, receiving DATA from peer
    *   * HalfClosedRemoteWaitingForOutgoingStream | server          <- HalfClosedRemote, waiting for our HEADERS from user
+   *   * WaitingForNativeGet                      | server          <- same transitions, but the wire method was GET
    *   * HalfClosedRemoteSendingData              | server | client <- HalfClosedRemote, sent our HEADERS, now sending out DATA
    *   * Closed                                   | server | client <- Closed, final state, not tracked explicitly
    *
@@ -528,7 +566,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           this
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
-          if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
           val contentLength = if (isServer) declaredContentLength(frame) else -1L
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
@@ -596,8 +633,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         debug("Peer trying to open stream that would exceed `maxConcurrentStreams`, refusing stream")
         multiplexer.pushControlFrame(RstStreamFrame(event.streamId, ErrorCode.REFUSED_STREAM))
         Closed
-      } else
-        expectIncomingStream(event, HalfClosedRemoteWaitingForOutgoingStream(0), OpenReceivingDataFirst(_, 0))
+      } else {
+        // A transparent HEAD looks like GET to the application. Classify the original wire method
+        // while we already look for HEAD, without recording each POST in a second map.
+        val waiting = event match {
+          case headers: ParsedHeadersFrame if isServer =>
+            val method = originalMethod(headers)
+            if (method eq HttpMethods.HEAD) headRequestStreamIds += headers.streamId
+            if (method eq HttpMethods.GET) WaitingForNativeGet(0) else HalfClosedRemoteWaitingForOutgoingStream(0)
+          case _ => HalfClosedRemoteWaitingForOutgoingStream(0)
+        }
+        expectIncomingStream(event, waiting, waiting.receiving)
+      }
 
     override def handleOutgoingCreated(
         outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
@@ -614,6 +661,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       extraInitialWindow: Int,
       outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingData {
 
+    // This state still owns the headers. Only classify them when the request is dispatched.
+    private def waiting: WaitingForResponse =
+      if (isServer && (originalMethod(headers) eq HttpMethods.GET)) WaitingForNativeGet(extraInitialWindow)
+      else HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+
     override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
       val remainingWindow = outstandingStreamWindow - dataFrame.sizeInWindow
       if (remainingWindow < 0) {
@@ -624,12 +676,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (dataFrame.endStream) {
           totalBufferedData -= newData.length
           dispatchSubstream(headers, Left(newData), correlationAttributes)
-          HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+          waiting
         } else {
           val nextWindow = replenishDiscardedPadding(dataFrame, remainingWindow, newData.length)
           if (newData.length >= settings.minCollectStrictEntitySize)
             dispatchCollectedStream(dataFrame.streamId, headers, newData, nextWindow, correlationAttributes,
-              OpenReceivingDataFirst(_, extraInitialWindow))
+              waiting.receiving)
           else
             copy(collectedData = newData, outstandingStreamWindow = nextWindow)
         }
@@ -646,8 +698,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override protected def failIncoming(cause: Throwable): Unit =
       totalBufferedData -= collectedData.length
   }
-  case class OpenReceivingDataFirst(buffer: IncomingStreamBuffer, extraInitialWindow: Int = 0)
-      extends ReceivingDataWithBuffer(HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)) {
+  case class OpenReceivingDataFirst(buffer: IncomingStreamBuffer, waiting: WaitingForResponse)
+      extends ReceivingDataWithBuffer(waiting) {
+    def extraInitialWindow: Int = waiting.extraInitialWindow
+
     override def handleOutgoingCreated(
         outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState = {
       if (outStream.increaseWindow(extraInitialWindow)) Open(buffer, outStream)
@@ -661,7 +715,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       HalfClosedLocal(buffer)
     override def handleOutgoingEnded(): StreamState = Closed
 
-    override def incrementWindow(delta: Int): StreamState = copy(extraInitialWindow = extraInitialWindow + delta)
+    override def incrementWindow(delta: Int): StreamState =
+      copy(waiting = waiting.withExtraWindow(extraInitialWindow + delta))
   }
   trait Sending extends StreamState { self: Product =>
     protected def outStream: OutStream
@@ -961,12 +1016,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def incrementWindow(delta: Int): StreamState = this // no op, already finished sending
   }
 
-  case class HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow: Int) extends StreamState {
+  // Both states have just the window. A Boolean field on every waiting stream would enlarge the
+  // ordinary state on Scala 3, even for servers that never use conditional GET.
+  sealed trait WaitingForResponse extends StreamState { self: Product =>
+    def extraInitialWindow: Int
+    def withExtraWindow(window: Int): WaitingForResponse
+    final def receiving(buffer: IncomingStreamBuffer): StreamState = OpenReceivingDataFirst(buffer, this)
+
     override def peerEndedStream: Boolean = true
     // FIXME: DRY with below
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case r: RstStreamFrame    => Closed
-      case w: WindowUpdateFrame => copy(extraInitialWindow = extraInitialWindow + w.windowSizeIncrement)
+      case w: WindowUpdateFrame => withExtraWindow(extraInitialWindow + w.windowSizeIncrement)
       case _                    => receivedUnexpectedFrame(event)
     }
 
@@ -980,6 +1041,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState = Closed
+  }
+
+  case class HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow: Int) extends WaitingForResponse {
+    override def withExtraWindow(window: Int): WaitingForResponse = copy(extraInitialWindow = window)
+  }
+  case class WaitingForNativeGet(extraInitialWindow: Int) extends WaitingForResponse {
+    override def withExtraWindow(window: Int): WaitingForResponse = copy(extraInitialWindow = window)
   }
 
   /**

@@ -912,6 +912,102 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         })
     }
 
+    "advertise a conditional representation length on native GET but not transparent HEAD".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        import pekko.http.scaladsl.model.headers.{ EntityTag, `If-None-Match` }
+        import pekko.http.scaladsl.server.Directives.{ complete, conditionalWithRepresentationLength }
+        import pekko.http.scaladsl.server.Route
+
+        override def settings: ServerSettings = super.settings.withTransparentHeadRequests(true)
+
+        val tag = EntityTag("current")
+        val selected = HttpResponse(entity = HttpEntity("Current representation"))
+        val length = 22L // ASCII octets in the 200 representation.
+        val handle = Route.toFunction(conditionalWithRepresentationLength(Some(tag), None, length) {
+          complete(selected)
+        })(system)
+        val expectedRequest = HttpRequest(uri = "https://www.example.com/document",
+          headers = List(`If-None-Match`(tag)), protocol = HttpProtocols.`HTTP/2.0`)
+
+        for ((streamId, wireMethod, expectedLength) <- Seq(
+            (1, HttpMethods.GET, Vector("content-length" -> length.toString)),
+            (3, HttpMethods.HEAD, Vector.empty))) {
+          val requestFields = network.headerPairsForRequest(expectedRequest.withMethod(wireMethod))
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestFields))
+          val request = user.expectRequestRaw()
+          request shouldBe expectedRequest.addAttribute(Http2.streamId, streamId)
+          user.emitResponse(streamId, handle(request).futureValue)
+          val fields = network.expectDecodedResponseHEADERSPairs(streamId)
+          fields should contain(":status" -> "304")
+          fields.filter(_._1 == "content-length") shouldBe expectedLength
+        }
+      })
+
+    "advertise the selected 304 length before the empty GET stream has ended".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        import pekko.http.scaladsl.model.headers.EntityTag
+        import pekko.http.scaladsl.server.Directives.{ complete, conditionalWithRepresentationLength }
+        import pekko.http.scaladsl.server.Route
+
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+        val handle = Route.toFunction(conditionalWithRepresentationLength(Some(EntityTag("v1")), None, 5L) {
+          complete("abcde")
+        })(system)
+        val fields = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "www.example.com",
+          ":path" -> "/document", "if-none-match" -> "\"v1\"")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(fields))
+        val request = user.expectRequestRaw()
+        val drained = request.discardEntityBytes().future
+        // A stream credit update replaces the waiting state. Observe the ACK to the next frame before replying.
+        network.sendWINDOW_UPDATE(1, 64)
+        val ping = ByteString("metadata")
+        network.sendFrame(PingFrame(ack = false, ping))
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, ping)
+        user.emitResponse(1, handle(request).futureValue)
+
+        // The only request DATA frame is empty and deliberately comes after the final response.
+        val response = network.expectDecodedResponseHEADERSPairs(1, endStream = true)
+        response should contain(":status" -> "304")
+        response.filter(_._1 == "content-length") shouldBe Vector("content-length" -> "5")
+        drained.isCompleted shouldBe false
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        drained.futureValue shouldBe pekko.Done
+      })
+
+    "exclude an upgraded stream from 304 length metadata but keep it for a native GET".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def modifyServer(
+            _server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) =
+          Http2Blueprint.serverStack(settings, system.log, upgraded = true, telemetry = NoOpTelemetry,
+            dateHeaderRendering = Http().dateHeaderRendering)
+
+        // The DSL normally omits the marker on the initial HTTP/1.1 request. Supply the same application
+        // response twice so this checks the stream stage independently of that earlier decision.
+        val marked = HttpResponse(StatusCodes.NotModified)
+          .addAttribute(Http2.notModifiedRepresentationLength, SimpleRequestResponseAttribute(5L))
+        user.emitResponse(1, marked)
+        val upgraded = network.expectDecodedResponseHEADERSPairs(1, endStream = true)
+        upgraded should contain(":status" -> "304")
+        upgraded.filter(_._1 == "content-length") shouldBe empty
+
+        val fields = Seq(":method" -> "GET", ":scheme" -> "http", ":authority" -> "www.example.com",
+          ":path" -> "/document", "if-none-match" -> "\"v1\"")
+        network.sendHEADERS(3, endStream = true, endHeaders = true, network.encodeHeaderPairs(fields))
+        user.expectRequestRaw().method shouldBe HttpMethods.GET
+        user.emitResponse(3, marked)
+        val native = network.expectDecodedResponseHEADERSPairs(3, endStream = true)
+        native should contain(":status" -> "304")
+        native.filter(_._1 == "content-length") shouldBe Vector("content-length" -> "5")
+
+        network.sendHEADERS(5, endStream = true, endHeaders = true, network.encodeHeaderPairs(fields))
+        user.expectRequestRaw().method shouldBe HttpMethods.GET
+        user.emitResponse(5, marked.withStatus(StatusCodes.NoContent))
+        val replaced = network.expectDecodedResponseHEADERSPairs(5, endStream = true)
+        replaced should contain(":status" -> "204")
+        replaced.filter(_._1 == "content-length") shouldBe empty
+      })
+
     "support HEAD requests" should {
       abstract class HeadRequestSetup extends TestSetup with RequestResponseProbes {
         val TheStreamId = 1

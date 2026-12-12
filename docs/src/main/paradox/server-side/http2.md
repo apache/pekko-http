@@ -131,6 +131,22 @@ bytes. Connection and stream updates use their respective configured buffer size
 replenishes credit only when outstanding credit plus buffered entity bytes is below half the target. When it does,
 it raises that sum to the target rather than refunding the exact number of discarded padding bytes.
 
+## Known representation size on a 304 response
+
+Use `conditionalWithRepresentationLength` if the application knows the byte length of the selected
+representation. If the directive answers a conditional GET received as HTTP/2 with `304 Not Modified`, the
+response can advertise that length without enclosing any content. The count must match the content of the
+`200 OK` response that the same request would otherwise receive, including any applied content coding, as required by
+[RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
+
+Pass `Some(tag), None, length` in Scala or `Optional.of(tag), Optional.empty(), length` and the inner route
+supplier in Java for an ETag-based check. The directive does not compute the length or verify it against the
+corresponding `200 OK` response. Use zero only when that response would carry zero content octets, not merely
+because the `304` has no body. Use the usual `conditional` directive if the length is unknown.
+
+The usual directive, HEAD requests and HTTP/1.x requests keep their existing behavior. This also excludes the
+initial HTTP/1.1 h2c upgrade request; subsequent HTTP/2 requests on that connection can use the option.
+
 ## Limiting the lifetime of connections
 
 Long-lived HTTP/2 connections, for example those used by gRPC, can lead to an uneven load distribution across
