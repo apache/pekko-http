@@ -572,29 +572,39 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     assertAllStagesStopped {
       val connections = TestProbe()
       val (requests, responses) = managedClient(connections)
+      val requestId = AttributeKey[SimpleRequestResponseAttribute[String]]("retirement-request-id")
+      val admitted = SimpleRequestResponseAttribute("accepted")
+      val unanswered = SimpleRequestResponseAttribute("not-processed")
+      val replacement = SimpleRequestResponseAttribute("fresh")
 
       responses.request(3)
-      requests.sendNext(request("/accepted"))
+      requests.sendNext(request("/accepted").addAttribute(requestId, admitted))
       val first = connections.expectMsgType[Transport]
       val accepted = first.startForRequest("/accepted")
-      requests.sendNext(request("/not-processed"))
+      requests.sendNext(request("/not-processed").addAttribute(requestId, unanswered))
       first.expectRequest("/not-processed") should be > accepted
       first.peer.sendNext(retire(Int.MaxValue))
       first.peer.sendNext(retire(accepted))
       first.peer.sendNext(headers(accepted, endStream = false, ":status" -> "200"))
       val response = responses.expectNext()
       response.status shouldBe StatusCodes.OK
+      response.attribute(requestId) shouldBe Some(admitted)
       // The accepted response is still in flight. A fresh request must wait for a replacement connection.
-      requests.sendNext(request("/fresh"))
+      requests.sendNext(request("/fresh").addAttribute(requestId, replacement))
       first.peer.sendNext(DataFrame(accepted, endStream = false, ByteString("body")))
       first.peer.sendNext(headers(accepted, endStream = true, "x-check" -> "complete"))
-      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      // The synthetic response belongs to the dispatched sibling, not the buffered request.
+      val rejected = responses.expectNext()
+      rejected.status shouldBe StatusCodes.BadGateway
+      rejected.attribute(requestId) shouldBe Some(unanswered)
       expectReciprocalGoAwayBeforeClose(first.wire)
 
       val second = connections.expectMsgType[Transport]
       val fresh = second.startForRequest("/fresh")
       second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
-      responses.expectNext().status shouldBe StatusCodes.NoContent
+      val next = responses.expectNext()
+      next.status shouldBe StatusCodes.NoContent
+      next.attribute(requestId) shouldBe Some(replacement)
       requests.sendComplete()
       responses.expectComplete()
       second.wire.expectComplete()
