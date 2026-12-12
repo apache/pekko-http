@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.client
 
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -1416,6 +1417,46 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
 
       "recover and return one final response through the public Java request function" in new ManagedExpectSetup {
         checkRecovery(javaExecutor)
+      }
+
+      "propagate a failure discarding the first 417 without starting a replacement" in new ManagedExpectSetup {
+        val selected = Promise[Unit]()
+        val result = scalaExecutor { _ =>
+          selected.success(())
+          true
+        }(request)
+        val first = connected()
+        first.expectRequest(expectContinue = true)
+        first.toServer.request(1)
+        first.sendRejectionHead()
+
+        // The parser has delivered the 417 and the policy has been consulted. Fail only the transport,
+        // not the HTTP message, while the executor still owns the streamed explanation.
+        selected.future.awaitResult(3.seconds.dilated)
+        first.fromServer.sendNext(ByteString(explanation.take(1)))
+        val failure = new IOException("failed to read the explanation")
+        first.fromServer.sendError(failure)
+        (result.failed.awaitResult(3.seconds.dilated) should be).theSameInstanceAs(failure)
+        (first.toServer.expectError() should be).theSameInstanceAs(failure)
+        materialized.get() shouldBe 1
+      }
+
+      "propagate a replacement transport failure without making a third attempt" in new ManagedExpectSetup {
+        val result = javaExecutor(ExpectContinuePolicy.retryIdempotentOnce)(request)
+        val first = connected()
+        first.expectRequest(expectContinue = true)
+        first.toServer.request(1)
+        first.sendRejectionHead()
+        first.fromServer.sendNext(ByteString(explanation))
+        first.toServer.expectComplete()
+        first.fromServer.expectCancellation()
+
+        val second = connected()
+        second.expectRequest(expectContinue = false)
+        val failure = new IOException("failed to read the replacement response")
+        second.fromServer.sendError(failure)
+        (result.failed.awaitResult(3.seconds.dilated) should be).theSameInstanceAs(failure)
+        materialized.get() shouldBe 2
       }
 
       "expire the first final-response wait after a 100 releases the upload" in
