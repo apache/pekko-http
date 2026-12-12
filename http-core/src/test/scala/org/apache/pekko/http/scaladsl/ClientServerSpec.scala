@@ -283,45 +283,65 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
-    "expose repeated Accept-Query field lines on a bound HTTP/1.1 connection" in Utils.assertAllStagesStopped {
+    "combine modeled Accept-Query fields while preserving raw lines over HTTP/1.1" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val host = "127.0.0.1"
       val advertised = List(
         headers.`Accept-Query`(MediaTypes.`text/xml`),
         Age(0),
-        headers.`Accept-Query`(MediaTypes.`application/json`))
+        headers.`Accept-Query`(MediaTypes.`application/json`),
+        headers.Trailer(Seq("ETag")))
+      val terminal = LastChunk(trailer = List(headers.ETag(headers.EntityTag("reports-v1"))))
+      val chunks = Source[ChunkStreamPart](List(Chunk("query ready"), terminal))
       val binding = Http().newServerAt(host, 0)
         .withSettings(ServerSettings(system).withEnableHttp2(false))
-        .bindSync(_ => HttpResponse(headers = advertised, entity = "query ready"))
+        .bindSync(_ =>
+          HttpResponse(
+            headers = advertised,
+            entity = Chunked(ContentTypes.`text/plain(UTF-8)`, chunks)))
         .awaitResult(timeout)
       try {
         val defaultSettings = ClientConnectionSettings(system)
         val connection = Http().connectionTo(host).toPort(binding.localAddress.getPort)
-        def receive(settings: ClientConnectionSettings): (HttpResponse, ByteString) =
+        def receive(settings: ClientConnectionSettings): (HttpResponse, ByteString, Seq[HttpHeader]) =
           Source.single(HttpRequest(GET, "/reports"))
             .via(connection.withClientConnectionSettings(settings).http())
             .mapAsync(1) { response =>
-              response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => (response, data))
+              response.entity match {
+                case chunked: Chunked =>
+                  chunked.chunks.runWith(Sink.seq).map {
+                    case Seq(data: Chunk, LastChunk("", trailers)) => (response, data.data, trailers)
+                    case other                                     => fail(s"Expected a data chunk followed by a terminal chunk, got $other")
+                  }
+                case other => fail(s"Expected a chunked response entity, got $other")
+              }
             }
             .runWith(Sink.head)
             .awaitResult(timeout)
 
-        val (response, body) = receive(defaultSettings)
+        val (response, body, trailers) = receive(defaultSettings)
         response.protocol shouldBe HttpProtocols.`HTTP/1.1`
         response.status shouldBe StatusCodes.OK
-        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some("text/xml")
-        val formats = response.headers[headers.`Accept-Query`].flatMap(_.mediaRanges).map(_.value)
+        val combinedValue = "text/xml, application/json"
+        response.header[headers.`Accept-Query`].map(_.value) shouldBe Some(combinedValue)
+        val modeledHeaders = response.headers[headers.`Accept-Query`]
+        modeledHeaders.size shouldBe 1
+        val formats = modeledHeaders.flatMap(_.mediaRanges).map(_.value)
         formats shouldBe List("text/xml", "application/json")
         val javaHeaders = response.getHeaders(classOf[pekko.http.javadsl.model.headers.AcceptQuery]).asScala
-        javaHeaders.map(_.value()).toList shouldBe List("text/xml", "application/json")
+        javaHeaders.map(_.value()).toList shouldBe List(combinedValue)
         val relevantHeaders = response.headers
           .filter(h => h.is("accept-query") || h.is("age"))
           .map(h => h.lowercaseName -> h.value)
-        relevantHeaders shouldBe List("accept-query" -> "text/xml", "age" -> "0", "accept-query" -> "application/json")
+        relevantHeaders shouldBe List("accept-query" -> combinedValue, "age" -> "0")
+        response.headers.exists(_.is("etag")) shouldBe false
         body shouldBe ByteString("query ready")
+        trailers.map(h => h.lowercaseName -> h.value) shouldBe List("etag" -> "\"reports-v1\"")
+        trailers.head shouldBe a[headers.ETag]
 
         val unmodeledParser = defaultSettings.parserSettings.withModeledHeaderParsing(false)
-        val (unmodeled, unmodeledBody) = receive(defaultSettings.withParserSettings(unmodeledParser))
+        val (unmodeled, unmodeledBody, unmodeledTrailers) =
+          receive(defaultSettings.withParserSettings(unmodeledParser))
         unmodeled.protocol shouldBe HttpProtocols.`HTTP/1.1`
         unmodeled.status shouldBe StatusCodes.OK
         unmodeled.headers[headers.`Accept-Query`] shouldBe empty
@@ -330,7 +350,9 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
           case other                => fail(s"Expected a raw Accept-Query header, got $other")
         }
         rawValues shouldBe List("text/xml", "application/json")
+        unmodeled.headers.exists(_.is("etag")) shouldBe false
         unmodeledBody shouldBe ByteString("query ready")
+        unmodeledTrailers.map(h => h.lowercaseName -> h.value) shouldBe List("etag" -> "\"reports-v1\"")
       } finally {
         val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
       }

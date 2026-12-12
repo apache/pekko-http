@@ -93,7 +93,7 @@ private[http2] object ResponseParsing {
 
         val response = HttpResponse(
           status = status,
-          headers = headers.result(),
+          headers = httpHeaderParser.parseResponseFields(headers.result()),
           entity = entity,
           HttpProtocols.`HTTP/2.0`).withAttributes(
           if (isHeadResponse) correlationAttributes - headRequestKey else correlationAttributes)
