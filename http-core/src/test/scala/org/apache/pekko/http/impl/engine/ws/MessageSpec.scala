@@ -430,6 +430,11 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           val delivery = if (oneChunk) "control and continuation in one chunk" else "separate chunks"
           s"preserve a split utf8 code point across an interleaved $controlName ($side, $delivery)" in new TestSetup {
             protected def serverSide: Boolean = server
+            override def websocketSettings: WebSocketSettings =
+              super.websocketSettings.withRandomFactoryFactory(() =>
+                new java.util.Random {
+                  override def nextInt(): Int = 0x01020304
+                })
 
             // inbound frames are masked on the server side, each with its own mask key
             def frame(opcode: Opcode, data: ByteString, fin: Boolean): ByteString =
@@ -448,23 +453,29 @@ class MessageSpec extends PekkoSpecWithMaterializer(
             sub.expectSubscription().request(4)
             sub.expectNoMessage(100.millis) // the code point is still incomplete
 
-            // Control payload is opaque, not part of the text message's UTF-8 sequence.
-            val controlData = ByteString(0xFF.toByte)
-            val controlFrame = frame(control, controlData, fin = true)
+            // The control payload is opaque 0xFF. With the peer's fixed mask it is 0xEF on the wire.
+            val controlStart = if (control == Opcode.Ping) 0x89 else 0x8A
+            val controlFrame =
+              if (server) ByteString(controlStart, 0x81, 0x10, 0x20, 0x30, 0x40, 0xEF)
+              else ByteString(controlStart, 0x01, 0xFF)
+            // Compare bytes without decoding them as text or calling the production masker.
+            // The client's fixed key makes its outgoing Pong payload 0xFE on the wire.
+            val expectedPong =
+              if (server) ByteString(0x8A, 0x01, 0xFF)
+              else ByteString(0x8A, 0x81, 0x01, 0x02, 0x03, 0x04, 0xFE)
+
             val continuation = frame(Opcode.Continuation, data1, fin = true)
             if (oneChunk) pushInput(controlFrame ++ continuation)
             else {
               pushInput(controlFrame)
+              if (control == Opcode.Ping) netOut.expectBytes(expectedPong) // before sending the continuation
               sub.expectNoMessage(100.millis)
               pushInput(continuation)
             }
 
             sub.expectNext("€")
             sub.expectComplete()
-            if (control == Opcode.Ping) {
-              if (server) expectFrameOnNetwork(Opcode.Pong, controlData, fin = true)
-              else expectMaskedFrameOnNetwork(Opcode.Pong, controlData, fin = true)
-            }
+            if (control == Opcode.Ping && oneChunk) netOut.expectBytes(expectedPong)
             expectNoNetworkData()
             // the control frame must not surface as a user-facing message
             messageIn.request(1)
@@ -774,6 +785,28 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           expectNoNetworkData()
           sub.sendNext(half2)
           expectFrameOnNetwork(Opcode.Text, ByteString(gclef, UTF_8), fin = false)
+        }
+        "render a split supplementary character in a continuation after a text prefix" in new ServerTestSetup {
+          val gclef = "𝄞" // U+1D11E
+          val chunks = TestPublisher.probe[String]()
+          try {
+            pushMessage(TextMessage(Source.fromPublisher(chunks)))
+            chunks.sendNext("A" + gclef.take(1))
+            // The prefix is already on the wire while the encoder is waiting for the low surrogate.
+            netOut.expectBytes(ByteString(0x01, 0x01, 0x41))
+
+            chunks.sendNext(gclef.drop(1))
+            // An unmasked, non-final continuation carrying the four UTF-8 bytes of U+1D11E.
+            netOut.expectBytes(ByteString(0x00, 0x04, 0xF0, 0x9D, 0x84, 0x9E))
+
+            chunks.sendComplete()
+            netOut.expectBytes(ByteString(0x80, 0x00)) // final continuation
+            pushMessage(TextMessage("B"))
+            netOut.expectBytes(ByteString(0x81, 0x01, 0x42)) // a separate final text frame
+          } finally {
+            try messageIn.cancel()
+            finally netOut.cancel()
+          }
         }
         "for a streamed message with a chunk being larger than configured maximum frame size" in pending
         "and mask input on the client side" in new ClientTestSetup {

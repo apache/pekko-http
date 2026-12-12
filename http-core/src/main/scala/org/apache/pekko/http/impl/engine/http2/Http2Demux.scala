@@ -314,12 +314,20 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       private var terminating: Boolean = false
       private var peerLastStreamId = -1 // NO_ERROR retirement closes admission, not the transport.
       private var peerDrainCheckPending = false
+      private var peerRetirementGoAwayQueued = false
+      private val managedRequestAdmission = inheritedAttributes.contains(Http2Demux.ManagedRequestAdmission)
       private var clientReadClosed = false // logical read drain; the physical transport may still be closing
       private var closingClientStreams = false
       private var unansweredAtRetirement = false
       private var clientResponseAwaitingPull = false
       override def isClientReadClosed: Boolean = clientReadClosed
       override def isPeerRetiring: Boolean = peerLastStreamId >= 0
+
+      private def deferDirectRequestCancellation: Boolean =
+        isPeerRetiring && !managedRequestAdmission && !unansweredAtRetirement
+
+      private def cancelRequestAdmission(): Unit =
+        if (!isClosed(substreamIn)) cancel(substreamIn, Http2Demux.RequestAdmissionClosed)
       private var lastIdBeforeTermination: Int = 0
       // when the forced close of a terminating connection is due, unset while no forced close is scheduled
       private var forcedCloseDeadline: OptionVal[Deadline] = OptionVal.None
@@ -334,7 +342,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             "Termination of this connection was triggered. Sending GOAWAY and waiting for open requests to complete for {}.",
             deadline)
           terminating = true
-          pushGOAWAY(ErrorCode.NO_ERROR, "Voluntary connection close.")
+          if (!peerRetirementGoAwayQueued)
+            pushGOAWAY(ErrorCode.NO_ERROR, "Voluntary connection close.")
           lastIdBeforeTermination = lastStreamId()
           completeIfDone()
         }
@@ -512,22 +521,22 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                 // Our own recorded incoming-stream boundary does not imply application acceptance.
                 if (!terminating) triggerTermination(maxConnectionAgeGrace)
 
-              case GoAwayFrame(lastStreamId, errorCode, _) if !isServer =>
-                if (errorCode == ErrorCode.NO_ERROR) {
-                  val firstGoAway = !isPeerRetiring
-                  if (firstGoAway) scheduleForcedCloseIfEarlier(completionTimeout)
-                  val boundary = if (firstGoAway) lastStreamId else math.min(peerLastStreamId, lastStreamId)
-                  peerLastStreamId = boundary
-                  setKeepGoing(true)
-                  if (!isClosed(substreamIn)) cancel(substreamIn, Http2Demux.RequestAdmissionClosed)
-                  if (firstGoAway) discardPendingSubstream()
-                  peerLastStreamId = multiplexer.retireClientRequests(boundary)
-                  val rejected = rejectClientRequestsAfter(peerLastStreamId)
-                  unansweredAtRetirement ||= rejected
-                } else {
-                  failStage(new Http2Compliance.Http2ProtocolException(errorCode, "HTTP/2 peer sent GOAWAY"))
-                  return
-                }
+              // Keep error GOAWAY handling unchanged; this path only retires graceful connections.
+              case GoAwayFrame(lastStreamId, ErrorCode.NO_ERROR, _) if !isServer =>
+                val firstGoAway = !isPeerRetiring
+                if (firstGoAway) scheduleForcedCloseIfEarlier(completionTimeout)
+                val boundary = if (firstGoAway) lastStreamId else math.min(peerLastStreamId, lastStreamId)
+                peerLastStreamId = boundary
+                setKeepGoing(true)
+                // Managed connections use the private cancellation signal to park the next request.
+                // Direct connections defer it only while no dispatched request is known to be unanswered.
+                val deferCancellation = deferDirectRequestCancellation
+                if (!deferCancellation) cancelRequestAdmission()
+                if (firstGoAway) discardPendingSubstream()
+                peerLastStreamId = multiplexer.retireClientRequests(boundary)
+                val rejected = rejectClientRequestsAfter(peerLastStreamId)
+                unansweredAtRetirement ||= rejected
+                if (deferCancellation && rejected) cancelRequestAdmission()
 
               case PingFrame(true, data) =>
                 if (data != ConfigurablePing.Ping.data) {
@@ -611,12 +620,15 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         // The response stream and transport may end before a delivered entity has been consumed.
         setKeepGoing(true)
         cancelTimer(ConfigurablePing.Tick)
-        if (!isClosed(substreamIn)) cancel(substreamIn, Http2Demux.RequestAdmissionClosed)
+        // While accepted direct work drains, closing the writer need not cancel the application request input.
+        val deferCancellation = deferDirectRequestCancellation
+        if (!deferCancellation) cancelRequestAdmission()
         discardPendingSubstream()
         // Retire the writer at the same time; retained response buffers no longer need to send frames.
         if (!isClosed(frameOut)) complete(frameOut)
         val unansweredAtEof = retainCompletedClientEntities()
         unansweredAtRetirement ||= unansweredAtEof
+        if (deferCancellation && unansweredAtEof) cancelRequestAdmission()
         closingClientStreams = false
         scheduleOnce(ReadCompletionTimeout, completionTimeout)
         completeIfDone()
@@ -648,7 +660,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           finishClientResponses()
           // Finish the writer without canceling the transport's read side while a retained
           // response entity still needs this stage. Actual read EOF may arrive during this drain.
-          if (clientUploadsFinished && multiplexer.hasFlushedAllData) beginClientReadDrain()
+          if (clientUploadsFinished && multiplexer.hasFlushedAllData) {
+            if (terminating || peerRetirementGoAwayQueued || isClosed(frameIn) || isClosed(frameOut))
+              beginClientReadDrain()
+            else {
+              // A subsequent committed flush check closes the writer after the frame reaches its outlet.
+              peerRetirementGoAwayQueued = true
+              // This client disables server push, so it has no peer-initiated stream to acknowledge.
+              multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+            }
+          }
         }
       }
 
@@ -696,9 +717,11 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         new InHandler {
           def onPush(): Unit = {
             val sub = grab(substreamIn)
+            // Retirement may leave one outstanding pull on a direct connection. It must not open a stream.
+            if (clientReadClosed || isPeerRetiring) discardUnadmittedSubstream(sub)
             // SETTINGS can lower the peer's limit after we have pulled. Keep that single request until
             // a SETTINGS update or a closed stream permits opening it.
-            if (isServer || hasCapacityToCreateStreams) admitOutgoingSubstream(sub)
+            else if (isServer || hasCapacityToCreateStreams) admitOutgoingSubstream(sub)
             else pendingSubstream = OptionVal.Some(sub)
           }
 
@@ -795,15 +818,18 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         if (pendingSubstream.isDefined) {
           val sub = pendingSubstream.get
           pendingSubstream = OptionVal.None
-          // Admission never materialized this entity. Cancel its source in a separate graph.
-          try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
-          catch {
-            case NonFatal(ex) =>
-              log.debug("Could not cancel the pending HTTP/2 request entity during connection shutdown: {}",
-                ex.getClass.getSimpleName)
-          }
+          discardUnadmittedSubstream(sub)
         }
       }
+
+      private def discardUnadmittedSubstream(sub: Http2SubStream): Unit =
+        // Admission never materialized this entity. Cancel its source in a separate graph.
+        try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
+        catch {
+          case NonFatal(ex) =>
+            log.debug("Could not cancel the pending HTTP/2 request entity during connection shutdown: {}",
+              ex.getClass.getSimpleName)
+        }
 
       override def postStop(): Unit = {
         try discardPendingSubstream()
@@ -822,6 +848,10 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
  */
 @InternalApi
 private[pekko] object Http2Demux {
+
+  /** Only the managed client's internal request outlet consumes the early admission cancellation signal. */
+  case object ManagedRequestAdmission extends Attributes.Attribute
+
   case object RequestAdmissionClosed
       extends RuntimeException("HTTP/2 connection stopped accepting requests") with scala.util.control.NoStackTrace
 

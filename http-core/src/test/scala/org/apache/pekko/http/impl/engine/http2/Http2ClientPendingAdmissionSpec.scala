@@ -247,6 +247,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         peer.sendNext(response.initialHeaders)
         responses.expectNext().status shouldBe StatusCodes.NoContent
         responses.expectComplete()
+        wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
         wire.expectComplete()
         awaitWitness(terminator.terminate(1.second)(ExecutionContext.parasitic)) shouldBe Http.HttpConnectionTerminated
         bodyMaterializations.get shouldBe 1

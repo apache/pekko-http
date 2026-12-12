@@ -9,8 +9,8 @@
 
 # host
 
-Filter requests matching conditions against the hostname part of the Host header value
-in the request.
+Filter requests by the host name in the request URI's authority, without the port.
+On HTTP/2, this works when the peer sends `:authority` without a separate `Host` header.
 
 @@@ div { .group-scala }
 

@@ -183,6 +183,8 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
       private val sendableOutstreams: mutable.Queue[Int] = new mutable.Queue[Int]
       override def retireClientRequests(lastStreamId: Int): Int = {
         // Even a GOAWAY with the maximum stream ID forbids sending a new request's initial HEADERS.
+        // The renderer's :method marks an initial request block, queued whole before the handoff to HPACK.
+        // HEADERS and any CONTINUATION frames are formed downstream; leaving this queue does not imply peer receipt.
         val firstUnsent = controlFrameBuffer.collectFirst {
           case h: ParsedHeadersFrame if h.keyValuePairs.exists(_._1 == ":method") => h.streamId
         }

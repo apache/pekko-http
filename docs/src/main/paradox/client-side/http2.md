@@ -30,6 +30,12 @@ limit prevents the client from starting new streams on that connection.
 
 ## Create the client 
 
+The HTTP/2 builders below return connection-level flows. To reuse an HTTP/2 connection for multiple requests to the
+same endpoint, materialize the flow once and send the requests through it. The `managedPersistentHttp2()` and
+`managedPersistentHttp2WithPriorKnowledge()` flows reconnect as needed in each materialization; they do not share
+connections between materializations. `singleRequest`, `superPool`, `cachedHostConnectionPool`, and
+`cachedHostConnectionPoolHttps` use the HTTP/1.x client stack (HTTP/1.1 by default), not HTTP/2.
+
 Apache Pekko HTTP clients support two ways to start an HTTP/2 connection:
 
  - HTTP/2 over TLS
@@ -126,6 +132,31 @@ already dispatched on the old one: a request left without a response receives th
 `502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
 The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
 connection completion deadline applies.
+
+On a direct connection, a graceful `GOAWAY` stops new request admission. While admitted responses drain,
+the client can keep the request input open so that stopping admission alone does not cut off a coupled
+response consumer. A request already pulled from that input but not admitted to an HTTP/2 stream can
+be discarded without a response or a request-specific error. The response stream can therefore complete
+normally even when a request has no response.
+
+An admitted request left without final headers can still fail the connection's response stream, even if
+its initial `HEADERS` were still queued locally when retirement began. An application that couples
+entity consumption to the response stream can have its body processing interrupted by the failure.
+The drain deadline and explicit cancellation of the response stream or entity still apply.
+
+### Adapting streaming responses
+
+Use a `RequestResponseAssociation` to match each final response to the caller that submitted its request.
+Complete the adapter's header result once, then hand off its entity as a separate stream. A body
+completion, cancellation, or failure does not deliver a second response. Cancelling an entity stops
+consuming it; discarding it instead reads and drops its bytes.
+
+Connection retirement is not a request outcome. For a direct connection, settle any callers still
+waiting for final headers when the outer response stream terminates, including on normal completion.
+Keep entity consumption separate from that stream if a connection-level failure must not cancel work
+that already has a response.
+The managed client's `502 Bad Gateway` for a request without a response still carries its request
+association, but does not prove the request was unprocessed.
 
 ## Consuming responses after the peer closes
 

@@ -32,6 +32,7 @@ import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{
   headers,
   AttributeKey,
+  AttributeKeys,
   ContentType,
   ContentTypes,
   HttpCharsets,
@@ -47,15 +48,17 @@ import pekko.http.scaladsl.model.{
   RequestResponseAssociation,
   StatusCode,
   StatusCodes,
+  TransferEncodings,
   Uri
 }
 import pekko.http.scaladsl.model.headers.HttpEncodings
+import pekko.http.scaladsl.model.ws.{ Message, TextMessage, ValidUpgrade, WebSocketRequest }
 import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
 import pekko.stream.{ StreamTcpException, TLSClosing }
-import pekko.stream.scaladsl.{ Flow, Sink, Source, TLS }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.Utils.TE
 import pekko.testkit.EventFilter
@@ -77,33 +80,50 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
   val requestIdAttr = AttributeKey[RequestId]("requestId")
 
   "HTTP 2 implementation" should {
-    "serve both explicitly negotiated ALPN protocols on the same HTTPS binding" in {
+    "serve both explicitly negotiated ALPN protocols and a WebSocket on the same HTTPS binding" in {
       import system.dispatcher
 
+      def capturingClientContext(offer: Option[String]) = {
+        val clientEngine = Promise[SSLEngine]()
+        val context = ConnectionContext.httpsClient { (host, port) =>
+          val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
+          offer.foreach { alpn =>
+            val parameters = engine.getSSLParameters
+            parameters.setApplicationProtocols(Array(alpn))
+            engine.setSSLParameters(parameters)
+          }
+          clientEngine.success(engine)
+          engine
+        }
+        (context, clientEngine.future)
+      }
+
       val http = Http()
+      val hostname = "pekko.example.org"
+      val receivedHttp2Uri = Promise[Uri]()
       val binding = http.newServerAt("localhost", 0)
         .enableHttps(ExampleHttpContexts.exampleServerContext)
         .withSettings(ServerSettings(system).withEnableHttp2(true))
-        .bindSync(request => HttpResponse(entity = request.protocol.value))
+        .bindSync { request =>
+          if (request.protocol == HttpProtocols.`HTTP/2.0`) {
+            val _ = receivedHttp2Uri.trySuccess(request.uri)
+          }
+          request.attribute(AttributeKeys.webSocketUpgrade) match {
+            case Some(upgrade) => upgrade.handleMessages(Flow[Message], None)
+            case None          => HttpResponse(entity = request.protocol.value)
+          }
+        }
         .futureValue
 
+      val port = binding.localAddress.getPort
       val settings = ClientConnectionSettings(system)
         .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress))
       try {
         for ((protocol, alpn) <- Seq(HttpProtocols.`HTTP/2.0` -> "h2", HttpProtocols.`HTTP/1.1` -> "http/1.1")) {
-          val clientEngine = Promise[SSLEngine]()
-          val context = ConnectionContext.httpsClient { (host, port) =>
-            val engine = ExampleHttpContexts.exampleClientContext.engineCreator(Some((host, port)))
-            if (protocol == HttpProtocols.`HTTP/1.1`) {
-              val parameters = engine.getSSLParameters
-              parameters.setApplicationProtocols(Array(alpn))
-              engine.setSSLParameters(parameters)
-            }
-            clientEngine.success(engine)
-            engine
-          }
-          val builder = http.connectionTo("pekko.example.org")
-            .toPort(binding.localAddress.getPort)
+          val offer = if (protocol == HttpProtocols.`HTTP/1.1`) Some(alpn) else None
+          val (context, clientEngine) = capturingClientContext(offer)
+          val builder = http.connectionTo(hostname)
+            .toPort(port)
             .withCustomHttpsConnectionContext(context)
             .withClientConnectionSettings(settings)
           val connection = if (protocol == HttpProtocols.`HTTP/2.0`) builder.http2() else builder.https()
@@ -116,10 +136,34 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
             .runWith(Sink.head)
             .futureValue
 
-          clientEngine.future.futureValue.getApplicationProtocol shouldBe alpn
+          clientEngine.futureValue.getApplicationProtocol shouldBe alpn
           result shouldBe ((protocol, StatusCodes.OK, protocol.value))
         }
-      } finally binding.terminate(1.second).futureValue
+        receivedHttp2Uri.future.futureValue shouldBe Uri(s"https://$hostname:$port/")
+
+        // Use a separate TLS connection that offers only HTTP/1.1 for the classic WebSocket upgrade.
+        val (context, clientEngine) = capturingClientContext(Some("http/1.1"))
+        val greeting = "hello over WebSocket"
+        val outgoing = Source.single[Message](TextMessage(greeting)).concatMat(Source.maybe[Message])(Keep.right)
+        val incoming = Flow[Message]
+          .mapAsync(1)(_.asTextMessage.asScala.toStrict(3.seconds))
+          .toMat(Sink.head[TextMessage.Strict])(Keep.right)
+        val (upgrade, (echo, finish)) = http.singleWebSocketRequest(
+          WebSocketRequest(s"wss://$hostname:$port/"),
+          Flow.fromSinkAndSourceMat(incoming, outgoing)(Keep.both),
+          connectionContext = context,
+          settings = settings)
+        try {
+          val result = upgrade.futureValue
+          clientEngine.futureValue.getApplicationProtocol shouldBe "http/1.1"
+          result shouldBe a[ValidUpgrade]
+          result.response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          result.response.status shouldBe StatusCodes.SwitchingProtocols
+          echo.futureValue.text shouldBe greeting
+        } finally {
+          finish.trySuccess(None)
+        }
+      } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
     }
 
     "prefer h2 when a TLS client offers HTTP/1.1 before h2" in {
@@ -197,6 +241,49 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       val response = expectClientResponse()
       Unmarshal(response.entity).to[String].futureValue shouldBe "pong"
       response.attribute(requestIdAttr).get.id shouldBe "request-1"
+    }
+    "keep the first stream ID local to each HTTP/2 connection" in new TestSetup {
+      val otherRequests = TestPublisher.probe[HttpRequest]()
+      val otherResponses = TestSubscriber.probe[HttpResponse]()
+      val otherConnection = connectClient(otherRequests, otherResponses)
+
+      def expectReport(responses: TestSubscriber.Probe[HttpResponse], expectedBody: String): Unit = {
+        val response = responses.expectNext()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe expectedBody
+      }
+
+      try {
+        clientResponsesIn.request(1)
+        otherResponses.request(1)
+        sendClientRequest(HttpRequest(uri = "/reports/east"))
+        otherRequests.sendNext(HttpRequest(uri = "/reports/west"))
+
+        // Wait for both handlers before releasing either response, regardless of arrival order.
+        val requests = List(expectServerRequest(), expectServerRequest()).map { observed =>
+          observed.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          observed.request.attribute(Http2.streamId) shouldBe Some(1)
+          observed.request.uri.path.toString -> observed.promise
+        }.toMap
+        requests.keySet shouldBe Set("/reports/east", "/reports/west")
+
+        val first = clientConnection.futureValue
+        val second = otherConnection.futureValue
+        first.remoteAddress shouldBe second.remoteAddress
+        first.localAddress should not be second.localAddress
+
+        requests("/reports/east").success(HttpResponse(entity = "east report"))
+        expectReport(clientResponsesIn, "east report")
+        requests("/reports/west").success(HttpResponse(entity = "west report"))
+        expectReport(otherResponses, "west report")
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally {
+          try otherRequests.sendComplete()
+          finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+        }
+      }
     }
     "decode a streamed request with built-in gzip over HTTP/2" in new TestSetup {
       import pekko.http.scaladsl.coding.Coders.Gzip
@@ -300,6 +387,28 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "deliver a modeled TE trailers request field over TLS HTTP/2" in new TestSetup {
+      try {
+        val te = headers.TE(TransferEncodings.trailers)
+        sendClientRequest(HttpRequest(uri = "/trailers-support", headers = List(te)))
+
+        val serverRequest = expectServerRequest()
+        val request = serverRequest.request
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.headers.filter(_.is("te")).map(_.value) shouldBe Seq("trailers")
+        request.header[headers.TE].map(_.value) shouldBe Some("trailers")
+        request.headers.exists(_.is("connection")) shouldBe false
+
+        serverRequest.sendResponse(HttpResponse(entity = "received"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "received"
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
     "preserve repeated Set-Cookie field order across an HTTP/2 response" in new TestSetup {
       try {
         val theme = headers.`Set-Cookie`(headers.HttpCookie("theme", "dark"))
@@ -322,6 +431,29 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    "combine split Cookie fields at the HTTP/2 application boundary" in new TestSetup {
+      val first = headers.Cookie("theme", "dark")
+      val second = headers.Cookie("language", "en")
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/preferences", headers = List(first, second)))
+        val serverRequest = expectServerRequest()
+        val request = serverRequest.request
+        request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        request.headers.count(_.is("cookie")) shouldBe 1
+        val cookiePairs = request.header[headers.Cookie].map(_.cookies.map(pair => pair.name -> pair.value))
+        cookiePairs shouldBe Some(Seq("theme" -> "dark", "language" -> "en"))
+        serverRequest.sendResponse(HttpResponse())
+
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+      } finally {
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "preserve Allow without sending content on an HTTP/2 HEAD 405 response" in new TestSetup {
       override def serverSettings: ServerSettings = super.serverSettings.withTransparentHeadRequests(false)
 
@@ -553,38 +685,68 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
-    "support multiple interleaved concurrent streams" in new TestSetup {
-      val reqPub1 = sendClientRequestWithEntityStream("request-1")
+    "complete both halves of interleaved concurrent streams" in new TestSetup {
+      def observeBody(entity: HttpEntity, prefixSize: Int): (Future[ByteString], Future[ByteString]) = {
+        val prefix = Promise[ByteString]()
+        val body = entity.dataBytes.runFold(ByteString.empty) { (all, bytes) =>
+          val received = all ++ bytes
+          if (received.size >= prefixSize) prefix.trySuccess(received.take(prefixSize))
+          received
+        }
+        (prefix.future, body)
+      }
 
-      val serverRequest1 = expectServerRequest()
-      serverRequest1.request.attribute(Http2.streamId) shouldBe Symbol("nonEmpty")
-      serverRequest1.request.method shouldBe HttpMethods.POST
+      try {
+        val reqPub1 = sendClientRequestWithEntityStream("request-1")
+        val serverRequest1 = expectServerRequest()
+        serverRequest1.request.attribute(Http2.streamId) shouldBe Symbol("nonEmpty")
+        serverRequest1.request.method shouldBe HttpMethods.POST
+        val ping = ByteString("ping")
+        val (firstRequest1, request1Body) = observeBody(serverRequest1.request.entity, ping.size)
+        reqPub1.sendNext(ping)
+        firstRequest1.futureValue shouldBe ping
 
-      val reqSub1 = serverRequest1.expectRequestEntityStream()
-      reqPub1.sendNext(ByteString("ping"))
-      reqSub1.expectUtf8EncodedString("ping")
+        val reqPub2 = sendClientRequestWithEntityStream("request-2")
+        val serverRequest2 = expectServerRequest()
+        serverRequest2.request.attribute(Http2.streamId) shouldBe Symbol("nonEmpty")
+        serverRequest2.request.method shouldBe HttpMethods.POST
+        val uploadPrefix = ByteString("blub")
+        val (firstUpload, uploadBody) = observeBody(serverRequest2.request.entity, uploadPrefix.size)
+        reqPub2.sendNext(uploadPrefix)
+        firstUpload.futureValue shouldBe uploadPrefix
 
-      val reqPub2 = sendClientRequestWithEntityStream("request-2")
-      val serverRequest2 = expectServerRequest()
-      serverRequest2.request.attribute(Http2.streamId) shouldBe Symbol("nonEmpty")
-      serverRequest2.request.method shouldBe HttpMethods.POST
-      val reqSub2 = serverRequest2.expectRequestEntityStream()
-      reqPub2.sendNext(ByteString("blub"))
-      reqSub2.expectUtf8EncodedString("blub")
+        // Start responding to the second request before either upload has ended.
+        val resPub2 = serverRequest2.sendResponseWithEntityStream()
+        val response2 = expectClientResponse()
+        response2.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response2.attribute(requestIdAttr).get.id shouldBe "request-2"
+        val responsePrefix = ByteString("blip blup")
+        val (firstResponse, responseBody) = observeBody(response2.entity, responsePrefix.size)
+        resPub2.sendNext(responsePrefix)
+        firstResponse.futureValue shouldBe responsePrefix
 
-      // send and receive response to second request first
+        // Finish the sibling exchange on the same connection before resuming the second upload.
+        reqPub1.sendComplete()
+        request1Body.futureValue shouldBe ping
+        serverRequest1.sendResponse(HttpResponse(entity = "pong"))
+        val response1 = expectClientResponse()
+        response1.attribute(requestIdAttr).get.id shouldBe "request-1"
+        Unmarshal(response1.entity).to[String].futureValue shouldBe "pong"
 
-      val resPub2 = serverRequest2.sendResponseWithEntityStream()
+        val uploadTail = ByteString(" and another request part")
+        reqPub2.sendNext(uploadTail)
+        reqPub2.sendComplete()
+        uploadBody.futureValue shouldBe (uploadPrefix ++ uploadTail)
 
-      val (response2, resSub2) = expectClientResponseWithStream()
-      response2.attribute(requestIdAttr).get.id shouldBe "request-2"
-      resPub2.sendNext(ByteString("blip blup"))
-      resSub2.expectUtf8EncodedString("blip blup")
+        // The request has completed normally, but its response can still carry data.
+        val responseTail = ByteString(" and another response part")
+        resPub2.sendNext(responseTail)
+        resPub2.sendComplete()
+        responseBody.futureValue shouldBe (responsePrefix ++ responseTail)
 
-      serverRequest1.sendResponse(HttpResponse(entity = "pong"))
-      val response1 = expectClientResponse()
-      response1.attribute(requestIdAttr).get.id shouldBe "request-1"
-      Unmarshal(response1.entity).to[String].futureValue shouldBe "pong"
+        clientRequestsOut.sendComplete()
+        clientResponsesIn.request(1).expectComplete()
+      } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
     }
     "support server-side idle-timeout" in new TestSetup {
       override def serverSettings: ServerSettings = super.serverSettings.mapTimeouts(_.withIdleTimeout(100.millis))
@@ -780,9 +942,15 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
     lazy val clientFlow = clientConnectionBuilder.http2()
     lazy val clientRequestsOut = TestPublisher.probe[HttpRequest]()
     lazy val clientResponsesIn = TestSubscriber.probe[HttpResponse]()
-    Source.fromPublisher(clientRequestsOut)
-      .via(clientFlow)
-      .runWith(Sink.fromSubscriber(clientResponsesIn))
+    val clientConnection = connectClient(clientRequestsOut, clientResponsesIn)
+
+    def connectClient(
+        requests: TestPublisher.Probe[HttpRequest],
+        responses: TestSubscriber.Probe[HttpResponse]): Future[Http.OutgoingConnection] =
+      Source.fromPublisher(requests)
+        .viaMat(clientFlow)(Keep.right)
+        .to(Sink.fromSubscriber(responses))
+        .run()
 
     // client-side
     def sendClientRequestWithEntityStream(

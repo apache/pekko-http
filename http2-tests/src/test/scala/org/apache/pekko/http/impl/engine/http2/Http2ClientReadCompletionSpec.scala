@@ -18,12 +18,14 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
+import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.{ Await, Future, Promise }
+import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.Done
+import pekko.actor.ActorSystem
 import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
   GoAwayFrame,
@@ -34,9 +36,20 @@ import pekko.http.impl.engine.http2.FrameEvent.{
 import pekko.http.impl.engine.http2.client.PersistentConnection
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.util.PekkoSpecWithMaterializer
-import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.{ ClientTransport, Http }
 import pekko.http.scaladsl.Http.OutgoingConnection
-import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpRequest, HttpResponse, StatusCodes, Uri }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  ContentTypes,
+  HttpEntity,
+  HttpMethods,
+  HttpProtocols,
+  HttpRequest,
+  HttpResponse,
+  SimpleRequestResponseAttribute,
+  StatusCodes,
+  Uri
+}
 import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.{ Attributes, Inlet, SinkShape }
@@ -271,7 +284,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       client.requests.expectCancellation()
       subscription.expectCancellation()
       client.wire.request(1)
-      client.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
       client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
     }
 
@@ -284,7 +297,6 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       val subscription = upload.expectSubscription()
       val sibling = client.sendRequest("/sibling")
       client.peer.sendNext(retire(sibling))
-      client.requests.expectCancellation()
       client.peer.sendNext(headers(opening.streamId, endStream = false, ":status" -> "200"))
       val entity = client.responses.expectNext().entity
       val body = entity.dataBytes.runWith(TestSink[ByteString]())
@@ -295,7 +307,8 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       client.peer.sendNext(headers(sibling, endStream = true, ":status" -> "204"))
       client.responses.expectNext().status shouldBe StatusCodes.NoContent
       client.responses.expectComplete()
-      client.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.requests.expectCancellation()
     }
 
     "finish an accepted upload, including trailers, after delivering its response" in assertAllStagesStopped {
@@ -307,7 +320,6 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       opening.endStream shouldBe false
       opening.keyValuePairs should contain(":path" -> "/upload")
       client.peer.sendNext(retire(Int.MaxValue))
-      client.requests.expectCancellation()
 
       client.peer.sendNext(headers(opening.streamId, endStream = true, ":status" -> "204"))
       client.responses.expectNext().status shouldBe StatusCodes.NoContent
@@ -320,7 +332,94 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       trailers.streamId shouldBe opening.streamId
       trailers.endStream shouldBe true
       trailers.keyValuePairs should contain("x-upload" -> "complete")
-      client.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.requests.expectCancellation()
+    }
+
+    "drain a coupled direct response during graceful retirement without an unanswered request" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val association = SimpleRequestResponseAttribute("coupled-headers")
+      val requestId = AttributeKey[SimpleRequestResponseAttribute[String]]("coupled-request-id")
+      val request = HttpRequest(uri = "http://example.invalid/coupled").addAttribute(requestId, association)
+      val finalHeaders = Promise[HttpResponse]()
+      val consumeBody = Promise[Unit]()
+      val responseSink = Flow[HttpResponse].flatMapConcat { response =>
+        finalHeaders.trySuccess(response) shouldBe true
+        Source.futureSource(consumeBody.future.map(_ => response.entity.dataBytes)(ExecutionContext.parasitic))
+      }.toMat(TestSink[ByteString]())(Keep.right)
+      // Keep the request side open. Cancelling it prematurely would also terminate this real coupled consumer.
+      val application = Flow.fromSinkAndSourceCoupledMat(responseSink, TestSource[HttpRequest]())(Keep.both)
+      val (body, requests) =
+        publicHttp2Connection(connections).http2WithPriorKnowledge().joinMat(application)(Keep.right).run()
+      body.request(1)
+      requests.sendNext(request)
+      val transport = connections.expectMsgType[Transport]
+      val streamId = transport.startForRequest("/coupled")
+      transport.peer.sendNext(retire(streamId))
+      transport.peer.sendNext(headers(streamId, endStream = false, ":status" -> "200"))
+
+      // The adapter gets a request-correlated final response, not a connection retirement notification.
+      val response = Await.result(finalHeaders.future, 3.seconds)
+      response.attribute(requestId) shouldBe Some(association)
+      response.status shouldBe StatusCodes.OK
+      response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+      val lateEntityMaterializations = new AtomicInteger()
+      // One request may already have been pulled when the connection stopped admitting streams.
+      val unadmittedEntity = TestPublisher.probe[ByteString]()
+      val entity = Source.fromPublisher(unadmittedEntity).mapMaterializedValue { materialized =>
+        val _ = lateEntityMaterializations.incrementAndGet()
+        materialized
+      }
+      requests.sendNext(HttpRequest(
+        method = HttpMethods.POST,
+        uri = "http://example.invalid/not-admitted",
+        entity = HttpEntity(ContentTypes.`application/octet-stream`, entity)))
+      unadmittedEntity.expectSubscription().expectCancellation()
+
+      transport.peer.sendNext(DataFrame(streamId, endStream = true, ByteString("accepted body")))
+      expectReciprocalGoAwayBeforeClose(transport.wire)
+
+      // The wire has drained, but this entity has not even been materialized yet.
+      val _ = consumeBody.success(())
+      body.expectNext(ByteString("accepted body"))
+      body.request(1)
+      body.expectComplete()
+      lateEntityMaterializations.get() shouldBe 1
+    }
+
+    "keep response identity when a consumer cancels an admitted entity during retirement" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val association = SimpleRequestResponseAttribute("streaming-headers")
+      val requestId = AttributeKey[SimpleRequestResponseAttribute[String]]("streaming-request-id")
+      val request = HttpRequest(uri = "http://example.invalid/streaming").addAttribute(requestId, association)
+      val (requests, responses) = TestSource[HttpRequest]()
+        .via(publicHttp2Connection(connections).managedPersistentHttp2WithPriorKnowledge())
+        .toMat(TestSink[HttpResponse]())(Keep.both)
+        .run()
+      responses.request(2)
+      requests.sendNext(request)
+      val transport = connections.expectMsgType[Transport]
+      val streamId = transport.startForRequest("/streaming")
+      transport.peer.sendNext(retire(streamId))
+      transport.peer.sendNext(headers(streamId, endStream = false, ":status" -> "200"))
+      val response = responses.expectNext()
+      response.attribute(requestId) shouldBe Some(association)
+      response.status shouldBe StatusCodes.OK
+      response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+      // The caller owns this publisher after the final headers. Cancelling it is not draining it or sending new headers.
+      val body = response.entity.dataBytes.runWith(TestSink[ByteString]())
+      body.request(1)
+      transport.peer.sendNext(DataFrame(streamId, endStream = false, ByteString("part")))
+      body.expectNext(ByteString("part"))
+      body.cancel()
+      transport.wire.expectNext() shouldBe FrameEvent.RstStreamFrame(streamId, Http2Protocol.ErrorCode.CANCEL)
+
+      expectReciprocalGoAwayBeforeClose(transport.wire)
+      requests.sendComplete()
+      responses.expectComplete()
     }
 
     "send the first buffered request on a replacement when the peer retires during connection setup" in
@@ -352,7 +451,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       requests.sendComplete()
       responses.expectComplete()
       replacement.wire.expectComplete()
-      first.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(first.wire)
     }
 
     "finish the old accepted upload after the managed replacement has completed its own request" in
@@ -389,7 +488,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       trailers.streamId shouldBe oldId
       trailers.endStream shouldBe true
       trailers.keyValuePairs should contain("x-upload" -> "complete")
-      first.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(first.wire)
     }
 
     "close an old connection with an unfinished application upload at the retirement deadline" in
@@ -451,7 +550,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       first.peer.sendNext(DataFrame(accepted, endStream = false, ByteString("body")))
       first.peer.sendNext(headers(accepted, endStream = true, "x-check" -> "complete"))
       responses.expectNext().status shouldBe StatusCodes.BadGateway
-      first.wire.expectComplete()
+      expectReciprocalGoAwayBeforeClose(first.wire)
 
       val second = connections.expectMsgType[Transport]
       val fresh = second.startForRequest("/fresh")
@@ -466,6 +565,11 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
 
   private def retire(lastStreamId: Int): GoAwayFrame =
     GoAwayFrame(lastStreamId, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
+
+  private def expectReciprocalGoAwayBeforeClose(wire: TestSubscriber.Probe[FrameEvent]): Unit = {
+    wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
+    val _ = wire.expectComplete()
+  }
 
   private def directClientWithUnansweredRequest(): Setup = {
     val client = new Setup(initialResponseDemand = 0)
@@ -508,6 +612,33 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
   }
 
   private def request(path: String): HttpRequest = HttpRequest(uri = s"https://example.invalid$path")
+
+  // Exercise the public connection builder and the full byte stack; only the peer transport is in memory.
+  private def publicHttp2Connection(connections: TestProbe) = {
+    val transport = new ClientTransport {
+      override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+          implicit system: ActorSystem): Flow[ByteString, ByteString, Future[OutgoingConnection]] = {
+        val parser = HttpHeaderParser(settings.parserSettings, system.log)
+        val http2 = settings.http2Settings
+        val frames = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
+        Http2Blueprint.hpackCoding(parser, settings.parserSettings, http2.maxHeaderListSize)
+          .atop(Http2Blueprint.framing(system.log, http2.maxFrameSize))
+          .reversed
+          .joinMat(frames)(Keep.right)
+          .mapMaterializedValue {
+            case (wire, peer) =>
+              connections.ref ! new Transport(wire, peer, decodedRequestPath = true)
+              val address = InetSocketAddress.createUnresolved(host, port)
+              Future.successful(OutgoingConnection(new InetSocketAddress("127.0.0.1", 0), address))
+          }
+      }
+    }
+    val clientSettings = settings.withTransport(transport)
+      // The prior-knowledge transport does not have a TLS close sequence to reorder.
+      .withStreamCancellationDelay(Duration.Zero)
+      .mapHttp2Settings(_.withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+    Http().connectionTo("example.invalid").withClientConnectionSettings(clientSettings)
+  }
 
   private def testConnection(clientSettings: ClientConnectionSettings = settings) = {
     val parser = HttpHeaderParser(clientSettings.parserSettings, system.log)
@@ -563,7 +694,10 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     chunks.expectComplete()
   }
 
-  private class Transport(val wire: TestSubscriber.Probe[FrameEvent], val peer: TestPublisher.Probe[FrameEvent]) {
+  private class Transport(
+      val wire: TestSubscriber.Probe[FrameEvent],
+      val peer: TestPublisher.Probe[FrameEvent],
+      decodedRequestPath: Boolean = false) {
     private def sendInitialSettings(demand: Int = 16): Unit = {
       wire.request(demand.toLong)
       wire.expectNext() shouldBe a[SettingsFrame]
@@ -593,7 +727,12 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     private def expectRequest(path: String, frame: FrameEvent, endStream: Boolean): Int = {
       val request = frame.asInstanceOf[ParsedHeadersFrame]
       request.endStream shouldBe endStream
-      request.keyValuePairs should contain(":path" -> path)
+      if (decodedRequestPath) {
+        val decodedPath = request.keyValuePairs.collectFirst {
+          case (":path", (value: Uri.Path, None)) => value.toString
+        }
+        decodedPath shouldBe Some(path)
+      } else request.keyValuePairs should contain(":path" -> path)
       request.streamId
     }
 

@@ -54,11 +54,11 @@ private[http2] object PersistentConnection {
    *
    * Error reporting logic when connection breaks while requests are running:
    *  * generate error responses with 502 status code
-   *  * custom attribute contains internal error information
+   *  * preserve the caller's request-response association attributes
    */
   def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] =
-    Flow.fromGraph(new Stage(connectionFlow,
+    Flow.fromGraph(new Stage(connectionFlow.addAttributes(Attributes(Http2Demux.ManagedRequestAdmission)),
       settings.maxPersistentAttempts match {
         case 0 => None
         case n => Some(n)
