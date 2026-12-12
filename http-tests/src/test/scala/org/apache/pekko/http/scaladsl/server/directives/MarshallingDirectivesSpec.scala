@@ -179,7 +179,7 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
       ("lowercase text/plain", "text/plain;format=flowed;delsp=yes", "text/plain", flowed, "flowed text\r\n"),
       ("mixed-case Format", "text/plain;format=FlOwEd;delsp=yes", "text/plain", flowed, "flowed text\r\n"),
       ("mixed-case DelSp", "text/plain;format=flowed;delsp=YeS", "text/plain", flowed, "flowed text\r\n"),
-      ("text wildcard", "text/*;format=FlOwEd;delsp=YeS", "text/*", flowed, "flowed text\r\n"),
+      ("text wildcard with mixed-case names", "text/*;FoRmAt=FlOwEd;DeLsP=YeS", "text/*", flowed, "flowed text\r\n"),
       ("any wildcard", "*/*;format=FlOwEd;delsp=YeS", "*/*", flowed, "flowed text\r\n"),
       ("exact parameters on another type", "application/octet-stream;format=flowed;delsp=yes",
         "application/octet-stream", binary, "binary"),
