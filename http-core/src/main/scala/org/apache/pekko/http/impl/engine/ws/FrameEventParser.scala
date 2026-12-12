@@ -158,17 +158,24 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
     }
   }
 
-  def parseCloseCode(data: ByteString): Option[(Int, String)] = {
-    def invalid(reason: String) = Some((Protocol.CloseCodes.ProtocolError, s"Peer sent illegal close frame ($reason)."))
+  def parseCloseCode(data: ByteString): Option[(Int, String)] =
+    foldCloseCode[Option[(Int, String)]](data)(identity, identity)
+
+  // Keep decoded wire values distinct from the synthesized legacy protocol-error result.
+  private[ws] def foldCloseCode[A](data: ByteString)(
+      onValid: Option[(Int, String)] => A,
+      onInvalid: Option[(Int, String)] => A): A = {
+    def invalid(reason: String): A =
+      onInvalid(Some((Protocol.CloseCodes.ProtocolError, s"Peer sent illegal close frame ($reason).")))
 
     if (data.length >= 2) {
       val code = ((data(0) & 0xFF) << 8) | (data(1) & 0xFF)
       val message = Utf8Decoder.decode(data.drop(2))
       if (!Protocol.CloseCodes.isValid(code)) invalid(s"invalid close code '$code'")
       else if (message.isFailure) invalid("close reason message is invalid UTF8")
-      else Some((code, message.get))
+      else onValid(Some((code, message.get)))
     } else if (data.length == 1) invalid("close code must be length 2 but was 1") // must be >= length 2 if not empty
-    else None
+    else onValid(None)
   }
 
   override def toString: String = "FrameEventParser"

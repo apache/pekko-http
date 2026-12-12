@@ -55,23 +55,57 @@ private[http] object WebSocketClientBlueprint {
       request: WebSocketRequest,
       settings: ClientConnectionSettings,
       log: LoggingAdapter): Http.WebSocketClientLayer = {
-    val compression = settings.websocketSettings.asInstanceOf[WebSocketSettingsImpl].compression
-    val managedCompression =
-      if (compression.clientEnabled &&
-        !Handshake.Client.extensionNames(request.extraHeaders).contains(PerMessageDeflate.ExtensionName))
-        Some(new ManagedCompression(compression.clientOptions.codecSettings))
-      else None
+    val managedCompression = clientCompression(request, settings)
     val stack = managedCompression match {
       case Some(managed) => WebSocket.clientStack(settings.websocketSettings, managed.selected.future, log)
       case None          => WebSocket.stack(serverSide = false, settings.websocketSettings, log = log)
     }
+    framedHandshake(request, settings, log, managedCompression)
+      .atop(withCompletionClose(stack, settings))
+      .reversed
+  }
+
+  def withCommands(
+      request: WebSocketRequest,
+      settings: ClientConnectionSettings,
+      log: LoggingAdapter): Http.WebSocketClientSessionLayer = {
+    val managedCompression = clientCompression(request, settings)
+    val stack = managedCompression match {
+      case Some(managed) => WebSocket.clientStackWithCommands(settings.websocketSettings, managed.selected.future, log)
+      case None          =>
+        WebSocket.stackWithCommands(
+          serverSide = false,
+          websocketSettings = settings.websocketSettings,
+          perMessageDeflate = None,
+          log = log,
+          shouldCompress = _ => true)
+    }
+    framedHandshake(request, settings, log, managedCompression)
+      .atopMat(withCompletionClose(stack, settings)) { (upgrade, peerClose) =>
+        new WebSocketClientSession(upgrade, peerClose)
+      }
+      .reversed
+  }
+
+  private def clientCompression(request: WebSocketRequest, settings: ClientConnectionSettings)
+      : Option[ManagedCompression] = {
+    val compression = settings.websocketSettings.asInstanceOf[WebSocketSettingsImpl].compression
+    if (compression.clientEnabled &&
+      !Handshake.Client.extensionNames(request.extraHeaders).contains(PerMessageDeflate.ExtensionName))
+      Some(new ManagedCompression(compression.clientOptions.codecSettings))
+    else None
+  }
+
+  private def framedHandshake(
+      request: WebSocketRequest,
+      settings: ClientConnectionSettings,
+      log: LoggingAdapter,
+      managedCompression: Option[ManagedCompression])
+      : BidiFlow[SslTlsInbound, FrameEvent, FrameEvent, SslTlsOutbound, Future[WebSocketUpgradeResponse]] =
     LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes).reversed
       .atop(simpleTls)
       .atopMat(handshake(request, settings, log, managedCompression))(Keep.right)
       .atop(WebSocket.framing)
-      .atop(withCompletionClose(stack, settings))
-      .reversed
-  }
 
   private def withCompletionClose[Outbound, Mat](
       stack: BidiFlow[FrameEvent, Message, Outbound, FrameEvent, Mat],

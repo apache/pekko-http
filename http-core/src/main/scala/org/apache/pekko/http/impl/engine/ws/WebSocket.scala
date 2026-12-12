@@ -85,33 +85,75 @@ private[http] object WebSocket {
       perMessageDeflate.map(_.messageBidiFlow).getOrElse(BidiFlow.identity),
       closeTimeout, log, perMessageDeflate.map(_ => shouldCompress))
 
+  private type ExtensionLayer = BidiFlow[FrameEventOrError, FrameEventOrError, FrameEvent, FrameEvent, NotUsed]
+
   def clientStack(
       settings: WebSocketSettings,
       compression: Future[Option[PerMessageDeflate.Negotiated]],
-      log: LoggingAdapter): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] = {
+      log: LoggingAdapter): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] =
+    stackWithExtension(false, settings, clientExtension(compression), settings.closeTimeout, log, None)
+
+  private def clientExtension(compression: Future[Option[PerMessageDeflate.Negotiated]]): ExtensionLayer = {
     implicit val ec: ExecutionContext = ExecutionContext.parasitic
-    // Both directions wait for the same negotiated value. Control frames and the message renderer
-    // stay unchanged: client deflation selects data frames at this layer, before client masking.
-    val extension = BidiFlow.fromFlows(
+    // Both directions wait for the same negotiated value. Deflation selects data frames before client masking.
+    BidiFlow.fromFlows(
       Flow.futureFlow(compression.map(_.fold(Flow[FrameEventOrError])(_.clientInflaterFlow))),
       Flow.futureFlow(compression.map(_.fold(Flow[FrameEvent])(_.clientDeflaterFlow))))
-    stackWithExtension(false, settings, extension, settings.closeTimeout, log, None)
   }
 
   private def stackWithExtension(
       serverSide: Boolean,
       websocketSettings: WebSocketSettings,
-      extension: BidiFlow[FrameEventOrError, FrameEventOrError, FrameEvent, FrameEvent, NotUsed],
+      extension: ExtensionLayer,
       closeTimeout: FiniteDuration,
       log: LoggingAdapter,
       shouldCompress: Option[Message => Boolean]): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] =
-    masking(serverSide, websocketSettings.randomFactory).atop(
-      idleTimeout(websocketSettings)).atop(
-      FrameLogger.logFramesIfEnabled(websocketSettings.logFrames)).atop(
-      extension).atop(
-      frameHandling(serverSide, closeTimeout, log)).atop(
-      periodicKeepAlive(websocketSettings)).atop(
-      messageAPI(serverSide, shouldCompress))
+    wireLayers(serverSide, websocketSettings, extension)
+      .atop(frameHandling(serverSide, closeTimeout, log))
+      .atop(periodicKeepAlive(websocketSettings))
+      .atop(messageAPI(serverSide, shouldCompress))
+
+  def stackWithCommands(
+      serverSide: Boolean,
+      websocketSettings: WebSocketSettings,
+      perMessageDeflate: Option[PerMessageDeflate.Negotiated],
+      log: LoggingAdapter,
+      shouldCompress: Message => Boolean)
+      : BidiFlow[FrameEvent, Message, WebSocketCommand, FrameEvent, Future[Option[WebSocketPeerClose]]] =
+    commandStackWithExtension(serverSide, websocketSettings,
+      perMessageDeflate.map(_.messageBidiFlow).getOrElse(BidiFlow.identity), log,
+      perMessageDeflate.map(_ => shouldCompress))
+
+  def clientStackWithCommands(
+      settings: WebSocketSettings,
+      compression: Future[Option[PerMessageDeflate.Negotiated]],
+      log: LoggingAdapter)
+      : BidiFlow[FrameEvent, Message, WebSocketCommand, FrameEvent, Future[Option[WebSocketPeerClose]]] =
+    commandStackWithExtension(false, settings, clientExtension(compression), log, None)
+
+  private def commandStackWithExtension(
+      serverSide: Boolean,
+      websocketSettings: WebSocketSettings,
+      extension: ExtensionLayer,
+      log: LoggingAdapter,
+      shouldCompress: Option[Message => Boolean])
+      : BidiFlow[FrameEvent, Message, WebSocketCommand, FrameEvent, Future[Option[WebSocketPeerClose]]] = {
+    val handling = BidiFlow.fromFlowsMat(
+      FrameHandler.createWithPeerClose(serverSide),
+      FrameOutHandler.create(serverSide, websocketSettings.closeTimeout, log, replyToPeerCloseImmediately = true))(
+      Keep.left)
+    val rendering = MessageToFrameRenderer.createWithCommands(serverSide, shouldCompress).via(LiftCommandCompletions)
+    wireLayers(serverSide, websocketSettings, extension)
+      .atopMat(handling)(Keep.right)
+      .atop(periodicKeepAlive(websocketSettings))
+      .atop(messageAPIWithRenderer(rendering, CommandBypassRouter, CommandBypassMerge))
+  }
+
+  private def wireLayers(serverSide: Boolean, websocketSettings: WebSocketSettings, extension: ExtensionLayer) =
+    masking(serverSide, websocketSettings.randomFactory)
+      .atop(idleTimeout(websocketSettings))
+      .atop(FrameLogger.logFramesIfEnabled(websocketSettings.logFrames))
+      .atop(extension)
 
   /** The lowest layer that implements the binary protocol */
   def framing: BidiFlow[ByteString, FrameEvent, FrameEvent, ByteString, NotUsed] =
@@ -275,6 +317,19 @@ private[http] object WebSocket {
       serverSide: Boolean,
       shouldCompress: Option[Message => Boolean])
       : BidiFlow[FrameHandler.Output, Message, Message, FrameOutHandler.Input, NotUsed] = {
+    val rendering = shouldCompress
+      .map(MessageToFrameRenderer.create(serverSide, _))
+      .getOrElse(MessageToFrameRenderer.create(serverSide))
+      .named("ws-render-messages")
+      .via(LiftRenderedCompletions)
+    messageAPIWithRenderer(rendering, BypassRouter, LegacyBypassMerge)
+  }
+
+  private def messageAPIWithRenderer[T](
+      rendering: Flow[T, FrameOutHandler.Input, NotUsed],
+      bypassRouter: Graph[FanOutShape2[Output, BypassEvent, MessagePart], NotUsed],
+      bypassMerge: BypassMerge)
+      : BidiFlow[FrameHandler.Output, Message, T, FrameOutHandler.Input, NotUsed] = {
     /* Collects user-level API messages from MessageDataParts */
     val collectMessage: Flow[MessageDataPart, Message, NotUsed] =
       Flow[MessageDataPart]
@@ -307,19 +362,13 @@ private[http] object WebSocket {
         .concatSubstreams
         .named("ws-prepare-messages")
 
-    def renderMessages: Flow[Message, FrameStart, NotUsed] =
-      shouldCompress
-        .map(MessageToFrameRenderer.create(serverSide, _))
-        .getOrElse(MessageToFrameRenderer.create(serverSide))
-        .named("ws-render-messages")
-
     BidiFlow.fromGraph(GraphDSL.create() { implicit b =>
       import GraphDSL.Implicits._
 
-      val split = b.add(BypassRouter)
-      val merge = b.add(BypassMerge)
+      val split = b.add(bypassRouter)
+      val merge = b.add(bypassMerge)
       val messagePreparation = b.add(prepareMessages)
-      val messageRendering = b.add(renderMessages.via(LiftCompletions))
+      val messageRendering = b.add(rendering)
 
       // user handler
       split.out1              ~> messagePreparation
@@ -366,7 +415,81 @@ private[http] object WebSocket {
     }
   }
 
-  private case object BypassMerge extends GraphStage[FanInShape2[BypassEvent, AnyRef, AnyRef]] {
+  private object CommandBypassRouter extends GraphStage[FanOutShape2[Output, BypassEvent, MessagePart]] {
+    private val in = Inlet[Output]("CommandBypassRouter.in")
+    private val bypass = Outlet[BypassEvent]("CommandBypassRouter.bypass")
+    private val messages = Outlet[MessagePart]("CommandBypassRouter.messages")
+
+    override val shape = new FanOutShape2(in, bypass, messages)
+
+    override def createLogic(attributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+      private var nextBypass: BypassEvent = null
+      private var nextMessage: MessagePart = null
+      private var upstreamFinished = false
+
+      private def dispatch(): Unit = {
+        if ((nextBypass ne null) && isAvailable(bypass)) {
+          val event = nextBypass
+          nextBypass = null
+          push(bypass, event)
+        }
+
+        // Keep bypass delivery ahead of any matching app notification. If the app has canceled its
+        // inbound stream during closing, discard app-only data and continue reading peer control frames.
+        if ((nextBypass eq null) && (nextMessage ne null)) {
+          if (isClosed(messages)) nextMessage = null
+          else if (isAvailable(messages)) {
+            val message = nextMessage
+            nextMessage = null
+            push(messages, message)
+          }
+        }
+
+        if ((nextBypass eq null) && (nextMessage eq null)) {
+          if (upstreamFinished) completeStage()
+          else if (!hasBeenPulled(in) && !isAvailable(in)) tryPull(in)
+        }
+      }
+
+      setHandler(in,
+        new InHandler {
+          override def onPush(): Unit = {
+            grab(in) match {
+              case event: BypassEvent with MessagePart =>
+                nextBypass = event
+                nextMessage = event
+              case event: BypassEvent => nextBypass = event
+              case part: MessagePart  => nextMessage = part
+            }
+            dispatch()
+          }
+
+          override def onUpstreamFinish(): Unit = {
+            upstreamFinished = true
+            dispatch()
+          }
+        })
+
+      setHandler(bypass,
+        new OutHandler {
+          override def onPull(): Unit = dispatch()
+        })
+
+      setHandler(messages,
+        new OutHandler {
+          override def onPull(): Unit = dispatch()
+          override def onDownstreamFinish(cause: Throwable): Unit = dispatch()
+        })
+
+      override def preStart(): Unit = tryPull(in)
+    }
+  }
+
+  private val LegacyBypassMerge = new BypassMerge(cancelMessagesOnPeerClose = false)
+  private val CommandBypassMerge = new BypassMerge(cancelMessagesOnPeerClose = true)
+
+  private final class BypassMerge(cancelMessagesOnPeerClose: Boolean)
+      extends GraphStage[FanInShape2[BypassEvent, AnyRef, AnyRef]] {
     private val bypassIn = Inlet[BypassEvent]("BypassMerge.bypassIn")
     private val messageIn = Inlet[AnyRef]("BypassMerge.messageIn")
     private val messageOut = Outlet[AnyRef]("BypassMerge.messageOut")
@@ -383,7 +506,32 @@ private[http] object WebSocket {
         override def onUpstreamFinish(): Unit =
           if (isClosed(bypassIn) && isClosed(messageIn)) completeStage()
       }
-      setHandler(bypassIn, new PassAlong(bypassIn))
+      if (cancelMessagesOnPeerClose)
+        setHandler(bypassIn,
+          new PassAlong(bypassIn) {
+            private var normalPeerCloseRequestedCancellation = false
+            private var protocolCloseStarted = false
+
+            override def onPush(): Unit = {
+              val event = grab(bypassIn)
+              event match {
+                case close: PeerClosed if !isClosed(messageIn) =>
+                  // The session owns the closing handshake even if the application source remains open.
+                  normalPeerCloseRequestedCancellation = !close.code.exists(Protocol.CloseCodes.isError)
+                  cancel(messageIn)
+                case _: ActivelyCloseWithCode =>
+                  protocolCloseStarted = true
+                case _ =>
+              }
+              emit(messageOut, event, this)
+            }
+
+            override def onUpstreamFinish(): Unit =
+              // Delayed application cancellation does not deliver another upstream-finish event.
+              if (normalPeerCloseRequestedCancellation && !protocolCloseStarted) complete(messageOut)
+              else super.onUpstreamFinish()
+          })
+      else setHandler(bypassIn, new PassAlong(bypassIn))
       setHandler(messageIn, new PassAlong(messageIn))
 
       setHandler(messageOut, eagerTerminateOutput)
@@ -395,8 +543,11 @@ private[http] object WebSocket {
     }
   }
 
-  private case object LiftCompletions extends GraphStage[FlowShape[FrameStart, AnyRef]] {
-    private val in = Inlet[FrameStart]("LiftCompletions.in")
+  private val LiftRenderedCompletions = new LiftCompletions[FrameStart]
+  private val LiftCommandCompletions = new LiftCompletions[FrameOutHandler.Input]
+
+  private final class LiftCompletions[T <: AnyRef] extends GraphStage[FlowShape[T, AnyRef]] {
+    private val in = Inlet[T]("LiftCompletions.in")
     private val out = Outlet[AnyRef]("LiftCompletions.out")
 
     override def initialAttributes = Attributes.name("LiftCompletions")
