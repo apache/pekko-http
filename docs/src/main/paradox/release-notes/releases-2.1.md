@@ -60,6 +60,20 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A received field with an ill-formed language tag still falls back to `RawHeader`, but can now log an
   illegal-header warning when `pekko.http.parsing.illegal-header-warnings` is enabled (the default).
 
+* HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
+  This happens before routing and does not require a directive or setting. Client request construction is unchanged;
+  supply an entity with the media type of the query instead of using an untyped request. See the
+  @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
+
+* Constructing `Accept-Query` now throws `IllegalArgumentException` if any media parameter name cannot be
+  represented as a Structured Field key, if names are duplicated ignoring case, or if a parameter value is not
+  printable ASCII. This applies to Scala construction and Java `AcceptQuery.create`; their signatures are unchanged.
+
+* The `conditional` directive now honors wildcard `If-Match` when `Last-Modified` is the only supplied
+  validator for an existing representation. A lower-priority `If-Unmodified-Since` no longer rejects
+  those requests on its own. This affects `PUT` and other non-`QUERY` routes that use the directive;
+  any remaining preconditions still apply.
+
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
   `HttpCookie.partitioned` field instead of the generic `extension` field. If your code detects
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`

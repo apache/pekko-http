@@ -13,20 +13,23 @@
 
 package org.apache.pekko.http.scaladsl.server.directives
 
+import java.util.concurrent.atomic.AtomicInteger
+
 import scala.concurrent.Future
 import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.http.caching.scaladsl.{ CachingSettings, LfuCacheSettings }
 import pekko.http.impl.util._
-import pekko.http.scaladsl.model.{ HttpResponse, Uri }
-import pekko.http.scaladsl.model.HttpMethods.GET
+import pekko.http.scaladsl.model.{ ContentType, ContentTypes, HttpEntity, HttpRequest, HttpResponse, Uri }
+import pekko.http.scaladsl.model.HttpMethods.{ GET, QUERY }
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.model.headers.CacheDirectives._
 import pekko.http.scaladsl.server.{ ExceptionHandler, RequestContext, RouteResult }
 import pekko.http.scaladsl.server.Directives._
 import pekko.http.scaladsl.testkit.ScalatestRouteTest
 import pekko.testkit._
+import pekko.util.ByteString
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -118,6 +121,34 @@ class CachingDirectivesSpec extends AnyWordSpec with Matchers with ScalatestRout
         fetch() shouldBe cached
         reads.get() shouldBe 3
       } finally binding.terminate(timeout).awaitResult(timeout + timeout)
+    }
+
+    "key opted-in QUERY results by target, payload and declared media type" in {
+      type Key = (Uri, ContentType, ByteString)
+      val keyer: PartialFunction[RequestContext, Key] =
+        Function.unlift { ctx =>
+          ctx.request match {
+            case HttpRequest(QUERY, uri, _, HttpEntity.Strict(contentType, data), _) =>
+              Some((uri, contentType, data))
+            case _ => None
+          }
+        }
+      val misses = new AtomicInteger
+      val cachedResults = routeCache[Key]
+      val route = query {
+        cache(cachedResults, keyer) {
+          complete(misses.incrementAndGet().toString)
+        }
+      }
+      val original = HttpRequest(QUERY, entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "team=blue"))
+      val differentBody = original.withEntity(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "team=green"))
+      val differentType =
+        original.withEntity(HttpEntity(ContentTypes.`application/octet-stream`, ByteString("team=blue")))
+      original                   ~> route ~> check { responseAs[String] shouldEqual "1" }
+      original                   ~> route ~> check { responseAs[String] shouldEqual "1" }
+      differentBody              ~> route ~> check { responseAs[String] shouldEqual "2" }
+      differentType              ~> route ~> check { responseAs[String] shouldEqual "3" }
+      original.withUri("/other") ~> route ~> check { responseAs[String] shouldEqual "4" }
     }
 
     "be transparent to exceptions thrown from its inner route" in {

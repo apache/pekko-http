@@ -178,7 +178,8 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
             trigger.tryFailure(OneHundredContinueError)
             true
         }
-      val start = ResponseStart(statusCode, protocol, attributes, headers, createEntity, close)
+      val start = ResponseStart(statusCode, protocol, attributes, headerParser.parseResponseFields(headers).toList,
+        createEntity, close)
       if (defer) pendingResetContentResponse = Some(start)
       else emit(start)
     }

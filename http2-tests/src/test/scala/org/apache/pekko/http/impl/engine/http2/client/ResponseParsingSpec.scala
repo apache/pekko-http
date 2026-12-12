@@ -30,6 +30,7 @@ import pekko.http.impl.engine.http2.hpack.HeaderDecompression
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.model._
+import pekko.http.scaladsl.model.headers.`Accept-Query`
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
@@ -40,7 +41,7 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
 
     def parse(keyValuePairs: Seq[(String, String)], endStream: Boolean = true): Try[HttpResponse] = {
       val settings = ClientConnectionSettings(system)
-      val headerParser = HttpHeaderParser(settings.parserSettings, log)
+      val headerParser = HttpHeaderParser.forResponse(settings.parserSettings, log)
       val encoder = new HPackEncodingSupport {}
       val frame =
         HeadersFrame(1, endStream = endStream, endHeaders = true, encoder.encodeHeaderPairs(keyValuePairs), None)
@@ -71,6 +72,19 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
       val response = parse(Seq(":status" -> "200", "x-a" -> "v")).get
       response.status should ===(StatusCodes.OK)
       response.headers.map(h => h.lowercaseName -> h.value) should contain("x-a" -> "v")
+    }
+
+    "combine Accept-Query response field lines in order" in {
+      val response = parse(Seq(
+        ":status" -> "200",
+        "accept-query" -> "application/json",
+        "x-example" -> "preserved",
+        "accept-query" -> "\"text/xml\", application/*")).get
+      response.header[`Accept-Query`] shouldBe Some(
+        `Accept-Query`(MediaTypes.`application/json`, MediaTypes.`text/xml`, MediaRanges.`application/*`))
+      response.headers.map(h => h.lowercaseName -> h.value) shouldEqual Seq(
+        "accept-query" -> "application/json, text/xml, application/*",
+        "x-example" -> "preserved")
     }
 
     "decode non-ASCII octets in a header value as the HTTP/1.1 parser does" in {

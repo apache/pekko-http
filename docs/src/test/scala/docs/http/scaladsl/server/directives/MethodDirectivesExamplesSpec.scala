@@ -15,6 +15,7 @@ package docs.http.scaladsl.server.directives
 
 import org.apache.pekko
 import pekko.http.scaladsl.model._
+import pekko.http.scaladsl.model.headers.{ Accept, `Accept-Query`, Allow, `Content-Location`, Location }
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.server.RoutingSpec
 import docs.CompileOnlySpec
@@ -103,10 +104,131 @@ class MethodDirectivesExamplesSpec extends RoutingSpec with CompileOnlySpec {
     val route = query { complete("This is a QUERY request.") }
 
     // tests:
-    HttpRequest(method = HttpMethods.QUERY, uri = "/") ~> route ~> check {
+    HttpRequest(method = HttpMethods.QUERY, uri = "/", entity = HttpEntity("query content")) ~> route ~> check {
       responseAs[String] shouldEqual "This is a QUERY request."
     }
     // #query-method
+  }
+
+  "query-media-negotiation" in {
+    val supported = MediaTypes.`application/x-www-form-urlencoded`
+    val advertised = `Accept-Query`(MediaRange(supported))
+    val route = Route.seal(query {
+      extractRequestEntity { incoming =>
+        if (incoming.contentType.mediaType != supported)
+          complete(HttpResponse(StatusCodes.UnsupportedMediaType, headers = List(advertised)))
+        else
+          formField("topic") {
+            case "books" => complete("books")
+            case _       => complete(StatusCodes.UnprocessableContent)
+          }
+      }
+    })
+
+    def request(entity: RequestEntity): HttpRequest =
+      HttpRequest(method = HttpMethods.QUERY, uri = "/search", entity = entity)
+
+    request(HttpEntity(ContentTypes.`application/json`, """{"topic":"books"}""")) ~> route ~> check {
+      status shouldEqual StatusCodes.UnsupportedMediaType
+      header[`Accept-Query`] shouldEqual Some(advertised)
+    }
+    request(FormData("limit" -> "10").toEntity) ~> route ~> check {
+      status shouldEqual StatusCodes.BadRequest
+    }
+    val formContentType = FormData("topic" -> "books").toEntity.contentType
+    request(HttpEntity(formContentType, pekko.util.ByteString("""{"topic":"books"}"""))) ~> route ~> check {
+      status shouldEqual StatusCodes.BadRequest
+    }
+    request(FormData("topic" -> "unknown").toEntity) ~> route ~> check {
+      status shouldEqual StatusCodes.UnprocessableContent
+    }
+    val valid = request(FormData("topic" -> "books").toEntity)
+    valid.addHeader(Accept(MediaRange(MediaTypes.`application/json`))) ~> route ~> check {
+      status shouldEqual StatusCodes.NotAcceptable
+    }
+    valid ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "books"
+    }
+  }
+
+  "query-options-and-head-discovery" in {
+    import HttpMethods._
+    val advertised = `Accept-Query`(MediaTypes.`application/x-www-form-urlencoded`)
+    val supported = Allow(OPTIONS, HEAD, QUERY)
+    val route = path("search") {
+      concat(
+        options { respondWithHeader(supported) { complete(StatusCodes.OK) } },
+        head { respondWithHeader(advertised) { complete(HttpResponse(StatusCodes.OK)) } },
+        query { complete("books") })
+    }
+
+    Options("/search") ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      header[Allow] shouldEqual Some(supported)
+    }
+    Head("/search?topic=books") ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      header[`Accept-Query`] shouldEqual Some(advertised)
+      response.entity shouldEqual HttpEntity.Empty
+    }
+  }
+
+  "query-result-locations" in {
+    val result = Uri("/results/books")
+    val equivalent = Uri("/queries/books")
+    val route = concat(
+      path("search") {
+        query {
+          formField("topic") {
+            case "books" =>
+              complete(HttpResponse(headers = List(`Content-Location`(result), Location(equivalent)),
+                entity = HttpEntity("books")))
+            case _ => complete(StatusCodes.UnprocessableContent)
+          }
+        }
+      },
+      get {
+        concat(
+          path("results" / "books") { complete("books") },
+          path("queries" / "books") { complete("books") })
+      })
+
+    HttpRequest(method = HttpMethods.QUERY, uri = "/search", entity = FormData("topic" -> "books").toEntity) ~>
+    route                                                                                                    ~> check {
+      status shouldEqual StatusCodes.OK
+      header[`Content-Location`] shouldEqual Some(`Content-Location`(result))
+      header[Location] shouldEqual Some(Location(equivalent))
+      responseAs[String] shouldEqual "books"
+    }
+    Get(result) ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "books"
+    }
+    Get(equivalent) ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "books"
+    }
+  }
+
+  "query-redirect-locations" in {
+    val target = Uri("/new-search")
+    val equivalent = Uri("/queries/books")
+    val redirects: Seq[(StatusCodes.Redirection, Uri)] = Seq(
+      StatusCodes.MovedPermanently -> target,
+      StatusCodes.Found -> target,
+      StatusCodes.TemporaryRedirect -> target,
+      StatusCodes.PermanentRedirect -> target,
+      StatusCodes.SeeOther -> equivalent)
+    val request =
+      HttpRequest(method = HttpMethods.QUERY, uri = "/search", entity = FormData("topic" -> "books").toEntity)
+
+    for ((code, destination) <- redirects) {
+      request ~> query { redirect(destination, code) } ~> check {
+        status shouldEqual code
+        header[Location] shouldEqual Some(Location(destination))
+      }
+    }
   }
 
   "method-example" in {
