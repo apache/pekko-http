@@ -57,9 +57,83 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
     pekko.http.server.http2.log-frames = on
   """) {
 
+  private def withWireClient(port: Int)(test: Http2FrameHpackSupport => Unit): Unit = {
+    import FrameEvent.{ SettingsAckFrame, SettingsFrame }
+    import pekko.stream.testkit.TestPublisher
+
+    val output = TestPublisher.probe[ByteString]()
+    val input = Http2FrameProbe()
+    Source.fromPublisher(output).via(Tcp(system).outgoingConnection("127.0.0.1", port)).runWith(input.sink)
+    val wire = new Http2FrameHpackSupport {
+      override def frameProbeDelegate: Http2FrameProbe = input
+      override def sendBytes(bytes: ByteString): Unit = { output.sendNext(bytes); () }
+    }
+    try {
+      wire.sendBytes(Http2Protocol.ClientConnectionPreface)
+      wire.sendFrame(SettingsFrame(Nil))
+      val settings = wire.expectSETTINGS()
+      wire.expectSettingsAck()
+      wire.sendFrame(SettingsAckFrame(settings.settings))
+      test(wire)
+    } finally {
+      output.sendComplete()
+      input.plainDataProbe.cancel()
+    }
+  }
+
   "An HTTP server with PriorKnowledge" should {
     val binding = Http().newServerAt("127.0.0.1", 0).bind(_ =>
       Future.successful(HttpResponse(status = StatusCodes.ImATeapot))).futureValue
+
+    "finish a graceful client GOAWAY over TCP without an active request" in {
+      import FrameEvent.GoAwayFrame
+      import Http2Protocol.ErrorCode
+
+      withWireClient(binding.localAddress.getPort) { wire =>
+        wire.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+        wire.expectGOAWAY() shouldBe ((0, ErrorCode.NO_ERROR))
+        wire.expectComplete()
+      }
+    }
+
+    "finish an admitted POST over TCP after the client starts graceful shutdown" in {
+      import scala.concurrent.Promise
+      import FrameEvent.{ GoAwayFrame, HeadersFrame, WindowUpdateFrame }
+      import Http2Protocol.ErrorCode
+      import pekko.http.scaladsl.model.HttpMethods
+      import system.dispatcher
+
+      val admitted = Promise[HttpRequest]()
+      val server = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        val _ = admitted.trySuccess(request)
+        request.entity.toStrict(5.seconds).map(entity => HttpResponse(entity = "echo:" + entity.data.utf8String))
+      }.futureValue
+      try {
+        val port = server.localAddress.getPort
+        withWireClient(port) { wire =>
+          wire.sendRequestHEADERS(1, HttpRequest(HttpMethods.POST, s"http://127.0.0.1:$port/upload"), endStream = false)
+          admitted.future.futureValue.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+          // Zero describes streams initiated by the server, not the POST already admitted by its handler.
+          wire.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          wire.expectGOAWAY() shouldBe ((1, ErrorCode.NO_ERROR))
+          wire.sendDATA(1, endStream = true, ByteString("upload"))
+
+          @scala.annotation.tailrec
+          def nextResponseHeaders(): HeadersFrame = wire.expect[FrameEvent]() match {
+            case _: WindowUpdateFrame  => nextResponseHeaders()
+            case headers: HeadersFrame => headers
+            case other                 => fail(s"Expected response HEADERS, got $other")
+          }
+          val response = nextResponseHeaders()
+          response.streamId shouldBe 1
+          response.endStream shouldBe false
+          wire.decodeHeaders(response.headerBlockFragment) should contain(":status" -> "200")
+          wire.expectDATA(1, endStream = true, ByteString("echo:upload"))
+          wire.expectComplete()
+        }
+      } finally server.unbind().futureValue
+    }
 
     "respond to cleartext HTTP/1.1 requests with cleartext HTTP/1.1" in {
       val (host, port) = (binding.localAddress.getHostName, binding.localAddress.getPort)
