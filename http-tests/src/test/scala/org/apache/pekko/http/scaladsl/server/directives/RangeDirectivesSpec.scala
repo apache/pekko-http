@@ -297,6 +297,19 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "return an unsatisfied range with length zero over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val request = Get().withHeaders(RawHeader("Range", "bytes=1-2"))
+      val route = withRangeSupport { complete(HttpResponse(entity = HttpEntity.Empty)) }
+
+      request ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual RangeNotSatisfiable
+        // RFC 9110 sections 14.4 and 15.5.17: this is the complete representation length, not the requested offset.
+        headers.filter(_.is("content-range")).map(_.value) shouldEqual List("bytes */0")
+      }
+    }
+
     for ((kind, entity, length) <- Seq[(String, ResponseEntity, Option[Long])](
         ("unknown", HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("abc"))), None),
         ("known zero", HttpEntity.Empty, Some(0L)),
