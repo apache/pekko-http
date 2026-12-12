@@ -89,7 +89,7 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
         }
 
         "fail when file cannot be written" in {
-          val path = new MockFailingWritePath
+          val path = new MockFileChannelPath
 
           val route =
             storeUploadedFile("fieldName", _ => path.toFile) { (info, tmpFile) =>
@@ -167,7 +167,7 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
         }
 
         "fail when file cannot be written" in {
-          val path = new MockFailingWritePath
+          val path = new MockFileChannelPath
 
           val route =
             storeUploadedFiles("fieldName", _ => path.toFile) { infos =>
@@ -621,8 +621,8 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
     Source.fromIterator(() => input.grouped(10000).map(ByteString(_)))
 }
 
-/** Mock Path implementation that allows to create a FileChannel that fails writes */
-class MockFailingWritePath extends java.nio.file.Path { selfPath =>
+/** Test Path whose default channel fails writes. Override the factory to observe real file I/O. */
+class MockFileChannelPath extends java.nio.file.Path { selfPath =>
   import java.{ lang, util }
   import java.net.URI
   import java.nio.{ ByteBuffer, MappedByteBuffer }
@@ -643,6 +643,27 @@ class MockFailingWritePath extends java.nio.file.Path { selfPath =>
   }
   import java.nio.file.attribute.{ BasicFileAttributes, FileAttribute, FileAttributeView, UserPrincipalLookupService }
   import java.nio.file.spi.FileSystemProvider
+
+  protected def openFileChannel(options: util.Set[? <: OpenOption], attrs: Seq[FileAttribute[?]]): FileChannel =
+    new FileChannel {
+      override def read(dst: ByteBuffer): Int = ???
+      override def read(dsts: Array[ByteBuffer], offset: Int, length: Int): Long = ???
+      override def write(src: ByteBuffer): Int = throw new RuntimeException
+      override def write(srcs: Array[ByteBuffer], offset: Int, length: Int): Long = throw new RuntimeException
+      override def position(): Long = ???
+      override def position(newPosition: Long): FileChannel = ???
+      override def size(): Long = ???
+      override def truncate(size: Long): FileChannel = ???
+      override def force(metaData: Boolean): Unit = ???
+      override def transferTo(position: Long, count: Long, target: WritableByteChannel): Long = ???
+      override def transferFrom(src: ReadableByteChannel, position: Long, count: Long): Long = ???
+      override def read(dst: ByteBuffer, position: Long): Int = ???
+      override def write(src: ByteBuffer, position: Long): Int = ???
+      override def map(mode: FileChannel.MapMode, position: Long, size: Long): MappedByteBuffer = ???
+      override def lock(position: Long, size: Long, shared: Boolean): FileLock = ???
+      override def tryLock(position: Long, size: Long, shared: Boolean): FileLock = ???
+      override def implCloseChannel(): Unit = throw new RuntimeException
+    }
 
   override def getFileSystem: FileSystem =
     new FileSystem {
@@ -672,25 +693,7 @@ class MockFailingWritePath extends java.nio.file.Path { selfPath =>
         override def setAttribute(path: Path, attribute: String, value: Any, options: LinkOption*): Unit = ???
         override def newFileChannel(
             path: Path, options: util.Set[? <: OpenOption], attrs: FileAttribute[?]*): FileChannel =
-          new FileChannel {
-            override def read(dst: ByteBuffer): Int = ???
-            override def read(dsts: Array[ByteBuffer], offset: Int, length: Int): Long = ???
-            override def write(src: ByteBuffer): Int = throw new RuntimeException
-            override def write(srcs: Array[ByteBuffer], offset: Int, length: Int): Long = throw new RuntimeException
-            override def position(): Long = ???
-            override def position(newPosition: Long): FileChannel = ???
-            override def size(): Long = ???
-            override def truncate(size: Long): FileChannel = ???
-            override def force(metaData: Boolean): Unit = ???
-            override def transferTo(position: Long, count: Long, target: WritableByteChannel): Long = ???
-            override def transferFrom(src: ReadableByteChannel, position: Long, count: Long): Long = ???
-            override def read(dst: ByteBuffer, position: Long): Int = ???
-            override def write(src: ByteBuffer, position: Long): Int = ???
-            override def map(mode: FileChannel.MapMode, position: Long, size: Long): MappedByteBuffer = ???
-            override def lock(position: Long, size: Long, shared: Boolean): FileLock = ???
-            override def tryLock(position: Long, size: Long, shared: Boolean): FileLock = ???
-            override def implCloseChannel(): Unit = throw new RuntimeException
-          }
+          selfPath.openFileChannel(options, attrs)
       }
       override def close(): Unit = ???
       override def isOpen: Boolean = ???
