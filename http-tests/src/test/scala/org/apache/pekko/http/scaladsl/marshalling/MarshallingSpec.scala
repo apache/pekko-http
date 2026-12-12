@@ -15,15 +15,11 @@ package org.apache.pekko.http.scaladsl.marshalling
 
 import java.nio.charset.StandardCharsets
 
-import scala.collection.immutable
 import scala.collection.immutable.ListMap
-import scala.concurrent.Await
-import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.impl.util._
-import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpCharsets._
@@ -148,16 +144,10 @@ class MarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll w
           HttpResponse(entity = HttpEntity(ct, ByteString(version))))
       }
       implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(fixed("A"), fixed("a"))
-      val http = Http()
-      val binding =
-        Await.result(http.newServerAt("127.0.0.1", 0).bind(req => Marshal(()).toResponseFor(req)), 5.seconds)
-      try {
-        val request = HttpRequest(uri = s"http://127.0.0.1:${binding.localAddress.getPort}/",
-          headers = RawHeader("Accept", "application/vnd.example; version=a") :: Nil)
-        val entity = Await.result(http.singleRequest(request).flatMap(_.entity.toStrict(5.seconds)), 10.seconds)
-        entity.contentType.mediaType.params shouldBe Map("version" -> "a")
-        entity.data shouldBe ByteString("a")
-      } finally Await.result(binding.unbind(), 5.seconds)
+      val request = HttpRequest().withHeaders(Accept(MediaRange(vendor.withParams(Map("version" -> "a")))))
+      val entity = marshalToResponse((), request).entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.mediaType.params shouldBe Map("version" -> "a")
+      entity.data shouldBe ByteString("a")
     }
 
     "keep the winning open-charset media type and the negotiated charset" in {
