@@ -390,6 +390,23 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         }
       }
 
+      "distinguish an unregistered extension method from the same method registered by the server" in {
+        val fields = Vector(
+          ":method" -> "SYNC",
+          ":scheme" -> "https",
+          ":authority" -> "example.com:8443",
+          ":path" -> "/catalog?view=compact")
+        val settings = ServerSettings(system)
+        val unregistered = parse(fields, Source.empty, Attributes.none, Uri.ParsingMode.Relaxed, settings)
+        unregistered shouldBe RequestParsing.MethodNotImplemented(1)
+
+        val sync = HttpMethod.custom("SYNC")
+        val registered = settings.withParserSettings(settings.parserSettings.withCustomMethods(sync))
+        val request = parseExpectOk(fields, settings = registered)
+        request.method shouldBe sync
+        request.uri.toString shouldBe "https://example.com:8443/catalog?view=compact"
+      }
+
       "parse the standard QUERY method without custom registration" in {
         val request = parseExpectOk(
           keyValuePairs = Vector(
