@@ -27,11 +27,16 @@ import com.typesafe.config.Config
 import org.apache.pekko
 import pekko.actor.Cancellable
 import pekko.event.LoggingAdapter
-import FrameEvent.{ GoAwayFrame, PingFrame }
-import Http2Protocol.{ ErrorCode, FrameType }
-import pekko.http.scaladsl.model.{ HttpProtocols, HttpRequest, HttpResponse }
+import FrameEvent.{ GoAwayFrame, HeadersFrame, PingFrame, Setting, SettingsAckFrame, SettingsFrame }
+import Http2Protocol.{ ErrorCode, FrameType, SettingIdentifier }
+import pekko.http.impl.engine.http2.framing.{ FrameRenderer, Http2FrameParsing }
+import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocols, HttpRequest, HttpResponse, Uri }
+import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.settings.ServerSettings
+import pekko.stream.impl.io.ByteStringParser.ByteReader
+import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.testkit.ExplicitlyTriggeredScheduler
+import pekko.util.ByteString
 
 object Http2PingSchedulingSpec {
   // Delay execution, not the clock: fixed-rate tasks accumulate while fixed-delay
@@ -40,14 +45,22 @@ object Http2PingSchedulingSpec {
   final class PausedScheduler(config: Config, log: LoggingAdapter, threadFactory: ThreadFactory)
       extends ExplicitlyTriggeredScheduler(config, log, threadFactory) {
     private val pending = new ConcurrentLinkedQueue[Runnable]()
+    private val singleDelays = new ConcurrentLinkedQueue[FiniteDuration]()
+
+    def sawSingleDelay(delay: FiniteDuration): Boolean = singleDelays.contains(delay)
+
+    def countSingleDelay(delay: FiniteDuration): Int = singleDelays.toArray().count(_ == delay)
 
     override def schedule(initialDelay: FiniteDuration, interval: FiniteDuration, runnable: Runnable)(
         implicit executor: ExecutionContext): Cancellable =
       super.schedule(initialDelay, interval, () => { pending.add(runnable); () })
 
     override def scheduleOnce(delay: FiniteDuration, runnable: Runnable)(
-        implicit executor: ExecutionContext): Cancellable =
-      super.scheduleOnce(delay, () => { pending.add(runnable); () })
+        implicit executor: ExecutionContext): Cancellable = {
+      val scheduled = super.scheduleOnce(delay, () => { pending.add(runnable); () })
+      singleDelays.add(delay)
+      scheduled
+    }
 
     def resumePending(): Unit = {
       var next = pending.poll()
@@ -155,5 +168,336 @@ class Http2PingSchedulingSpec extends Http2SpecWithMaterializer("""
         } finally scheduler.resumePending()
       })
 
+  }
+
+  "HTTP/2 graceful shutdown advisory" should {
+    def scheduler: Http2PingSchedulingSpec.PausedScheduler =
+      system.scheduler.asInstanceOf[Http2PingSchedulingSpec.PausedScheduler]
+
+    def expectIdleFinalGoAway(network: Http2FrameProbe): Unit = {
+      val payload = network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0)
+      val goAway = Http2FrameParsing.parseFrame(FrameType.GOAWAY, ByteFlag.Zero, 0, new ByteReader(payload),
+        system.log).asInstanceOf[GoAwayFrame]
+      goAway.lastStreamId shouldBe 0
+      goAway.errorCode shouldBe ErrorCode.NO_ERROR
+    }
+
+    abstract class AdvisorySetup extends TestSetup with RequestResponseProbes {
+      // The base fixture has already read the server's initial SETTINGS.
+      network.sendFrame(SettingsAckFrame(Nil))
+
+      def advisoryTimeout: FiniteDuration = 2.seconds
+
+      override def settings: ServerSettings =
+        ServerSettings(s"pekko.http.server.http2.graceful-shutdown-advisory-timeout = ${advisoryTimeout.toMillis}ms")
+          .withServerHeader(None)
+
+      def expectAdvisory(): PingFrame = {
+        network.expectGOAWAY(Int.MaxValue)._2 shouldBe ErrorCode.NO_ERROR
+        val ping = network.expect[PingFrame]()
+        ping.ack shouldBe false
+        ping.data should not be ConfigurablePing.Ping.data
+        ping
+      }
+
+      def sendGet(streamId: Int, path: String): Unit =
+        network.sendHEADERS(streamId, endStream = true,
+          Seq(
+            RawHeader(":method", "GET"),
+            RawHeader(":scheme", "http"),
+            RawHeader(":authority", "example.test"),
+            RawHeader(":path", path)))
+
+      def expectGet(path: String): Unit = {
+        val request = user.expectRequest()
+        request.method shouldBe HttpMethods.GET
+        request.uri shouldBe Uri(s"http://example.test$path")
+      }
+    }
+
+    "let a request already in flight reach the application before fixing the final boundary".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        sendGet(1, "/before")
+        expectGet("/before")
+        val terminated = serverTerminator.terminate(1.minute)
+        val ping = expectAdvisory()
+
+        // The second request models HEADERS already sent before the client received the advisory.
+        sendGet(3, "/in-flight")
+        expectGet("/in-flight")
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":status" -> "200")
+
+        network.sendFrame(ping.copy(ack = true))
+        network.expectGOAWAY(3)._2 shouldBe ErrorCode.NO_ERROR
+        terminated.isCompleted shouldBe false
+        user.emitResponse(3, HttpResponse(entity = "finished"))
+        network.expectDecodedHEADERS(3, endStream = false)
+        network.expectDATA(3, endStream = true, ByteString("finished"))
+        network.expectComplete()
+        terminated.futureValue
+      })
+
+    "exclude a capacity-refused request from the final boundary" in {
+      StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetupWithoutHandshake with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val defaults = super.settings
+            defaults.withHttp2Settings(defaults.http2Settings
+              .withMaxConcurrentStreams(1)
+              .withGracefulShutdownAdvisoryTimeout(2.seconds))
+          }
+        }
+        import setup._
+
+        def requestFrame(streamId: Int, path: String): ByteString = {
+          val headerBlock = network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "http",
+            ":authority" -> "example.test",
+            ":path" -> path))
+          FrameRenderer.render(HeadersFrame(streamId, endStream = true, endHeaders = true, headerBlock, None))
+        }
+
+        try {
+          // A client can send requests with its preface before it learns the server's limit (RFC 9113 section 3.4).
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)) ++
+            requestFrame(1, "/admitted") ++ requestFrame(3, "/in-flight"))
+          val serverSettings = network.expectSETTINGS()
+          serverSettings.settings should contain(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1))
+          network.expectSettingsAck()
+          network.sendFrame(SettingsAckFrame(Nil))
+
+          val request = user.expectRequest()
+          request.method shouldBe HttpMethods.GET
+          request.uri shouldBe Uri("http://example.test/admitted")
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          user.requestIn.request(1)
+
+          val terminated = serverTerminator.terminate(1.minute)
+          network.expectGOAWAY(Int.MaxValue)._2 shouldBe ErrorCode.NO_ERROR
+          val ping = network.expect[PingFrame]()
+          ping.ack shouldBe false
+          network.sendFrame(ping.copy(ack = true))
+
+          val finalGoAway = new ByteReader(network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0))
+          finalGoAway.readIntBE() shouldBe 1
+          finalGoAway.readIntBE() shouldBe ErrorCode.NO_ERROR.id
+          terminated.isCompleted shouldBe false
+
+          user.emitResponse(1, HttpResponse(entity = "finished"))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "200")
+          network.expectDATA(1, endStream = true, ByteString("finished"))
+          expectGracefulCompletion()
+          terminated.futureValue
+        } finally {
+          network.fromNet.sendComplete()
+          network.toNet.cancel()
+        }
+      }
+    }
+
+    "leave an idle connection open until the shutdown PING is acknowledged, using only one advisory timer"
+      .inAssertAllStagesStopped(new AdvisorySetup {
+        override def settings: ServerSettings = {
+          val defaults = ServerSettings(system).withServerHeader(None)
+          defaults.withHttp2Settings(defaults.http2Settings.withGracefulShutdownAdvisoryTimeout(advisoryTimeout))
+        }
+
+        val timersBefore = scheduler.countSingleDelay(2.seconds)
+        val terminated = serverTerminator.terminate(1.minute)
+        val ping = expectAdvisory()
+        scheduler.countSingleDelay(2.seconds) shouldBe timersBefore + 1
+        (serverTerminator.terminate(30.seconds) should be).theSameInstanceAs(terminated)
+        (serverTerminator.terminate(2.minutes) should be).theSameInstanceAs(terminated)
+        terminated.isCompleted shouldBe false
+
+        network.sendFrame(ping.copy(ack = true))
+        expectIdleFinalGoAway(network)
+        network.expectComplete()
+        terminated.futureValue
+      })
+
+    "finish the advisory on timeout and ignore a late shutdown acknowledgment".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        sendGet(1, "/stream")
+        expectGet("/stream")
+        val terminated = serverTerminator.terminate(1.minute)
+        val ping = expectAdvisory()
+
+        try {
+          scheduler.timePasses(2.seconds)
+          scheduler.resumePending()
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // The timed-out connection can still receive a request that was in flight before the advisory.
+          sendGet(3, "/arrived-after-the-boundary")
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          network.sendFrame(ping.copy(ack = true))
+          // Fence the late ACK with a peer PING so the response is sent only after the ACK was processed.
+          val peerPing = PingFrame(ack = false, ByteString("late-ack"))
+          network.sendFrame(peerPing)
+          network.expect[PingFrame]() shouldBe peerPing.copy(ack = true)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":status" -> "200")
+          network.expectComplete()
+          terminated.futureValue
+        } finally scheduler.resumePending()
+      })
+
+    "keep the advisory open when an outstanding keepalive ping is acknowledged".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        override def settings: ServerSettings = {
+          val defaults = super.settings
+          defaults.withHttp2Settings(defaults.http2Settings.withPingInterval(1.second))
+        }
+
+        sendGet(1, "/before-keepalive")
+        expectGet("/before-keepalive")
+        try {
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          val keepalive = network.expect[PingFrame]()
+          keepalive shouldBe ConfigurablePing.Ping
+
+          val terminated = serverTerminator.terminate(1.minute)
+          val advisory = expectAdvisory()
+          network.sendFrame(keepalive.copy(ack = true))
+          sendGet(3, "/already-in-flight")
+          expectGet("/already-in-flight")
+
+          network.sendFrame(advisory.copy(ack = true))
+          network.expectGOAWAY(3)._2 shouldBe ErrorCode.NO_ERROR
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1, endStream = true)
+          user.emitResponse(3, HttpResponse())
+          network.expectDecodedHEADERS(3, endStream = true)
+          network.expectComplete()
+          terminated.futureValue
+        } finally scheduler.resumePending()
+      })
+
+    "keep the final retry boundary when a keepalive deadline expires before shutdown".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(1.second))
+
+        sendGet(1, "/accepted")
+        expectGet("/accepted")
+        user.requestIn.request(1)
+        try {
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          network.expectFrame(FrameType.PING, ByteFlag.Zero, 0, ConfigurablePing.Ping.data)
+          // The return path delays a valid acknowledgment and a request already sent by the peer.
+          val headers = network.encodeHeaderPairs(Seq(
+            ":method" -> "GET", ":scheme" -> "http", ":authority" -> "example.test", ":path" -> "/in-flight"))
+          val inTransit = FrameRenderer.render(ConfigurablePing.Ping.copy(ack = true)) ++
+            FrameRenderer.render(HeadersFrame(3, endStream = true, endHeaders = true, headers, None))
+          val deadline = 1.second.fromNow
+          awaitAssert { deadline.isOverdue() shouldBe true }
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          val goAway = network.expect[GoAwayFrame]()
+          goAway.lastStreamId shouldBe 1
+          goAway.errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          network.sendBytes(inTransit)
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse(entity = "accepted"))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "200")
+          network.expectDATA(1, endStream = true, ByteString("accepted"))
+          val terminated = serverTerminator.terminate(10.seconds)
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          expectGracefulCompletion()
+          terminated.futureValue
+        } finally scheduler.resumePending()
+      })
+
+    "use the last admitted stream ID when keepalive expires during the advisory".inAssertAllStagesStopped(
+      new AdvisorySetup {
+        override def advisoryTimeout: FiniteDuration = 10.seconds
+
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withPingInterval(1.second).withPingTimeout(1.second))
+
+        sendGet(1, "/in-flight")
+        expectGet("/in-flight")
+        try {
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+          network.expectFrame(FrameType.PING, ByteFlag.Zero, 0, ConfigurablePing.Ping.data)
+          val keepaliveDeadline = 1.second.fromNow
+
+          val terminated = serverTerminator.terminate(1.minute)
+          expectAdvisory()
+          terminated.isCompleted shouldBe false
+
+          // Fence on the real monotonic clock before delivering the next keepalive tick.
+          // Neither PING is acknowledged, and the advisory timer has not run.
+          awaitAssert { keepaliveDeadline.isOverdue() shouldBe true }
+          scheduler.timePasses(1.second)
+          scheduler.resumePending()
+
+          val payload = new ByteReader(network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0))
+          payload.readIntBE() shouldBe 1
+          payload.readIntBE() shouldBe ErrorCode.PROTOCOL_ERROR.id
+        } finally scheduler.resumePending()
+      })
+
+    "send the final boundary immediately if the initial hard deadline is no larger than the advisory"
+      .inAssertAllStagesStopped(new AdvisorySetup {
+        sendGet(1, "/finish-before-deadline")
+        expectGet("/finish-before-deadline")
+        val terminated = serverTerminator.terminate(2.seconds)
+        network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain((":status", "200"))
+        network.expectComplete()
+        terminated.futureValue
+      })
+
+    "send the final boundary before a later shorter hard deadline ends an age-triggered shutdown"
+      .inAssertAllStagesStopped(
+        new AdvisorySetup {
+          // Only advance the scheduler's virtual clock; leave ample real time for the new deadline callback.
+          override def advisoryTimeout: FiniteDuration = 30.seconds
+
+          override def settings: ServerSettings = {
+            val defaults = super.settings
+            defaults.withHttp2Settings(defaults.http2Settings.withMaxConnectionAge(537.millis)
+              .withMaxConnectionAgeJitter(0)
+              .withMaxConnectionAgeGrace(Duration.Inf))
+          }
+
+          sendGet(1, "/still-in-flight")
+          expectGet("/still-in-flight")
+          try {
+            scheduler.timePasses(537.millis)
+            scheduler.resumePending()
+            expectAdvisory()
+
+            val shorterDeadline = 123.millis
+            val terminated = serverTerminator.terminate(shorterDeadline)
+            network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+            terminated.isCompleted shouldBe false
+            // Wait for the graph-stage callback to register the deadline before advancing virtual time.
+            awaitAssert { scheduler.sawSingleDelay(shorterDeadline) shouldBe true }
+            scheduler.timePasses(shorterDeadline)
+            scheduler.resumePending()
+            network.expectComplete()
+            terminated.futureValue
+          } finally scheduler.resumePending()
+        })
+
+    "send only a single final GOAWAY by default".inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+      network.sendFrame(SettingsAckFrame(Nil))
+      val terminated = serverTerminator.terminate(1.minute)
+      expectIdleFinalGoAway(network)
+      network.expectComplete()
+      terminated.futureValue
+    })
   }
 }
