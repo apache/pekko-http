@@ -612,7 +612,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?],
       collectedData: ByteString,
       extraInitialWindow: Int,
-      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingData {
+      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize,
+      private var ignoredHeaderSectionSeen: Boolean = false) extends ReceivingData {
 
     override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
       val remainingWindow = outstandingStreamWindow - dataFrame.sizeInWindow
@@ -621,11 +622,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         rejectStreamWindow(dataFrame.streamId)
       } else {
         val newData = collectedData ++ dataFrame.payload
-        if (dataFrame.endStream) {
-          totalBufferedData -= newData.length
-          dispatchSubstream(headers, Left(newData), correlationAttributes)
-          HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-        } else {
+        if (dataFrame.endStream)
+          finishCollectedData(newData)
+        else {
           val nextWindow = replenishDiscardedPadding(dataFrame, remainingWindow, newData.length)
           if (newData.length >= settings.minCollectStrictEntitySize)
             dispatchCollectedStream(dataFrame.streamId, headers, newData, nextWindow, correlationAttributes,
@@ -636,7 +635,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (!ignoredHeaderSectionSeen && parsedHeadersFrame.endStream &&
+        parsedHeadersFrame.headerParseErrorDetails.isEmpty &&
+        !parsedHeadersFrame.keyValuePairs.exists {
+          // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+          case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+          case (name, _)                                                                               => name.startsWith(":")
+        }) {
+        // RFC 9113 section 8.1: trailing HEADERS end the stream without adding to its strict entity.
+        val nextState = finishCollectedData(collectedData)
+        // Unlike the final DATA path, the caller does not reconcile connection credit.
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        nextState
+      } else {
+        // Keep ignoring this section, but don't let a later section complete the collected request.
+        ignoredHeaderSectionSeen = true
+        this
+      }
+
+    private def finishCollectedData(data: ByteString): StreamState = {
+      totalBufferedData -= data.length
+      dispatchSubstream(headers, Left(data), correlationAttributes)
+      HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+    }
+
     override protected def incrementWindow(delta: Int): StreamState =
       copy(extraInitialWindow = extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
