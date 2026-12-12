@@ -90,6 +90,21 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "distinguish an explicitly empty Accept field from an absent one" in new Test {
+        Seq(
+          """GET /catalog/empty HTTP/1.1
+            |Host: example.com
+            |Accept:
+            |
+            |""",
+          """GET /catalog/absent HTTP/1.1
+            |Host: example.com
+            |
+            |""") should multiParseTo(
+          HttpRequest(GET, "/catalog/empty", headers = List(Host("example.com"), Accept(Seq.empty))),
+          HttpRequest(GET, "/catalog/absent", headers = List(Host("example.com"))))
+      }
+
       "distinguish an empty query from an absent query in origin-form" in new Test {
         val input = Seq("/search?", "/search").map { target =>
           prep(s"""GET $target HTTP/1.1
@@ -110,6 +125,18 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |
           |""" should parseTo(HttpRequest(uri = "http://127.0.0.1:8080/hello", headers = List(Host("127.0.0.1", 8080))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      if (mode == "CRLF") {
+        "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
+          """GET / HTTP/1.0
+            |Connection: example-a
+            |Connection: keep-alive
+            |
+            |""" should parseTo(
+            HttpRequest(headers = List(Connection("example-a")), protocol = `HTTP/1.0`))
+          closeAfterResponseCompletion shouldEqual Seq(false)
+        }
       }
 
       "with 3 headers and a body" in new Test {
