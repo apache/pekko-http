@@ -24,8 +24,8 @@ import org.apache.pekko
 import pekko.Done
 import pekko.http.impl.util.{ ExampleHttpContexts, PekkoSpecWithMaterializer }
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.HttpMethods.GET
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocols, HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
 import pekko.stream.scaladsl.{ Keep, Source }
 import pekko.stream.testkit.TestPublisher
