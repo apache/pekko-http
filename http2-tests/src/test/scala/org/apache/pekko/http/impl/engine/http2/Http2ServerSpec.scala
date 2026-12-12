@@ -128,6 +128,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       "for a request found malformed while parsing it".inAssertAllStagesStopped(new OpenMalformedRequestSetup {
         badRequestThenResetThenStillUsable(request("content-length" -> "4", "content-length" -> "4"))
       })
+      // RFC 9113 section 8.3.1: a request whose host header differs from :authority is treated as malformed
+      "for a request whose host header differs from :authority".inAssertAllStagesStopped(
+        new OpenMalformedRequestSetup {
+          badRequestThenResetThenStillUsable(request("host" -> "other.example.com"))
+        })
     }
 
     "not reset a request stream with PROTOCOL_ERROR after a 400" should {

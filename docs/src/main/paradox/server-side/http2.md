@@ -113,6 +113,21 @@ described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.htm
 stops sending the rest of the request. Request data that was received but not read is discarded in either case, and
 it no longer counts against the connection-level flow-control window.
 
+## Requests with both `:authority` and `Host`
+
+The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty
+`:authority` and a `Host` header, the two are compared before the request is dispatched, and the request is rejected
+with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
+[RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
+case, IP addresses by value, and a port equal to the default port of the scheme is the same as no port. A `Host`
+header whose value cannot be parsed is rejected as well. A `Host` header that passes the comparison remains available
+to the application as a modeled `Host` header in the request headers; it is not replaced with the value of
+`:authority`. A request without `:authority`, or with an empty one, is not compared.
+
+This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute
+request URI and sends an explicit `Host` header unchanged next to it, so a request whose explicit `Host` header names
+a different host or port than its URI is now rejected.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
