@@ -19,10 +19,11 @@ package org.apache.pekko.http.javadsl.marshalling.sse;
 import static org.apache.pekko.http.javadsl.model.HttpRequest.GET;
 import static org.apache.pekko.http.javadsl.model.MediaTypes.TEXT_EVENT_STREAM;
 import static org.apache.pekko.http.javadsl.server.Directives.completeOK;
-import static org.apache.pekko.util.ByteString.emptyByteString;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
+import java.util.OptionalInt;
 import org.apache.pekko.http.javadsl.model.sse.ServerSentEvent;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
@@ -42,13 +43,43 @@ public class EventStreamMarshallingTest extends JUnitJupiterRouteTest {
     final Route route = completeOK(Source.from(events), EventStreamMarshalling.toEventStream());
     // #event-stream-marshalling-example
 
-    final ByteString expectedEntity =
-        events.stream()
-            .map(e -> ((org.apache.pekko.http.scaladsl.model.sse.ServerSentEvent) e).encode())
-            .reduce(emptyByteString(), ByteString::concat);
+    final ByteString expectedEntity = ByteString.fromString("data:1\n\ndata:2\n\n");
     final TestRouteResult routeResult = testRoute(route).run(GET("/"));
     routeResult.assertMediaType(TEXT_EVENT_STREAM);
     routeResult.assertEquals(
         expectedEntity, routeResult.entityBytes(), "Entity should carry events!");
+  }
+
+  @Test
+  public void marshalCustomEvent() {
+    final ServerSentEvent event =
+        new ServerSentEvent() {
+          @Override
+          public String getData() {
+            return "first\r\n second";
+          }
+
+          @Override
+          public Optional<String> getEventType() {
+            return Optional.of("news");
+          }
+
+          @Override
+          public Optional<String> getId() {
+            return Optional.of("42");
+          }
+
+          @Override
+          public OptionalInt getRetry() {
+            return OptionalInt.empty();
+          }
+        };
+    final Route route = completeOK(Source.single(event), EventStreamMarshalling.toEventStream());
+    final TestRouteResult result = testRoute(route).run(GET("/"));
+    result.assertMediaType(TEXT_EVENT_STREAM);
+    result.assertEquals(
+        ByteString.fromString("data:first\r\ndata: second\nevent:news\nid:42\n\n"),
+        result.entityBytes(),
+        "Custom events must not require a cast to the Scala model");
   }
 }

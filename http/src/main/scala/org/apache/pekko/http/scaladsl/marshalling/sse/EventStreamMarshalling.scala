@@ -17,7 +17,8 @@ package marshalling
 package sse
 
 import org.apache.pekko
-import pekko.annotation.ApiMayChange
+import pekko.annotation.{ ApiMayChange, InternalApi }
+import pekko.http.javadsl.model.sse.{ ServerSentEvent => JServerSentEvent }
 import pekko.http.scaladsl.model.HttpEntity
 import pekko.http.scaladsl.model.MediaTypes.`text/event-stream`
 import pekko.http.scaladsl.model.sse.ServerSentEvent
@@ -37,8 +38,14 @@ object EventStreamMarshalling extends EventStreamMarshalling
 @ApiMayChange
 trait EventStreamMarshalling {
 
-  implicit final val toEventStream: ToEntityMarshaller[Source[ServerSentEvent, Any]] = {
-    def marshal(messages: Source[ServerSentEvent, Any]) = HttpEntity(`text/event-stream`, messages.map(_.encode))
-    Marshaller.withFixedContentType(`text/event-stream`)(marshal)
-  }
+  implicit final val toEventStream: ToEntityMarshaller[Source[ServerSentEvent, Any]] =
+    ServerSentEventMarshaller.instance
+}
+
+/** INTERNAL API */
+@InternalApi
+private[http] object ServerSentEventMarshaller {
+  val instance: ToEntityMarshaller[Source[JServerSentEvent, Any]] =
+    Marshaller.withFixedContentType(`text/event-stream`)(messages =>
+      HttpEntity(`text/event-stream`, messages.map(_.encode())))
 }
