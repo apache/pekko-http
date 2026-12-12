@@ -1010,9 +1010,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         val receipt = IncomingFlowController.onDiscardedData(
           data, outstandingConnectionLevelWindow, totalBufferedData, flowController)
         if (receipt.remainingConnectionWindow < 0)
-          throw new Http2Compliance.Http2ProtocolException(ErrorCode.FLOW_CONTROL_ERROR,
-            "Received more data than connection-level window would allow",
-            if (isServer) lastStreamId() else Http2Protocol.NoStreamId)
+          // Same connection error as for a live stream in ReceivingData.
+          pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
         else {
           outstandingConnectionLevelWindow = receipt.remainingConnectionWindow
           advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)

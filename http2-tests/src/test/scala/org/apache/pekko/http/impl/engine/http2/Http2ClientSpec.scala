@@ -320,6 +320,35 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           })
       }
 
+      "reset the stream when padding-only DATA after 204 exceeds the stream window".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          private def initialWindow = Http2Protocol.InitialWindowSize
+          // A small stream target keeps discarded padding from refilling the stream window before it runs out.
+          // The connection target is refilled once, on the first frame, and then stays above its threshold.
+          override def settings: ClientConnectionSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(2 * initialWindow + 2)
+              .withIncomingStreamLevelBufferSize(64)
+              // padding-only DATA frames count as empty DATA for the throttle
+              .withFrameTypeThrottleFrameTypes(Set.empty))
+
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "204")))
+          user.expectResponse().status shouldBe StatusCodes.NoContent
+
+          // Each frame is a Pad Length field of 255 plus 255 octets of padding: 256 octets of flow-controlled data.
+          val paddingOnly = ByteString(255) ++ ByteString(new Array[Byte](255))
+          val framesInStreamWindow = initialWindow / 256
+          (1 to framesInStreamWindow).foreach { _ =>
+            network.sendFrame(FrameType.DATA, Flags.PADDED, 1, paddingOnly)
+          }
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, initialWindow + 2 + 256)
+
+          // Only initialWindow % 256 octets of stream window are left.
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, paddingOnly)
+          network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
+        })
+
       for (status <- Seq(StatusCodes.NoContent, StatusCodes.ResetContent, StatusCodes.NotModified);
         endInHeaders <- Seq(true, false)) {
         s"accept ${status.intValue} with END_STREAM in ${if (endInHeaders) "HEADERS" else "empty DATA"}".inAssertAllStagesStopped(
