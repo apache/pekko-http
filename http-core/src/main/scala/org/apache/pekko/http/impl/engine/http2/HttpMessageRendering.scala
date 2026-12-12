@@ -21,6 +21,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
+import pekko.http.impl.engine.http2.hpack.HeaderCompression
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Host, `Raw-Request-URI` }
@@ -273,6 +274,18 @@ private[http2] object HttpMessageRendering {
             case x: `User-Agent` if !isServer =>
               addHeader(x)
               peerIdSeen = true
+
+            case raw: RawHeader if !isServer && !isTrailer && raw.is("user-agent") =>
+              // Preserve HTTP/2's existing fallback instead of accepting every raw value as HTTP/1.1 does.
+              // Beyond HTTP/2 field checks, require a parsed User-Agent with the leading product from RFC 9110 §10.1.5.
+              // Render accepted text verbatim rather than normalizing it through the model.
+              val value = raw.value
+              if (!HeaderCompression.hasIllegalChar(value) &&
+                !HeaderCompression.hasSurroundingWhitespace(value) &&
+                `User-Agent`.parseFromValueString(value).exists(_.products.head.product.nonEmpty)) {
+                addHeader(raw)
+                peerIdSeen = true
+              } else suppressionWarning(raw, "illegal RawHeader")
 
             case x: Date if isServer =>
               addHeader(x)

@@ -76,6 +76,7 @@ import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
+import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
 import org.scalatest.concurrent.Eventually
@@ -2129,15 +2130,45 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
       val configured = `User-Agent`("configured-client/1.0")
       val explicit = `User-Agent`("explicit-client/2.0")
-      val cases: Seq[(String, Option[`User-Agent`], Option[`User-Agent`], List[String])] = Seq(
+      val raw = RawHeader("User-Agent", "reports-client/3.1  (report viewer)")
+      val cases: Seq[(String, Option[`User-Agent`], Option[HttpHeader], List[String])] = Seq(
         ("omit an explicitly disabled default", None, None, List.empty[String]),
         ("use the configured value without a request header", Some(configured), None, List("configured-client/1.0")),
         ("keep an explicit request value with no default", None, Some(explicit), List("explicit-client/2.0")),
         ("send exactly one explicit value instead of a configured default", Some(configured), Some(explicit),
-          List("explicit-client/2.0")))
+          List("explicit-client/2.0")),
+        ("preserve an explicit raw value with no default", None, Some(raw),
+          List("reports-client/3.1  (report viewer)")),
+        ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
+          List("reports-client/3.1  (report viewer)")))
 
-      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
-        name in StreamTestKit.assertAllStagesStopped {
+      "apply a raw User-Agent only to its own request on one HTTP/2 TCP connection" in
+      StreamTestKit.assertAllStagesStopped {
+        val received = TestProbe()
+        val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+          val agents = request.headers.collect { case header if header.is("user-agent") => header.value }.toList
+          received.ref ! ((request.uri.path.toString, request.protocol, agents))
+          Future.successful(HttpResponse(StatusCodes.NoContent))
+        }.futureValue
+        try {
+          val client = Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(ClientConnectionSettings(system).withUserAgentHeader(Some(configured)))
+            .http2WithPriorKnowledge()
+          val requests = List(
+            HttpRequest(uri = "/explicit").addHeader(RawHeader("uSeR-aGeNt", "FieldNotes/2.0 (viewer)")),
+            HttpRequest(uri = "/default"))
+          Source(requests).via(client).runWith(Sink.seq).futureValue.map(_.status) shouldBe
+          Seq(StatusCodes.NoContent, StatusCodes.NoContent)
+          received.receiveN(2).toSet shouldBe Set(
+            ("/explicit", HttpProtocols.`HTTP/2.0`, List("FieldNotes/2.0 (viewer)")),
+            ("/default", HttpProtocols.`HTTP/2.0`, List("configured-client/1.0")))
+        } finally {
+          val _ = binding.unbind().futureValue
+        }
+      }
+
+      def checkRendered(defaultAgent: Option[`User-Agent`], requestAgent: Option[HttpHeader], expected: List[String]) =
+        StreamTestKit.assertAllStagesStopped {
           val setup = new TestSetup with NetProbes {
             override def settings = super.settings.withUserAgentHeader(defaultAgent)
           }
@@ -2154,6 +2185,17 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             setup.network.fromNet.sendComplete()
             setup.network.toNet.cancel()
           }
+        }
+
+      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
+        name in checkRendered(defaultAgent, requestAgent, expected)
+      }
+
+      "keep the configured default when the raw value does not parse as a User-Agent" in {
+        val rejected = RawHeader("User-Agent", "Reports Client, Edition 3")
+        EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+          occurrences = 1).intercept {
+          checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
         }
       }
     }
