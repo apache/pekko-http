@@ -30,6 +30,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 ### Behavior Changes
 
+* An eligible final HEAD response with a `Content-Length` field now carries the experimental
+  `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
+  absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
+  and hash codes include attributes, so responses with this metadata may now compare or hash differently.
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response).
+
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.

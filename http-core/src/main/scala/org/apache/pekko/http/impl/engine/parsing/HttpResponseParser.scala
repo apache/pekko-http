@@ -164,9 +164,14 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
         headers: List[HttpHeader] = headers,
         defer: Boolean = false) = {
 
-      val attributes: Map[AttributeKey[?], Any] =
+      val baseAttributes: Map[AttributeKey[?], Any] =
         if (settings.includeSslSessionAttribute) Map(AttributeKeys.sslSession -> SslSessionInfo(sslSession))
         else Map.empty
+
+      val attributes =
+        if (clh.isDefined && contextForCurrentResponse.get.requestMethod == HttpMethods.HEAD)
+          AttributeKeys.withHeadRepresentationLength(baseAttributes, statusCode, clh.get.length)
+        else baseAttributes
 
       val close =
         contextForCurrentResponse.get.oneHundredContinueTrigger match {
