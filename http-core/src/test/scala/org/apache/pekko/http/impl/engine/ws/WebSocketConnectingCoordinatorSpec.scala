@@ -81,6 +81,24 @@ class WebSocketConnectingCoordinatorSpec extends AnyWordSpec with Matchers {
       sameScope.openingFinished()
     }
 
+    "keep the opening slot when withdrawal comes after admission" in {
+      val coordinator = new WebSocketConnectingCoordinator
+      val endpoint = peer("first.test", 1, 8080)
+      val first = coordinator.acquire(endpoint)
+      first.withdrawWhileWaiting() shouldBe false
+
+      val promoted = coordinator.acquire(endpoint)
+      val next = coordinator.acquire(endpoint)
+      first.openingFinished()
+
+      promoted.withdrawWhileWaiting() shouldBe false
+      promoted.mayStart.value shouldBe Some(Success(true))
+      next.mayStart.isCompleted shouldBe false
+      promoted.openingFinished()
+      next.mayStart.value shouldBe Some(Success(true))
+      next.openingFinished()
+    }
+
     "withdraw a queued opening before it owns permission to dial" in {
       val coordinator = new WebSocketConnectingCoordinator
       val first = coordinator.acquire(peer("first.test", 1, 8080))

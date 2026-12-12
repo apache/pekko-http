@@ -35,7 +35,23 @@ private[http] final class WebSocketConnectingCoordinator {
   import WebSocketConnectingCoordinator.Peer
 
   private final class Lane(var owner: Lease) {
-    val waiting = mutable.LinkedHashSet.empty[Lease]
+    // The coordinator lock protects all lane operations. Allocate a queue only on contention.
+    private var waiting: mutable.LinkedHashSet[Lease] = _
+
+    def enqueue(lease: Lease): Unit = {
+      if (waiting eq null) waiting = mutable.LinkedHashSet.empty[Lease]
+      waiting += lease
+    }
+
+    def withdraw(lease: Lease): Boolean = (waiting ne null) && waiting.remove(lease)
+
+    def promote(): Option[Lease] =
+      if ((waiting eq null) || waiting.isEmpty) None
+      else {
+        owner = waiting.head
+        waiting -= owner
+        Some(owner)
+      }
   }
 
   final class Lease private[WebSocketConnectingCoordinator] (
@@ -69,7 +85,7 @@ private[http] final class WebSocketConnectingCoordinator {
     val granted = synchronized {
       lanes.get(peer) match {
         case Some(lane) =>
-          lane.waiting += lease
+          lane.enqueue(lease)
           false
         case None =>
           lanes.put(peer, new Lane(lease))
@@ -82,7 +98,7 @@ private[http] final class WebSocketConnectingCoordinator {
 
   private def withdraw(lease: Lease): Boolean = {
     val removed = synchronized {
-      lanes.get(lease.peer).exists(_.waiting.remove(lease))
+      lanes.get(lease.peer).exists(_.withdraw(lease))
     }
     if (removed) lease.permit.trySuccess(false)
     removed
@@ -91,15 +107,9 @@ private[http] final class WebSocketConnectingCoordinator {
   private def release(lease: Lease): Unit = {
     val next = synchronized {
       lanes.get(lease.peer).filter(_.owner eq lease).flatMap { lane =>
-        lane.waiting.headOption match {
-          case Some(waiter) =>
-            lane.waiting -= waiter
-            lane.owner = waiter
-            Some(waiter)
-          case None =>
-            lanes.remove(lease.peer)
-            None
-        }
+        val promoted = lane.promote()
+        if (promoted.isEmpty) lanes.remove(lease.peer)
+        promoted
       }
     }
     next.foreach(_.permit.trySuccess(true))
