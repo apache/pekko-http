@@ -37,7 +37,16 @@ import pekko.testkit.TestDuration
 
 class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
   "The HTTP/1.1 server" should {
-    "delimit a Reset Content response with a known-empty chunked entity and keep the connection open" in
+    "delimit a Reset Content response with a known-empty chunked entity and keep the connection open" in {
+      verifyReset("GET", List("0"))
+    }
+
+    "send no body or zero-length metadata for HEAD on the same reusable connection" in {
+      verifyReset("HEAD", Nil)
+    }
+  }
+
+  private def verifyReset(method: String, expectedLengths: List[String]): Unit =
     assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val settings = ServerSettings(system).withEnableHttp2(false)
@@ -64,8 +73,8 @@ class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
           val in = new BufferedReader(new InputStreamReader(peer.getInputStream, US_ASCII))
           val out = peer.getOutputStream
 
-          def request(path: String, expectedStatusLine: String): List[String] = {
-            out.write(s"GET $path HTTP/1.1\r\nHost: $authority\r\n\r\n".getBytes(US_ASCII))
+          def request(requestMethod: String, path: String, expectedStatusLine: String): List[String] = {
+            out.write(s"$requestMethod $path HTTP/1.1\r\nHost: $authority\r\n\r\n".getBytes(US_ASCII))
             out.flush()
             in.readLine() shouldBe expectedStatusLine
 
@@ -89,13 +98,13 @@ class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
 
           for (path <- List("/reset", "/reset-with-chunking")) {
             withClue(s"$path: ") {
-              val resetFields = request(path, "HTTP/1.1 205 Reset Content")
-              fieldValues(resetFields, "Content-Length") shouldBe List("0")
+              val resetFields = request(method, path, "HTTP/1.1 205 Reset Content")
+              fieldValues(resetFields, "Content-Length") shouldBe expectedLengths
               fieldValues(resetFields, "Content-Type") shouldBe List("application/octet-stream")
               fieldValues(resetFields, "Transfer-Encoding") shouldBe empty
 
               // On the same socket the next status follows directly, without a 205 body or chunk marker.
-              val nextFields = request("/next", "HTTP/1.1 200 OK")
+              val nextFields = request("GET", "/next", "HTTP/1.1 200 OK")
               fieldValues(nextFields, "Content-Length") shouldBe List("6")
               List.fill(6)(in.read()) shouldBe "ready\n".map(_.toInt).toList
             }
@@ -105,5 +114,4 @@ class Http1ResetContentWireSpec extends PekkoSpecWithMaterializer {
         Await.result(binding.terminate(1.second), timeout)
       }
     }
-  }
 }

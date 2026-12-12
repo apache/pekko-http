@@ -525,12 +525,11 @@ private[http] object HttpServerBluePrint {
                 else if ((response0.status eq StatusCodes.ResetContent) &&
                   response0.entity.isChunked && response0.entity.isKnownEmpty &&
                   requestStart.protocol == HttpProtocols.`HTTP/1.1` &&
-                  requestStart.method != HttpMethods.HEAD && requestStart.method != HttpMethods.CONNECT &&
+                  requestStart.method != HttpMethods.CONNECT &&
                   HttpMethods.getForKey(requestStart.method.value).exists(_ eq requestStart.method)) {
                   // Wrapping the empty source would lose isKnownEmpty, but leaving it chunked would not
-                  // select the renderer's Content-Length path. Use strict-empty framing only for built-in
-                  // HTTP/1.1 methods that get an ordinary zero-length response. Drop application-supplied
-                  // transfer coding because this response is now fixed-length.
+                  // select the renderer's strict-empty path. The renderer emits a zero length for an
+                  // ordinary response and omits it for HEAD. Neither has a transfer-coded body.
                   response0.withHeadersAndEntity(
                     response0.headers.filterNot(_.is("transfer-encoding")),
                     HttpEntity.empty(response0.entity.contentType))
