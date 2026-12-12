@@ -342,6 +342,57 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "evaluate later preconditions after If-Match succeeds for an HTTP/1.1 PUT" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val selectedTag = EntityTag("report-v1")
+      val nonMatchingTag = EntityTag("earlier-report", weak = true)
+      val staleDate = `If-Unmodified-Since`(lastModified - 1000)
+      val originalReport = "current report"
+      val replacementReport = "replacement report"
+      val stored = new java.util.concurrent.atomic.AtomicReference[String](originalReport)
+      val writes = new java.util.concurrent.atomic.AtomicInteger
+      val updatedValidators = List(ETag("report-v2"), `Last-Modified`(lastModified + 1000))
+      val route = put {
+        conditional(selectedTag, lastModified) {
+          entity(as[String]) { report =>
+            stored.set(report)
+            val _ = writes.incrementAndGet()
+            complete(HttpResponse(headers = updatedValidators, entity = HttpEntity("report updated")))
+          }
+        }
+      }
+
+      def request(includeIfMatch: Boolean, noneMatch: EntityTag): HttpRequest = {
+        val put = Put("/report", HttpEntity(replacementReport)).withHeaders(staleDate, `If-None-Match`(noneMatch))
+        if (includeIfMatch) put.addHeader(`If-Match`(selectedTag)) else put
+      }
+
+      // RFC 9110 sections 13.1.4 and 13.2.2: a successful If-Match skips the stale date,
+      // but does not suppress the subsequent If-None-Match check.
+      val blocked = List(
+        request(includeIfMatch = false, noneMatch = nonMatchingTag),
+        request(includeIfMatch = true, noneMatch = selectedTag.copy(weak = true)))
+      for (req <- blocked) {
+        req ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe PreconditionFailed
+          responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+          writes.get() shouldBe 0
+          stored.get() shouldBe originalReport
+        }
+      }
+
+      request(includeIfMatch = true, noneMatch = nonMatchingTag) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        headers.filter(_.is("etag")) shouldBe Seq(ETag("report-v2"))
+        headers.filter(_.is("last-modified")) shouldBe Seq(`Last-Modified`(DateTime(2024, 6, 3, 0, 0, 1)))
+        responseAs[String] shouldBe "report updated"
+        writes.get() shouldBe 1
+        stored.get() shouldBe replacementReport
+      }
+    }
+
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
