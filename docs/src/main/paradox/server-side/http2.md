@@ -175,8 +175,28 @@ Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.h
 [HTTP/2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) can carry trailing fields after the message content.
 HTTP/2 sends trailers in a separate field block, not with `Transfer-Encoding: chunked`.
 
-Apache Pekko HTTP currently doesn't expose the trailing headers of the request. For the response, you can either
-model the trailing headers as the @scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
+To read an incoming request's trailers, consume content and trailers in one subscription to the
+@scala[`chunks`]@java[`getChunks()`] stream of its `Chunked` entity. On normal completion, any exposed
+trailing fields arrive in one `LastChunk` after the content, in received order and separate from the
+initial request headers. If no fields are exposed, the stream completes without a `LastChunk`.
+The application can start reading the body before the trailers arrive, including after a request
+crosses the configured strict-entity collection threshold and switches to streaming.
+@scala[Read `LastChunk.trailer`.]@java[Check `ChunkStreamPart.isLastChunk()` and call `getTrailerHeaders()` on that part.]
+
+The byte-only @scala[`dataBytes`]@java[`getDataBytes()`] stream completes normally when you consume
+a valid request body without a separate trailer read. Neither this stream nor framework adapters
+that read only the entity bytes expose trailers. Strict and known-empty request entities do not
+expose trailers.
+
+Senders must use only fields whose definitions permit trailers, such as
+[`Content-Digest`](https://www.rfc-editor.org/rfc/rfc9530.html#section-2); see
+[RFC 9110, Section 6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1).
+Pekko HTTP excludes known initial request controls from the trailer metadata it exposes.
+When Pekko HTTP identifies an error in an already decoded trailer section for an active request,
+it fails that request stream. Earlier decoding and initial-header error handling are unchanged.
+
+For a response, you can either model the trailing headers as the
+@scala[@scaladoc[HttpEntity.LastChunk](org.apache.pekko.http.scaladsl.model.HttpEntity.LastChunk)]@java[last chunk]
 of a @scala[@scaladoc[HttpEntity.Chunked](org.apache.pekko.http.scaladsl.model.HttpEntity.Chunked)]@java[chunked] response entity, or use the
 @apidoc[trailer](AttributeKeys$) attribute:
 

@@ -48,6 +48,7 @@ import pekko.http.scaladsl.model.{
   RequestResponseAssociation,
   StatusCode,
   StatusCodes,
+  Trailer,
   TransferEncodings,
   Uri
 }
@@ -409,6 +410,79 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    for (minCollect <- Seq(0, 4)) {
+      s"expose ordered trailers on a streamed HTTP/2 request at collection threshold $minCollect" in new TestSetup {
+        override def serverSettings: ServerSettings =
+          super.serverSettings.mapHttp2Settings(_.withMinCollectStrictEntitySize(minCollect))
+
+        val prefix = ByteString("monthly ")
+        val suffix = ByteString("summary")
+        val remaining = Promise[ByteString]()
+        val contentType = ContentTypes.`application/octet-stream`
+        val entity = HttpEntity.Default(contentType, prefix.length.toLong + suffix.length,
+          Source.single(prefix).concat(Source.future(remaining.future)))
+        val result = headers.RawHeader("x-upload-result", "complete")
+        // This list-valued application field can have more than one line (RFC 9110, Section 6.5.2).
+        val receipt = headers.RawHeader("x-upload-note", "receipt")
+        val archive = headers.RawHeader("x-upload-note", "archive")
+        // SHA-256 of the literal bytes "monthly summary". Content-Digest allows trailers (RFC 9530, Section 2).
+        val digest = headers.RawHeader("Content-Digest", "sha-256=:ytHqKQtc+qpmoQcCLiYYLPOVM5o8JbjhcpvoWj3PrH0=:")
+        val trailerNames = headers.Trailer(Seq(result.name, receipt.name, digest.name))
+
+        try {
+          sendClientRequest(
+            HttpRequest(HttpMethods.POST, "/report", List(trailerNames), entity)
+              .addAttribute(AttributeKeys.trailer, Trailer(Seq(result, receipt, digest, archive))))
+          val serverRequest = expectServerRequest()
+          serverRequest.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          serverRequest.request.method shouldBe HttpMethods.POST
+          serverRequest.request.entity.contentType shouldBe contentType
+          val trailerFieldNames = Set("x-upload-result", "x-upload-note", "content-digest")
+          serverRequest.request.headers.exists(h => trailerFieldNames(h.lowercaseName)) shouldBe false
+
+          val firstBodyBytes = Promise[ByteString]()
+          val chunks = serverRequest.request.entity match {
+            case HttpEntity.Chunked(_, source) =>
+              source.runFold(Vector.empty[HttpEntity.ChunkStreamPart]) { (parts, part) =>
+                if (!part.isLastChunk && part.data.nonEmpty)
+                  firstBodyBytes.trySuccess(part.data)
+                parts :+ part
+              }
+            case other =>
+              fail(s"Expected a chunked request, got ${other.getClass.getSimpleName}")
+          }
+          // Observe body bytes in the application before the client can send the suffix or trailing fields.
+          val first = firstBodyBytes.future.futureValue
+          first shouldBe prefix.take(first.length)
+          chunks.isCompleted shouldBe false
+          remaining.success(suffix)
+          val parts = chunks.futureValue
+          parts.count(_.isLastChunk) shouldBe 1
+          parts.last match {
+            case HttpEntity.LastChunk(_, trailers) =>
+              trailers.map(h => h.lowercaseName -> h.value) shouldBe
+              Seq(
+                "x-upload-result" -> "complete",
+                "x-upload-note" -> "receipt",
+                "content-digest" -> "sha-256=:ytHqKQtc+qpmoQcCLiYYLPOVM5o8JbjhcpvoWj3PrH0=:",
+                "x-upload-note" -> "archive")
+            case other => fail(s"Expected the trailer after the body, got $other")
+          }
+          parts.dropRight(1).map(_.data).foldLeft(ByteString.empty)(_ ++ _) shouldBe ByteString("monthly summary")
+
+          serverRequest.sendResponse(HttpResponse(entity = "received"))
+          val response = expectClientResponse()
+          response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          response.status shouldBe StatusCodes.OK
+          Unmarshal(response.entity).to[String].futureValue shouldBe "received"
+        } finally {
+          remaining.trySuccess(suffix)
+          try clientRequestsOut.sendComplete()
+          finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+        }
+      }
+    }
+
     "preserve repeated Set-Cookie field order across an HTTP/2 response" in new TestSetup {
       try {
         val theme = headers.`Set-Cookie`(headers.HttpCookie("theme", "dark"))
