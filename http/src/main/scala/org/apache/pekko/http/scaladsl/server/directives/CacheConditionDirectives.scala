@@ -115,8 +115,11 @@ trait CacheConditionDirectives {
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && !unmodified(ius) => complete412()
-            case _                                                                              => step3()
+            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined =>
+              // For GET and HEAD the validator is Last-Modified, not the server's current time.
+              val modified = if (isGetOrHead) lastModified.get > ius else !unmodified(ius)
+              if (modified) complete412() else step3()
+            case _ => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {

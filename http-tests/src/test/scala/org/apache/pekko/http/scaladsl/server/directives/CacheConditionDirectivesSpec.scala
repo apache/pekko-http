@@ -14,10 +14,15 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import scala.concurrent.duration._
+
 import org.apache.pekko
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
+import pekko.http.scaladsl.settings.ServerSettings
+import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.testkit._
 
 class CacheConditionDirectivesSpec extends RoutingSpec {
 
@@ -36,6 +41,54 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       Get() ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
         headers should contain theSameElementsAs responseHeaders
+      }
+    }
+
+    for (method <- List(HttpMethods.GET, HttpMethods.HEAD)) {
+      s"compare If-Unmodified-Since with Last-Modified for an HTTP/1.1 ${method.value}" in {
+        implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+        // The conditional directive must see HEAD itself, not a GET from transparent HEAD handling.
+        implicit val settings: ServerSettings = ServerSettings(system).withTransparentHeadRequests(false)
+        val lastModified = DateTime(2024, 6, 3)
+        val later = DateTime.now + 1.day.toMillis
+        val earlier = DateTime(2024, 6, 2)
+        val reads = new java.util.concurrent.atomic.AtomicInteger(0)
+        val report: Route = context => {
+          val _ = reads.incrementAndGet()
+          complete("Current report")(context)
+        }
+        val dateOnly = conditional(lastModified) { report }
+        val tagged = conditional(EntityTag("current"), lastModified) { report }
+        def route(expectedDate: DateTime, selected: Route): Route = extractRequest { parsed =>
+          parsed.method shouldBe method
+          parsed.header[`If-Unmodified-Since`] shouldBe Some(`If-Unmodified-Since`(expectedDate))
+          selected
+        }
+        def request(date: DateTime): HttpRequest =
+          HttpRequest(method = method, uri = "/report", headers = List(`If-Unmodified-Since`(date)))
+
+        request(later) ~!> route(later, dateOnly) ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual OK
+          header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+          if (method == HttpMethods.GET) responseAs[String] shouldEqual "Current report"
+          else responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        }
+
+        def checkRejected(req: HttpRequest, expectedDate: DateTime, selected: Route) =
+          req ~!> route(expectedDate, selected) ~> check {
+            response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+            status shouldEqual PreconditionFailed
+            responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+            reads.get() shouldBe 1
+          }
+
+        withClue("An older date fails the precondition: ") {
+          checkRejected(request(earlier), earlier, dateOnly)
+        }
+        withClue("A concrete If-Match takes precedence over the same later date: ") {
+          checkRejected(request(later).addHeader(`If-Match`(EntityTag("previous"))), later, tagged)
+        }
       }
     }
 
