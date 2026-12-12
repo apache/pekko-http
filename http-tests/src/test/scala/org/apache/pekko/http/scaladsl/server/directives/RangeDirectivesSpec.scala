@@ -255,6 +255,7 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
 
     for ((kind, entity, length) <- Seq[(String, ResponseEntity, Option[Long])](
         ("unknown", HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("abc"))), None),
+        ("known zero", HttpEntity.Empty, Some(0L)),
         ("known positive", HttpEntity("abc"), Some(3L)))) {
       s"return a sealed 416 for a single range with $kind representation length" in {
         val requested = ByteRange(100, 200)
