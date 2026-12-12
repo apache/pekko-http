@@ -20,7 +20,7 @@ import org.parboiled2.{ Parser, Rule0, Rule1 }
 
 import org.apache.pekko
 import pekko.http.scaladsl.model.headers._
-import pekko.http.scaladsl.model.{ ErrorInfo, IllegalUriException, ParsingException, Uri }
+import pekko.http.scaladsl.model.{ ErrorInfo, IllegalUriException, MediaType, ParsingException, Uri }
 
 private[parser] trait LinkHeader { this: Parser with CommonRules with CommonActions =>
   import CharacterClasses._
@@ -43,9 +43,35 @@ private[parser] trait LinkHeader { this: Parser with CommonRules with CommonActi
     | parameterName("media") ~ word             ~> LinkParams.media.apply _
     | parameterName("title") ~ word             ~> LinkParams.title.apply _
     | parameterName("title*") ~ word            ~> LinkParams.`title*`.apply _
-    | (parameterName("type") ~ (ws('"') ~ `link-media-type` ~ ws('"') | `link-media-type`) ~>
-    LinkParams.`type`.apply _))
-  // TODO: support `link-extension`
+    | (parameterName("type") ~ linkTypeValue ~> LinkParams.`type`.apply _)
+    | `link-extension`)
+
+  private def linkTypeValue: Rule1[MediaType] = rule {
+    // The usual media type needs no second parse. A nested MIME quoted-string must be unescaped at the Link level first.
+    ws('"') ~ `link-media-type` ~ ws('"') | `quoted-string` ~> ((s: String) => parseQuotedLinkType(s)) |
+    `link-media-type`
+  }
+
+  private def parseQuotedLinkType(value: String): MediaType = {
+    import Parser.DeliveryScheme.Either
+    val parser: Parser with LinkHeader =
+      new HeaderParser(value, HeaderParser.Settings(customMediaTypes = customMediaTypes))
+    parser.completeLinkType.run() match {
+      case Right(mediaType) => mediaType
+      case Left(_)          => throw ParsingException(ErrorInfo("Illegal Link type parameter"))
+    }
+  }
+
+  private def completeLinkType: Rule1[MediaType] = rule { `link-media-type` ~ EOI }
+
+  private def `link-extension`: Rule1[LinkParam] = rule {
+    token ~ optional(ws('=') ~ word) ~> ((name: String, value: Option[String]) => checkedExtension(name, value))
+  }
+
+  private def checkedExtension(name: String, value: Option[String]): Rule1[LinkParam] = {
+    val param = LinkParams.parseExtension(name, value)
+    rule { test(param.isDefined) ~ push(param.get) }
+  }
 
   // RFC 8288 §2.2: attribute names are ASCII tokens and compare case-insensitively.
   private def parameterName(name: String): Rule0 = rule {
