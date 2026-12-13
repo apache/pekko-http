@@ -34,15 +34,21 @@ To make use of the support module for (un)marshalling from and to JSON with [Jac
 It is recommended that you read the @extref[pekko-serialization-jackson](pekko-docs:serialization-jackson.html) docs and in particular, the Security concerns.
 Pekko HTTP Jackson support also strongly discourages the use of `JsonTypeInfo` with `Id.CLASS` or `Id.MINIMAL_CLASS`. Use `Id.NAME` or another of the safe options.
 
-Use `org.apache.pekko.http.javadsl.marshallers.jackson.Jackson.unmarshaller(T.class)` to create an @apidoc[Unmarshaller[HttpEntity,T]] which expects the request
-body (HttpEntity) to be of type `application/json` and converts it to `T` using Jackson.
+The Pet Store example uses `Jackson.unmarshaller(Pet.class)` to read a JSON request body as a `Pet`.
+The resulting @apidoc[Unmarshaller[HttpEntity, Pet]] expects the content type `application/json`.
 
 @@snip [PetStoreExample.java](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) { #imports #unmarshall }
 
-Use `org.apache.pekko.http.javadsl.marshallers.jackson.Jackson.marshaller(T.class)` to create a @apidoc[Marshaller[T,RequestEntity]] which can be used with
-`RequestContext.complete` or `RouteDirectives.complete` to convert a POJO to an HttpResponse.
+To write JSON with either Jackson module, call `Jackson.marshaller()` without a class argument.
+It returns a @apidoc[Marshaller[T, RequestEntity]]. The `complete` directive below takes the status code,
+the value and this entity marshaller as separate arguments.
 
 @@snip [PetStoreExample.java](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) { #imports #marshall }
+
+`RequestContext.complete` and the two-argument `complete(value, marshaller)` directive require a
+@apidoc[Marshaller[T, HttpResponse]]. For a request context `ctx`, import
+`org.apache.pekko.http.javadsl.marshalling.Marshaller` and adapt the entity marshaller with
+`ctx.complete(thePet, Marshaller.entityToResponse(StatusCodes.OK, Jackson.<Pet>marshaller()))`.
 
 `pekko-http-jackson` uses a Jackson `ObjectMapper` config that closely matches the Jackson default config.
 If you want to control the setup of the `ObjectMapper` yourself, you can build your own
