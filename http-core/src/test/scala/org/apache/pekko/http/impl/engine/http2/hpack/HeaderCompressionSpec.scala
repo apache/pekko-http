@@ -28,7 +28,7 @@ import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.settings.ParserSettingsImpl
-import pekko.http.scaladsl.model.{ DateTime, HttpHeader }
+import pekko.http.scaladsl.model.{ DateTime, HttpEntity, HttpHeader }
 import pekko.http.scaladsl.model.headers.{ RawHeader, `Last-Modified` }
 import pekko.http.scaladsl.settings.Http2CommonSettings.HpackPolicyOptions
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, ParserSettings, ServerSettings }
@@ -107,7 +107,9 @@ class HeaderCompressionSpec extends PekkoSpec {
       val parsed = decoded.map { frame =>
         parseRequest(Http2SubStream(frame, OptionVal.None, Left(ByteString.empty), Map.empty))
       }
-      parsed shouldBe Seq(RequestParsing.MethodNotImplemented(1), RequestParsing.MethodNotImplemented(3))
+      parsed shouldBe Seq(
+        RequestParsing.MethodNotImplemented(1, HttpEntity.Empty),
+        RequestParsing.MethodNotImplemented(3, HttpEntity.Empty))
     }
 
     "replace the configured name list with a value-dependent programmatic policy" in {

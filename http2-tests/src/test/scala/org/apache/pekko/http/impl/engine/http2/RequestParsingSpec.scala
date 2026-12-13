@@ -95,9 +95,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         settings: ServerSettings = ServerSettings(system),
         onIllegalHeader: Option[ErrorInfo => Unit] = None): HttpRequest =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings, onIllegalHeader) match {
-        case RequestParsing.OkRequest(req)          => req
-        case RequestParsing.BadRequest(info, _)     => fail(s"Failed parsing request: $info")
-        case RequestParsing.MethodNotImplemented(_) => fail("Request method is not implemented")
+        case RequestParsing.OkRequest(req)             => req
+        case RequestParsing.BadRequest(info, _)        => fail(s"Failed parsing request: $info")
+        case RequestParsing.MethodNotImplemented(_, _) => fail("Request method is not implemented")
       }
 
     def parseExpectError(
@@ -107,9 +107,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         uriParsingMode: Uri.ParsingMode = Uri.ParsingMode.Relaxed,
         settings: ServerSettings = ServerSettings(system)): ErrorInfo =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
-        case RequestParsing.OkRequest(req)          => fail("Unexpectedly succeeded parsing request")
-        case RequestParsing.BadRequest(info, _)     => info
-        case RequestParsing.MethodNotImplemented(_) => fail("Expected a parse error, not an unregistered method")
+        case RequestParsing.OkRequest(req)             => fail("Unexpectedly succeeded parsing request")
+        case RequestParsing.BadRequest(info, _)        => info
+        case RequestParsing.MethodNotImplemented(_, _) => fail("Expected a parse error, not an unregistered method")
       }
 
     def parseExpectProtocolError(
@@ -398,7 +398,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           ":path" -> "/catalog?view=compact")
         val settings = ServerSettings(system)
         val unregistered = parse(fields, Source.empty, Attributes.none, Uri.ParsingMode.Relaxed, settings)
-        unregistered shouldBe RequestParsing.MethodNotImplemented(1)
+        unregistered shouldBe RequestParsing.MethodNotImplemented(1, HttpEntity.Empty)
 
         val sync = HttpMethod.custom("SYNC")
         val registered = settings.withParserSettings(settings.parserSettings.withCustomMethods(sync))

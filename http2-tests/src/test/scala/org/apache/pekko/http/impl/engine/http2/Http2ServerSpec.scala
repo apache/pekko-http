@@ -1337,6 +1337,42 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         Await.result(received.entity.dataBytes.runFold(ByteString.empty)(_ ++ _), 3.seconds.dilated) shouldBe body
       })
 
+    "drain an unregistered method's request body independently of its 501 response" in StreamTestKit.assertAllStagesStopped {
+      val setup = new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0)
+            .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+      }
+      import setup._
+
+      try {
+        user.requestIn.request(1)
+        val extension = HttpRequest(HttpMethod.custom("SYNC"), "https://example.com/catalog", entity = "book")
+        network.sendRequestHEADERS(1, extension, endStream = false)
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false) should contain(":status" -> "501")
+        network.expectDATA(1, endStream = true, ByteString("Unsupported HTTP method"))
+        network.sendDATA(1, endStream = true, ByteString("book"))
+
+        // Only the ordinary request reaches the application, which still owns its entity.
+        network.sendRequest(3, HttpRequest(HttpMethods.POST, "https://example.com/orders", entity = "order"))
+        val request = user.requestIn.expectNext()
+        request.attribute(Http2.streamId) shouldBe Some(3)
+        request.method shouldBe HttpMethods.POST
+        request.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString("order")
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(3) should contain(":status" -> "200")
+
+        // The 501 alone does not show that the first request stream has retired.
+        val terminated = serverTerminator.terminate(1.minute)
+        network.expectGOAWAY(3)._2 shouldBe ErrorCode.NO_ERROR
+        network.expectComplete()
+        terminated.futureValue
+      } finally {
+        network.fromNet.sendComplete()
+        network.toNet.cancel()
+      }
+    }
+
     "deliver a streamed request body in order after sending a complete response".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         // Keep the small upload within the initial window without issuing connection credit.

@@ -117,7 +117,8 @@ it no longer counts against the connection-level flow-control window.
 
 An otherwise valid request whose method is neither built in nor registered in the server's parser settings
 receives `501 Not Implemented`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
-This response is produced before the request is dispatched to the application.
+The server does not dispatch this request to the application. It discards the request body without waiting for
+a streamed upload to finish before sending the response.
 
 Built-in and registered methods still have to pass HTTP/2 request parsing and request-target validation
 before the request reaches the application. If the selected resource does not support a recognized method,

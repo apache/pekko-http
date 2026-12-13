@@ -75,7 +75,9 @@ private[http2] final class RequestErrorFlow
                 HttpResponse(StatusCodes.BadRequest, entity = info.summary)
                   .addAttribute(RequestErrorFlow.MalformedRequestKey, RequestErrorFlow.MalformedRequest),
                 streamId)
-            case RequestParsing.MethodNotImplemented(streamId) =>
+            case RequestParsing.MethodNotImplemented(streamId, entity) =>
+              // No application will consume this entity. Drain it independently of the response (RFC 9113, 8.1).
+              val _ = entity.discardBytes(subFusingMaterializer)
               respondWithoutDispatch(HttpResponse(StatusCodes.NotImplemented, entity = "Unsupported HTTP method"),
                 streamId)
           }

@@ -42,7 +42,7 @@ private[http2] object RequestParsing {
   sealed trait ParseRequestResult
   final case class OkRequest(request: HttpRequest) extends ParseRequestResult
   final case class BadRequest(info: ErrorInfo, streamId: Int) extends ParseRequestResult
-  final case class MethodNotImplemented(streamId: Int) extends ParseRequestResult
+  final case class MethodNotImplemented(streamId: Int, entity: RequestEntity) extends ParseRequestResult
 
   def parseRequest(httpHeaderParser: HttpHeaderParser, serverSettings: ServerSettings, streamAttributes: Attributes)
       : Http2SubStream => ParseRequestResult = {
@@ -119,7 +119,7 @@ private[http2] object RequestParsing {
           case UnregisteredMethod =>
             // No request is created or dispatched, but still apply the request model's URI checks.
             HttpRequest.verifyUri(targetUri)
-            MethodNotImplemented(subStream.streamId)
+            MethodNotImplemented(subStream.streamId, subStream.createEntity(contentLength, contentType))
           case supported: HttpMethod =>
             val entity = subStream.createEntity(contentLength, contentType)
 
