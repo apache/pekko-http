@@ -60,3 +60,13 @@ We have tried to limit the changes to third party dependencies that are used in 
 * parboiled 2.5.0 ([PR14](https://github.com/apache/pekko-http/pull/14)). We have dropped the use of the internal Akka/Pekko copy of parboiled in favour of using the jar directly. There have been reports of small binary compatibility issues between parboiled 2.4.1 and parboiled 2.5.0 ([#174](https://github.com/apache/pekko-http/issues/174)).
 * jackson 2.14.3
 * scalatest 3.2.14. Pekko users who have existing tests based on Akka Testkit may need to migrate their tests due to the scalatest upgrade. The [scalatest 3.2 release notes](https://www.scalatest.org/release_notes/3.2.0) have a detailed description of the changes needed.
+
+### Contributors
+
+Thank you to everyone who helped release Apache Pekko HTTP 1.0.0. This list covers the authors and
+co-authors credited in non-merge commits from the project fork through `v1.0.0`:
+
+Arnout Engelen, hughsimpson, Jan Chyb, Jean-Luc Deprez, Johannes Rudolph, Keith Wansbrough, kerr,
+krrrr38, Lomig Mégard, Łukasz Sowa, Mathias, Matthew de Detrich, Oliver Trosien and PJ Fanning.
+
+Two formatting commits are credited to `Auto Format`.
