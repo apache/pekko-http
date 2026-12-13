@@ -220,6 +220,11 @@ Read more about the details of the client APIs in the section @ref[Consuming HTT
 
 ## The modules that make up Apache Pekko HTTP
 
+In a non-modular application, keep `pekko-http` and `pekko-http-core` on the class path.
+The two JARs have distinct automatic module names (`pekko.http` and `pekko.http.core`), but they share
+packages, including `org.apache.pekko.http.javadsl.settings` and `org.apache.pekko.http.scaladsl.settings`.
+On the module path, the Java Platform Module System (JPMS) cannot resolve them together as separate automatic modules.
+
 Apache Pekko HTTP is structured into several modules:
 
 pekko-http
