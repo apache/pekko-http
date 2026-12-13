@@ -407,9 +407,11 @@ For an empty HTTP/1.x `204 No Content` response, the renderer does not generate 
 request uses a custom method that normally permits it ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
 
 Server
-: A `Server` header is usually added automatically to any response and its value can be configured via the
-`pekko.http.server.server-header` setting. Additionally an application can override the configured header with a
-custom one by adding it to the response's `header` sequence.
+: The `pekko.http.server.server-header` setting supplies the default `Server` response header.
+A modeled `Server` header supplied by the application takes precedence. To disable only the default, set
+`pekko.http.server.server-header = ""` or use the `ServerSettings` returned by
+@scala[`settings.withServerHeader(None)`]@java[`settings.withServerHeader(Optional.empty())`].
+This leaves an explicit `Server` header and automatic `Date` generation unchanged.
 
 User-Agent
 : A `User-Agent` header is usually added automatically to any request and its value can be configured via the
