@@ -460,7 +460,7 @@ lazy val compatibilityTests = Project("http-compatibility-tests", file("http-com
   .addPekkoModuleDependency("pekko-stream", "provided", PekkoCoreDependency.default)
   .settings(
     libraryDependencies ++= Seq(
-      "org.apache.pekko" %% "pekko-http" % "1.0.0" % "provided"
+      "org.apache.pekko" %% "pekko-http" % (ThisBuild / pekkoMimaPreviousVersion).value % "provided"
     ),
     (Test / dependencyClasspath) := {
       // HACK: We'd like to use `dependsOn(http % "test->compile")` to upgrade the explicit dependency above to the
