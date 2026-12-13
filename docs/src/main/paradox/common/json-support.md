@@ -94,6 +94,18 @@ Once you have done this (un)marshalling between JSON and your type `T` should wo
 
 @@snip [SprayJsonExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonExampleSpec.scala) { #minimal-spray-json-example }
 
+## Using Jackson from Scala
+
+To read and write Java records with Jackson 2, add `pekko-http-jackson`. You don't need a spray-json format
+for the record. Use `asScalaEntityMarshaller` to adapt the Java entity marshaller and `asScala` to adapt the unmarshaller.
+
+The example assumes the Pet Store's @github[Pet record](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/Pet.java)
+is in scope and an implicit actor system named `system` is available.
+
+@@snip [UnmarshalSpec.scala](/docs/src/test/scala/docs/http/scaladsl/UnmarshalSpec.scala) { #scala-jackson }
+
+For Jackson 3, use `pekko-http-jackson3` and import `org.apache.pekko.http.javadsl.marshallers.jackson3.Jackson` instead.
+
 @@@ 
 
 <a id="json-streaming-client-side"></a>
