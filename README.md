@@ -47,7 +47,9 @@ they do not have it installed already.
 - `sbt compile` compiles the main source for project default version of Scala (2.13)
     - `sbt +compile` will compile for all supported versions of Scala
 - `sbt test` will compile the code and run the unit tests
-- `sbt testQuick` similar to `test` but when repeated in shell mode will only run failing tests
+- `sbt testQuick` selects tests that failed last time, have not run yet, or depend on code that was recompiled.
+- To rerun a single suite even if nothing changed, use `testOnly` in its module. For example:
+    `sbt "http-core / Test / testOnly org.apache.pekko.http.scaladsl.model.MediaTypesSpec"`
 - `sbt package` will build the jars
     - the jars will built into target dirs of the various modules
     - for the the 'http-core' module, the jar will be built to `http-core/target/scala-2.13/`
