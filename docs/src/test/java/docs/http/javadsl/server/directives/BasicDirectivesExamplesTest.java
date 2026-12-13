@@ -1109,27 +1109,24 @@ public class BasicDirectivesExamplesTest extends JUnitJupiterRouteTest {
     final Route route =
         extractDataBytes(
             data -> {
-              final CompletionStage<Integer> sum =
-                  data.runFold(
-                      0, (acc, i) -> acc + Integer.valueOf(i.utf8String()), materializer());
-              return onSuccess(
-                  sum,
-                  s ->
-                      complete(
-                          HttpResponse.create().withEntity(HttpEntities.create(s.toString()))));
+              final CompletionStage<Long> byteCount =
+                  data.runFold(0L, (total, bytes) -> total + bytes.size(), materializer());
+              return onSuccess(byteCount, count -> complete(count.toString()));
             });
 
     // tests:
-    final Iterator iterator =
-        List.of(ByteString.fromString("1"), ByteString.fromString("2"), ByteString.fromString("3"))
-            .iterator();
-    final Source<ByteString, NotUsed> dataBytes = Source.fromIterator(() -> iterator);
+    final HttpEntity.Strict strict = HttpEntities.create(ContentTypes.TEXT_PLAIN_UTF8, "café");
+    final Source<ByteString, NotUsed> dataBytes =
+        Source.from(List.of(ByteString.fromString("ca"), ByteString.fromString("fé")));
+    final HttpEntity.Default streamed =
+        HttpEntities.create(ContentTypes.TEXT_PLAIN_UTF8, 5L, dataBytes);
 
-    testRoute(route)
-        .run(
-            HttpRequest.POST("abc")
-                .withEntity(HttpEntities.create(ContentTypes.TEXT_PLAIN_UTF8, dataBytes)))
-        .assertEntity("6");
+    for (var entity : List.of(strict, streamed)) {
+      testRoute(route)
+          .run(HttpRequest.POST("/abc").withEntity(entity))
+          .assertStatusCode(StatusCodes.OK)
+          .assertEntity("5");
+    }
     // #extractDataBytes
   }
 
