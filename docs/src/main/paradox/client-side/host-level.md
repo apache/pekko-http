@@ -47,19 +47,14 @@ Note that, if you request pools with different configurations for the same targe
 This means that, in total, your application might open more concurrent HTTP connections to the target endpoint than any
 of the individual pool's `max-connections` settings allow!
 
-There is one setting that likely deserves a bit deeper explanation: `max-open-requests`.
-This setting limits the maximum number of requests that can be in-flight at any time for a single connection pool.
-If an application calls @scala[`Http().cachedHostConnectionPool(...)`]@java[`Http.get(system).cachedHostConnectionPool(...)`]
-3 times (with the same endpoint and settings) it will get
-back `3` different client flow instances for the same pool. If each of these client flows is then materialized `4` times
-(concurrently) the application will have 12 concurrently running client flow materializations.
-All of these share the resources of the single pool.
+`max-open-requests` limits how many requests can wait in a pool's input queue.
+A request can bypass the queue if the pool is ready to take it. A queued request frees its slot
+when the pool takes it, not when the response arrives.
 
-This means that no more than 12 requests can be open at any time.
-
-The `max-open-requests` config setting allows for applying a hard limit which serves mainly as a protection against
-erroneous connection pool use, e.g. because the application is materializing too many client flows that all compete for
-the same pooled connections.
+With the default `max-open-requests = 32`, all callers using the same pool share one queue of up to
+32 waiting requests. Each materialization of a pool client flow uses that same queue. The queue size
+is not a cap on the total number of outstanding requests. The setting must be a positive integer,
+not necessarily a power of two.
 
 <a id="using-a-host-connection-pool"></a>
 ## Using a Host Connection Pool
