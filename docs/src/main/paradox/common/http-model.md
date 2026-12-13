@@ -187,9 +187,9 @@ both kinds of entities look the same.
 
 HttpEntity.Chunked
 : The model for HTTP/1.1 [chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) (i.e. sent with `Transfer-Encoding: chunked`).
-The content length is unknown and the individual chunks are presented as a @scala[`Source[HttpEntity.ChunkStreamPart]`]@java[@apidoc[Source[ChunkStreamPart, ?]]].
-A `ChunkStreamPart` is either a non-empty @scala[`Chunk`]@java[chunk] or @scala[a `LastChunk`]@java[the empty last chunk] containing optional trailer headers.
-The stream consists of zero or more @scala[`Chunked`]@java[non-empty chunks] parts and can be terminated by an optional @scala[`LastChunk` part]@java[last chunk].
+The content length is unknown. @scala[`chunks` has type `Source[HttpEntity.ChunkStreamPart, Any]`.]@java[`getChunks()` returns a @apidoc[Source[HttpEntity.ChunkStreamPart, Object]].]
+The stream contains zero or more @scala[non-empty `HttpEntity.Chunk` values]@java[non-empty chunks].
+It may end with @scala[an `HttpEntity.LastChunk`]@java[an empty last chunk] carrying optional trailer headers.
 
 HttpEntity.CloseDelimited
 : An unchunked entity of unknown length that is implicitly delimited by closing the connection (`Connection: close`).
@@ -206,8 +206,8 @@ HttpEntity.IndefiniteLength
 : A streaming entity of unspecified length for use in a `Multipart.BodyPart`.
 
 
-Entity types @scala[`Strict`]@java[`HttpEntity.Strict`], @scala[`Default`]@java[`HttpEntity.Default`], and @scala[`Chunked`]@java[`HttpEntity.Chunked`] are a subtype of @scala[`HttpEntity.Regular`]@java[@apidoc[RequestEntity]]
-which allows to use them for requests and responses. In contrast, `HttpEntity.CloseDelimited` can only be used for responses.
+`HttpEntity.Strict`, `HttpEntity.Default` and `HttpEntity.Chunked` are subtypes of @apidoc[RequestEntity],
+so you can use them for both requests and responses. In contrast, `HttpEntity.CloseDelimited` can only be used for responses.
 
 Streaming entity types (i.e. all but @scala[`Strict`]@java[`HttpEntity.Strict`]) cannot be shared or serialized. To create a strict, shareable copy of an
 entity or message use `HttpEntity.toStrict` or `HttpMessage.toStrict` which returns a @scala[`Future`]@java[`CompletionStage`] of the object with
