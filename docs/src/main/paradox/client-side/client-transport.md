@@ -127,7 +127,9 @@ As a backend to implement the resolution function you can use Apache Pekko's [As
 Potential use cases:
 
  * in a managed setting this can be used to query for `SRV` DNS records that contain both address and port for a service.
- * if the DNS server returns multiple addresses, you can implement a load balancing algorithm to select a different target address for each connection      
+ * if DNS returns multiple addresses, the resolver can rotate among them on successive connection attempts.
+   It does not choose an address for each request. For example, `managedPersistentHttp2()`
+   @ref[reuses an established HTTP/2 connection](./http2.md#create-the-client) without another lookup.
 
 ## Implementing Custom Transports
 
