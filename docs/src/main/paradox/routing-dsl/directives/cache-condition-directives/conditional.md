@@ -47,9 +47,9 @@ still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.r
 The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
 it produces and on responses from the inner route.
 
-If the corresponding `200 OK` carries `Vary` or `Cache-Control`, add those fields outside `conditional` so they
-also appear on its `304 Not Modified` response. A header directive inside `conditional` is skipped when the
-condition prevents the inner route from running. See
+If the corresponding `200 OK` carries `Vary`, `Content-Location`, `Cache-Control` or `Expires`, add those fields
+outside `conditional` so they also appear on its `304 Not Modified` response. A header directive inside
+`conditional` is skipped when the condition prevents the inner route from running. See
 [RFC 9110, Section 15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5).
 
 For example, after selecting a language variant based on `Accept-Language`, give an ordinary GET and a matching

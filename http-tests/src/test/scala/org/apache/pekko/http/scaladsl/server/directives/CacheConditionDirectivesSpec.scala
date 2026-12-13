@@ -236,6 +236,53 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       } finally scala.concurrent.Await.result(binding.terminate(timeout), timeout + timeout)
     }
 
+    "preserve cache metadata when a conditional GET returns 304 over HTTP/1.1" in {
+      import pekko.http.scaladsl.Http
+      import pekko.stream.scaladsl.{ Sink, Source, TLSPlacebo }
+      import pekko.util.ByteString
+
+      val route = selectPreferredLanguage(Language("en"), Language("fr")) { selected =>
+        // RFC 9110 section 15.4.5: include these fields on a 304 if the corresponding 200 sends them.
+        respondWithHeaders(
+          RawHeader("Vary", "Accept-Language"),
+          `Content-Location`(Uri(s"/greeting/${selected.primaryTag}")),
+          `Cache-Control`(CacheDirectives.`max-age`(120)),
+          Expires(DateTime(2037, 1, 1))) {
+          conditional(EntityTag(s"edition-${selected.primaryTag}")) {
+            complete(if (selected.primaryTag == "fr") "Bonjour" else "Hello")
+          }
+        }
+      }
+
+      val server = Http().serverLayer().atop(TLSPlacebo()).reversed.join(Route.toFlow(route))
+      val client = Http().clientLayer(Host("example.org")).atop(TLSPlacebo())
+      val request = HttpRequest(uri = "/greeting", headers = List(`Accept-Language`(Language("fr"))))
+      val revalidate = request.addHeader(`If-None-Match`(EntityTag("edition-fr")))
+      val replies = Source(List(request, revalidate)).via(client.join(server)).mapAsync(1) { response =>
+        response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map(data => response -> data)(system.dispatcher)
+      }.runWith(Sink.seq).futureValue
+
+      val results = replies.map { case (response, data) => response.status -> data }
+      results shouldBe Seq(OK -> ByteString("Bonjour"), NotModified -> ByteString.empty)
+      val expected = List(
+        "content-location" -> "/greeting/fr",
+        "etag" -> "\"edition-fr\"",
+        "cache-control" -> "max-age=120",
+        "expires" -> "Thu, 01 Jan 2037 00:00:00 GMT")
+      for ((response, _) <- replies) {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.headers.count(_.is("date")) shouldBe 1
+        response.header[Date] should not be empty
+        val vary = response.headers.filter(_.is("vary")).map(_.value.toLowerCase(java.util.Locale.ROOT))
+        vary shouldBe List("accept-language")
+        for ((name, value) <- expected) {
+          withClue(s"$name: ") {
+            response.headers.filter(_.is(name)).map(_.value) shouldBe List(value)
+          }
+        }
+      }
+    }
+
     "treat wildcard If-Match as an existence check for a weak ETag over HTTP/1.1" in {
       val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
       val current = complete("current revision")
