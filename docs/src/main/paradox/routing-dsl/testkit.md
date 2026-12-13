@@ -221,8 +221,9 @@ for further information.
 
 ## Increase Timeout
 
-The default timeout when testing your routes using the testkit is @scala[1 second]@java[3 seconds]. Sometimes, though, this might not be enough.
-@scala[The default can be changed with the `pekko.http.testkit.routes.timeout` setting. ]In order to extend the timeout, to say 5 seconds, just add the following implicit in scope:
+The default timeout for awaiting route results is @scala[1 second]@java[3 seconds before scaling by `pekko.test.timefactor`].
+@scala[Change the default with `pekko.http.testkit.routes.timeout` or put an implicit `RouteTestTimeout` in scope:]
+@java[Since 2.1.0, you can override `awaitTimeout()` with a `java.time.Duration` to set a fixed timeout:]
 
 Scala
 :   @@snip [TestKitFragmentSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/TestKitFragmentSpec.scala) { #timeout-setting }
@@ -230,7 +231,8 @@ Scala
 Java
 :   @@snip [WithTimeoutTest.java](/docs/src/test/java/docs/http/javadsl/server/testkit/WithTimeoutTest.java) { #timeout-setting }
 
-Remember to configure the timeout using `dilated` if you want to account for slow test systems.
+@scala[Use `dilated` to scale the timeout by `pekko.test.timefactor`.]
+@java[To apply `pekko.test.timefactor`, override `defaultAwaitTimeout()` instead. With a factor of 2, a 5-second default becomes 10 seconds. The fixed timeout above stays at 5 seconds.]
 
 ## Testing Actor integration
 
