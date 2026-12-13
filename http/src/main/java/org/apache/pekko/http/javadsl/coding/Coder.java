@@ -69,6 +69,10 @@ public enum Coder {
         underlying.decodeMessage((org.apache.pekko.http.scaladsl.model.HttpMessage) message);
   }
 
+  /**
+   * Decodes one layer of the request only when this coder matches its outermost content coding. Any
+   * remaining content codings keep their original order. Otherwise the request is unchanged.
+   */
   public HttpRequest decodeMessage(HttpRequest message) {
     return (HttpRequest)
         underlying.decodeMessage((org.apache.pekko.http.scaladsl.model.HttpMessage) message);
