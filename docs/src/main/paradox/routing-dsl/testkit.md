@@ -128,10 +128,9 @@ Java
 ## Writing Asserting against the HttpResponse
 
 The testkit supports a fluent DSL to write compact assertions on the response by chaining assertions
-using "dot-syntax". To simplify working with streamed responses the entity of the response is first "strictified", i.e.
-entity data is collected into a single @apidoc[org.apache.pekko.util.ByteString] and provided the entity is supplied as an `HttpEntityStrict`. This
-allows to write several assertions against the same entity data which wouldn't (necessarily) be possible for the
-streamed version.
+using "dot-syntax". On first access to the response entity, the testkit collects its data into a single
+@apidoc[org.apache.pekko.util.ByteString] and returns an `HttpEntity.Strict`,
+so you can make several assertions without consuming the stream again.
 
 All of the defined assertions provide HTTP specific error messages aiding in diagnosing problems.
 
