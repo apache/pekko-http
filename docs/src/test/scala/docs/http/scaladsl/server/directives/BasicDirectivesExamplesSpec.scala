@@ -868,6 +868,12 @@ class BasicDirectivesExamplesSpec extends RoutingSpec with CompileOnlySpec {
       }
     }
     // #extractDataBytes-example
+
+    val chunked = HttpEntity(ContentTypes.`text/plain(UTF-8)`, Source(List(ByteString("ca"), ByteString("fé!"))))
+    Post("/abc", chunked) ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "6"
+    }
   }
   "extractStrictEntity-example" in {
     // #extractStrictEntity-example

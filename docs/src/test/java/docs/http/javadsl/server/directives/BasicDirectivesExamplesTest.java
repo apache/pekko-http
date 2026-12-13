@@ -1128,6 +1128,15 @@ public class BasicDirectivesExamplesTest extends JUnitJupiterRouteTest {
           .assertEntity("5");
     }
     // #extractDataBytes
+
+    final HttpEntity.Chunked chunked =
+        HttpEntities.create(
+            ContentTypes.TEXT_PLAIN_UTF8,
+            Source.from(List.of(ByteString.fromString("ca"), ByteString.fromString("fé!"))));
+    testRoute(route)
+        .run(HttpRequest.POST("/abc").withEntity(chunked))
+        .assertStatusCode(StatusCodes.OK)
+        .assertEntity("6");
   }
 
   @Test
