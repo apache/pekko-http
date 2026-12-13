@@ -183,29 +183,28 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
       else emit(start)
     }
 
-    def finishEmptyResponse() =
-      statusCode match {
-        case _: StatusCodes.Informational if handleInformationalResponses =>
-          if (statusCode == StatusCodes.Continue)
-            contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+    def finishEmptyResponse() = {
+      emitResponseStart(emptyEntity(cth))
+      setCompletionHandling(HttpMessageParser.CompletionOk)
+      emit(MessageEnd)
+      startNewMessage(input, bodyStart)
+    }
 
-          // RFC 9110 sections 15.2 and 15.2.1: the client must parse interim responses before the final response.
-          // In this mode, the parser consumes the interim response and proceeds with the current request.
-          startNewMessage(input, bodyStart)
-        case _ =>
-          emitResponseStart(emptyEntity(cth))
-          setCompletionHandling(HttpMessageParser.CompletionOk)
-          emit(MessageEnd)
-          startNewMessage(input, bodyStart)
-      }
+    val code = statusCode.intValue
 
-    // A 205 forbids content, but unlike 204 it still uses HTTP/1 message framing (RFC 9112, 6.3).
-    // Keep its public entity known-empty. An empty chunked body is consumed before the response is published.
-    // Without Content-Length or Transfer-Encoding it is strictly close-delimited, but since it can't carry content
-    // it is delivered immediately, as before, so a server that keeps the connection open doesn't stall the client.
-    if (statusCode == StatusCodes.ResetContent &&
+    // RFC 9110 sections 15.2 and 15.2.1: classify interim responses by their numeric status,
+    // before applying any custom entity policy. Keep the response context for the final response.
+    if (code >= 100 && code < 200 && handleInformationalResponses) {
+      if (statusCode == StatusCodes.Continue)
+        contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+      startNewMessage(input, bodyStart)
+    } else if (statusCode == StatusCodes.ResetContent &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.HEAD &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.CONNECT) {
+      // A 205 forbids content, but unlike 204 it still uses HTTP/1 message framing (RFC 9112, 6.3).
+      // Keep its public entity known-empty. An empty chunked body is consumed before the response is published.
+      // Without Content-Length or Transfer-Encoding it is strictly close-delimited, but since it can't carry content
+      // it is delivered immediately, as before, so a server that keeps the connection open doesn't stall the client.
       if (isChunked) {
         if (clh.isEmpty) {
           emitResponseStart(emptyEntity(cth), defer = true)

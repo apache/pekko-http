@@ -39,9 +39,14 @@ final case class EntityTag(tag: String, weak: Boolean = false) extends jm.header
 }
 
 object EntityTag {
+
+  /**
+   * A wildcard tests whether a current representation exists. When a tag is supplied, the
+   * representation is known to exist; comparison strength only applies to concrete tags.
+   */
   def matchesRange(eTag: EntityTag, entityTagRange: EntityTagRange, weakComparison: Boolean) =
     entityTagRange match {
-      case EntityTagRange.`*`           => weakComparison || !eTag.weak
+      case EntityTagRange.`*`           => true
       case EntityTagRange.Default(tags) => tags.exists(matches(eTag, _, weakComparison))
     }
   def matches(eTag: EntityTag, other: EntityTag, weakComparison: Boolean) =

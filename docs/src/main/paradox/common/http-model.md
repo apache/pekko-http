@@ -297,6 +297,17 @@ An entity length of zero does not distinguish these two cases.
 An @scala[*HttpEntity.CloseDelimited*]@java[*HttpEntityCloseDelimited*] entity does not, by itself, cause the connection
 to close after a HEAD response. This allows a HEAD response without `Content-Length` on a persistent HTTP/1.1 connection.
 
+### Choosing a multipart boundary
+
+When creating a multipart entity, prefer @scala[`toEntity`]@java[`toEntity()`] without an explicit boundary
+so Pekko HTTP generates one for you.
+
+If you supply a boundary yourself or override the multipart marshaller's boundary generator, choose
+a value of 1 to 70 ASCII characters from the grammar in
+[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), with no trailing space.
+Pass just the boundary value, without any header quotes or the delimiter's two extra hyphens.
+Choose a value that does not occur as a delimiter within any of the parts.
+
 ### Multipart form-data field names
 
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`

@@ -43,18 +43,22 @@ trait HPackEncodingSupport {
       RawHeader("content-type",
         response.entity.contentType.render(new StringRendering).get)) ++ response.headers.filter(_.renderInResponses)
 
-  def headerPairsForRequest(request: HttpRequest): Seq[(String, String)] =
+  def headerPairsForRequest(request: HttpRequest): Seq[(String, String)] = {
+    val uri = request.uri
+    // Keep the query for explicit HTTP(S) targets and the path-only form for relative fixtures.
+    val explicitHttpTarget = uri.authority.nonEmpty && (uri.scheme == "http" || uri.scheme == "https")
     Seq(
       ":method" -> request.method.value,
-      ":scheme" -> request.uri.scheme.toString,
-      ":path" -> request.uri.path.toString,
-      ":authority" -> request.uri.authority.toString.drop(2),
+      ":scheme" -> uri.scheme,
+      ":path" -> (if (explicitHttpTarget) uri.toHttpRequestTargetOriginForm.toString else uri.path.toString),
+      ":authority" -> uri.authority.toString,
       "content-type" -> request.entity.contentType.render(new StringRendering).get) ++
     request.entity.contentLengthOption.flatMap {
       case len if len != 0 => Some("content-length" -> len.toString)
       case _               => None
     }.toSeq ++
     headerPairsForHeaders(request.headers.filter(_.renderInRequests))
+  }
 
   def headerPairsForHeaders(headers: Seq[HttpHeader]): Seq[(String, String)] =
     headers.map(h => h.lowercaseName -> h.value)

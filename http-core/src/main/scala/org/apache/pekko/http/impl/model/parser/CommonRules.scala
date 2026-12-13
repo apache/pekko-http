@@ -25,6 +25,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 
 private[parser] trait CommonRules extends StringBuilding { this: Parser =>
+  import CommonRules._
   protected def hasCapturedFieldWhitespace: Boolean
   protected def appendQuotedFieldChar(allowTabs: Boolean): Rule0
   protected def maxCommentParsingDepth: Int
@@ -109,28 +110,33 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // but more lenient where we have already seen differing implementations in the field
   // ******************************************************************************************
 
-  def `HTTP-date`: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = false) }
+  def `HTTP-date`: Rule1[DateTime] = rule { parseHttpDate(RejectLeapSecond) }
 
-  // Only Date opts in. The other date-valued headers and cookie expiry keep their existing behavior.
-  def dateHeaderValue: Rule1[DateTime] = rule { parseHttpDate(normalizeLeapSecond = true) }
+  def dateHeaderValue: Rule1[DateTime] = rule { parseHttpDate(PreviousSecond) }
 
-  private def parseHttpDate(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
-    (`rfc850-date`(normalizeLeapSecond) |
-    `legacy-HTTP-date`(allowNormalizedAsctimeDay = true, normalizeLeapSecond = normalizeLeapSecond)) ~ OWS
+  // RFC 9110 §5.6.7 includes leap seconds in HTTP-date. For the absolute Retry-After deadline,
+  // round up to preserve the minimum wait requested by a redirect (§10.2.3). This is a DateTime
+  // representation choice, not a rounding rule in the RFC.
+  def retryAfterDateValue: Rule1[DateTime] = rule { parseHttpDate(NextSecond) }
+
+  private def parseHttpDate(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
+    (`rfc850-date`(leapSecondPolicy) |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = true, leapSecondPolicy = leapSecondPolicy)) ~ OWS
   }
 
-  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] =
+  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, leapSecondPolicy: LeapSecondPolicy)
+      : Rule1[DateTime] =
     rule {
-      `IMF-fixdate`(normalizeLeapSecond) | parseAsctimeDate(allowNormalizedAsctimeDay, normalizeLeapSecond) |
+      `IMF-fixdate`(leapSecondPolicy) | parseAsctimeDate(allowNormalizedAsctimeDay, leapSecondPolicy) |
       '0' ~ push(DateTime.MinValue)
     }
 
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
   // the date shape changes.
-  private def `IMF-fixdate`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
+  private def `IMF-fixdate`(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
     (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ ("GMT" | "UTC") ~> {
       (wkday, day, month, year, hour, min, sec) =>
-        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
+        createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
     }
   }
 
@@ -158,7 +164,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def minute = rule { digit2 }
   def second = rule { digit2 }
 
-  private def `rfc850-date`(normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
+  private def `rfc850-date`(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
     `day-name-l` ~ ", " ~ digit2 ~ '-' ~ month ~ '-' ~ digit2 ~ ' ' ~ `time-of-day` ~ " GMT" ~> {
       (wkday: Int, day: Int, month: Int, twoDigitYear: Int, hour: Int, min: Int, sec: Int) =>
         markTimeDependentDate()
@@ -170,7 +176,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
           withinYear(month, day, hour, min, sec) > withinYear(
             cutoff.getMonthValue, cutoff.getDayOfMonth, cutoff.getHour, cutoff.getMinute, cutoff.getSecond)
         val year = if (beyondCutoff) recentYear - 100 else recentYear
-        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
+        createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
     }
   }
 
@@ -181,15 +187,16 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     "Sunday" ~ push(0) | "Monday" ~ push(1) | "Tuesday" ~ push(2) | "Wednesday" ~ push(3) | "Thursday" ~ push(4) |
     "Friday" ~ push(5) | "Saturday" ~ push(6))
 
-  private def parseAsctimeDate(allowNormalizedDay: Boolean, normalizeLeapSecond: Boolean): Rule1[DateTime] = rule {
-    // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
-    // Only the HTTP-date rule accepts that normalized form, not the cookie expiry fallback.
-    `day-name` ~ ' ' ~
-    (date3 | test(allowNormalizedDay) ~ month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
-      (wkday, month, day, hour, min, sec, year) =>
-        createDateTime(year, month, day, hour, min, sec, wkday, normalizeLeapSecond)
+  private def parseAsctimeDate(allowNormalizedDay: Boolean, leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] =
+    rule {
+      // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
+      // Only the HTTP-date rule accepts that normalized form, not the cookie expiry fallback.
+      `day-name` ~ ' ' ~
+      (date3 | test(allowNormalizedDay) ~ month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
+        (wkday, month, day, hour, min, sec, year) =>
+          createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
+      }
     }
-  }
 
   def date3 = rule { month ~ ' ' ~ (digit2 | ' ' ~ digit) }
 
@@ -353,7 +360,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // Keep this separate from HTTP-date: this only extends the existing date shapes, not the full token algorithm.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
     (`cookie-IMF-fixdate` | `cookie-asctime-date` |
-    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, normalizeLeapSecond = false) |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) |
     zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
@@ -605,18 +612,22 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
       min: Int,
       sec: Int,
       wkday: Int,
-      normalizeLeapSecond: Boolean = false): DateTime = {
-    // A positive UTC leap second belongs at the end of a month. DateTime represents ordinary epoch
-    // seconds, so retain the same calendar day and use its last representable second.
-    val normalizedSecond =
-      if (sec == 60 && normalizeLeapSecond && hour == 23 && min == 59 && year >= 1972 &&
-        day == YearMonth.of(year, month).lengthOfMonth) 59
-      else sec
-    val dt = DateTime(year, month, day, hour, min, normalizedSecond)
+      leapSecondPolicy: LeapSecondPolicy = RejectLeapSecond): DateTime = {
+    val isLeapSecond = sec == 60 && leapSecondPolicy != RejectLeapSecond && hour == 23 && min == 59 &&
+      year >= 1972 && day == YearMonth.of(year, month).lengthOfMonth
+    // Validate the weekday on the original calendar date, before possibly advancing into the next day.
+    val dt = DateTime(year, month, day, hour, min, if (isLeapSecond) 59 else sec)
     if (dt.weekday != wkday)
       throw ParsingException(s"Illegal weekday in date $dt: is '${DateTime.weekday(wkday)}' but " +
         s"should be '${DateTime.weekday(dt.weekday)}'")
-    dt
+    if (isLeapSecond && leapSecondPolicy == NextSecond) {
+      // The millisecond constructor has a narrower range than the calendar component constructor.
+      if (month < 12) DateTime(year, month + 1, 1)
+      else {
+        if (year == 9999) throw ParsingException("No representable HTTP-date after the leap second")
+        DateTime(year + 1, 1, 1)
+      }
+    } else dt
   }
 
   def httpMethodDef = rule {
@@ -630,4 +641,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   def newUriParser(input: ParserInput): UriParser
   def uriReference: Rule1[Uri] = rule { runSubParser(this.newUriParser(_).`URI-reference-pushed`) }
+}
+
+private[parser] object CommonRules {
+  private sealed trait LeapSecondPolicy
+  private case object RejectLeapSecond extends LeapSecondPolicy
+  private case object PreviousSecond extends LeapSecondPolicy
+  private case object NextSecond extends LeapSecondPolicy
 }

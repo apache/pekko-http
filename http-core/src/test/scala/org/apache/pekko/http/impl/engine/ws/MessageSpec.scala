@@ -97,6 +97,71 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         }
       }
 
+      for {
+        server <- Seq(false, true)
+        opcode <- Seq(Opcode.Text, Opcode.Binary)
+      } {
+        val role = if (server) "server" else "client"
+        s"deliver one empty fragmented $opcode message across a Ping ($role)" in new TestSetup {
+          protected def serverSide: Boolean = server
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings.withRandomFactoryFactory(() =>
+              new java.util.Random {
+                override def nextInt(): Int = 0x01020304
+              })
+
+          // Start consuming the body when the application sees the message, without expecting a particular
+          // strict/streamed representation or waiting for the final continuation.
+          override protected def incomingMessages: Flow[Message, Message, NotUsed] =
+            Flow[Message].mapAsync[Message](1) {
+              case message: TextMessage   => message.toStrict(5.seconds.dilated)
+              case message: BinaryMessage => message.toStrict(5.seconds.dilated)
+            }
+
+          try {
+            val marker = "next"
+            val (nextOpcode, expectedEmpty, expectedNext) =
+              if (opcode == Opcode.Text) (Opcode.Binary, TextMessage(""), BinaryMessage(ByteString(marker)))
+              else (Opcode.Text, BinaryMessage(ByteString.empty), TextMessage(marker))
+
+            def peerHeader(op: Opcode, length: Int, fin: Boolean, key: Int): ByteString =
+              frameHeader(op, length, fin, mask = if (server) Some(key) else None)
+
+            // Use independent, fixed peer payload bytes: "ok" under key 0x10203040 and
+            // "next" under key 0x50607080. Receive-side masking is handled by the production stack.
+            val pingPayload = if (server) ByteString(0x7F, 0x4B) else ByteString("ok")
+            val nextPayload = if (server) ByteString(0x3E, 0x05, 0x08, 0xF4) else ByteString(marker)
+
+            messageIn.request(3)
+            pushInput(peerHeader(opcode, 0, fin = false, key = 0x01020304) ++
+              peerHeader(Opcode.Ping, pingPayload.size, fin = true, key = 0x10203040) ++ pingPayload)
+
+            // The Pong carries "ok" (0x6F, 0x6B), XORed with the fixed client key when masked.
+            val expectedPong =
+              if (server) ByteString(0x8A, 0x02, 0x6F, 0x6B)
+              else ByteString(0x8A, 0x82, 0x01, 0x02, 0x03, 0x04, 0x6E, 0x69)
+            netOut.expectBytes(expectedPong)
+
+            pushInput(peerHeader(Opcode.Continuation, 0, fin = true, key = 0x30405060) ++
+              peerHeader(nextOpcode, nextPayload.size, fin = true, key = 0x50607080) ++ nextPayload)
+            messageIn.expectNext(expectedEmpty)
+            messageIn.expectNext(expectedNext)
+
+            // Leave demand for a third message: normal Close (1000) must complete the application stream instead.
+            val closePayload = if (server) ByteString(0x63, 0x98) else ByteString(0x03, 0xE8)
+            pushInput(peerHeader(Opcode.Close, closePayload.size, fin = true, key = 0x60708090) ++ closePayload)
+            messageIn.expectComplete()
+            messageOut.sendComplete()
+            expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+            if (!server) netIn.sendComplete()
+            netOut.expectComplete()
+          } finally {
+            try messageIn.cancel()
+            finally netOut.cancel()
+          }
+        }
+      }
+
       "for binary messages" should {
         "for an empty message" in new ClientTestSetup {
           val input = frameHeader(Opcode.Binary, 0, fin = true)
@@ -1539,9 +1604,10 @@ class MessageSpec extends PekkoSpecWithMaterializer(
     val netOut = ByteStringSinkProbe()
     val messageIn = TestSubscriber.probe[Message]()
     val messageOut = TestPublisher.probe[Message]()
+    protected def incomingMessages: Flow[Message, Message, NotUsed] = Flow[Message]
     val messageHandler: Flow[Message, Message, NotUsed] =
       Flow.fromSinkAndSource(
-        Flow[Message].buffer(1, OverflowStrategy.backpressure).to(Sink.fromSubscriber(messageIn)), // alternatively need to request(1) before expectComplete
+        incomingMessages.buffer(1, OverflowStrategy.backpressure).to(Sink.fromSubscriber(messageIn)), // alternatively need to request(1) before expectComplete
         Source.fromPublisher(messageOut))
 
     def pushInput(data: ByteString): Unit = netIn.sendNext(data)

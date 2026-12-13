@@ -36,7 +36,7 @@ object Dependencies {
     "h2spec_darwin_amd64" -> H2specAsset(5223559L, "981cb9f90a6f5e36300063022bd4eb7438d3dcf66d63a146a8541359697d1601"),
     "h2spec_windows_amd64" -> H2specAsset(5060866L, "57b608578bd9c8c3b6b821c2ab64925a6caee16185b356fff611a7a86fe8e697"))
     .get(h2specName)
-  val classGraphVersion = "5.0.2"
+  val classGraphVersion = "5.0.3"
   val zstdJniVersion = "1.6.0-1"
 
   val scalaTestVersion = "3.2.20"

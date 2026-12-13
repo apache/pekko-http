@@ -56,7 +56,7 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
       "with padding" in {
         b"""xxxxxxxx
             xxxxxxxx
-            xxxxxxxx=c   # length = 11 = 1 byte padding size + 5 bytes padding + 6 bytes data
+            xxxxxxxx=c   # length = 12 = 1 byte padding size + 5 bytes padding + 6 bytes data
             00000000     # type = 0x0 = DATA
             00001000     # flags = PADDED
             xxxxxxxx
@@ -75,7 +75,61 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             00000000
             00000000
             00000000
-         """ should parseTo(DataFrame(0x234223AB, endStream = false, ByteString("bcdefg")), checkRendering = false)
+         """ should parseTo(
+          PaddedDataFrame(0x234223AB, endStream = false, ByteString("bcdefg"), paddingSize = 6),
+          checkRendering = false)
+      }
+
+      "count the Pad Length field even when the length is zero" in {
+        val body = ByteString("ok")
+        val frame = FrameRenderer.renderFrame(
+          Http2Protocol.FrameType.DATA,
+          Http2Protocol.Flags.PADDED | Http2Protocol.Flags.END_STREAM,
+          1,
+          ByteString(0) ++ body)
+        frame should parseTo(PaddedDataFrame(1, endStream = true, body, paddingSize = 1), checkRendering = false)
+      }
+
+      "accept padding that fills the rest of the frame" in {
+        val frame = FrameRenderer.renderFrame(
+          Http2Protocol.FrameType.DATA, Http2Protocol.Flags.PADDED, 1, ByteString(2, 0, 0))
+        frame should parseTo(
+          PaddedDataFrame(1, endStream = false, ByteString.empty, paddingSize = 3), checkRendering = false)
+      }
+
+      "reject padding that exceeds the frame payload" in {
+        // RFC 9113, section 6.1: a Pad Length of the frame payload length or greater is a PROTOCOL_ERROR.
+        for (payload <- Seq(ByteString(3, 0, 0), ByteString(255.toByte))) {
+          val frame =
+            FrameRenderer.renderFrame(Http2Protocol.FrameType.DATA, Http2Protocol.Flags.PADDED, 1, payload)
+          val failure = parseFailure(frame)
+          failure shouldBe a[Http2Compliance.Http2ProtocolException]
+          failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+        }
+      }
+    }
+    "frames too short for their mandatory fields" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      val ping = FrameRenderer.render(PingFrame(ack = false, ByteString("abcdefgh")))
+      Seq(
+        ("DATA with PADDED but no Pad Length", FrameType.DATA, Flags.PADDED, ByteString.empty),
+        ("HEADERS with PADDED but no Pad Length", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS,
+          ByteString.empty),
+        ("HEADERS with PRIORITY but a truncated priority field", FrameType.HEADERS,
+          Flags.PRIORITY | Flags.END_HEADERS, ByteString(0, 0, 0)),
+        ("PUSH_PROMISE without a complete promised stream id", FrameType.PUSH_PROMISE, Flags.END_HEADERS,
+          ByteString(0, 0)),
+        ("GOAWAY without an error code", FrameType.GOAWAY, Flags.NO_FLAGS, ByteString(0, 0, 0, 1))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val streamId = if (frameType == FrameType.GOAWAY) 0 else 1
+            // the valid frame that follows must not be taken for the missing bytes
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, streamId, payload) ++ ping)
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+            ErrorCode.FRAME_SIZE_ERROR
+          }
       }
     }
     "HEADER frames" should {
@@ -524,6 +578,10 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
     Source(bytes.toVector).via(new Http2FrameParsing(shouldReadPreface = false,
       Logging(system, classOf[Http2FramingSpec]))).runWith(Sink.seq)
       .awaitResult(1.second.dilated)
+  private def parseFailure(bytes: ByteString): Throwable =
+    Source.single(bytes).via(new Http2FrameParsing(shouldReadPreface = false,
+      Logging(system, classOf[Http2FramingSpec]))).runWith(Sink.seq)
+      .failed.awaitResult(1.second.dilated)
   private def renderToByteString(events: Seq[FrameEvent]): ByteString =
     Source(events).map(FrameRenderer.render).runFold(ByteString.empty)(_ ++ _)
       .awaitResult(1.second.dilated)

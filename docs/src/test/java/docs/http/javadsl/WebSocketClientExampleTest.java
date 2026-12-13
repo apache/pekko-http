@@ -65,7 +65,7 @@ public class WebSocketClientExampleTest {
 
     final Pair<CompletionStage<WebSocketUpgradeResponse>, CompletionStage<Done>> pair =
         http.singleWebSocketRequest(
-            WebSocketRequest.create("ws://echo.websocket.org"), flow, materializer);
+            WebSocketRequest.create("wss://echo.websocket.org"), flow, materializer);
 
     // The first value in the pair is a CompletionStage<WebSocketUpgradeResponse> that
     // completes when the WebSocket request has connected successfully (or failed)
@@ -196,7 +196,7 @@ public class WebSocketClientExampleTest {
     Source<Message, NotUsed> helloSource = Source.single(TextMessage.create("hello world"));
 
     Flow<Message, Message, CompletionStage<WebSocketUpgradeResponse>> webSocketFlow =
-        http.webSocketClientFlow(WebSocketRequest.create("ws://echo.websocket.org"));
+        http.webSocketClientFlow(WebSocketRequest.create("wss://echo.websocket.org"));
 
     Pair<CompletionStage<WebSocketUpgradeResponse>, CompletionStage<Done>> pair =
         helloSource
