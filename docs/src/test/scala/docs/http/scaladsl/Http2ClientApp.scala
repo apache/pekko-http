@@ -48,7 +48,9 @@ object Http2ClientApp {
     implicit val ec: ExecutionContext = system.dispatcher
 
     // #response-future-association
-    val dispatch = singleRequest(Http().connectionTo("pekko.apache.org").http2())
+    // Reuse this dispatcher for requests on one HTTP/2 connection.
+    // The pooled Http().singleRequest(...) API uses HTTP/1.x.
+    val dispatch = createDispatcher(Http().connectionTo("pekko.apache.org").http2())
 
     dispatch(
       HttpRequest(
@@ -79,7 +81,7 @@ object Http2ClientApp {
   }
 
   // #response-future-association
-  private def singleRequest(
+  private def createDispatcher(
       connection: Flow[HttpRequest, HttpResponse, Any], bufferSize: Int = 100)(implicit system: ActorSystem)
       : HttpRequest => Future[HttpResponse] = {
     val queue =
@@ -96,7 +98,7 @@ object Http2ClientApp {
       // create a promise of the response for each request and set it as an attribute on the request
       val p = Promise[HttpResponse]()
       queue.offer(req.addAttribute(ResponsePromise.Key, ResponsePromise(p))) match {
-        // return the future response
+        // Enqueued means the queue accepted the request. The matching response completes p.
         case QueueOfferResult.Enqueued    => p.future
         case QueueOfferResult.Dropped     => Future.failed(new RuntimeException("Queue overflowed."))
         case QueueOfferResult.Failure(ex) => Future.failed(ex)
