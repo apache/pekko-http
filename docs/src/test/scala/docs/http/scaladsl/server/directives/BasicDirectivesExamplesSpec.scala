@@ -849,20 +849,31 @@ class BasicDirectivesExamplesSpec extends RoutingSpec with CompileOnlySpec {
   }
   "extractDataBytes-example" in {
     // #extractDataBytes-example
-    val route =
-      extractDataBytes { data =>
-        val sum = data.runFold(0) { (acc, i) => acc + i.utf8String.toInt }
-        onSuccess(sum) { s =>
-          complete(HttpResponse(entity = HttpEntity(s.toString)))
-        }
+    val route = extractDataBytes { data =>
+      val byteCount = data.runFold(0L)((total, bytes) => total + bytes.size)
+      onSuccess(byteCount) { count =>
+        complete(count.toString)
       }
+    }
 
     // tests:
-    val dataBytes = Source.fromIterator(() => Iterator.range(1, 10).map(x => ByteString(x.toString)))
-    Post("/abc", HttpEntity(ContentTypes.`text/plain(UTF-8)`, data = dataBytes)) ~> route ~> check {
-      responseAs[String] shouldEqual "45"
+    val strict = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "café")
+    val dataBytes = Source(List(ByteString("ca"), ByteString("fé")))
+    val streamed = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 5L, dataBytes)
+
+    for (entity <- List(strict, streamed)) {
+      Post("/abc", entity) ~> route ~> check {
+        status shouldEqual StatusCodes.OK
+        responseAs[String] shouldEqual "5"
+      }
     }
     // #extractDataBytes-example
+
+    val chunked = HttpEntity(ContentTypes.`text/plain(UTF-8)`, Source(List(ByteString("ca"), ByteString("fé!"))))
+    Post("/abc", chunked) ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "6"
+    }
   }
   "extractStrictEntity-example" in {
     // #extractStrictEntity-example
