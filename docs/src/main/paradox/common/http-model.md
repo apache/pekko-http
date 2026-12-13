@@ -315,6 +315,11 @@ case-insensitively. The parameter value is the form field name and retains its o
 
 ### Multipart form-data filenames
 
+To send a file named `café.txt` to a recipient that decodes percent-encoded filenames, call
+`formData.toEntity(boundary, Multipart.FormData.FilenameEncoding.PercentEncoded)` in Scala or Java.
+This writes `filename="caf%C3%A9.txt"` without `filename*`. For the same file, `formData.toEntity(boundary)`
+uses the `Extended` default and writes an ASCII fallback plus `filename*`.
+
 The @scala[`filename`]@java[`getFilename`] accessor of a form-data body part returns the `filename` parameter as received.
 [RFC 7578](https://www.rfc-editor.org/rfc/rfc7578#section-4.2) allows senders to percent-encode non-ASCII filenames,
 e.g. `filename="caf%C3%A9.txt"`. If your clients do this, use @scala[`percentDecodedFilename`]@java[`getPercentDecodedFilename`]
