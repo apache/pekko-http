@@ -130,6 +130,20 @@ class HpackDecoderSpec extends AnyWordSpec with Matchers {
       decode(new ByteArrayInputStream(encode(fields: _*))) shouldEqual fields
     }
 
+    "keep duplicate dynamic entries independently addressable across header blocks" in {
+      val decoder = new Decoder(maxHeaderSize, maxHeaderTableSize)
+      // RFC 7541 sections 2.3.2 and 6.2.1: insert even an exact duplicate. Use static name 59 (vary).
+      val accept = Array[Byte](0x7B, 6) ++ "accept".getBytes("US-ASCII")
+      val origin = Array[Byte](0x7B, 6) ++ "origin".getBytes("US-ASCII")
+      val first = new ByteArrayInputStream(accept ++ origin)
+      decode(decoder, first) shouldEqual Seq("vary" -> "accept", "vary" -> "origin")
+      decode(decoder, new ByteArrayInputStream(origin)) shouldEqual Seq("vary" -> "origin")
+
+      // The two copies occupy indices 62 and 63, moving the original field to 64.
+      val indexed = new ByteArrayInputStream(Array[Byte](0xBE.toByte, 0xBF.toByte, 0xC0.toByte))
+      decode(decoder, indexed) shouldEqual Seq("vary" -> "origin", "vary" -> "origin", "vary" -> "accept")
+    }
+
     "decode a header block from a stream that returns one byte per read" in {
       // string literals are read with a single call, so a short read must not be taken for truncation
       decode(new TricklingInputStream(encode(headers: _*), bytesPerRead = 1)) shouldEqual headers
