@@ -670,6 +670,17 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a tab between chunk size digits" in new Test {
+        // `5<TAB>a` must not be read as 0x5a = 90 bytes; a tab is whitespace just like a space, so the hex digit after
+        // it is rejected
+        Seq(
+          start,
+          "5\ta\n") should generalMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal character 'a' in chunk start"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "leading whitespace before the chunk size" in new Test {
         Seq(
           start,
