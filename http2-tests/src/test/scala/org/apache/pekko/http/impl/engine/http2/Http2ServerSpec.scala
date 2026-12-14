@@ -3423,9 +3423,6 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val (_, errorCode) = network.expectGOAWAY(1)
           errorCode should ===(ErrorCode.PROTOCOL_ERROR)
           network.expectComplete()
-
-          // FIXME should also verify close of connection, but it isn't implemented yet
-          network.toNet.cancel()
         })
 
     }
