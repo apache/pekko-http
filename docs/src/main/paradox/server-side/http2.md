@@ -131,6 +131,14 @@ bytes. Connection and stream updates use their respective configured buffer size
 replenishes credit only when outstanding credit plus buffered entity bytes is below half the target. When it does,
 it raises that sum to the target rather than refunding the exact number of discarded padding bytes.
 
+DATA frames that arrive for a stream that is already closed, for example because the request entity was cancelled
+and the stream reset while the peer was still sending, are discarded. Their full size, padding included, still counts
+once toward the connection-level flow-control window, as described in
+[RFC 9113 §5.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1). No entity bytes are retained and no
+stream-level credit is granted for the closed stream; the connection-level policy above decides when to send a
+connection `WINDOW_UPDATE`. If such a frame exceeds the remaining connection window, the connection is closed with
+`FLOW_CONTROL_ERROR`, just as for an open stream. This applies to the HTTP/2 client as well.
+
 ## Limiting the lifetime of connections
 
 Long-lived HTTP/2 connections, for example those used by gRPC, can lead to an uneven load distribution across
