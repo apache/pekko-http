@@ -24,4 +24,6 @@ package org.apache.pekko.http.scaladsl.model.ws
  * @since 2.1.0
  */
 final class WebSocketUpgradeConnectionException(message: String, cause: Throwable)
-    extends RuntimeException(message, cause)
+    extends RuntimeException(message, cause) {
+  def this(message: String) = this(message, null)
+}
