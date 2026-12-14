@@ -56,7 +56,9 @@ private[http] object Http2FrameParsing {
     tpe match {
       case FrameType.GOAWAY =>
         Http2Compliance.requireZeroStreamId(streamId)
-        GoAwayFrame(payload.readIntBE(), ErrorCode.byId(payload.readIntBE()), payload.takeAll())
+        // RFC 9113 section 6.8: Last-Stream-ID is 31 bits, preceded by a reserved bit that is ignored on receipt.
+        val lastStreamId = payload.readIntBE() & 0x7FFFFFFF
+        GoAwayFrame(lastStreamId, ErrorCode.byId(payload.readIntBE()), payload.takeAll())
 
       case FrameType.HEADERS =>
         val pad = Flags.PADDED.isSet(flags)
