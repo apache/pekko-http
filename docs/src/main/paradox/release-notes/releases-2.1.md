@@ -166,3 +166,9 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   handle `LinkParams.Extension` when reading modeled headers.
   In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
   value follows it. A `type` hint in the last position renders as before.
+
+* The `conditional` directive no longer adds default `ETag` or `Last-Modified` headers to successful
+  (`2xx`) `PUT` responses. Headers supplied explicitly by the route are still preserved. Send validators only
+  when the submitted representation data was saved unchanged and the validators describe the new representation,
+  as required by [RFC 9110 §9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).

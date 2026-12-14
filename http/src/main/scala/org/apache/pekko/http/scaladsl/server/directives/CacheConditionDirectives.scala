@@ -89,8 +89,10 @@ trait CacheConditionDirectives {
    * @group cachecondition
    */
   def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 = {
-    def addResponseHeaders: Directive0 =
-      mapResponse(_.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList))
+    def addDefaultValidators(response: HttpResponse): HttpResponse =
+      response.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList)
+
+    def addResponseHeaders: Directive0 = mapResponse(addDefaultValidators)
 
     // TODO: also handle Cache-Control and Vary
     def complete304(): Route = addResponseHeaders(complete(HttpResponse(NotModified)))
@@ -178,7 +180,15 @@ trait CacheConditionDirectives {
               case _ => step6()
             }
           else step6()
-        def step6(): Route = addResponseHeaders(route)
+        def step6(): Route =
+          if (method == PUT)
+            mapResponse { response =>
+              val code = response.status.intValue
+              // On success, only the route can attest to an unchanged saved representation (RFC 9110 section 9.3.4).
+              if (code >= 200 && code < 300) response
+              else addDefaultValidators(response)
+            }(route)
+          else addResponseHeaders(route)
 
         step1()
       }
