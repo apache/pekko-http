@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.util.Map;
 import java.util.Optional;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.MediaType;
@@ -103,6 +104,44 @@ public class LinkTest {
     assertFalse(params.hasNext());
 
     assertEquals("</site.css>; rel=preload; type=\"text/css\"; as=style", link.value());
+  }
+
+  @Test
+  public void nestedQuotedMediaParameterRoundTripsWithOrWithoutAFollowingExtension() {
+    var mediaType = MediaTypes.customMultipart("mixed", Map.of("boundary", "spring fair"));
+    var target = Uri.create("/calendar");
+    var rel = LinkParams.rel("alternate");
+    var type = LinkParams.type(mediaType);
+    var literal =
+        "</calendar>; rel=alternate; type=\"multipart/mixed; boundary=\\\"spring fair\\\"\"";
+
+    var withoutFollowing = Link.create(LinkValue.create(target, rel, type));
+    assertEquals(literal, withoutFollowing.value());
+    var parsedWithout =
+        assertInstanceOf(Link.class, HttpHeader.parse("Link", withoutFollowing.value()));
+    assertEquals(literal, parsedWithout.value());
+    var parsedWithoutParams = parsedWithout.getValues().iterator().next().getParams().iterator();
+    assertEquals(rel, parsedWithoutParams.next());
+    var parsedWithoutType = parsedWithoutParams.next();
+    assertEquals("type", parsedWithoutType.key());
+    assertEquals(mediaType, assertInstanceOf(MediaType.class, parsedWithoutType.value()));
+    assertEquals(
+        "multipart/mixed; boundary=\"spring fair\"",
+        assertInstanceOf(MediaType.class, parsedWithoutType.value()).value());
+    assertFalse(parsedWithoutParams.hasNext());
+
+    var withFollowing =
+        Link.create(LinkValue.create(target, rel, type, LinkParams.extension("as", "fetch")));
+    assertEquals(literal + "; as=fetch", withFollowing.value());
+    var parsedWith = assertInstanceOf(Link.class, HttpHeader.parse("Link", withFollowing.value()));
+    assertEquals(literal + "; as=fetch", parsedWith.value());
+    var parsedWithParams = parsedWith.getValues().iterator().next().getParams().iterator();
+    assertEquals(rel, parsedWithParams.next());
+    var parsedWithType = parsedWithParams.next();
+    assertEquals("type", parsedWithType.key());
+    assertEquals(mediaType, assertInstanceOf(MediaType.class, parsedWithType.value()));
+    assertExtension(parsedWithParams.next(), "as", Optional.of("fetch"));
+    assertFalse(parsedWithParams.hasNext());
   }
 
   private static void assertExtension(LinkParam param, String key, Optional<String> value) {

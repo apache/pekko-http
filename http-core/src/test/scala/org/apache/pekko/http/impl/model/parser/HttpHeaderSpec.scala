@@ -1372,6 +1372,83 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       link.value shouldBe """</site.css>; rel=preload; type="text/css"; x-enabled; as=style"""
     }
 
+    "Link type round-trips quoted MIME parameters with escaping and following extensions" in {
+      val mediaType = MediaType.customMultipart("mixed", Map("boundary" -> """a"b\c"""))
+      val link = Link(
+        Uri("/calendar"),
+        LinkParams.rel("alternate"),
+        LinkParams.`type`(mediaType),
+        LinkParams.extension("as", "fetch"))
+      val expected =
+        """</calendar>; rel=alternate; type="multipart/mixed; boundary=\"a\\\"b\\\\c\""; as=fetch"""
+      link.value shouldBe expected
+      s"Link: $expected" =!= link
+
+      val emptyParamType = `application/json`.withParams(Map("profile" -> ""))
+      val emptyParamLink = Link(Uri("/schema"), LinkParams.rel("describedby"), LinkParams.`type`(emptyParamType))
+      val expectedEmpty = """</schema>; rel=describedby; type="application/json; profile=\"\"""""
+      emptyParamLink.value shouldBe expectedEmpty
+      s"Link: $expectedEmpty" =!= emptyParamLink
+    }
+
+    "Link quoted type forwards customMediaTypes settings" in {
+      val customType =
+        MediaType.customWithFixedCharset("application", "vnd.example.report", HttpCharsets.`UTF-8`)
+      val settings = HeaderParser.Settings(customMediaTypes = {
+        case ("application", "vnd.example.report") => Some(customType)
+        case _                                     => None
+      })
+      val raw =
+        """</report>; rel=alternate; type="application/vnd.example.report; profile=\"spring report\""; as=fetch"""
+
+      HttpHeader.parse("Link", raw, settings) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          val params = parsed.values.head.params
+          params.map(_.key) shouldBe Seq("rel", "type", "as")
+          params(1) match {
+            case LinkParams.`type`(mt: MediaType.WithFixedCharset) =>
+              mt.mainType shouldBe "application"
+              mt.subType shouldBe "vnd.example.report"
+              mt.charset shouldBe HttpCharsets.`UTF-8`
+              mt.params shouldBe Map("profile" -> "spring report")
+            case other => fail(s"Expected registered custom MediaType.WithFixedCharset, got $other")
+          }
+          params(2) shouldBe LinkParams.extension("as", "fetch")
+        case other => fail(s"Expected modeled Link with custom media type, got $other")
+      }
+
+      HttpHeader.parse("Link", raw, HeaderParser.DefaultSettings) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          parsed.values.head.params(1) match {
+            case LinkParams.`type`(mt) => mt.binary shouldBe true
+            case other                 => fail(s"Expected fallback binary MediaType, got $other")
+          }
+        case other => fail(s"Expected modeled Link with default settings, got $other")
+      }
+    }
+
+    "Link invalid quoted type falls back to RawHeader" in {
+      for (raw <- Seq(
+          """</site.css>; rel=preload; type="not-a-media-type"""",
+          """</site.css>; rel=preload; type=""""",
+          """</site.css>; rel=preload; type="multipart/mixed; boundary=\"spring fair\" trailing"""")) {
+        HttpHeader.parse("Link", raw) match {
+          case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
+            header shouldBe RawHeader("Link", raw)
+            errors shouldBe List(ErrorInfo("Illegal HTTP header 'Link'", "Illegal Link type parameter"))
+          case other => fail(s"Expected RawHeader fallback for $raw, got $other")
+        }
+      }
+
+      val unterminated = """</site.css>; rel=preload; type="text/css; broken=\"unterminated"""
+      HttpHeader.parse("Link", unterminated) match {
+        case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
+          header shouldBe RawHeader("Link", unterminated)
+          errors should not be empty
+        case other => fail(s"Expected RawHeader fallback for $unterminated, got $other")
+      }
+    }
+
     "Origin" in {
       "Origin: null" =!= Origin(Nil)
       "Origin: http://spray.io" =!= Origin("http://spray.io")
