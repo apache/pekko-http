@@ -677,7 +677,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
         val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
-        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        // Unbinding the listener does not wait for either half of the accepted peer.
+        val peerInputDone = Promise[pekko.Done]()
+        val peerOutputDone = Promise[pekko.Done]()
+        val peer = Flow.fromSinkAndSource(
+          Flow[ByteString].watchTermination((_, done) => peerInputDone.completeWith(done)).to(network.sink),
+          Source.fromPublisher(network.fromNet).watchTermination((_, done) => peerOutputDone.completeWith(done)))
         val requestOut = TestPublisher.probe[HttpRequest]()
         val responseIn = TestSubscriber.probe[HttpResponse]()
         val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
@@ -740,6 +745,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             finally binding.unbind().futureValue
           }
         }
+        peerInputDone.future.futureValue shouldBe pekko.Done
+        peerOutputDone.future.futureValue shouldBe pekko.Done
       }
 
       "accept response with one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(
