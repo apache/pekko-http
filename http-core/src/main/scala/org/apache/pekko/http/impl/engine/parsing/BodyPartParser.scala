@@ -213,15 +213,20 @@ private[http] final class BodyPartParser(
 
           case h: `Content-Type` =>
             if (cth.isEmpty) parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(h))
-            else if (cth.get == h) parseHeaderLines(input, lineEnd, headers, headerCount, cth)
-            else fail("multipart part must not contain more than one Content-Type header")
+            else if (cth.get != h) fail("multipart part must not contain more than one Content-Type header")
+            // a repeated identical header is dropped, but it still counts towards maxHeaderCount
+            else if (headerCount < maxHeaderCount) parseHeaderLines(input, lineEnd, headers, headerCount + 1, cth)
+            else failMaxHeaderCount()
 
           case h if headerCount < maxHeaderCount =>
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, cth)
 
-          case _ => fail(s"multipart part contains more than the configured limit of $maxHeaderCount headers")
+          case _ => failMaxHeaderCount()
         }
       }
+
+      def failMaxHeaderCount(): StateResult =
+        fail(s"multipart part contains more than the configured limit of $maxHeaderCount headers")
 
       // work-around for compiler complaining about non-tail-recursion if we inline this method
       def parseHeaderLinesAux(headers: ListBuffer[HttpHeader], headerCount: Int,

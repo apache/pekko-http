@@ -921,6 +921,28 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
       }
 
+      "with more repeated identical Content-Length headers than the configured limit" in new Test {
+        // a repeated identical Content-Length header is dropped, but each still counts towards maxHeaderCount
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(2)
+        """GET / HTTP/1.1
+          |Content-Length: 0
+          |Content-Length: 0
+          |Content-Length: 0""" should parseToError(
+          BadRequest,
+          ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
+      }
+
+      "with more repeated identical Content-Type headers than the configured limit" in new Test {
+        // a repeated identical Content-Type header is dropped, but each still counts towards maxHeaderCount
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(2)
+        """GET / HTTP/1.1
+          |Content-Type: text/plain
+          |Content-Type: text/plain
+          |Content-Type: text/plain""" should parseToError(
+          BadRequest,
+          ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
+      }
+
       "with an unparseable Transfer-Encoding header value" in new Test {
         // the value cannot be modelled, so it would otherwise degrade to a RawHeader and the message would be framed
         // by Content-Length while an upstream that does understand it frames by chunked encoding

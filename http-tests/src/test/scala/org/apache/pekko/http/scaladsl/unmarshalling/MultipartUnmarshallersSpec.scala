@@ -371,6 +371,22 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
             .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
         "multipart part must not contain more than one Content-Type header"
       }
+      "more repeated identical Content-Type headers than the configured limit" in {
+        // a repeated identical Content-Type header is dropped, but each still counts towards maxHeaderCount
+        implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxHeaderCount(2)
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/form-data`.withBoundary("-"),
+            ByteString("""---
+                       |Content-type: text/plain; charset=UTF8
+                       |Content-type: text/plain; charset=UTF8
+                       |Content-type: text/plain; charset=UTF8
+                       |
+                       |test@there.com
+                       |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
+        "multipart part contains more than the configured limit of 2 headers"
+      }
       "a missing header-separating CRLF (in Strict entity)" in {
         Await.result(
           Unmarshal(HttpEntity(
