@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.server
 
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.collection.immutable
@@ -287,8 +288,10 @@ private[http] object HttpServerBluePrint {
     Flow[SessionBytes].via(rootParser).map(establishAbsoluteUri)
   }
 
-  private def contextOf(start: RequestStart): IllegalRequestContext =
-    IllegalRequestContext(Some(start.method), Some(start.uri.toString), Some(start.protocol))
+  private def contextOf(start: RequestStart): IllegalRequestContext = {
+    val rawTarget = start.rawRequestTarget.map(_.decodeString(StandardCharsets.US_ASCII))
+    IllegalRequestContext(Some(start.method), rawTarget, Some(start.protocol))
+  }
 
   def rendering(settings: ServerSettings, log: LoggingAdapter, dateHeaderRendering: DateHeaderRendering)
       : Flow[ResponseRenderingContext, ResponseRenderingOutput, NotUsed] = {
