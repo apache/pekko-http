@@ -549,6 +549,17 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             xxxxxxxx=1
          """ should parseTo(GoAwayFrame(0x21, ErrorCode.PROTOCOL_ERROR, hex"1"))
       }
+      "ignore the reserved bit before the last stream ID" in {
+        val frame = ByteString(
+          0, 0, 8, // length
+          7, // type = GOAWAY
+          0, // no flags
+          0, 0, 0, 0, // stream ID = 0
+          0x80, 0, 0, 0x21, // reserved bit set, last stream ID = 0x21
+          0, 0, 0, 0) // error code = NO_ERROR
+        // The renderer never sets the reserved bit, so the frame does not render back to the same bytes.
+        frame should parseTo(GoAwayFrame(0x21, ErrorCode.NO_ERROR), checkRendering = false)
+      }
     }
   }
 
