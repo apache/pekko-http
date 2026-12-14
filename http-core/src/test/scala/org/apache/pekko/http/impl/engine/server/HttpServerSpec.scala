@@ -757,6 +757,76 @@ class HttpServerSpec extends PekkoSpec(
       } finally shutdownBlueprint()
     })
 
+    "keep known-empty 204 and 304 responses distinct from an empty chunked 200" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        val entity = Chunked(ContentTypes.NoContentType, Source.empty)
+        send("GET /empty HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe GET
+        responses.sendNext(HttpResponse(StatusCodes.NoContent, entity = entity))
+        expectResponseWithWipedDate("HTTP/1.1 204 No Content\nServer: pekko-http/test\nDate: XXXX\n\n")
+
+        send("GET /cached HTTP/1.1\nHost: example.com\nIf-None-Match: *\n\n")
+        expectRequest().method shouldBe GET
+        responses.sendNext(HttpResponse(StatusCodes.NotModified, entity = entity))
+        expectResponseWithWipedDate("HTTP/1.1 304 Not Modified\nServer: pekko-http/test\nDate: XXXX\n\n")
+
+        send("GET /next HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().uri.path shouldBe Uri.Path("/next")
+        responses.sendNext(HttpResponse(StatusCodes.OK, entity = entity))
+        expectResponseWithWipedDate(
+          "HTTP/1.1 200 OK\nServer: pekko-http/test\nDate: XXXX\nTransfer-Encoding: chunked\n\n0\n\n")
+      } finally shutdownBlueprint()
+    })
+
+    "delimit a known-empty chunked 205 in response to an HTTP/1.0 request" in
+    assertAllStagesStopped(new TestSetup {
+      send("GET /reset HTTP/1.0\nHost: example.com\n\n")
+      expectRequest().protocol shouldBe HttpProtocols.`HTTP/1.0`
+      responses.sendNext(HttpResponse(StatusCodes.ResetContent,
+        entity = Chunked(ContentTypes.`application/octet-stream`, Source.empty)))
+      expectResponseWithWipedDate(
+        """HTTP/1.1 205 Reset Content
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: close
+          |Content-Type: application/octet-stream
+          |Content-Length: 0
+          |
+          |""")
+      expectNetworkClose()
+      closeNetworkInput()
+    })
+
+    "respect the custom method's length policy for a known-empty chunked 205" in {
+      val sized = HttpMethod.custom("RESET", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = true)
+      val unsized = HttpMethod.custom("CLEAR", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = false)
+      assertAllStagesStopped(new TestSetup {
+        override def settings = {
+          val s = super.settings
+          s.withParserSettings(s.parserSettings.withCustomMethods(sized, unsized))
+        }
+
+        val response =
+          HttpResponse(StatusCodes.ResetContent, entity = Chunked(ContentTypes.NoContentType, Source.empty))
+        send("RESET / HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe sized
+        responses.sendNext(response)
+        expectResponseWithWipedDate(
+          "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nContent-Length: 0\n\n")
+
+        send("CLEAR / HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe unsized
+        responses.sendNext(response)
+        expectResponseWithWipedDate(
+          "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n\n")
+        expectNetworkClose()
+        closeNetworkInput()
+      })
+    }
+
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
     assertAllStagesStopped(
       new TestSetup {

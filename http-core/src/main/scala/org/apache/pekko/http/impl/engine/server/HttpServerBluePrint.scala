@@ -522,7 +522,19 @@ private[http] object HttpServerBluePrint {
               val response0 = grab(httpResponseIn)
               val response =
                 if (response0.entity.isStrict) response0 // response stream cannot fail
-                else response0.mapEntity { e =>
+                else if (!response0.status.allowsEntity) {
+                  // HttpResponse requires a known-empty entity here. Wrapping Source.empty would lose that marker.
+                  // Unlike 204 and 304, a 205 still needs framing. Close if a custom method forbids a length.
+                  if ((response0.status eq StatusCodes.ResetContent) && response0.entity.isChunked) {
+                    val contentType = response0.entity.contentType
+                    val method = requestStart.method
+                    val empty =
+                      if (method == HttpMethods.HEAD || method.contentLengthAllowed(response0.status))
+                        HttpEntity.empty(contentType)
+                      else HttpEntity.CloseDelimited(contentType, Source.empty)
+                    response0.withHeadersAndEntity(response0.headers.filterNot(_.is("transfer-encoding")), empty)
+                  } else response0
+                } else response0.mapEntity { e =>
                   val (newEntity, fut) = HttpEntity.captureTermination(e)
                   fut.onComplete {
                     case Failure(ex) =>
