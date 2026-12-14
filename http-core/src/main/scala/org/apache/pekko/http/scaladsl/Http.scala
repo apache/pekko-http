@@ -77,7 +77,8 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     "pekko-http-marshallers-java",
     "pekko-http-spray-json",
     "pekko-http-xml",
-    "pekko-http-jackson")
+    "pekko-http-jackson",
+    "pekko-http-jackson3")
 
   ManifestInfo(system).checkSameVersion("Pekko HTTP", allModules, logWarning = true)
 
