@@ -44,8 +44,17 @@ private[parser] trait LinkHeader { this: Parser with CommonRules with CommonActi
     | parameterName("title") ~ word             ~> LinkParams.title.apply _
     | parameterName("title*") ~ word            ~> LinkParams.`title*`.apply _
     | (parameterName("type") ~ (ws('"') ~ `link-media-type` ~ ws('"') | `link-media-type`) ~>
-    LinkParams.`type`.apply _))
-  // TODO: support `link-extension`
+    LinkParams.`type`.apply _)
+    | `link-extension`)
+
+  private def `link-extension`: Rule1[LinkParam] = rule {
+    token ~ optional(ws('=') ~ word) ~> ((name: String, value: Option[String]) => checkedExtension(name, value))
+  }
+
+  private def checkedExtension(name: String, value: Option[String]): Rule1[LinkParam] = {
+    val param = LinkParams.parseExtension(name, value)
+    rule { test(param.isDefined) ~ push(param.get) }
+  }
 
   // RFC 8288 §2.2: attribute names are ASCII tokens and compare case-insensitively.
   private def parameterName(name: String): Rule0 = rule {
