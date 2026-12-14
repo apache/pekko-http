@@ -244,7 +244,7 @@ private[http] object WebSocketClientBlueprint {
 
           override def onUpstreamFinish(): Unit = {
             result.tryFailure(
-              new WebSocketUpgradeConnectionException("Connection closed before WebSocket upgrade completed.", null))
+              new WebSocketUpgradeConnectionException("Connection closed before WebSocket upgrade completed."))
             super.onUpstreamFinish()
           }
 
