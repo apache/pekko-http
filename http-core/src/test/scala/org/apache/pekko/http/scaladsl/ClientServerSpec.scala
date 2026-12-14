@@ -283,6 +283,50 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
+    "recognize cookie expiry month suffixes and retain raw invalid dates" in Utils.assertAllStagesStopped {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      // Apache Ranger emitted this expiry date with the en_GB locale (RANGER-5836).
+      val valid = "sid=prefs; Expires=Thu, 24-Sept-2026 20:48:10 GMT; Path=/docs; HttpOnly"
+      val full = "full=valid; Expires=Wed, 13 March 2024 13:16:04 GMT"
+      val abbreviated = "abbr=valid; Expires=Fri, 15 Mar 2024 08:12:45 GMT"
+      val invalidExtended = "invalid=one; Expires=Sat, 31 FebruaryExtra 2024 10:20:30 GMT; Path=/docs; HttpOnly"
+      val incomplete = "suffix=invalid; Expires=Tue, 12 MarchExtra 2024 10:20:30 GMT trailing; Path=/docs"
+      val invalidCanonical = "invalid=two; Expires=Sat, 31 Feb 2024 10:20:30 GMT; Path=/docs; HttpOnly"
+      val fields = List(valid, full, abbreviated, invalidExtended, incomplete, invalidCanonical)
+      val binding = Http().newServerAt(host, 0)
+        .bindSync(_ => HttpResponse(headers = fields.map(headers.RawHeader("Set-Cookie", _))))
+        .awaitResult(timeout)
+      try {
+        val connection = Http().connectionTo(host).toPort(binding.localAddress.getPort)
+        val defaults = ClientConnectionSettings(system)
+        def receive(settings: ClientConnectionSettings): HttpResponse =
+          Source.single(HttpRequest())
+            .via(connection.withClientConnectionSettings(settings).http())
+            .runWith(Sink.head)
+            .awaitResult(timeout)
+
+        val response = receive(defaults)
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.status shouldBe StatusCodes.OK
+        val modeled = response.headers.collect { case h: headers.`Set-Cookie` => h }
+        modeled.map(_.cookie) shouldBe List(
+          headers.HttpCookie("sid", "prefs", expires = Some(DateTime(2026, 9, 24, 20, 48, 10)),
+            path = Some("/docs"), httpOnly = true),
+          headers.HttpCookie("full", "valid", expires = Some(DateTime(2024, 3, 13, 13, 16, 4))),
+          headers.HttpCookie("abbr", "valid", expires = Some(DateTime(2024, 3, 15, 8, 12, 45))),
+          headers.HttpCookie("suffix", "invalid", expires = Some(DateTime.MinValue)))
+        modeled.head.value shouldBe "sid=prefs; Expires=Thu, 24 Sep 2026 20:48:10 GMT; Path=/docs; HttpOnly"
+        response.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe
+        List(invalidExtended, invalidCanonical)
+
+        val raw = receive(defaults.withParserSettings(defaults.parserSettings.withModeledHeaderParsing(false)))
+        raw.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe fields
+      } finally {
+        val _ = binding.terminate(1.second.dilated).awaitResult(timeout)
+      }
+    }
+
     "expose repeated Accept-Query field lines on a bound HTTP/1.1 connection" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val host = "127.0.0.1"
