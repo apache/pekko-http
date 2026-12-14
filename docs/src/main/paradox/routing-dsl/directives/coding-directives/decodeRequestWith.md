@@ -21,8 +21,10 @@
 
 Decodes the incoming request if it is encoded with one of the given encoders.
 If the request encoding doesn't match one of the given encoders the request is rejected with an @apidoc[UnsupportedRequestEncodingRejection].
-With no decoders, this directive uses the defaults (`Gzip`, `Deflate`, `NoCoding`) and the legacy `x-gzip` handling of
-@ref[decodeRequest](decodeRequest.md). An explicit decoder list keeps matching its configured coding names.
+With no decoders, this directive uses the same defaults (`Gzip`, `Deflate`, `NoCoding`) as @ref[decodeRequest](decodeRequest.md).
+Whether selected explicitly or by default, the built-in gzip decoder accepts the legacy name `x-gzip` as the only
+coding in a single modeled `Content-Encoding` field. In the Scala DSL, a decoder registered for `x-gzip` takes
+precedence over that alias, even if the built-in gzip decoder appears first.
 For a non-empty request using a built-in decoder, multiple modeled content codings are rejected before decoding,
 whether they appear in one `Content-Encoding` field or across multiple fields. The default rejection handler returns
 `415 Unsupported Media Type`: the decoder arguments are alternatives, not a decoding pipeline. This does not change

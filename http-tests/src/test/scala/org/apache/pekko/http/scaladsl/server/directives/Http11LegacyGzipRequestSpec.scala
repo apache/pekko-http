@@ -19,6 +19,7 @@ package org.apache.pekko.http.scaladsl.server.directives
 
 import java.io.ByteArrayOutputStream
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.GZIPOutputStream
 
 import scala.concurrent.Await
@@ -29,11 +30,12 @@ import org.apache.pekko
 import pekko.http.javadsl
 import pekko.http.javadsl.server.{ Directives => JavaDirectives }
 import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocols, StatusCodes }
-import pekko.http.scaladsl.model.headers.RawHeader
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, RawHeader }
 import pekko.http.scaladsl.server.{ Route, RoutingSpec }
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit.TestDuration
 import pekko.util.ByteString
 
@@ -52,13 +54,61 @@ class Http11LegacyGzipRequestSpec extends RoutingSpec {
     "decode the legacy gzip content coding over TCP with an empty Java coder list" in {
       val route = JavaDirectives.decodeRequestWith(
         Collections.emptyList[javadsl.coding.Coder](),
-        () =>
-          JavaDirectives.entity(
-            javadsl.unmarshalling.Unmarshaller.entityToByteString,
-            (decoded: ByteString) =>
-              JavaDirectives.complete(javadsl.model.HttpEntities.create(binaryContentType, decoded))))
+        () => javaEchoEntity)
 
       checkLegacyGzipOverTcp(route.asScala)
+    }
+  }
+
+  "An explicit request decoder" should {
+    "decode a modeled legacy gzip coding with Scala Gzip" in {
+      checkLegacyGzip(decodeRequestWith(Coders.Gzip) { echoEntity })
+    }
+
+    "decode a modeled legacy gzip coding with the explicit Scala default list" in {
+      checkLegacyGzip(decodeRequestWith(Coders.Gzip, Coders.Deflate, Coders.NoCoding) { echoEntity })
+    }
+
+    "decode a modeled legacy gzip coding with Java Gzip" in {
+      checkLegacyGzip(JavaDirectives.decodeRequestWith(javadsl.coding.Coder.Gzip, () => javaEchoEntity).asScala)
+    }
+
+    "decode a modeled legacy gzip coding with a Java coder list" in {
+      val coders = Collections.singletonList(javadsl.coding.Coder.Gzip)
+      checkLegacyGzip(JavaDirectives.decodeRequestWith(coders, () => javaEchoEntity).asScala)
+    }
+
+    "prefer an exact x-gzip decoder registered after Gzip" in {
+      val calls = new AtomicInteger
+      val custom = Coders.fromFlows(
+        HttpEncoding.custom("x-gzip"),
+        Flow[ByteString],
+        size => {
+          calls.incrementAndGet()
+          Coders.Gzip.withMaxBytesPerChunk(size).decoderFlow
+        })
+
+      checkLegacyGzip(decodeRequestWith(Coders.Gzip, custom) { echoEntity })
+      calls.get() shouldBe 1
+    }
+  }
+
+  private def javaEchoEntity: javadsl.server.Route =
+    JavaDirectives.entity(
+      javadsl.unmarshalling.Unmarshaller.entityToByteString,
+      (decoded: ByteString) =>
+        JavaDirectives.complete(javadsl.model.HttpEntities.create(binaryContentType, decoded)))
+
+  private def checkLegacyGzip(route: Route): Unit = {
+    val expected = ByteString("legacy gzip upload")
+    val out = new ByteArrayOutputStream
+    Using.resource(new GZIPOutputStream(out))(_.write(expected.toArray))
+    val request = Post("/legacy", HttpEntity(binaryContentType, ByteString(out.toByteArray)))
+      .addHeader(`Content-Encoding`(HttpEncoding.custom("X-GZip")))
+
+    request ~> route ~> check {
+      status shouldBe StatusCodes.OK
+      responseAs[ByteString] shouldBe expected
     }
   }
 

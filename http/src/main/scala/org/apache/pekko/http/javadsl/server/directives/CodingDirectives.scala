@@ -75,7 +75,8 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   }
 
   /**
-   * Decodes the incoming request using the given Decoder.
+   * Decodes the incoming request using the given decoder. The built-in gzip decoder also accepts
+   * a single modeled `x-gzip` coding.
    * If the request encoding doesn't match the request is rejected with an `UnsupportedRequestEncodingRejection`.
    */
   def decodeRequestWith(coder: Coder, inner: Supplier[Route]): Route = RouteAdapter {
@@ -118,9 +119,10 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   }
 
   /**
-   * Decodes the incoming request with one of the given decoders. An empty list uses the same
-   * default decoders and legacy `x-gzip` handling as [[decodeRequest]]. With an explicit list,
-   * a non-empty request with an unmatched coding is rejected with an `UnsupportedRequestEncodingRejection`.
+   * Decodes the incoming request with one of the given decoders. An empty list uses the defaults
+   * from [[decodeRequest]]. The built-in gzip decoder also accepts a single modeled `x-gzip` coding
+   * when selected explicitly. A non-empty request with an unmatched coding is rejected with
+   * an `UnsupportedRequestEncodingRejection`.
    */
   def decodeRequestWith(coders: java.lang.Iterable[Coder], inner: Supplier[Route]): Route = RouteAdapter {
     D.decodeRequestWith(coders.asScala.map(_._underlyingScalaCoder).toSeq: _*) {

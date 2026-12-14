@@ -78,7 +78,15 @@ trait CodingDirectives {
 
   // decoding
 
-  private def decodeMatchingRequest(decoder: Decoder, acceptedEncoding: Directive0): Directive0 = {
+  /**
+   * Decodes the incoming request using the given decoder. The built-in gzip decoder also accepts
+   * a single modeled `x-gzip` coding.
+   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
+   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
+   *
+   * @group coding
+   */
+  def decodeRequestWith(decoder: Decoder): Directive0 = {
     def applyDecoder: Directive0 =
       if (decoder == Coders.NoCoding) pass
       else
@@ -95,17 +103,6 @@ trait CodingDirectives {
           } & withSizeLimit(settings.decodeMaxSize)
         }
 
-    acceptedEncoding & applyDecoder & cancelRejections(classOf[UnsupportedRequestEncodingRejection])
-  }
-
-  /**
-   * Decodes the incoming request using the given Decoder.
-   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
-   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
-   *
-   * @group coding
-   */
-  def decodeRequestWith(decoder: Decoder): Directive0 = {
     def acceptedEncoding: Directive0 = decoder match {
       case flow: FlowCoder =>
         extractRequest.flatMap { request =>
@@ -120,20 +117,19 @@ trait CodingDirectives {
           if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
           else pass
         }
-        requestEncodedWith(encoding) & singleModeledContentCoding
+        val exact = requestEncodedWith(encoding) & singleModeledContentCoding
+        if (encoding == HttpEncodings.gzip)
+          exact | extractRequest.flatMap { request =>
+            if (Decoder.hasSingleModeledGzipAlias(request)) pass else reject
+          }
+        else exact
       case _ => requestEncodedWith(decoder.encoding)
     }
 
-    requestEntityEmpty | decodeMatchingRequest(decoder, acceptedEncoding)
-  }
-
-  // Use Directive.or for a selection fallback: it does not retry after the inner route has run.
-  private def decodeLegacyGzipRequest: Directive0 = {
-    val acceptedEncoding: Directive0 = extractRequest.flatMap { request =>
-      if (!request.entity.isKnownEmpty && Decoder.hasSingleModeledGzipAlias(request)) pass
-      else reject
-    }
-    decodeMatchingRequest(Coders.Gzip, acceptedEncoding)
+    requestEntityEmpty | (
+      acceptedEncoding &
+      applyDecoder &
+      cancelRejections(classOf[UnsupportedRequestEncodingRejection]))
   }
 
   /**
@@ -151,14 +147,20 @@ trait CodingDirectives {
    * Decodes the incoming request if it is encoded with one of the given
    * encoders. If the request encoding doesn't match one of the given encoders
    * the request is rejected with an `UnsupportedRequestEncodingRejection`.
-   * If no decoders are given, uses the same defaults and legacy gzip behavior as [[decodeRequest]].
+   * If no decoders are given the default decoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+   * A decoder registered for `x-gzip` takes precedence over the built-in gzip alias.
    *
    * @group coding
    */
   def decodeRequestWith(decoders: Decoder*): Directive0 = {
-    val configured = theseOrDefault(decoders).map(decodeRequestWith).reduce(_ | _)
-    if (decoders.isEmpty) configured | decodeLegacyGzipRequest
-    else configured
+    // Keep an explicitly registered x-gzip decoder reachable even if Gzip comes first.
+    val explicitAlias = decoders.exists(_.encoding.value.equalsIgnoreCase("x-gzip"))
+    theseOrDefault(decoders).map { decoder =>
+      val branch = decodeRequestWith(decoder)
+      if (explicitAlias && Decoder.isBuiltIn(decoder) && decoder.encoding == HttpEncodings.gzip)
+        (requestEntityEmpty | requestEncodedWith(HttpEncodings.gzip)) & branch
+      else branch
+    }.reduce(_ | _)
   }
 
   /**
@@ -170,7 +172,7 @@ trait CodingDirectives {
    * @group coding
    */
   def decodeRequest: Directive0 =
-    decodeRequestWith(DefaultCoders: _*) | decodeLegacyGzipRequest
+    decodeRequestWith(DefaultCoders: _*)
 
   /**
    * Inspects the response entity and adds a `Content-Encoding: gzip` response header if
