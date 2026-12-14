@@ -92,6 +92,25 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "compare If-Unmodified-Since with Last-Modified for a PUT with a future date" in {
+      val later = DateTime.now + 1.day.toMillis
+      val updates = new java.util.concurrent.atomic.AtomicInteger(0)
+      val route = put {
+        conditional(timestamp) {
+          entity(as[String]) { report =>
+            val _ = updates.incrementAndGet()
+            complete(s"updated: $report")
+          }
+        }
+      }
+
+      Put("/report", HttpEntity("revision 2")) ~> `If-Unmodified-Since`(later) ~> route ~> check {
+        status shouldEqual OK
+        responseAs[String] shouldEqual "updated: revision 2"
+        updates.get() shouldBe 1
+      }
+    }
+
     "ignore If-Modified-Since for a successful POST" in {
       val route = post {
         conditional(timestamp) {
