@@ -92,7 +92,7 @@ trait CodingDirectives {
         extractSettings.flatMap { settings =>
           val effectiveDecoder = decoder.withMaxBytesPerChunk(settings.decodeMaxBytesPerChunk)
           mapRequest { msg =>
-            effectiveDecoder.decodeMessage(msg)
+            Decoder.decodeMatchedRequest(effectiveDecoder, msg)
               .transformEntityDataBytes(Flow[ByteString].mapError {
                 case NonFatal(e) =>
                   IllegalRequestException(
@@ -112,7 +112,7 @@ trait CodingDirectives {
         val encoding = decoder.encoding
         val singleModeledContentCoding: Directive0 = extractRequest.flatMap { request =>
           // Built-in request decoding removes the metadata after one transform. Reject a stack before it can be
-          // decoded only in part. Do not reinterpret raw fields or change direct decoder calls.
+          // decoded only in part. Explicit decoder calls can handle one layer at a time.
           if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
           else pass
         }

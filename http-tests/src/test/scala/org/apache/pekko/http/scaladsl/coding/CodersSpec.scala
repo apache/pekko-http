@@ -88,6 +88,34 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
     }
   }
 
+  "explicit request decoding with a built-in coder" should {
+    val gzip = `Content-Encoding`(HttpEncodings.gzip)
+    val other = RawHeader("X-Other", "kept")
+
+    for ((label, headers, remaining) <- List(
+        ("one field", List(other, `Content-Encoding`(HttpEncodings.gzip, HttpEncodings.deflate)), List(other, gzip)),
+        ("separate fields", List(gzip, other, `Content-Encoding`(HttpEncodings.deflate)), List(gzip, other)))) {
+      s"remove just the matching outer coding for $label" in {
+        val inner = gzipEntity
+        val encoded = Coders.Deflate.encodeAsync(inner.data).awaitResult(3.seconds.dilated)
+        val request = HttpRequest(method = HttpMethods.POST, headers = headers,
+          entity = HttpEntity(inner.contentType, encoded))
+
+        (Coders.decodeMessage(request) should be).theSameInstanceAs(request)
+        (Coders.Gzip.decodeMessage(request) should be).theSameInstanceAs(request)
+
+        val partial = Coders.Deflate.withMaxBytesPerChunk(16).decodeMessage(request)
+        partial.headers shouldEqual remaining
+        val first = partial.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated)
+        first shouldEqual inner
+
+        val decoded = Coders.Gzip.decodeMessage(partial.withEntity(first))
+        decoded.headers shouldEqual List(other)
+        decoded.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data.utf8String shouldEqual smallText
+      }
+    }
+  }
+
   "explicit response decoding with a built-in coder" should {
     val gzip = `Content-Encoding`(HttpEncodings.gzip)
     val other = RawHeader("X-Other", "kept")

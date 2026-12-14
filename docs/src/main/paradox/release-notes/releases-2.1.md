@@ -78,8 +78,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   representations and can return `406 Not Acceptable` if none is available. See
   @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection.
 
-* Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
-  Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
+* Explicitly decoding a request or response with a built-in coder now removes only its matching outermost content coding.
+  Selecting a coder that does not match leaves the message unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
 * The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
   zlib-wrapped member has not finished. This applies when decoding requests or responses.
