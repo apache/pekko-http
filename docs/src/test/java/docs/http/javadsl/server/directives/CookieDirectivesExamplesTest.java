@@ -21,11 +21,7 @@ import org.apache.pekko.http.javadsl.model.headers.SetCookie;
 import org.apache.pekko.http.javadsl.server.Rejections;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
-import org.apache.pekko.http.scaladsl.model.DateTime;
 import org.junit.jupiter.api.Test;
-
-import java.util.Optional;
-import java.util.OptionalLong;
 
 // #cookie
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
@@ -98,24 +94,11 @@ public class CookieDirectivesExamplesTest extends JUnitJupiterRouteTest {
     final Route route = deleteCookie("userName", () -> complete("The user was logged out"));
 
     // tests:
-    final HttpHeader expected =
-        SetCookie.create(
-            HttpCookie.create(
-                "userName",
-                "deleted",
-                Optional.of(DateTime.MinValue()),
-                OptionalLong.empty(),
-                Optional.empty(),
-                Optional.empty(),
-                false,
-                false,
-                Optional.empty(),
-                Optional.empty()));
-
     testRoute(route)
         .run(HttpRequest.GET("/"))
         .assertEntity("The user was logged out")
-        .assertHeaderExists(expected);
+        .assertHeaderExists(
+            "Set-Cookie", "userName=deleted; Expires=Wed, 01 Jan 1800 00:00:00 GMT");
     // #deleteCookie
   }
 
