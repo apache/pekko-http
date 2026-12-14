@@ -60,7 +60,6 @@ Refer to @github[this file](/http-tests/src/main/java/org/apache/pekko/http/java
 We also now support Jackson v3. 
 
 @@dependency [sbt,Gradle,Maven] {
-  bomGroup2="org.apache.pekko" bomArtifact2="pekko-http-bom_$scala.binary.version$" bomVersionSymbols2="PekkoHttpVersion"
   symbol="PekkoHttpVersion"
   value="$project.version$"
   group="org.apache.pekko"
