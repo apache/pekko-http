@@ -1373,6 +1373,26 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       }
     }
 
+    "answer a registered method with an unsupported URI scheme with a 400 on its stream and keep the connection"
+      .inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          user.requestIn.request(1)
+          network.sendHEADERS(1, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "GET",
+              ":scheme" -> "ftp",
+              ":authority" -> "example.com",
+              ":path" -> "/")))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "400")
+          network.expectDATAFrame(1)._1 shouldBe true
+
+          network.sendRequest(3,
+            HttpRequest(HttpMethods.GET, "https://example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+          user.requestIn.expectNext().attribute(Http2.streamId) shouldBe Some(3)
+          user.emitResponse(3, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+        })
+
     "deliver a streamed request body in order after sending a complete response".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         // Keep the small upload within the initial window without issuing connection credit.
