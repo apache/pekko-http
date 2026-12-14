@@ -16,11 +16,11 @@ Follow `CONTRIBUTING.md`. If this file conflicts with `CONTRIBUTING.md`, follow 
 
 ## Licensing Rules
 
-> **⚠️ Mandatory workflow for new files:** Create the file without any header → run `sbt headerCreateAll` → sbt adds the correct header automatically. Never hand-write or copy-paste a license header.
+> **⚠️ Mandatory workflow for new files:** Create the file without any header, then run the applicable sbt `headerCreateAll` task to add it automatically. Never hand-write or copy-paste a license header.
 
 - Do not hand-write or invent license headers. Let sbt manage them.
-- For new files, run `sbt headerCreateAll` to add the correct header. Do not manually paste header text.
-- Run `sbt +headerCheckAll` to verify all files carry the expected header.
+- For new files covered by root aggregation, run `sbt headerCreateAll`. For Scalafix fixtures and test sources, use the scoped tasks in [Scalafix fixture and test headers](CONTRIBUTING.md#scalafix-fixture-and-test-headers).
+- Run `sbt checkLicenseHeaders` to match the PR header check. Root `+headerCheckAll` alone omits the nonaggregated Scalafix fixture and test projects.
 - Existing files with copyright statements must keep those copyright statements intact. Never delete or rewrite an existing copyright notice; only add information.
 - New files containing new code must use the standard Apache license header. Do not add the special Pekko header that mentions Akka unless you are copying code from an existing Akka-derived file.
 - If you copy code from another file in this repository, preserve that file's original headers in the new file.
@@ -95,17 +95,13 @@ export PATH="$JAVA_HOME/bin:$PATH"
 sbt javafmtAll
 ```
 
-- Run header generation before PR.
-
-```shell
-sbt headerCreateAll
-```
+- Run the applicable header generation task in [Licensing Rules](#licensing-rules) before opening a PR.
 
 - Run checks when relevant.
 
 ```shell
 sbt javafmtCheckAll
-sbt +headerCheckAll
+sbt checkLicenseHeaders
 sbt checkCodeStyle
 ```
 
@@ -245,7 +241,7 @@ Before opening or updating a PR, verify:
 - Native `scalafmt` or the sbt scalafmt tasks were run for changed Scala/SBT files, or the missing tool is recorded in `Tests`.
 - Code must use syntax compatible with both Scala 2.13 and Scala 3. Do not use Scala 3-only syntax such as significant indentation, `as` for import rename, `*` for wildcard import, or postfix `*` for vararg splices. The `.scalafmt.conf` enforces these restrictions via `dialectOverride`.
 - `sbt javafmtAll` was run with JDK 17 when relevant.
-- `sbt headerCreateAll` was run to add headers for new files. Never hand-write or invent license headers; let sbt manage them, and preserve existing copyright notices intact.
+- The applicable `headerCreateAll` task from [Licensing Rules](#licensing-rules) was run to add headers for new files. Never hand-write or invent license headers; let sbt manage them, and preserve existing copyright notices intact.
 - For copied code, the source file or external project is noted in the PR (see Licensing Rules in `AGENTS.md`).
 - Binary compatibility is preserved, and the GitHub `Check / Binary Compatibility` job passes before merge.
 - `sbt +mimaReportBinaryIssues` was run for public API, binary shape, or MiMa-sensitive internal changes, and ALL reported issues were fixed before creating or updating the PR.

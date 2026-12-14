@@ -29,8 +29,8 @@ trait Decoder {
   def encoding: HttpEncoding
 
   /**
-   * Decodes a message explicitly with this decoder. For responses, built-in decoders remove only a
-   * matching outermost content coding; no match leaves the response unchanged.
+   * Decodes a message explicitly with this decoder. Built-in decoders remove only a matching
+   * outermost content coding from a request or response. If it does not match, the message is unchanged.
    */
   def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeLegacyMessage(this, message)
@@ -47,6 +47,21 @@ trait Decoder {
 object Decoder {
   val MaxBytesPerChunkDefault: Int = 65536
 
+  // Includes configured copies, without inferring a decoder's behavior from its coding name.
+  @InternalApi
+  private[scaladsl] def isBuiltIn(decoder: Decoder): Boolean = decoder.isInstanceOf[BuiltInResponseDecoder]
+
+  /**
+   * INTERNAL API: routing has already selected a decoder. Keep its single-coding path for library-owned
+   * configurations. Other decoders, including subclasses, may override decodeMessage.
+   */
+  @InternalApi
+  private[scaladsl] def decodeMatchedRequest(decoder: Decoder, request: HttpRequest): HttpRequest =
+    decoder match {
+      case _: ConfiguredBuiltInDecoder | _: Zstd => decodeLegacyMessage(decoder, request)
+      case _                                     => decoder.decodeMessage(request)
+    }
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader))
       message
@@ -58,40 +73,41 @@ object Decoder {
   private[coding] def isGzipAlias(encoding: HttpEncoding): Boolean =
     encoding.value.equalsIgnoreCase("x-gzip")
 
-  private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self =
-    message match {
-      case _: HttpResponse =>
-        val headers = message.headers
-        // List-valued fields preserve their order across field lines (RFC 9110 sections 5.3 and 8.4).
-        val index = headers.lastIndexWhere(Encoder.isContentEncodingHeader)
-        if (index < 0) message.self
-        else {
-          val encodings: Seq[HttpEncoding] = headers(index) match {
-            case ce: `Content-Encoding` => ce.encodings
-            case raw                    => `Content-Encoding`.parseFromValueString(raw.value).fold(_ => Nil, _.encodings)
-          }
-          val expected = decoder.encoding
-          if (encodings.lastOption.exists { last =>
-              last.value.equalsIgnoreCase(expected.value) ||
-              (expected == HttpEncodings.gzip && isGzipAlias(last))
-            }) {
-            val remaining = encodings.dropRight(1)
-            val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
-            message
-              .transformEntityDataBytes(decoder.decoderFlow)
-              .withHeaders(headers.patch(index, replacement, 1))
-          } else message.self
-        }
-      case _ => decodeLegacyMessage(decoder, message)
+  private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self = {
+    val headers = message.headers
+    // List-valued fields preserve their order across field lines (RFC 9110 sections 5.3 and 8.4).
+    val index = headers.lastIndexWhere(Encoder.isContentEncodingHeader)
+    if (index < 0) message.self
+    else {
+      val encodings: Seq[HttpEncoding] = headers(index) match {
+        case ce: `Content-Encoding` => ce.encodings
+        case raw                    => `Content-Encoding`.parseFromValueString(raw.value).fold(_ => Nil, _.encodings)
+      }
+      val expected = decoder.encoding
+      if (encodings.lastOption.exists { last =>
+          last.value.equalsIgnoreCase(expected.value) ||
+          (expected == HttpEncodings.gzip && isGzipAlias(last))
+        }) {
+        val remaining = encodings.dropRight(1)
+        val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
+        message
+          .transformEntityDataBytes(decoder.decoderFlow)
+          .withHeaders(headers.patch(index, replacement, 1))
+      } else message.self
     }
+  }
 }
 
-/** INTERNAL API: opts built-in coders into removing only their response's outermost matching coding. */
+/** INTERNAL API: built-in coders remove only the outermost matching content coding. */
 @InternalApi
 private[coding] trait BuiltInResponseDecoder extends Decoder {
   override def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeBuiltInMessage(this, message)
 }
+
+/** INTERNAL API: only the configured copies created below, not extensible coder implementations. */
+@InternalApi
+private[coding] sealed trait ConfiguredBuiltInDecoder extends BuiltInResponseDecoder
 
 /**
  * Internal API
@@ -113,7 +129,7 @@ trait StreamDecoder extends Decoder { outer =>
         outer.newDecompressorStage(maxBytesPerChunk)
     }
 
-    if (outer.isInstanceOf[BuiltInResponseDecoder]) new Configured with BuiltInResponseDecoder
+    if (outer.isInstanceOf[BuiltInResponseDecoder]) new Configured with ConfiguredBuiltInDecoder
     else new Configured
   }
 

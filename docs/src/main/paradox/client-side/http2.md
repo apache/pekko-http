@@ -30,6 +30,12 @@ limit prevents the client from starting new streams on that connection.
 
 ## Create the client 
 
+The HTTP/2 builders below return connection-level flows. To reuse an HTTP/2 connection for multiple requests to the
+same endpoint, materialize the flow once and send the requests through it. The `managedPersistentHttp2()` and
+`managedPersistentHttp2WithPriorKnowledge()` flows reconnect as needed in each materialization; they do not share
+connections between materializations. `singleRequest`, `superPool`, `cachedHostConnectionPool`, and
+`cachedHostConnectionPoolHttps` use the HTTP/1.x client stack (HTTP/1.1 by default), not HTTP/2.
+
 Apache Pekko HTTP clients support two ways to start an HTTP/2 connection:
 
  - HTTP/2 over TLS

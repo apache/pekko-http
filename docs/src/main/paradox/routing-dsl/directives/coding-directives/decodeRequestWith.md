@@ -21,6 +21,11 @@
 
 Decodes the incoming request if it is encoded with one of the given encoders.
 If the request encoding doesn't match one of the given encoders the request is rejected with an @apidoc[UnsupportedRequestEncodingRejection]. If no decoders are given the default encoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+For a non-empty request using a built-in decoder, multiple modeled content codings are rejected before decoding,
+whether they appear in one `Content-Encoding` field or across multiple fields. The default rejection handler returns
+`415 Unsupported Media Type`: the decoder arguments are alternatives, not a decoding pipeline. This does not change
+direct calls to a decoder, custom decoder behavior, or how the directive handles unmodeled headers.
+
 If the request entity after decoding exceeds `pekko.http.routing.decode-max-size` the stream fails with an
 @scala[@scaladoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)]@java[@javadoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)].
 

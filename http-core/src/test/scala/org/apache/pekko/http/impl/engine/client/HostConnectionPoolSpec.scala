@@ -29,7 +29,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.Host
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings }
 import pekko.stream._
-import pekko.stream.scaladsl.{ BidiFlow, Flow, GraphDSL, Keep, Sink, Source, TLSPlacebo }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Framing, GraphDSL, Keep, Sink, Source, TLSPlacebo, Tcp }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit._
@@ -87,6 +87,88 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
 
   "An HTTP/1.1 TCP connection pool" should {
     "complete a close-delimited response at EOF and use a new connection for the next request" in {
+      checkCloseDelimitedResponse(Seq("hello ", "world"))
+    }
+
+    "complete a zero-byte close-delimited response only at EOF and use a new connection for the next request" in {
+      checkCloseDelimitedResponse(Nil)
+    }
+
+    "retry an admitted GET once after its reused connection closes before a response" in {
+      val http = Http()
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
+      val connections = TestSubscriber.probe[Tcp.IncomingConnection]()
+      val binding = Tcp(system).bind(host, 0)
+        .to(Sink.fromSubscriber(connections))
+        .run()
+        .awaitResult(timeout)
+
+      try {
+        val requests = TestPublisher.probe[(HttpRequest, Int)]()
+        val responses = TestSubscriber.probe[(Try[HttpResponse], Int)]()
+        val pool = Source.fromPublisher(requests)
+          .viaMat(http.newHostConnectionPool[Int](host, binding.localAddress.getPort,
+            defaultSettings.withMaxRetries(1).withMinConnections(0)))(Keep.right)
+          .to(Sink.fromSubscriber(responses))
+          .run()
+        val stopConnections = KillSwitches.shared("reused-get-retry-test")
+
+        // Use the TCP peer so closing before a response doesn't become a bound HTTP handler's 500 response.
+        def acceptPeer(): (TestSubscriber.Probe[ByteString], TestPublisher.Probe[ByteString]) = {
+          val received = TestSubscriber.probe[ByteString]()
+          val sent = TestPublisher.probe[ByteString]()
+          val requestHeads = Flow[ByteString]
+            .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 2048))
+            .to(Sink.fromSubscriber(received))
+          connections.expectNext().handleWith(Flow.fromSinkAndSourceCoupled(
+            requestHeads, Source.fromPublisher(sent).via(stopConnections.flow)))
+          received.request(Long.MaxValue)
+          (received, sent)
+        }
+
+        def expectResponse(expectedId: Int, expectedBody: String): Unit = {
+          val (result, id) = responses.expectNext()
+          id shouldBe expectedId
+          val response = result.get
+          response.status shouldBe StatusCodes.OK
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.entity.toStrict(timeout).awaitResult(timeout).data.utf8String shouldBe expectedBody
+        }
+
+        try {
+          connections.request(Long.MaxValue)
+          responses.request(2)
+          requests.sendNext(HttpRequest(uri = "/warmup") -> 1)
+          val (originalRequests, originalResponses) = acceptPeer()
+          originalRequests.expectNext().utf8String should startWith("GET /warmup HTTP/1.1\r\n")
+          originalResponses.sendNext(ByteString("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nwarmup"))
+          expectResponse(1, "warmup")
+
+          requests.sendNext(HttpRequest(uri = "/retry") -> 2)
+          originalRequests.expectNext().utf8String should startWith("GET /retry HTTP/1.1\r\n")
+          originalResponses.sendComplete()
+
+          val (replacementRequests, replacementResponses) = acceptPeer()
+          replacementRequests.expectNext().utf8String should startWith("GET /retry HTTP/1.1\r\n")
+          replacementResponses.sendNext(ByteString("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrecovered"))
+          expectResponse(2, "recovered")
+          requests.sendComplete()
+          responses.request(1)
+          responses.expectComplete()
+          replacementResponses.sendComplete()
+          replacementRequests.expectComplete()
+        } finally {
+          stopConnections.shutdown()
+          responses.cancel()
+          pool.shutdown().awaitResult(timeout)
+        }
+      } finally binding.unbind().awaitResult(timeout)
+
+      connections.expectComplete()
+    }
+
+    def checkCloseDelimitedResponse(chunks: Seq[String]): Unit = {
       val http = Http()
       val host = "127.0.0.1"
       val connections = TestSubscriber.probe[Http.IncomingConnection]()
@@ -123,10 +205,10 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
           firstResponse.status shouldBe StatusCodes.OK
           firstResponse.protocol shouldBe HttpProtocols.`HTTP/1.1`
           firstResponse.entity shouldBe a[HttpEntity.CloseDelimited]
-          body.sendNext(ByteString("hello "))
-          received.expectUtf8EncodedString("hello ")
-          body.sendNext(ByteString("world"))
-          received.expectUtf8EncodedString("world")
+          chunks.foreach { chunk =>
+            body.sendNext(ByteString(chunk))
+            received.expectUtf8EncodedString(chunk)
+          }
           received.expectNoBytes(100.millis.dilated)
           body.sendComplete()
           received.expectComplete()
@@ -148,6 +230,9 @@ class HostConnectionPoolSpec extends PekkoSpecWithMaterializer(
           nextBody.request(1)
           nextBody.expectComplete()
           unfinishedBody = None
+
+          connections.request(1)
+          connections.expectNoMessage(100.millis.dilated)
         } finally {
           stopServerConnections.shutdown()
           unfinishedBody.foreach(_.cancel())

@@ -108,7 +108,7 @@ abstract class RouteTest extends AllDirectives with WSTestRequestBuilding {
       pekko.http.scaladsl.server.Directives.handleExceptions(sealedExceptionHandler)(scalaRoute)
 
     val result = semiSealedRoute(new server.RequestContextImpl(effectiveRequest, system.log, RoutingSettings(system),
-      ParserSettings.forServer(system)))
+      ParserSettings.forServer(system), ServerSettings(system).transparentHeadRequests))
     createTestRouteResultAsync(request, result)
   }
 

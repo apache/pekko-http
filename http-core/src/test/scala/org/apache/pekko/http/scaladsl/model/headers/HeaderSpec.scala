@@ -271,6 +271,38 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
         javaHeader.getDateTime.orElseThrow() shouldEqual DateTime(2015, 10, 21, 7, 28)
         javaHeader.value shouldEqual value
       }
+      "round a UTC leap-second deadline up and render the next representable HTTP date" in {
+        val expected = headers.`Retry-After`(DateTime(2017, 1, 1))
+        val canonical = "Sun, 01 Jan 2017 00:00:00 GMT"
+        for (value <- Seq("Sat, 31 Dec 2016 23:59:60 GMT", "Sat Dec 31 23:59:60 2016")) {
+          val Right(parsed) = headers.`Retry-After`.parseFromValueString(value)
+          parsed shouldEqual expected
+          parsed.value shouldEqual canonical
+          headers.`Retry-After`.parseFromValueString(parsed.value) shouldEqual Right(expected)
+        }
+
+        val javaHeader = pekko.http.javadsl.model.HttpHeader.parse("Retry-After", "Tue, 30 Jun 2015 23:59:60 GMT")
+        javaHeader match {
+          case header: pekko.http.javadsl.model.headers.RetryAfter =>
+            header.getDelaySeconds.isEmpty shouldBe true
+            val date = header.getDateTime.orElseThrow()
+            date.clicks() shouldBe 1435708800000L
+            val rebuilt = pekko.http.javadsl.model.DateTime.create(
+              date.year(), date.month(), date.day(), date.hour(), date.minute(), date.second())
+            rebuilt shouldEqual date
+            header.value() shouldEqual "Wed, 01 Jul 2015 00:00:00 GMT"
+          case other => fail(s"Expected a Java RetryAfter, got $other")
+        }
+      }
+      "round a leap-second deadline within the calendar range, not the millisecond constructor range" in {
+        // Synthetic month-end boundary cases exercise DateTime's date range, not the history of leap seconds.
+        val Right(parsed) = headers.`Retry-After`.parseFromValueString("Tue, 31 Dec 2199 23:59:60 GMT")
+        parsed shouldEqual headers.`Retry-After`(DateTime(2200, 1, 1))
+        parsed.value shouldEqual "Wed, 01 Jan 2200 00:00:00 GMT"
+
+        val Left(List(error)) = headers.`Retry-After`.parseFromValueString("Fri, 31 Dec 9999 23:59:60 GMT")
+        error.formatPretty should include("No representable HTTP-date after the leap second")
+      }
       "failing parse run" in {
         val Left(List(ErrorInfo(summary2, detail2))) = `Retry-After`.parseFromValueString("-10")
         summary2 should startWith("Illegal HTTP header 'Retry-After': Invalid input '-'")

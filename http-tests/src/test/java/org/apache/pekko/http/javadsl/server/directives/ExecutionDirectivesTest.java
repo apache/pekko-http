@@ -19,14 +19,14 @@ import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpEntity;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
+import org.apache.pekko.http.javadsl.server.CustomRejection;
 import org.apache.pekko.http.javadsl.server.ExceptionHandler;
+import org.apache.pekko.http.javadsl.server.MethodRejection;
 import org.apache.pekko.http.javadsl.server.RejectionHandler;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.http.javadsl.testkit.TestRoute;
 import org.apache.pekko.http.javadsl.unmarshalling.StringUnmarshallers;
-import org.apache.pekko.http.scaladsl.server.MethodRejection;
-import org.apache.pekko.http.scaladsl.server.Rejection;
 import org.junit.jupiter.api.Test;
 
 public class ExecutionDirectivesTest extends JUnitJupiterRouteTest {
@@ -89,7 +89,7 @@ public class ExecutionDirectivesTest extends JUnitJupiterRouteTest {
         .assertEntity("Whoopsie! Unsupported method. Supported would have been GET");
   }
 
-  public static final class TooManyRequestsRejection implements Rejection {
+  public static final class TooManyRequestsRejection implements CustomRejection {
     public final String message;
 
     TooManyRequestsRejection(String message) {

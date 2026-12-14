@@ -15,7 +15,6 @@ package org.apache.pekko.http.scaladsl.marshalling
 
 import java.nio.charset.StandardCharsets
 
-import scala.collection.immutable
 import scala.collection.immutable.ListMap
 
 import org.apache.pekko
@@ -136,7 +135,75 @@ class MarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll w
     }
   }
 
+  "Response negotiation" - {
+    "run the selected fixed marshaller when vendor parameter values differ only by case" in {
+      val vendor = MediaType.customBinary("application", "vnd.example", MediaType.NotCompressible)
+      def fixed(version: String): ToResponseMarshaller[Unit] = {
+        val ct = vendor.withParams(Map("version" -> version)).toContentType
+        Marshaller.withFixedContentType[Unit, HttpResponse](ct)(_ =>
+          HttpResponse(entity = HttpEntity(ct, ByteString(version))))
+      }
+      implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(fixed("A"), fixed("a"))
+      val request = HttpRequest().withHeaders(Accept(MediaRange(vendor.withParams(Map("version" -> "a")))))
+      val entity = marshalToResponse((), request).entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.mediaType.params shouldBe Map("version" -> "a")
+      entity.data shouldBe ByteString("a")
+    }
+
+    "keep the winning open-charset media type and the negotiated charset" in {
+      val text = MediaType.customWithOpenCharset("text", "vnd.example")
+      def open(version: String): ToResponseMarshaller[Unit] = {
+        val mt = text.withParams(Map("version" -> version))
+        Marshaller.withOpenCharset[Unit, HttpResponse](mt) { (_, charset) =>
+          HttpResponse(entity = HttpEntity(mt.withCharset(charset), ByteString(version)))
+        }
+      }
+      implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(open("A"), open("a"))
+      val request = HttpRequest().withHeaders(
+        Accept(MediaRange(text.withParams(Map("version" -> "a")))),
+        `Accept-Charset`(HttpCharsetRange(`ISO-8859-1`)))
+      val entity = marshalToResponse((), request).entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.mediaType.params shouldBe Map("version" -> "a")
+      entity.contentType.charsetOption shouldBe Some(`ISO-8859-1`)
+      entity.data shouldBe ByteString("a")
+    }
+
+    "keep registration order for equally acceptable fixed and open alternatives" in {
+      val mt = `text/plain`
+      val ct = mt.withCharset(`UTF-8`)
+      val fixed = Marshaller.withFixedContentType[Unit, HttpResponse](ct)(_ =>
+        HttpResponse(entity = HttpEntity(ct, ByteString("fixed"))))
+      val open = Marshaller.withOpenCharset[Unit, HttpResponse](mt) { (_, charset) =>
+        HttpResponse(entity = HttpEntity(mt.withCharset(charset), ByteString("open")))
+      }
+      def body(first: ToResponseMarshaller[Unit], second: ToResponseMarshaller[Unit]): ByteString = {
+        implicit val m: ToResponseMarshaller[Unit] = Marshaller.oneOf(first, second)
+        marshalToResponse((), HttpRequest()).entity.asInstanceOf[HttpEntity.Strict].data
+      }
+      body(open, fixed) shouldBe ByteString("open")
+      body(fixed, open) shouldBe ByteString("fixed")
+    }
+  }
+
   "The MultipartMarshallers" - {
+    "select the second multipart alternative when only its exact boundary is accepted" in {
+      val multipart = Multipart.General(`multipart/mixed`, Multipart.General.BodyPart.Strict(HttpEntity("report")))
+      def alternative(boundary: String): ToResponseMarshaller[Unit] = {
+        val entity = multipart.toEntity(boundary)
+        Marshaller.withFixedContentType[Unit, HttpResponse](entity.contentType)(_ => HttpResponse(entity = entity))
+      }
+
+      implicit val marshaller: ToResponseMarshaller[Unit] =
+        Marshaller.oneOf(alternative("Example"), alternative("example"))
+
+      val accepted = MediaRange(`multipart/mixed`.withBoundary("example"))
+      val response = marshalToResponseForRequestAccepting((), accepted)
+      val entity = response.entity.asInstanceOf[HttpEntity.Strict]
+      entity.contentType.toString shouldBe "multipart/mixed; boundary=example"
+      entity.data shouldBe
+      ByteString("--example\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nreport\r\n--example--")
+    }
+
     "multipartMarshaller should correctly marshal multipart content with" - {
       "no parts" in {
         marshal(Multipart.General(`multipart/mixed`)) shouldEqual HttpEntity(

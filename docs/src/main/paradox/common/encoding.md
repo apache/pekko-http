@@ -33,6 +33,11 @@ and routes that should support request decoding by the @ref[decodeRequest](../ro
 and transparently enable support for encodings and negotiating which encoding to use out of the default encodings supported. The set of predefined @apidoc[MediaTypes$] contains
 a hint whether content of a given media type would benefit from compression.
 
+The response encoding directives do not add a [`Vary` header](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5) automatically.
+If the selected coding for a cacheable response depends on `Accept-Encoding`, include `Accept-Encoding` in
+`Vary` on both the compressed and uncompressed responses, including when the request omits
+`Accept-Encoding`. Preserve any other field names already listed and leave `Vary: *` unchanged.
+
 ## Client side
 
 Responses are not decoded automatically on the client-side.

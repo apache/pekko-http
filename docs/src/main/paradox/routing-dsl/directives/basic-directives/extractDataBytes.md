@@ -19,9 +19,11 @@
 
 ## Description
 
-Extracts the entities data bytes as @apidoc[Source[ByteString, \_]] from the @apidoc[RequestContext].
+Extracts the request entity's @apidoc[Source[ByteString, \_]] from the @apidoc[RequestContext].
 
-The directive returns a stream containing the request data bytes.
+The same data can arrive as one `ByteString` or several. A `ByteString` need not contain a whole
+application record. The example counts bytes as they arrive instead of joining them into a single buffer.
+Both the strict and streamed requests contain the same five UTF-8 bytes for `café`.
 
 ## Example
 

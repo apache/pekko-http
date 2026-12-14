@@ -63,7 +63,6 @@ public class HttpClientExampleDocTest {
     // #manual-entity-consume-example-1
 
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final HttpResponse response = responseFromSomewhere();
 
@@ -99,7 +98,6 @@ public class HttpClientExampleDocTest {
     }
 
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final HttpResponse response = responseFromSomewhere();
 
@@ -138,7 +136,6 @@ public class HttpClientExampleDocTest {
     }
 
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     // run a single request, consuming it completely in a single stream
     public CompletionStage<ExamplePerson> runRequest(HttpRequest request) {
@@ -170,7 +167,6 @@ public class HttpClientExampleDocTest {
   void manualEntityDiscardExample1() {
     // #manual-entity-discard-example-1
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final HttpResponse response = responseFromSomewhere();
 
@@ -189,7 +185,6 @@ public class HttpClientExampleDocTest {
   void manualEntityDiscardExample2() {
     // #manual-entity-discard-example-2
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final HttpResponse response = responseFromSomewhere();
 

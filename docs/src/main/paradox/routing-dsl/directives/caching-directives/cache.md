@@ -21,9 +21,21 @@
 
 Wraps its inner Route with caching support using the given @apidoc[Cache] implementation and the provided keyer function.
 
-The directive tries to serve the request from the given cache and only if not found runs the inner route to generate a new response. A simple cache can be constructed using `routeCache` constructor.
+For a request that matches the keyer and does not bypass the cache, the directive looks up
+the route result by key and runs the inner route on a cache miss. Use `routeCache` to create
+a default cache.
 
-The directive is implemented in terms of @ref[cachingProhibited](cachingProhibited.md) and @ref[alwaysCache](alwaysCache.md). This means that clients can circumvent the cache using a `Cache-Control` request header. This behavior may not be adequate depending on your backend implementation (i.e how expensive a call circumventing the cache into the backend is). If you want to force all requests to be handled by the cache use the @ref[alwaysCache](alwaysCache.md) directive instead. In complexer cases, e.g. when the backend can validate that a cached request is still acceptable according to the request `Cache-Control` header the predefined caching directives may not be sufficient and a custom solution is necessary.
+The directive uses @ref[cachingProhibited](cachingProhibited.md) and @ref[alwaysCache](alwaysCache.md).
+It bypasses both lookup and storage in the route cache when a modeled `Cache-Control` request
+header contains `no-cache` or `max-age=0`. Other directives, including `no-store`, do not
+trigger this bypass. Bypassing the cache runs the inner route, which may be costly. Use
+@ref[alwaysCache](alwaysCache.md) to disregard the request's `Cache-Control` header for
+requests matched by the keyer.
+
+This directive memoizes route results. It is not a general-purpose HTTP cache and does not
+perform HTTP freshness evaluation or revalidation as specified in
+[RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html). Use a custom cache policy if you
+need to honor additional directives or validate a stored response.
 
 ## Example
 

@@ -267,6 +267,24 @@ The project uses [scalafmt](https://scalameta.org/scalafmt/) to ensure code qual
 every PR. If you would like to check for any potential code style problems locally you can run `sbt checkCodeStyle`
 and if you want to apply the code style then you can run `sbt applyCodeStyle`.
 
+### Scalafix fixture and test headers
+
+The root `applyCodeStyle` alias does not update headers in the nonaggregated
+Scalafix fixture and test projects. To add a missing header there, run the
+corresponding task from the repository root:
+
+```shell
+sbt "http-scalafix-test-input / headerCreateAll"
+sbt "http-scalafix-test-output / headerCreateAll"
+sbt "http-scalafix-tests / headerCreateAll"
+```
+
+For a new input fixture, generate the license header before adding the Scalafix rule
+comment. If an input fixture with no license header already starts with that comment,
+temporarily remove it before running the task and restore it below the generated header.
+
+Run `sbt checkLicenseHeaders` to verify the same headers as the PR workflow.
+
 ### Formatter alignment with Pekko core
 
 The build aligns its import-selector layout with Pekko core: one selector per

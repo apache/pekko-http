@@ -175,7 +175,8 @@ trait RouteTest extends RequestBuilding with WSTestRequestBuilding with RouteTes
       new TildeArrow[RequestContext, Future[RouteResult]] {
         type Out = RouteTestResult
         def apply(request: HttpRequest, route: Route): Out = {
-          if (request.method == HttpMethods.HEAD && ServerSettings(system).transparentHeadRequests)
+          val serverSettings = ServerSettings(system)
+          if (request.method == HttpMethods.HEAD && serverSettings.transparentHeadRequests)
             failTest(
               "`pekko.http.server.transparent-head-requests = on` not supported in RouteTest using `~>`. Use `~!>` instead " +
               "for a full-stack test, e.g. `req ~!> route ~> check {...}`")
@@ -191,7 +192,7 @@ trait RouteTest extends RequestBuilding with WSTestRequestBuilding with RouteTes
               defaultHostHeader = defaultHostInfo.host)
           val parserSettings = ParserSettings.forServer(system)
           val ctx = new RequestContextImpl(effectiveRequest, routingLog.requestLog(effectiveRequest), routingSettings,
-            parserSettings)
+            parserSettings, serverSettings.transparentHeadRequests)
 
           val sealedExceptionHandler = ExceptionHandler.seal(testExceptionHandler)
 

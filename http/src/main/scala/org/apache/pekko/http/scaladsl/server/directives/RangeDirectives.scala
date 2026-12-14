@@ -68,7 +68,8 @@ trait RangeDirectives {
 
       def indexRange(entityLength: Long)(range: ByteRange): IndexRange =
         range match {
-          case ByteRange.Slice(start, end)    => new IndexRange(start, math.min(end + 1, entityLength))
+          case ByteRange.Slice(start, end) =>
+            new IndexRange(start, ByteRangeEnd.exclusiveOffset(end, entityLength))
           case ByteRange.FromOffset(first)    => new IndexRange(first, entityLength)
           case ByteRange.Suffix(suffixLength) => new IndexRange(math.max(0, entityLength - suffixLength), entityLength)
         }
@@ -138,12 +139,15 @@ trait RangeDirectives {
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
           mapRouteResultWithPF {
-            case Complete(HttpResponse(OK, headers, entity, protocol)) =>
+            case Complete(response @ HttpResponse(OK, headers, entity, _)) =>
               universal(entity) match {
                 case Some(entity) =>
                   val length = entity.contentLength
                   ranges.filter(satisfiable(length)) match {
-                    case Nil                   => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case Nil              => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+                    case _ if length == 0 =>
+                      // An empty representation has no byte interval to send.
+                      ctx.complete(response)
                     case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
                     case satisfiableRanges     =>
                       ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
@@ -170,4 +174,9 @@ trait RangeDirectives {
 object RangeDirectives extends RangeDirectives {
   private val respondWithAcceptByteRangesHeader: Directive0 =
     RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
+}
+
+private[directives] object ByteRangeEnd {
+  def exclusiveOffset(inclusiveEnd: Long, representationLength: Long): Long =
+    if (inclusiveEnd < representationLength) inclusiveEnd + 1L else representationLength
 }

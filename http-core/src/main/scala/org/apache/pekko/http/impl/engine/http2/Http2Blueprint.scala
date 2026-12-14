@@ -15,6 +15,7 @@ package org.apache.pekko.http.impl.engine.http2
 
 import scala.concurrent.duration.{ Duration, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.util.Success
 import scala.util.control.NonFatal
 
 import org.apache.pekko
@@ -291,12 +292,12 @@ private[http] object Http2Blueprint {
     frameTypeAliases.flatMap(frameTypeAliasToFrameTypeName)
 
   /**
-   * Not a real `frameTypeName`, so it never matches one directly: [[frameCost]] recognises it and charges every DATA
-   * frame that carries no payload.
+   * Not a real `frameTypeName`, so it never matches one directly: [[frameCost]] uses this alias to count DATA
+   * frames with no application data, with or without padding.
    *
-   * Such a frame consumes no flow-control window, so unlike a data-carrying one its number is not bounded by flow
-   * control at all and a peer can send them continuously. Data-carrying frames are deliberately not covered, because
-   * throttling those would throttle legitimate throughput along with them.
+   * This frame count is independent of flow control: the Pad Length and Padding fields, when present, still
+   * consume flow-control window space. This alias excludes frames with application data to avoid throttling their
+   * throughput by frame count.
    */
   private[http2] val EmptyDataFrameThrottleName = "EmptyDataFrame"
 
@@ -312,11 +313,11 @@ private[http] object Http2Blueprint {
   private[http2] def frameCost(frameTypesForThrottle: Set[String], event: FrameEvent): Int =
     if (frameTypesForThrottle.contains(event.frameTypeName)) 1
     else event match {
-      case d: DataFrame if d.payload.isEmpty && isThrottledEmptyDataFrame(frameTypesForThrottle, d) => 1
-      case _                                                                                        => 0
+      case d: DataFrameEvent if d.payload.isEmpty && isThrottledEmptyDataFrame(frameTypesForThrottle, d) => 1
+      case _                                                                                             => 0
     }
 
-  private def isThrottledEmptyDataFrame(frameTypesForThrottle: Set[String], frame: DataFrame): Boolean =
+  private def isThrottledEmptyDataFrame(frameTypesForThrottle: Set[String], frame: DataFrameEvent): Boolean =
     frameTypesForThrottle.contains(EmptyDataFrameThrottleName) ||
     (!frame.endStream && frameTypesForThrottle.contains(EmptyDataFrameNoEndStreamThrottleName))
 
@@ -417,8 +418,14 @@ private[http] object Http2Blueprint {
           val response = handler(req)
 
           req.attribute(Http2.streamId) match {
-            case Some(streamIdHeader) => response.map(_.addAttribute(Http2.streamId, streamIdHeader)) // add stream id attribute when request had it
-            case None                 => response
+            case Some(streamIdHeader) =>
+              // Already on the handler dispatcher. Avoid queuing another callback for an immediately
+              // successful response; a pending response still attaches its stream ID on this dispatcher.
+              response.value match {
+                case Some(Success(reply)) => Future.successful(reply.addAttribute(Http2.streamId, streamIdHeader))
+                case _                    => response.map(_.addAttribute(Http2.streamId, streamIdHeader))
+              }
+            case None => response
           }
         }.flatten
       }

@@ -223,10 +223,12 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
       }
 
       "render an explicit typed Accept on a successful response" in new TestSetup(None) {
-        val preferred = pekko.http.javadsl.model.headers.Accept.create(MediaRange(MediaTypes.`application/json`))
+        val json = MediaRange(MediaTypes.`application/json`)
+        val wildcard = MediaRange.custom("text", Map("level" -> "1"), qValue = 0.5f)
+        val preferred = pekko.http.javadsl.model.headers.Accept.create(json, wildcard)
         HttpResponse(StatusCodes.OK, headers = List(preferred)) should renderTo {
           """HTTP/1.1 200 OK
-            |Accept: application/json
+            |Accept: application/json, text/*; level=1;q=0.5
             |Date: Thu, 25 Aug 2011 09:10:29 GMT
             |Content-Length: 0
             |

@@ -53,6 +53,8 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
   final def setContextForNextResponse(responseContext: ResponseContext): Unit =
     if (contextForCurrentResponse.isEmpty) contextForCurrentResponse = Some(responseContext)
 
+  protected final def hasPendingResponse: Boolean = contextForCurrentResponse.isDefined
+
   final def onPull(): ResponseOutput = doPull()
 
   final def onUpstreamFinish(): Boolean = shouldComplete()
@@ -153,6 +155,8 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
 
   def handleInformationalResponses: Boolean = true
 
+  protected def ignoreBodylessInformationalResponse(status: StatusCode, protocol: HttpProtocol): Boolean = false
+
   // HTTP/1 response body framing: https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
   protected final def parseEntity(headers: List[HttpHeader], protocol: HttpProtocol, input: ByteString, bodyStart: Int,
       clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
@@ -183,29 +187,34 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
       else emit(start)
     }
 
-    def finishEmptyResponse() =
-      statusCode match {
-        case _: StatusCodes.Informational if handleInformationalResponses =>
-          if (statusCode == StatusCodes.Continue)
-            contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+    def finishEmptyResponse() = {
+      emitResponseStart(emptyEntity(cth))
+      setCompletionHandling(HttpMessageParser.CompletionOk)
+      emit(MessageEnd)
+      startNewMessage(input, bodyStart)
+    }
 
-          // RFC 9110 sections 15.2 and 15.2.1: the client must parse interim responses before the final response.
-          // In this mode, the parser consumes the interim response and proceeds with the current request.
-          startNewMessage(input, bodyStart)
-        case _ =>
-          emitResponseStart(emptyEntity(cth))
-          setCompletionHandling(HttpMessageParser.CompletionOk)
-          emit(MessageEnd)
-          startNewMessage(input, bodyStart)
+    val code = statusCode.intValue
+
+    // RFC 9110 sections 15.2 and 15.2.1: classify interim responses by their numeric status,
+    // before applying any custom entity policy. Keep the response context for the final response.
+    if (code >= 100 && code < 200) {
+      if (handleInformationalResponses) {
+        if (statusCode == StatusCodes.Continue)
+          contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+        return startNewMessage(input, bodyStart)
       }
-
-    // A 205 forbids content, but unlike 204 it still uses HTTP/1 message framing (RFC 9112, 6.3).
-    // Keep its public entity known-empty. An empty chunked body is consumed before the response is published.
-    // Without Content-Length or Transfer-Encoding it is strictly close-delimited, but since it can't carry content
-    // it is delivered immediately, as before, so a server that keeps the connection open doesn't stall the client.
+      // A specialized upgrade parser can opt in to selected interim responses without accepting body framing.
+      if (clh.isEmpty && !isChunked && ignoreBodylessInformationalResponse(statusCode, protocol))
+        return Trampoline(_ => startNewMessage(input, bodyStart))
+    }
     if (statusCode == StatusCodes.ResetContent &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.HEAD &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.CONNECT) {
+      // A 205 forbids content, but unlike 204 it still uses HTTP/1 message framing (RFC 9112, 6.3).
+      // Keep its public entity known-empty. An empty chunked body is consumed before the response is published.
+      // Without Content-Length or Transfer-Encoding it is strictly close-delimited, but since it can't carry content
+      // it is delivered immediately, as before, so a server that keeps the connection open doesn't stall the client.
       if (isChunked) {
         if (clh.isEmpty) {
           emitResponseStart(emptyEntity(cth), defer = true)

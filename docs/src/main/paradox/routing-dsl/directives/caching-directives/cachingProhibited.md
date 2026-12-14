@@ -19,7 +19,9 @@
 
 ## Description
 
-This directive is used to filter out requests that forbid caching. It is used as a building block of the @ref[cache](cache.md) directive to prevent caching if the client requests so.
+This directive passes requests with a modeled `Cache-Control` header containing `no-cache`
+or `max-age=0` to its inner route and rejects other requests. `no-store` alone does not match.
+The @ref[cache](cache.md) directive uses this filter to bypass its route cache.
 
 ## Example
 
