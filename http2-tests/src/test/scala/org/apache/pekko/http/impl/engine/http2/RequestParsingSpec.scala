@@ -407,6 +407,52 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         request.uri.toString shouldBe "https://example.com:8443/catalog?view=compact"
       }
 
+      "reject an empty or non-token ':method' as a bad request rather than 501" in {
+        forAll(Seq("", "FO O", "FO/O")) { method =>
+          val info = parseExpectError(
+            keyValuePairs = Vector(
+              ":method" -> method,
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/"))
+          info.summary should ===(s"Malformed request: Unknown HTTP method: '$method'")
+        }
+      }
+
+      "reject a registered method whose URI fails HttpRequest.verifyUri as a bad request" in {
+        val info = parseExpectError(
+          keyValuePairs = Vector(
+            ":method" -> "GET",
+            ":scheme" -> "ftp",
+            ":authority" -> "example.com",
+            ":path" -> "/"))
+        info.summary should ===("""`uri` must have scheme "http", "https", "ws", "wss" or no scheme""")
+      }
+
+      "reject an unregistered method whose URI fails HttpRequest.verifyUri as a bad request rather than 501" in {
+        val info = parseExpectError(
+          keyValuePairs = Vector(
+            ":method" -> "SYNC",
+            ":scheme" -> "ftp",
+            ":authority" -> "example.com",
+            ":path" -> "/"))
+        info.summary should ===("""`uri` must have scheme "http", "https", "ws", "wss" or no scheme""")
+      }
+
+      "reject an unregistered method with an asterisk ':path' as a bad request rather than 501" in {
+        val asteriskEnabled = ServerSettings(system).mapHttp2Settings(_.withAcceptAsteriskOptions(true))
+        forAll(Seq(ServerSettings(system), asteriskEnabled)) { settings =>
+          val info = parseExpectError(
+            keyValuePairs = Vector(
+              ":method" -> "SYNC",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "*"),
+            settings = settings)
+          info.summary should ===("Malformed request: An asterisk request target is only supported for OPTIONS")
+        }
+      }
+
       "parse the standard QUERY method without custom registration" in {
         val request = parseExpectOk(
           keyValuePairs = Vector(
