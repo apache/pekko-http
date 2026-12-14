@@ -32,8 +32,8 @@ import pekko.http.javadsl.server.{ Directives => JavaDirectives }
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.coding.Coders
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocols, StatusCodes }
-import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, RawHeader }
-import pekko.http.scaladsl.server.{ Route, RoutingSpec }
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings, RawHeader }
+import pekko.http.scaladsl.server.{ Route, RoutingSpec, UnsupportedRequestEncodingRejection }
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit.TestDuration
@@ -90,6 +90,76 @@ class Http11LegacyGzipRequestSpec extends RoutingSpec {
 
       checkLegacyGzip(decodeRequestWith(Coders.Gzip, custom) { echoEntity })
       calls.get() shouldBe 1
+    }
+  }
+
+  "Legacy gzip request decoding" should {
+    def gzippedLegacyPayload: ByteString = {
+      val out = new ByteArrayOutputStream
+      Using.resource(new GZIPOutputStream(out))(_.write(ByteString("legacy gzip upload").toArray))
+      ByteString(out.toByteArray)
+    }
+
+    "reject stacked content codings containing x-gzip" in {
+      val xGzip = HttpEncoding.custom("X-GZip")
+      val stackedHeaderSets = Seq(
+        Seq(`Content-Encoding`(HttpEncodings.gzip, xGzip)),
+        Seq(`Content-Encoding`(HttpEncodings.deflate, xGzip)),
+        Seq(`Content-Encoding`(xGzip, HttpEncodings.deflate)),
+        Seq(`Content-Encoding`(xGzip), `Content-Encoding`(HttpEncodings.deflate)),
+        Seq(`Content-Encoding`(HttpEncodings.gzip), `Content-Encoding`(xGzip)))
+      val expectedDefaultRejections = Seq(
+        UnsupportedRequestEncodingRejection(HttpEncodings.gzip),
+        UnsupportedRequestEncodingRejection(HttpEncodings.deflate),
+        UnsupportedRequestEncodingRejection(HttpEncodings.identity))
+
+      for (headers <- stackedHeaderSets) {
+        val calls = new AtomicInteger
+        val countingEcho: Route = { ctx =>
+          calls.incrementAndGet()
+          echoEntity(ctx)
+        }
+        val request = Post("/legacy", HttpEntity(binaryContentType, gzippedLegacyPayload))
+          .withHeaders(headers)
+
+        request ~> decodeRequestWith(Coders.Gzip) { countingEcho } ~> check {
+          rejection shouldBe UnsupportedRequestEncodingRejection(HttpEncodings.gzip)
+        }
+        request ~> decodeRequest { countingEcho } ~> check {
+          rejections shouldBe expectedDefaultRejections
+        }
+        calls.get() shouldBe 0
+      }
+    }
+
+    "reject an unmodeled raw x-gzip Content-Encoding header with decodeRequestWith(Gzip)" in {
+      val calls = new AtomicInteger
+      val countingEcho: Route = { ctx =>
+        calls.incrementAndGet()
+        echoEntity(ctx)
+      }
+      val request = Post("/legacy", HttpEntity(binaryContentType, gzippedLegacyPayload))
+        .addHeader(RawHeader("Content-Encoding", "X-GZip"))
+
+      request ~> decodeRequestWith(Coders.Gzip) { countingEcho } ~> check {
+        rejection shouldBe UnsupportedRequestEncodingRejection(HttpEncodings.gzip)
+      }
+      calls.get() shouldBe 0
+    }
+
+    "reject a single modeled x-gzip coding with a non-matching decoder" in {
+      val calls = new AtomicInteger
+      val countingEcho: Route = { ctx =>
+        calls.incrementAndGet()
+        echoEntity(ctx)
+      }
+      val request = Post("/legacy", HttpEntity(binaryContentType, gzippedLegacyPayload))
+        .addHeader(`Content-Encoding`(HttpEncoding.custom("X-GZip")))
+
+      request ~> decodeRequestWith(Coders.Deflate) { countingEcho } ~> check {
+        rejection shouldBe UnsupportedRequestEncodingRejection(HttpEncodings.deflate)
+      }
+      calls.get() shouldBe 0
     }
   }
 
