@@ -556,8 +556,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?],
       collectedData: ByteString,
       extraInitialWindow: Int,
-      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize,
-      private var ignoredHeaderSectionSeen: Boolean = false) extends ReceivingData {
+      outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingData {
 
     override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
       val remainingWindow = outstandingStreamWindow - dataFrame.sizeInWindow
@@ -580,22 +579,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
-      if (!ignoredHeaderSectionSeen && parsedHeadersFrame.endStream &&
-        parsedHeadersFrame.headerParseErrorDetails.isEmpty &&
-        !parsedHeadersFrame.keyValuePairs.exists {
-          // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
-          case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
-          case (name, _)                                                                               => name.startsWith(":")
-        }) {
+      if (!parsedHeadersFrame.endStream) {
+        totalBufferedData -= collectedData.length
+        pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
+        Closed
+      } else if (isMalformedTrailer(parsedHeadersFrame)) {
+        // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR.
+        totalBufferedData -= collectedData.length
+        multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        Closed
+      } else {
         // RFC 9113 section 8.1: trailing HEADERS end the stream without adding to its strict entity.
+        val hadCollectedData = collectedData.nonEmpty
         val nextState = finishCollectedData(collectedData)
         // Unlike the final DATA path, the caller does not reconcile connection credit.
-        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        if (hadCollectedData) reconcileConnectionReceiveCredit()
         nextState
-      } else {
-        // Keep ignoring this section, but don't let a later section complete the collected request.
-        ignoredHeaderSectionSeen = true
-        this
+      }
+
+    private def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
+      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
+      parsedHeadersFrame.keyValuePairs.exists {
+        // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+        case (name, _)                                                                               => name.startsWith(":")
       }
 
     private def finishCollectedData(data: ByteString): StreamState = {

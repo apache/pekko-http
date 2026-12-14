@@ -1315,6 +1315,72 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       }
     }
 
+    "reset a collecting request with PROTOCOL_ERROR on a malformed END_STREAM trailer and release its slot and receive credit"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        private def receiveCapacity: Int = 64 * 1024
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMaxConcurrentStreams(1)
+            .withIncomingConnectionLevelBufferSize(receiveCapacity)
+            .withMinCollectStrictEntitySize(receiveCapacity))
+
+        val body = ByteString(Array.fill[Byte](receiveCapacity - 1)(0x61.toByte))
+        def requestHeaders: ByteString = network.encodeHeaderPairs(Seq(
+          ":method" -> "POST",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "/upload"))
+        network.sendHEADERS(1, endStream = false, endHeaders = true, requestHeaders)
+        body.grouped(Http2Protocol.InitialMaxFrameSize).foreach { part =>
+          network.sendDATA(1, endStream = false, part)
+        }
+        network.remainingWindowForIncomingDataOnConnection shouldBe 0
+
+        // RFC 9113 sections 8.1.1 and 8.3: pseudo-headers in a trailer section are malformed.
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(":path" -> "/bad-trailer")))
+        network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe receiveCapacity
+        user.requestIn.ensureSubscription()
+        user.requestIn.expectNoMessage(100.millis)
+
+        // Connection-specific fields in a trailer section also reset the stream and free the single stream slot.
+        network.sendHEADERS(3, endStream = false, endHeaders = true, requestHeaders)
+        network.sendDATA(3, endStream = false, ByteString("chunk"))
+        network.sendHEADERS(3, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq("keep-alive" -> "timeout=5")))
+        network.expectRST_STREAM(3, ErrorCode.PROTOCOL_ERROR)
+
+        // Subsequent requests succeed, proving max-concurrent-streams slots and receive credit were released.
+        network.sendHEADERS(5, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":authority" -> "example.com",
+            ":path" -> "/ok")))
+        user.expectRequest().uri shouldBe Uri("https://example.com/ok")
+        user.emitResponse(5, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(5).toMap should contain(":status" -> "200")
+      })
+
+    "reject mid-stream HEADERS without END_STREAM with GOAWAY while collecting a strict request"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(64)
+            .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+        val requestHeaders = network.encodeHeaderPairs(Seq(
+          ":method" -> "POST",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "/upload"))
+        network.sendHEADERS(1, endStream = false, endHeaders = true, requestHeaders)
+        network.sendDATA(1, endStream = false, ByteString("abc"))
+        network.sendHEADERS(1, endStream = false, endHeaders = true,
+          network.encodeHeaderPairs(Seq("x-mid" -> "1")))
+        network.expectGOAWAY(1)._2 shouldBe ErrorCode.PROTOCOL_ERROR
+      })
+
     def requestTests(minCollectStrictEntityBytes: Int) = {
       abstract class RequestEntityTestSetup extends TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
