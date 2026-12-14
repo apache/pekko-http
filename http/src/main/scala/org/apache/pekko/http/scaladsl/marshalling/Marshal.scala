@@ -72,8 +72,21 @@ class Marshal[A](val value: A) {
         }.to(scala.collection.immutable.List)
       val bestMarshal = {
         if (supportedAlternatives.nonEmpty) {
-          ctn.pickContentType(supportedAlternatives)
-            .flatMap(selectMarshallingForContentType(marshallings, _))
+          ctn.pickContentType(supportedAlternatives).flatMap { selected =>
+            // A fixed alternative returns its original content type. An open alternative creates a
+            // content type using its original media type. Preserve the negotiated producer in both cases.
+            marshallings.collectFirst {
+              case Marshalling.WithFixedContentType(ct, marshal) if ct eq selected => marshal
+            }.orElse {
+              selected match {
+                case ContentType.WithCharset(mediaType, charset) =>
+                  marshallings.collectFirst {
+                    case Marshalling.WithOpenCharset(mt, marshal) if mt eq mediaType => () => marshal(charset)
+                  }
+                case _ => None
+              }
+            }
+          }
         } else None
       }.orElse {
         marshallings.collectFirst { case Marshalling.Opaque(marshal) => marshal }

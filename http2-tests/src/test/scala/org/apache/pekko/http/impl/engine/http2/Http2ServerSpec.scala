@@ -111,8 +111,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDATAFrame(1)._1 shouldBe true
           network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
 
-          // DATA the peer sent before it saw the RST_STREAM is ignored, and the connection keeps serving
+          // DATA the peer sent before it saw the RST_STREAM is discarded, but still counted toward the connection
+          // window, so the connection-level credit comes back. The connection keeps serving.
           network.sendDATA(1, endStream = true, ByteString("late"))
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0,
+            settings.http2Settings.incomingConnectionLevelBufferSize - Http2Protocol.InitialWindowSize + 4)
           network.sendRequest(3,
             HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
           user.expectRequest()
@@ -1300,6 +1303,53 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
       })
 
+    "restore connection credit, padding included, for padded DATA received after the stream was cancelled"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        // Set a target just above twice the initial window so the existing batch policy runs on the first frame.
+        private def initialWindow = Http2Protocol.InitialWindowSize
+        private def targetWindow = 2 * initialWindow + 32
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0)
+            .withIncomingConnectionLevelBufferSize(targetWindow)
+            .withIncomingStreamLevelBufferSize(targetWindow))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        val entity = ByteStringSinkProbe()
+        user.expectRequest().entity.dataBytes.runWith(entity.sink)
+        entity.cancel()
+        network.expectRST_STREAM(1, ErrorCode.CANCEL)
+
+        // DATA the client sent before it saw the RST_STREAM: discarded, but still charged to the connection window.
+        network.sendFrame(FrameType.DATA, Flags.PADDED, 1, ByteString(2) ++ ByteString("data") ++ ByteString(0, 0))
+
+        // Only connection-level credit comes back, covering the Pad Length field, the payload and the padding.
+        val returnedCredit = targetWindow - initialWindow + 7
+        network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, returnedCredit)
+        network.expectNoBytes(100.millis)
+      })
+
+    "fail the connection with FLOW_CONTROL_ERROR when DATA on a cancelled stream exceeds the connection window"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings =
+          super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0).withMaxFrameSize(1024 * 1024))
+
+        val headers = Seq(
+          ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(headers))
+        val entity = ByteStringSinkProbe()
+        user.expectRequest().entity.dataBytes.runWith(entity.sink)
+        entity.cancel()
+        network.expectRST_STREAM(1, ErrorCode.CANCEL)
+
+        // No connection credit has been granted beyond the initial window yet.
+        // Sent as a raw frame, since the test side's window tracking would reject it.
+        network.sendFrame(FrameType.DATA, ByteFlag.Zero, 1,
+          ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+        network.expectGOAWAY(1)._2 shouldBe ErrorCode.FLOW_CONTROL_ERROR
+      })
+
     "complete an empty request entity after consecutive empty DATA frames".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         val streamId = 1
@@ -1493,14 +1543,17 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val data1 = ByteString("abcdef")
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
-            network.pollForWindowUpdates(10.millis)
+            // Consume the initial connection and stream credit before checking the cancellation frames.
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+            network.remainingWindowForIncomingData(TheStreamId) should be > Http2Protocol.InitialWindowSize
 
             // cancel stream
             entityDataIn.cancel()
             network.expectRST_STREAM(TheStreamId)
 
             network.sendDATA(TheStreamId, endStream = false, ByteString("test"))
-            // should just be ignored, especially no GOAWAY frame should be sent in response
+            // The earlier window update left enough connection credit, so no control frame is needed here.
             network.expectNoBytes(100.millis)
           })
         "send RST_STREAM if entity stream is canceled".inAssertAllStagesStopped(new WaitingForRequestData {
@@ -3135,6 +3188,54 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDecodedHEADERS(3)
           network.expectComplete()
           terminated.futureValue
+        })
+      "restore connection credit, padding included, for padded DATA on a stream refused during graceful shutdown"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          // Set a target just above twice the initial window so the existing batch policy runs on the first frame.
+          private def initialWindow = Http2Protocol.InitialWindowSize
+          private def targetWindow = 2 * initialWindow + 32
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(targetWindow)
+              .withIncomingStreamLevelBufferSize(targetWindow))
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          val terminated = serverTerminator.terminate(1.minute)
+          network.expectGOAWAY(1)
+
+          // A request the client sent before it saw the GOAWAY: refused, both for its HEADERS and its DATA.
+          network.sendRequestHEADERS(3, HttpRequest(method = HttpMethods.POST), endStream = false)
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 3, ByteString(2) ++ ByteString("data") ++ ByteString(0, 0))
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          // Only connection-level credit comes back, covering the Pad Length field, the payload and the padding.
+          val returnedCredit = targetWindow - initialWindow + 7
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, returnedCredit)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1)
+          network.expectComplete()
+          terminated.futureValue
+        })
+      "fail the connection with FLOW_CONTROL_ERROR when DATA on a refused stream exceeds the connection window"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          serverTerminator.terminate(1.minute)
+          network.expectGOAWAY(1)
+
+          // No connection credit has been granted beyond the initial window yet.
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(FrameType.DATA, ByteFlag.Zero, 3,
+            ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.FLOW_CONTROL_ERROR
         })
       "immediately shutdown when no requests are pending".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {

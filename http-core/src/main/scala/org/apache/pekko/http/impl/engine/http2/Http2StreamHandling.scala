@@ -190,6 +190,22 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
+  /**
+   * Accounts for DATA that is discarded without reaching a stream: the stream is closed, or it was refused and never
+   * entered the state machine. RFC 9113 sections 5.1 and 6.9: such DATA still consumes connection credit.
+   */
+  def handleDiscardedData(data: DataFrameEvent): Unit = {
+    val receipt = IncomingFlowController.onDiscardedData(
+      data, outstandingConnectionLevelWindow, totalBufferedData, flowController)
+    if (receipt.remainingConnectionWindow < 0)
+      // Same connection error as for a live stream in ReceivingData.
+      pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
+    else {
+      outstandingConnectionLevelWindow = receipt.remainingConnectionWindow
+      advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)
+    }
+  }
+
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
@@ -349,28 +365,30 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     require(!stateMachineRunning, "State machine already running")
     stateMachineRunning = true
 
-    val oldState = streamFor(streamId)
+    val result = try {
+      val oldState = streamFor(streamId)
 
-    val (newState, ret) = handle(oldState)
-    newState match {
-      case Closed   => streamClosed(streamId)
-      case newState => streamStates.put(streamId, newState)
-    }
+      val (newState, ret) = handle(oldState)
+      newState match {
+        case Closed   => streamClosed(streamId)
+        case newState => streamStates.put(streamId, newState)
+      }
 
-    debug(
-      s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
-          null)
-          s"($eventArg)"
-        else ""}]")
+      debug(
+        s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
+            null)
+            s"($eventArg)"
+          else ""}]")
+      ret
+    } finally stateMachineRunning = false
 
-    stateMachineRunning = false
     if (deferredStreamToEnqueue != -1) {
       val streamId = deferredStreamToEnqueue
       deferredStreamToEnqueue = -1
       if (streamStates.contains(streamId))
         multiplexer.enqueueOutStream(streamId)
     }
-    ret
+    result
   }
 
   /** Retain only complete incoming client entities and report whether a request had no final response. */
@@ -1003,15 +1021,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def handleOutgoingFailed(cause: Throwable): StreamState = this
 
     def handle(event: StreamFrameEvent): StreamState = event match {
-      // https://http2.github.io/http2-spec/#StreamStates
-      // Endpoints MUST ignore WINDOW_UPDATE or RST_STREAM frames received in this state,
-      case _: RstStreamFrame | _: WindowUpdateFrame | _: DataFrameEvent =>
-        // FIXME: do we need to adjust connection level window here as described in https://httpwg.org/specs/rfc7540.html#StreamStates:
-        // > Flow-controlled frames (i.e., DATA) received after sending RST_STREAM are counted toward the connection
-        // > flow-control window. Even though these frames might be ignored, because they are sent before the sender
-        // > receives the RST_STREAM, the sender will consider the frames to count against the flow-control window.
-        //
-        // or should connection window adjustments be done in Http2ServerDemux directly?
+      case data: DataFrameEvent =>
+        handleDiscardedData(data)
+        this
+      // Ignore these frames in the closed state (RFC 9113 section 5.1).
+      case _: RstStreamFrame | _: WindowUpdateFrame =>
         this
       case _ =>
         receivedUnexpectedFrame(event)

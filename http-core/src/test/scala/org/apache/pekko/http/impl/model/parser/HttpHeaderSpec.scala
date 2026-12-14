@@ -73,7 +73,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "validate leap-second calendar limits for Date and Retry-After" in {
+  "validate leap-second calendar limits for Date, Retry-After, and Expires" in {
     def assertRejected(name: String, value: String): Unit =
       withClue(s"$name: $value: ") {
         HttpHeader.parse(name, value) match {
@@ -97,7 +97,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Thu, 31 Dec 1970 23:59:60 GMT", // before UTC leap seconds existed
       "Sat, 31 Dec 2016 23:59:61 GMT")
     for {
-      name <- Seq("Date", "Retry-After")
+      name <- Seq("Date", "Retry-After", "Expires")
       value <- invalidLeapSeconds
     } assertRejected(name, value)
 
@@ -106,9 +106,25 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     // These date-valued headers retain the existing rejection behavior.
     val leapSecond = "Sat, 31 Dec 2016 23:59:60 GMT"
-    for (name <- Seq("Last-Modified", "Expires", "If-Modified-Since", "If-Unmodified-Since", "If-Range"))
+    for (name <- Seq("Last-Modified", "If-Modified-Since", "If-Unmodified-Since", "If-Range"))
       assertRejected(name, leapSecond)
     assertRejected("Set-Cookie", s"a=b; Expires=$leapSecond")
+  }
+
+  "model a positive UTC leap second in Expires as the preceding second" in {
+    HttpHeader.parse("Expires", "Sat, 31 Dec 2016 23:59:60 GMT") match {
+      case HttpHeader.ParsingResult.Ok(header: Expires, Nil) =>
+        header.date.clicks shouldBe 1483228799000L
+        header.value shouldBe "Sat, 31 Dec 2016 23:59:59 GMT"
+      case other => fail(s"Expected a modeled Expires without warnings, got $other")
+    }
+
+    pekko.http.javadsl.model.HttpHeader.parse("Expires", "Tue Jun 30 23:59:60 2015") match {
+      case header: pekko.http.javadsl.model.headers.Expires =>
+        header.date().clicks() shouldBe 1435708799000L
+        header.value() shouldBe "Tue, 30 Jun 2015 23:59:59 GMT"
+      case other => fail(s"Expected a Java Expires, got $other")
+    }
   }
 
   "RFC 850 uses a rolling UTC timestamp cutoff without changing cookie expiry" in {
@@ -118,6 +134,8 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         }, name)
 
     val now = "2026-11-23T12:00:00Z"
+    parseAt(now, "expires", "Saturday, 31-Dec-16 23:59:60 GMT") shouldBe
+    HeaderParser.Success(Expires(DateTime(2016, 12, 31, 23, 59, 59)))
     parseAt(now, "date", "Monday, 23-Nov-76 11:59:59 GMT") shouldBe
     HeaderParser.Success(Date(DateTime(2076, 11, 23, 11, 59, 59)))
     parseAt(now, "date", "Monday, 23-Nov-76 12:00:00 GMT") shouldBe

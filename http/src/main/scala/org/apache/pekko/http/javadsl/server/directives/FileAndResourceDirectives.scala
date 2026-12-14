@@ -32,6 +32,8 @@ abstract class DirectoryListing {
 }
 
 trait DirectoryRenderer {
+
+  /** The route passes its current `renderVanityFooter` setting when requesting the listing marshaller. */
   def directoryMarshaller(renderVanityFooter: Boolean): Marshaller[DirectoryListing, RequestEntity]
 }
 
