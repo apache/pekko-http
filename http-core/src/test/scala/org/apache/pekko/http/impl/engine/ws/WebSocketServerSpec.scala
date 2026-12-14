@@ -332,6 +332,39 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           }
         }
       }
+      "fail peerClose exceptionally when the handleCommands factory throws during materialization" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          val peerClose = Promise[Option[WebSocketPeerClose]]()
+          val boom = new RuntimeException("handler factory failed")
+          try {
+            sendWebSocketRequest("")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(WebSocketUpgrade.handleCommands(
+              upgrade,
+              observed => {
+                val _ = peerClose.completeWith(observed)
+                throw boom
+              },
+              subprotocol = None,
+              compressionEnabled = false))
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            Await.result(peerClose.future.failed, remainingOrDefault) shouldBe theSameInstanceAs(boom)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
 
       val openingHeaderCases = List(
         "with mixed-case and reordered opening header names" ->

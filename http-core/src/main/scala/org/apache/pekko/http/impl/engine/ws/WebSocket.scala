@@ -506,21 +506,21 @@ private[http] object WebSocket {
         override def onUpstreamFinish(): Unit =
           if (isClosed(bypassIn) && isClosed(messageIn)) completeStage()
       }
-      if (cancelMessagesOnPeerClose)
+      if (cancelMessagesOnPeerClose) {
+        var messageInCancelled = false
         setHandler(bypassIn,
           new PassAlong(bypassIn) {
-            private var normalPeerCloseRequestedCancellation = false
-            private var protocolCloseStarted = false
-
             override def onPush(): Unit = {
               val event = grab(bypassIn)
               event match {
-                case close: PeerClosed if !isClosed(messageIn) =>
+                case _: PeerClosed if !messageInCancelled && !isClosed(messageIn) =>
                   // The session owns the closing handshake even if the application source remains open.
-                  normalPeerCloseRequestedCancellation = !close.code.exists(Protocol.CloseCodes.isError)
+                  messageInCancelled = true
                   cancel(messageIn)
-                case _: ActivelyCloseWithCode =>
-                  protocolCloseStarted = true
+                  // Under CancellationStrategy.AfterDelay, cancel() installs EagerTerminateInput for the delay
+                  // window. Ignore completion/failure on the abandoned application branch so a coupled handler
+                  // cannot tear down bypassIn and FrameOutHandler before the peer closes TCP.
+                  if (!isClosed(messageIn)) setHandler(messageIn, totallyIgnorantInput)
                 case _ =>
               }
               emit(messageOut, event, this)
@@ -528,11 +528,18 @@ private[http] object WebSocket {
 
             override def onUpstreamFinish(): Unit =
               // Delayed application cancellation does not deliver another upstream-finish event.
-              if (normalPeerCloseRequestedCancellation && !protocolCloseStarted) complete(messageOut)
+              if (messageInCancelled || isClosed(messageIn)) complete(messageOut)
               else super.onUpstreamFinish()
           })
-      else setHandler(bypassIn, new PassAlong(bypassIn))
-      setHandler(messageIn, new PassAlong(messageIn))
+        setHandler(messageIn,
+          new PassAlong(messageIn) {
+            override def apply(): Unit =
+              if (!messageInCancelled) super.apply()
+          })
+      } else {
+        setHandler(bypassIn, new PassAlong(bypassIn))
+        setHandler(messageIn, new PassAlong(messageIn))
+      }
 
       setHandler(messageOut, eagerTerminateOutput)
 

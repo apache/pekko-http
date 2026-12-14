@@ -611,6 +611,175 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "finish transport promptly after a peer-first error or application Close code under delayed cancellation" in {
+      for ((closeCode, reason) <- Seq((Protocol.CloseCodes.PolicyViolated, "policy"), (4000, "app close"))) {
+        val timeout = 5.seconds.dilated
+        val releaseCommands = Promise[Done]()
+        var ownedBinding = Option.empty[Http.ServerBinding]
+
+        def openCommands: Source[WebSocketCommand, pekko.NotUsed] =
+          Source.maybe[WebSocketCommand].mapMaterializedValue { completion =>
+            releaseCommands.future.foreach { _ =>
+              val _ = completion.trySuccess(None)
+            }(scala.concurrent.ExecutionContext.parasitic)
+            pekko.NotUsed
+          }
+
+        try Utils.assertAllStagesStopped {
+            val closeTimeout = 1.hour
+            val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+            val serverInputFinished = Promise[Done]()
+            val outgoing = Source.single(WebSocketCommand.close(closeCode, reason)).concat(openCommands)
+            val serverSettings = ServerSettings(system).withEnableHttp2(false)
+              .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+            val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+                request =>
+                  WebSocketUpgrade.handleCommands(
+                    request.attribute(webSocketUpgrade).get,
+                    observedClose => {
+                      val _ = serverPeerClose.completeWith(observedClose)
+                      val incoming = Sink.ignore.mapMaterializedValue { finished =>
+                        val _ = serverInputFinished.completeWith(finished)
+                        pekko.NotUsed
+                      }
+                      Flow.fromSinkAndSource[Message, WebSocketCommand](incoming, outgoing)
+                    })
+              }, timeout)
+            ownedBinding = Some(binding)
+
+            within(5.seconds) {
+              val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/close-$closeCode")
+              val defaults = ClientConnectionSettings(system)
+              val clientSettings =
+                defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+              val (session, received) = openCommands
+                .viaMat(Http().webSocketClientSessionFlow(request, settings = clientSettings))(Keep.right)
+                .toMat(Sink.ignore)(Keep.both)
+                .run()
+
+              Await.result(session.upgradeResponse, remainingOrDefault) shouldBe a[ValidUpgrade]
+              val failure = Await.result(received.failed, remainingOrDefault)
+              failure shouldBe a[PeerClosedConnectionException]
+              val peerFailure = failure.asInstanceOf[PeerClosedConnectionException]
+              peerFailure.closeCode shouldBe closeCode
+              peerFailure.closeReason shouldBe reason
+              val expectedClose = Some((Some(closeCode), reason))
+              Await.result(session.peerClose, remainingOrDefault).map(c => (c.code, c.reason)) shouldBe expectedClose
+              Await.result(serverPeerClose.future, remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
+              expectedClose
+              val serverFailure = Await.result(serverInputFinished.future.failed, remainingOrDefault)
+              serverFailure shouldBe a[PeerClosedConnectionException]
+              val _ = Await.result(binding.unbind(), remainingOrDefault)
+            }
+          }
+        finally {
+          val _ = releaseCommands.trySuccess(Done)
+          ownedBinding.foreach { binding =>
+            val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+          }
+        }
+      }
+    }
+
+    "keep waiting for server TCP EOF on a coupled client session handler during delayed cancellation" in {
+      import scala.concurrent.ExecutionContext.parasitic
+      val timeout = 5.seconds.dilated
+      val releaseServerFin = Promise[Done]()
+      var ownedBinding = Option.empty[Http.ServerBinding]
+
+      try Utils.assertAllStagesStopped {
+          val closeTimeout = 1.hour
+          val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+          val serverFinArrived = Promise[Done]()
+          val clientWriteClosed = Promise[Done]()
+          val coupledOutboundDone = Promise[Done]()
+
+          val serverSettings = ServerSettings(system).withEnableHttp2(false)
+            .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+          val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+              request =>
+                WebSocketUpgrade.handleCommands(
+                  request.attribute(webSocketUpgrade).get,
+                  observedClose => {
+                    val _ = serverPeerClose.completeWith(observedClose)
+                    Flow.fromSinkAndSource[Message, WebSocketCommand](
+                      Sink.ignore,
+                      Source.single(WebSocketCommand.close(1000, "server done")).concat(Source.maybe[WebSocketCommand]))
+                  })
+            }, timeout)
+          ownedBinding = Some(binding)
+
+          val holdServerFin = new pekko.stream.stage.GraphStage[FlowShape[ByteString, ByteString]] {
+            private val in = Inlet[ByteString]("HoldServerFin.in")
+            private val out = Outlet[ByteString]("HoldServerFin.out")
+            override val shape = FlowShape(in, out)
+
+            override def createLogic(attributes: Attributes): GraphStageLogic =
+              new GraphStageLogic(shape) with InHandler with OutHandler {
+                private val finishCallback = getAsyncCallback[Unit] { _ =>
+                  if (!isClosed(out)) complete(out)
+                  completeStage()
+                }
+
+                override def onPush(): Unit = push(out, grab(in))
+                override def onPull(): Unit = if (!isClosed(in)) pull(in)
+
+                override def onUpstreamFinish(): Unit = {
+                  val _ = serverFinArrived.trySuccess(Done)
+                  setKeepGoing(true)
+                  releaseServerFin.future.foreach(_ => finishCallback.invoke(()))(parasitic)
+                }
+
+                setHandlers(in, out, this)
+              }
+          }
+
+          val defaults = ClientConnectionSettings(system)
+          val clientSettings = defaults
+            .withStreamCancellationDelay(500.millis)
+            .withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+          val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/coupled")
+          // Verify Java DSL 1-arg and 2-arg webSocketClientSessionLayer overloads compile and construct layers.
+          val javaRequest = jhttp.model.ws.WebSocketRequest.create(request.uri.toString)
+          jhttp.Http.get(system).webSocketClientSessionLayer(javaRequest) should not be null
+          jhttp.Http.get(system).webSocketClientSessionLayer(javaRequest, clientSettings) should not be null
+          val layer = Http().webSocketClientSessionLayer(request, clientSettings)
+          val coupledHandler = Flow[Message]
+            .map(WebSocketCommand.message)
+            .watchTermination { (_, done) =>
+              val _ = coupledOutboundDone.completeWith(done)
+              pekko.NotUsed
+            }
+          val observeClientWriteClose = Flow[ByteString].watchTermination { (_, done) =>
+            val _ = clientWriteClosed.completeWith(done)
+            pekko.NotUsed
+          }
+          val transport = observeClientWriteClose
+            .via(Tcp(system).outgoingConnection(binding.localAddress, halfClose = true))
+            .via(holdServerFin)
+          val session = layer.atop(TLSPlacebo()).join(transport).joinMat(coupledHandler)(Keep.left).run()
+
+          Await.result(session.upgradeResponse, timeout) shouldBe a[ValidUpgrade]
+          Await.result(session.peerClose, timeout).map(c => (c.code, c.reason)) shouldBe
+          Some((Some(1000), "server done"))
+          Await.result(coupledOutboundDone.future, timeout) shouldBe Done
+          Await.result(serverPeerClose.future, timeout).map(c => (c.code, c.reason)) shouldBe
+          Some((Some(1000), "server done"))
+          Await.result(serverFinArrived.future, timeout) shouldBe Done
+          // Coupled completion of the command stream during the cancellation delay must not close client TCP write.
+          clientWriteClosed.isCompleted shouldBe false
+          val _ = releaseServerFin.trySuccess(Done)
+          Await.result(clientWriteClosed.future, timeout) shouldBe Done
+          val _ = Await.result(binding.unbind(), timeout)
+        }
+      finally {
+        val _ = releaseServerFin.trySuccess(Done)
+        ownedBinding.foreach { binding =>
+          val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
     "finish TLS orderly after a normal Close on an HTTP/2-enabled listener" in Utils.assertAllStagesStopped {
       checkWssClose(pingBeforeClose = false)
     }

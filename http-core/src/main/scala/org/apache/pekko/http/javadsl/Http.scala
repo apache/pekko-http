@@ -619,6 +619,33 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
         settings.asScala, log))
 
   /**
+   * Constructs the command-based WebSocket client layer for a caller-provided transport, using default client settings.
+   * The returned layer must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionLayer(
+      request: WebSocketRequest)
+      : BidiFlow[WebSocketCommand, SslTlsOutbound, SslTlsInbound, Message, WebSocketClientSession] = {
+    val layer = delegate.webSocketClientSessionLayer(request.asScala)
+    new BidiFlow(wsSessionAdapter.atopMat(layer)(Keep.right).mapMaterializedValue(adaptWsSession))
+  }
+
+  /**
+   * Constructs the command-based WebSocket client layer for a caller-provided transport.
+   * The returned layer must only be materialized once.
+   *
+   * @since 2.1.0
+   */
+  def webSocketClientSessionLayer(
+      request: WebSocketRequest,
+      settings: ClientConnectionSettings)
+      : BidiFlow[WebSocketCommand, SslTlsOutbound, SslTlsInbound, Message, WebSocketClientSession] = {
+    val layer = delegate.webSocketClientSessionLayer(request.asScala, settings.asScala)
+    new BidiFlow(wsSessionAdapter.atopMat(layer)(Keep.right).mapMaterializedValue(adaptWsSession))
+  }
+
+  /**
    * Constructs the command-based WebSocket client layer for a caller-provided transport.
    * The returned layer must only be materialized once.
    *

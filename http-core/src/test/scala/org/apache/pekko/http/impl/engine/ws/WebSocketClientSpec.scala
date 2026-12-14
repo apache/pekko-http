@@ -581,6 +581,27 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "settle peerClose to None on a malformed peer Close frame" in {
+      for (malformed <- Seq(ByteString(0x88, 0x01, 0x03), ByteString(0x88, 0x02, 0x03, 0xED))) {
+        withCompletionCloseConnection { client =>
+          val session = client.startSessionFlow()
+          client.open(() => session.upgradeResponse.awaitResult(remainingOrDefault).isInstanceOf[ValidUpgrade])
+          client.send(malformed)
+          val (opcode, length, fin, mask) = client.expectFrameHeaderOnNetwork()
+          opcode shouldBe Protocol.Opcode.Close
+          fin shouldBe true
+          val data = FrameEventParser.mask(client.expectNetworkData(length.toInt), mask)
+          FrameEventParser.parseCloseCode(data).map(_._1) shouldBe Some(Protocol.CloseCodes.ProtocolError)
+          val err = client.messagesIn.expectError()
+          err shouldBe a[PeerClosedConnectionException]
+          err.asInstanceOf[PeerClosedConnectionException].closeCode shouldBe Protocol.CloseCodes.ProtocolError
+          client.commandsOut.expectCancellation()
+          client.finishTransport()
+          session.peerClose.awaitResult(remainingOrDefault) shouldBe None
+        }
+      }
+    }
+
     "send a session Close without a status code when explicitly requested" in {
       withCompletionCloseConnection { client =>
         val session = client.startSessionFlow()
