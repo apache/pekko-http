@@ -190,6 +190,22 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
+  /**
+   * Accounts for DATA that is discarded without reaching a stream: the stream is closed, or it was refused and never
+   * entered the state machine. RFC 9113 sections 5.1 and 6.9: such DATA still consumes connection credit.
+   */
+  def handleDiscardedData(data: DataFrameEvent): Unit = {
+    val receipt = IncomingFlowController.onDiscardedData(
+      data, outstandingConnectionLevelWindow, totalBufferedData, flowController)
+    if (receipt.remainingConnectionWindow < 0)
+      // Same connection error as for a live stream in ReceivingData.
+      pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
+    else {
+      outstandingConnectionLevelWindow = receipt.remainingConnectionWindow
+      advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)
+    }
+  }
+
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
@@ -1006,16 +1022,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     def handle(event: StreamFrameEvent): StreamState = event match {
       case data: DataFrameEvent =>
-        // RFC 9113 sections 5.1 and 6.9: discarded DATA still consumes connection credit.
-        val receipt = IncomingFlowController.onDiscardedData(
-          data, outstandingConnectionLevelWindow, totalBufferedData, flowController)
-        if (receipt.remainingConnectionWindow < 0)
-          // Same connection error as for a live stream in ReceivingData.
-          pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
-        else {
-          outstandingConnectionLevelWindow = receipt.remainingConnectionWindow
-          advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)
-        }
+        handleDiscardedData(data)
         this
       // Ignore these frames in the closed state (RFC 9113 section 5.1).
       case _: RstStreamFrame | _: WindowUpdateFrame =>

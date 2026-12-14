@@ -139,6 +139,9 @@ stream-level credit is granted for the closed stream; the connection-level polic
 connection `WINDOW_UPDATE`. If such a frame exceeds the remaining connection window, the connection is closed with
 `FLOW_CONTROL_ERROR`, just as for an open stream. This applies to the HTTP/2 client as well.
 
+The same accounting applies to DATA for a stream the server refused with `REFUSED_STREAM` during a graceful shutdown,
+so a refused upload does not use up the connection window that the requests still in flight depend on.
+
 ## Limiting the lifetime of connections
 
 Long-lived HTTP/2 connections, for example those used by gRPC, can lead to an uneven load distribution across

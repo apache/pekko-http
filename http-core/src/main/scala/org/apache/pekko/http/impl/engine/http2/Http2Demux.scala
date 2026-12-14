@@ -483,9 +483,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                   handleStreamEvent(s)
                 else if (s.streamId <= lastIdBeforeTermination)
                   handleStreamEvent(s)
-                else
+                else {
                   // make clear that we are not accepting any more data on other streams
                   multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
+                  // The refused stream never enters the state machine, but its DATA was still charged to the
+                  // connection window by the peer. Without this, uploads on the streams still being served stall.
+                  s match {
+                    case data: DataFrameEvent => handleDiscardedData(data)
+                    case _                    =>
+                  }
+                }
 
               case SettingsFrame(settings) =>
                 if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
