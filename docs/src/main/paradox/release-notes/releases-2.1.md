@@ -78,8 +78,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   representations and can return `406 Not Acceptable` if none is available. See
   @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection.
 
-* Explicitly decoding a response with a built-in coder now removes only its matching outermost content coding.
-  Selecting a coder that does not match leaves the response unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
+* Explicitly decoding a request or response with a built-in coder now removes only its matching outermost content coding.
+  Selecting a coder that does not match leaves the message unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
 * The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
   zlib-wrapped member has not finished. This applies when decoding requests or responses.
@@ -90,6 +90,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
+
+* Valid repeated `Connection` field lines in an HTTP/1.1 request or response now appear as one modeled
+  header with all options in received order. Previously applications could see only the first modeled field line.
+  Connection lifetime is unchanged. HTTP/1.0 still exposes the first modeled field line, while its
+  connection handling continues to use all the received options. Other HTTP versions are unchanged.
 
 * An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
   even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both

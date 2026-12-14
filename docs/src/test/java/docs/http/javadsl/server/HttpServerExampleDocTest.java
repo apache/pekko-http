@@ -39,7 +39,6 @@ import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
-import scala.concurrent.ExecutionContextExecutor;
 
 @SuppressWarnings("unused")
 public class HttpServerExampleDocTest {
@@ -260,7 +259,6 @@ public class HttpServerExampleDocTest {
     }
 
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final Unmarshaller<HttpEntity, Bid> asBid = Jackson.unmarshaller(Bid.class);
 
@@ -281,7 +279,6 @@ public class HttpServerExampleDocTest {
   void consumeEntityUsingRawDataBytes() {
     // #consume-raw-dataBytes
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final Route s =
         put(
@@ -312,7 +309,6 @@ public class HttpServerExampleDocTest {
   void discardEntityUsingRawBytes() {
     // #discard-discardEntityBytes
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final Route s =
         put(
@@ -340,7 +336,6 @@ public class HttpServerExampleDocTest {
   void discardEntityManuallyCloseConnections() {
     // #discard-close-connections
     final ActorSystem system = ActorSystem.create();
-    final ExecutionContextExecutor dispatcher = system.dispatcher();
 
     final Route s =
         put(

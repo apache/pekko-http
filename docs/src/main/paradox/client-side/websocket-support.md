@@ -35,6 +35,10 @@ Read them back with Scala `clientCompressionMaxAllocation` / `clientCompressionL
 to the existing `ClientConnectionSettings.withWebsocketSettings` method to apply them to a client. This does
 not turn on managed compression or change any server setting.
 
+The client compression level applies to outgoing messages on a connection; it does not select which ones to compress.
+Only the server API offers a @ref[per-message compression filter](../server-side/websocket-support.md#websocket-compression)
+for its outgoing messages.
+
 If `WebSocketRequest.extraHeaders` already offers `permessage-deflate`, Pekko HTTP leaves that offer
 unchanged and does not manage compression for that request. This preserves the existing behavior of
 caller-supplied extension headers. Omit the manual offer to use built-in compression. The client

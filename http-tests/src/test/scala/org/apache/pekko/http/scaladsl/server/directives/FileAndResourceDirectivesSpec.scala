@@ -18,6 +18,7 @@ import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.attribute.FileTime
+import java.time.Instant
 
 import scala.concurrent.duration._
 import scala.util.Properties
@@ -208,6 +209,91 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
           header[`Last-Modified`] shouldBe Some(`Last-Modified`(modified))
           header[ETag] shouldBe Some(tag)
         }
+      } finally Files.deleteIfExists(file)
+    }
+
+    "evaluate If-Modified-Since at HTTP-date precision for a static file over HTTP/1.1" in {
+      val file = Files.createTempFile("pekko-http-file-ims", ".txt")
+      val body = "current file content"
+      val modifiedAt = FileTime.from(Instant.parse("2024-01-02T03:04:05.750Z"))
+      val rounded = "Tue, 02 Jan 2024 03:04:05 GMT"
+      // RFC 9110 section 13.1.3: a matching or later date can avoid sending the representation again.
+      val cases = Seq(
+        ("Tue, 02 Jan 2024 03:04:04 GMT", StatusCodes.OK, body),
+        (rounded, StatusCodes.NotModified, ""),
+        ("Tue, 02 Jan 2024 03:04:06 GMT", StatusCodes.NotModified, ""),
+        // A date ahead of the origin clock does not suppress the response in Pekko HTTP.
+        ("Fri, 01 Jan 2100 00:00:00 GMT", StatusCodes.OK, body))
+
+      try {
+        writeAllText(body, file.toFile)
+        Files.setLastModifiedTime(file, modifiedAt)
+        assume(
+          file.toFile.lastModified() == modifiedAt.toMillis,
+          "The test filesystem must preserve subsecond file modification times")
+        val route = headerValueByType(`If-Modified-Since`) { _ =>
+          getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`)
+        }
+        val timeout = routeTestTimeout.duration
+
+        for ((since, expectedStatus, expectedBody) <- cases)
+          withClue(s"If-Modified-Since: $since: ") {
+            Get("/file.txt").addHeader(RawHeader("If-Modified-Since", since)) ~!> route ~> check {
+              response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+              status shouldBe expectedStatus
+              header[`Last-Modified`].map(_.value) shouldBe Some(rounded)
+              val data = responseEntity.toStrict(timeout).awaitResult(timeout).data
+              data.utf8String shouldBe expectedBody
+            }
+          }
+      } finally Files.deleteIfExists(file)
+    }
+
+    "revalidate a changed static file using the previously advertised date over HTTP/1.1" in {
+      val file = Files.createTempFile("pekko-http-file-revision", ".txt")
+      val timeout = routeTestTimeout.duration
+      val host = "127.0.0.1"
+      val http = pekko.http.scaladsl.Http()
+      val originalDate = "Tue, 02 Jan 2024 03:04:05 GMT"
+      val revisedDate = "Tue, 02 Jan 2024 03:04:35 GMT"
+      val originalBody = "First edition"
+      val revisedBody = "Second edition with a correction"
+
+      def writeRevision(body: String, modifiedAt: String): Unit = {
+        writeAllText(body, file.toFile)
+        Files.setLastModifiedTime(file, FileTime.from(Instant.parse(modifiedAt)))
+      }
+
+      def expectResponse(request: HttpRequest, expectedStatus: StatusCode, expectedDate: String, expectedBody: String)
+          : String = {
+        val response = http.singleRequest(request).awaitResult(timeout)
+        val body = response.entity.toStrict(timeout).awaitResult(timeout).data.utf8String
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        response.status shouldBe expectedStatus
+        body shouldBe expectedBody
+        val lastModified = response.header[`Last-Modified`].getOrElse(fail("Expected Last-Modified")).value
+        lastModified shouldBe expectedDate
+        lastModified
+      }
+
+      try {
+        writeRevision(originalBody, "2024-01-02T03:04:05Z")
+        val binding = http.newServerAt(host, 0)
+          .withSettings(ServerSettings(system).withEnableHttp2(false))
+          .bind(getFromFile(file.toFile, ContentTypes.`text/plain(UTF-8)`))
+          .awaitResult(timeout)
+        try {
+          val get = Get(s"http://$host:${binding.localAddress.getPort}/edition.txt")
+          val firstDate = expectResponse(get, StatusCodes.OK, originalDate, originalBody)
+          val revalidateOriginal = get.addHeader(RawHeader("If-Modified-Since", firstDate))
+
+          // RFC 9110 sections 13.2.2 and 15.4.5: repeat the original condition before and after updating the file.
+          expectResponse(revalidateOriginal, StatusCodes.NotModified, originalDate, "")
+          writeRevision(revisedBody, "2024-01-02T03:04:35Z")
+          val newDate = expectResponse(revalidateOriginal, StatusCodes.OK, revisedDate, revisedBody)
+          expectResponse(get.addHeader(RawHeader("If-Modified-Since", newDate)), StatusCodes.NotModified, revisedDate,
+            "")
+        } finally binding.terminate(timeout).awaitResult(timeout + timeout)
       } finally Files.deleteIfExists(file)
     }
 

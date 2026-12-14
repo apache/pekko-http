@@ -51,8 +51,10 @@ public class Http2ClientApp {
     Materializer mat = SystemMaterializer.get(system).materializer();
 
     // #response-future-association
+    // Reuse this dispatcher for requests on one HTTP/2 connection.
+    // The pooled Http.get(system).singleRequest(...) API uses HTTP/1.x.
     Function<HttpRequest, CompletionStage<HttpResponse>> dispatch =
-        singleRequest(system, Http.get(system).connectionTo("pekko.apache.org").http2());
+        createDispatcher(system, Http.get(system).connectionTo("pekko.apache.org").http2());
 
     dispatch
         .apply(
@@ -93,7 +95,7 @@ public class Http2ClientApp {
   }
 
   // #response-future-association
-  private static Function<HttpRequest, CompletionStage<HttpResponse>> singleRequest(
+  private static Function<HttpRequest, CompletionStage<HttpResponse>> createDispatcher(
       ActorSystem system, Flow<HttpRequest, HttpResponse, ?> connection) {
     BoundedSourceQueue<HttpRequest> queue =
         Source.<HttpRequest>queue(100)
@@ -116,8 +118,9 @@ public class Http2ClientApp {
       // create a future of the response for each request and set it as an attribute on the request
       CompletableFuture<HttpResponse> future = new CompletableFuture<>();
       ResponseFuture attribute = new ResponseFuture(future);
+      // This example assumes the queue accepts the request. Applications should check the result.
       queue.offer(req.addAttribute(ResponseFuture.KEY(), attribute));
-      // return the future response
+      // The matching response completes this future, not the queue offer.
       return attribute.future();
     };
   }

@@ -284,6 +284,19 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      if (mode == "CRLF") {
+        "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
+          """HTTP/1.0 200 OK
+            |Content-Length: 0
+            |Connection: example-a
+            |Connection: keep-alive
+            |
+            |""" should parseTo(
+            HttpResponse(headers = List(Connection("example-a")), protocol = `HTTP/1.0`))
+          closeAfterResponseCompletion shouldEqual Seq(false)
+        }
+      }
+
       "a response with one header, a body, but no Content-Length header" in new Test {
         """HTTP/1.0 404 Not Found
           |Host: api.example.com

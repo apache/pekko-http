@@ -30,6 +30,11 @@ by the default @ref[RejectionHandler](../../rejections.md#the-rejectionhandler).
 Apache Pekko HTTP can handle HEAD requests transparently by dispatching a GET request to the handler and
 stripping off the result body. See the `pekko.http.server.transparent-head-requests` setting for how to enable
 this behavior.
+
+For routes passed directly to `ServerBuilder.bind`, including handlers from `Route.toFunction` (Scala) or
+`Route.handler` (Java), the default `405 Method Not Allowed` response includes `HEAD` in `Allow` when
+the listener enables transparent HEAD and the route allows `GET`. Application-supplied `Allow`
+headers are not changed.
 @@@
 
 @@@ note

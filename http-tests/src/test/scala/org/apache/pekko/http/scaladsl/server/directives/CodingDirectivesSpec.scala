@@ -15,13 +15,17 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import java.io.ByteArrayInputStream
+import java.util.Random
 import java.util.zip.GZIPInputStream
 
 import scala.concurrent.Promise
 import scala.concurrent.duration._
 import scala.util.Success
 
+import com.github.luben.zstd.{ Zstd => JniZstd }
+
 import org.apache.pekko
+import pekko.http.impl.engine.http2.Http2Protocol
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.coding.Coders._
@@ -34,6 +38,7 @@ import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers.{ Trailer => TrailerHeader, _ }
 import pekko.http.scaladsl.model.headers.HttpEncodings._
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.testkit._
@@ -398,12 +403,36 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         encodeResponseWith(Deflate) { nope }
       } ~> check { strictify(responseEntity) shouldEqual HttpEntity(ContentType(`text/plain`, `UTF-8`), nopeDeflated) }
     }
-    "not encode the response content with GZIP if the response is of status not allowing entity" in {
-      Post() ~> {
-        encodeResponseWith(Gzip) { complete { StatusCodes.NoContent } }
-      } ~> check {
-        response should haveNoContentEncoding
-        response shouldEqual HttpResponse(StatusCodes.NoContent, entity = HttpEntity.Empty)
+    "leave a 204 with a compressible media type unencoded over HTTP/1.1" in {
+      // Keep the 204 bodyless while giving its entity a compressible media type.
+      val textType = ContentTypes.`text/plain(UTF-8)`
+      val payload = ByteString("gzip control")
+      val validator = ETag(EntityTag("document-v1", weak = true))
+      val request = Get().addHeader(`Accept-Encoding`(gzip))
+
+      def routeFor(code: StatusCode, entity: ResponseEntity): Route =
+        encodeResponseWith(Gzip) {
+          complete(HttpResponse(code, headers = List(validator), entity = entity))
+        }
+
+      request ~!> routeFor(NoContent, HttpEntity.empty(textType)) ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NoContent
+        header[ETag] shouldBe Some(validator)
+        header("Content-Encoding") shouldBe None
+        strictify(responseEntity).data shouldBe ByteString.empty
+      }
+
+      request ~!> routeFor(OK, HttpEntity(textType, payload)) ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        contentType shouldBe textType
+        header[ETag] shouldBe Some(validator)
+        response should haveContentEncoding(gzip)
+        val compressed = strictify(responseEntity).data
+        val in = new GZIPInputStream(new ByteArrayInputStream(compressed.toArray))
+        try ByteString(in.readAllBytes()) shouldBe payload
+        finally in.close()
       }
     }
     "not encode the response content with Deflate if the response is of status not allowing entity" in {
@@ -827,6 +856,45 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
       Post("/", compress("Hello", Zstd)) ~> `Content-Encoding`(zstd) ~> {
         decodeRequestWith(Zstd) { echoRequestContent }
       } ~> check { responseAs[String] shouldEqual "Hello" }
+    }
+    "decode a zstd frame larger than both HTTP/2 receive windows" in {
+      val timeout = 5.seconds.dilated
+      val host = "127.0.0.1"
+      val window = Http2Protocol.InitialWindowSize
+      val input = new Array[Byte](3 * 64 * 1024)
+      new Random(41L).nextBytes(input)
+      val plain = ByteString.fromArray(input)
+      val compressed = ByteString.fromArray(JniZstd.compress(input))
+      compressed.size should be > (2 * window)
+
+      val seen = Promise[(HttpProtocol, Boolean, HttpEncoding)]()
+      val route = extractRequest { request =>
+        seen.trySuccess((request.protocol, request.entity.isStrict, request.encoding))
+        decodeRequestWith(Zstd) {
+          entity(as[ByteString]) { decoded => complete(HttpEntity(`application/octet-stream`, decoded)) }
+        }
+      }
+      val settings = ServerSettings(system).withEnableHttp2(true).mapHttp2Settings(
+        _.withMinCollectStrictEntitySize(0)
+          .withIncomingConnectionLevelBufferSize(window)
+          .withIncomingStreamLevelBufferSize(window))
+      val http = Http()
+      val binding = http.newServerAt(host, 0).withSettings(settings).bind(route).awaitResult(timeout)
+      try {
+        // RFC 9113 section 6.9.1: the receive windows account for the encoded DATA payload.
+        val upload = HttpEntity(`application/octet-stream`, Source(compressed.grouped(8192).toVector))
+        val request = HttpRequest(HttpMethods.POST, "/upload",
+          headers = List(`Content-Encoding`(zstd)), entity = upload)
+        val responses = Source.single(request)
+          .via(http.connectionTo(host).toPort(binding.localAddress.getPort).http2WithPriorKnowledge())
+          .mapAsync(1)(_.toStrict(timeout))
+          .runWith(Sink.seq)
+          .awaitResult(timeout)
+
+        seen.future.awaitResult(timeout) shouldBe (HttpProtocols.`HTTP/2.0`, false, zstd)
+        responses.map(r => (r.protocol, r.status, r.entity)) shouldBe
+        Seq((HttpProtocols.`HTTP/2.0`, OK, HttpEntity(`application/octet-stream`, plain)))
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
     }
     "encode the response content with zstd if the client accepts it" in {
       Post() ~> `Accept-Encoding`(zstd) ~> {

@@ -23,6 +23,7 @@ import pekko.http.impl.util.JavaMapping._
 import pekko.http.javadsl.common.EntityStreamingSupport
 import pekko.http.javadsl.server.{ directives => jdirectives }
 import pekko.http.scaladsl.{ common => scommon }
+import pekko.http.scaladsl.server.directives.FileAndResourceDirectives.{ DirectoryRenderer => ScalaDirectoryRenderer }
 import pekko.http.scaladsl.server.{ directives => sdirectives }
 
 /**
@@ -62,7 +63,17 @@ private[http] object RoutingJavaMapping {
       extends Inherited[EntityStreamingSupport, scommon.EntityStreamingSupport]
 
   implicit object convertDirectoryRenderer
-      extends Inherited[jdirectives.DirectoryRenderer, sdirectives.FileAndResourceDirectives.DirectoryRenderer]
+      extends Inherited[jdirectives.DirectoryRenderer, ScalaDirectoryRenderer] {
+    override def toScala(
+        renderer: jdirectives.DirectoryRenderer): ScalaDirectoryRenderer =
+      renderer match {
+        case existing: ScalaDirectoryRenderer => existing
+        case _                                =>
+          renderVanityFooter =>
+            javadsl.marshalling.Marshaller.asScalaEntityMarshaller(renderer.directoryMarshaller(renderVanityFooter))
+      }
+  }
+
   implicit object convertDirectoryListing extends Inherited[jdirectives.DirectoryListing, sdirectives.DirectoryListing]
 
   //  implicit object javaToScalaMediaType extends Inherited[javadsl.model.MediaType, scaladsl.model.MediaType]

@@ -19,7 +19,7 @@ import scala.language.implicitConversions
 object Dependencies {
   import DependencyHelpers._
 
-  val jacksonDatabindVersion = "2.23.0"
+  val jacksonDatabindVersion = "2.23.1"
   val jacksonDatabind3Version = "3.3.0"
   val jacksonXmlVersion = jacksonDatabindVersion
   val junit4Version = "4.13.2"
@@ -30,7 +30,7 @@ object Dependencies {
   val h2specUrl =
     s"https://github.com/summerwind/h2spec/releases/download/v$h2specVersion/$h2specName.$h2specArtifactExtension"
   val classGraphVersion = "5.0.3"
-  val zstdJniVersion = "1.6.0-1"
+  val zstdJniVersion = "1.6.0-2"
 
   val scalaTestVersion = "3.2.20"
   val scalaCheckVersion = "1.19.0"

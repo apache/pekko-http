@@ -97,7 +97,11 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         headers.append(next.toChar)
       }
       headers.endsWith(endOfHeaders) shouldBe true
-      headers.result().linesIterator.next() should startWith("HTTP/1.1 101 ")
+      val lines = headers.result().linesIterator
+      lines.next() should startWith("HTTP/1.1 101 ")
+      lines.map(_.span(_ != ':')).collectFirst {
+        case (name, value) if name.equalsIgnoreCase("Sec-WebSocket-Accept") => value.drop(1).trim
+      } shouldBe Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
       test(peer, input)
     }
 
@@ -341,9 +345,22 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
 
     "send a Close reply before ending its TCP output without waiting for the close timeout" in
     Utils.assertAllStagesStopped {
+      checkNormalCloseReply(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true))
+    }
+
+    "reply to a client Close without a status before ending its TCP output" in Utils.assertAllStagesStopped {
+      // RFC 6455 §§5.3 and 5.5.1: the client still sends a mask key for a zero-length Close payload.
+      val close = WSTestUtils.frameHeader(Protocol.Opcode.Close, length = 0L, fin = true,
+        mask = Some(scala.util.Random.nextInt()))
+      checkNormalCloseReply(close)
+    }
+
+    def checkNormalCloseReply(clientClose: ByteString): Unit = {
       val timeout = 3.seconds.dilated
       // Make the close timeout much longer than the socket read budget, so it cannot cause the observed EOF.
-      val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val defaults = ServerSettings(system)
+      val settings = defaults.withTimeouts(defaults.timeouts.withIdleTimeout(Duration.Inf))
+        .mapWebsocketSettings(_.withCloseTimeout(1.hour))
       val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
           _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])
         }, timeout)
@@ -352,11 +369,12 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
           val output = peer.getOutputStream
           output.write(WSTestUtils.frame(Protocol.Opcode.Text, ByteString("echo"), fin = true, mask = true).toArray)
-          // Unmasked final Text frame, then an unmasked final Close with status 1000 and no reason.
+          // Unmasked final Text frame.
           val echo = ByteString(0x81, 0x04) ++ ByteString("echo")
           ByteString(input.readNBytes(echo.length)) shouldBe echo
 
-          output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+          output.write(clientClose.toArray)
+          // The RFC permits a status-free reply. Pekko HTTP replies with 1000 even when the peer omits the status.
           val close = ByteString(0x88, 0x02, 0x03, 0xE8)
           ByteString(input.readNBytes(close.length)) shouldBe close
 
@@ -402,6 +420,112 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
           input.read() shouldBe -1
         }
       } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "answer the latest of two pings during a fragmented message over TCP" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val received = Promise[SinkQueueWithCancel[Message]]()
+      val incoming = Sink.queue[Message]().mapMaterializedValue(received.success)
+      val handler = Flow.fromSinkAndSourceCoupled(incoming, Source.maybe[Message])
+      val settings = ServerSettings(system).withEnableHttp2(false)
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(handler)
+        }, timeout)
+
+      try {
+        withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
+          val output = peer.getOutputStream
+          val messages = Await.result(received.future, timeout)
+          val earlierPong = ByteString(0x8A, 0x02, 0xFF, 0x00)
+          val latestPong = ByteString(0x8A, 0x02, 0x80, 0xFE)
+          def readShortControlFrame(): ByteString = ByteString(input.readNBytes(4))
+
+          try {
+            // Non-final Binary frame with payload "x" and masking key 37 fa 21 3d.
+            output.write(ByteString(0x02, 0x81, 0x37, 0xFA, 0x21, 0x3D, 0x4F).toArray)
+            val binary = Await.result(messages.pull(), timeout) match {
+              case Some(message: BinaryMessage) => message.toStrict(timeout)
+              case other                        => fail(s"Expected the start of a binary message, got $other")
+            }
+
+            // RFC 6455 sections 5.4 and 5.5.3: allow Ping during fragmentation and
+            // require the latest Pong without requiring a separate reply to the earlier Ping.
+            val pings = ByteString(
+              0x89, 0x82, 0x98, 0x73, 0xA1, 0x2C, 0x67, 0x73, // opaque payload ff 00
+              0x89, 0x82, 0x46, 0xC8, 0x20, 0x93, 0xC6, 0x36) // opaque payload 80 fe
+            output.write(pings.toArray)
+            val firstPong = readShortControlFrame()
+            (if (firstPong == earlierPong) readShortControlFrame() else firstPong) shouldBe latestPong
+
+            // Final Continuation with "y", followed by a separate final Text frame with "next".
+            output.write(ByteString(
+              0x80, 0x81, 0x87, 0xE3, 0x72, 0x47, 0xFE,
+              0x81, 0x84, 0xF2, 0x44, 0xBD, 0x68, 0x9C, 0x21, 0xC5, 0x1C).toArray)
+            Await.result(binary, timeout) shouldBe BinaryMessage.Strict(ByteString("xy"))
+            val text = Await.result(messages.pull(), timeout) match {
+              case Some(message: TextMessage) => Await.result(message.toStrict(timeout), timeout)
+              case other                      => fail(s"Expected a separate text message, got $other")
+            }
+            text shouldBe TextMessage.Strict("next")
+
+            output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+            Await.result(messages.pull(), timeout) shouldBe None
+            readShortControlFrame() shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+          } finally messages.cancel()
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "finish an in-flight streamed message before replying to the peer's normal Close over TCP" in
+    Utils.assertAllStagesStopped {
+      val timeout = 5.seconds.dilated
+      val peerClosed = Promise[Done]()
+      val tail = Promise[ByteString]()
+      val first = ByteString("A")
+      val last = ByteString("B")
+      val outgoing = Source.single[Message](BinaryMessage(Source.single(first).concat(Source.future(tail.future))))
+      val handler = Flow.fromSinkAndSource(Sink.ignore.mapMaterializedValue(peerClosed.completeWith(_)), outgoing)
+      val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(handler)
+        }, timeout)
+
+      try {
+        withRawWebSocketPeer(binding.localAddress, timeout) { (peer, input) =>
+          // The streamed message is on the wire, but its source cannot finish yet.
+          ByteString(input.readNBytes(3)) shouldBe ByteString(0x02, 0x01, 0x41)
+          peer.getOutputStream.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+          Await.result(peerClosed.future, timeout) shouldBe Done
+          tail.success(last)
+
+          // RFC 6455 §5.5.1 permits finishing the current message before the Close reply.
+          // Pekko does so here. Do not depend on whether the last payload is in the FIN frame.
+          val rest = ByteString.newBuilder
+          val deadline = timeout.fromNow
+          var finished = false
+          while (!finished) {
+            deadline.hasTimeLeft() shouldBe true
+            val header = input.read()
+            (header & 0x7F) shouldBe 0x00 // continuation, RSV bits clear
+            finished = (header & 0x80) != 0
+            val size = input.read()
+            size should be >= 0
+            size should be <= (last.length - rest.length) // short, unmasked server frame
+            val bytes = input.readNBytes(size)
+            bytes.length shouldBe size
+            rest ++= bytes
+          }
+          rest.result() shouldBe last
+
+          ByteString(input.readNBytes(4)) shouldBe ByteString(0x88, 0x02, 0x03, 0xE8)
+          input.read() shouldBe -1 // the peer's write side is still open
+        }
+      } finally {
+        val _ = tail.trySuccess(last)
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
       }
     }

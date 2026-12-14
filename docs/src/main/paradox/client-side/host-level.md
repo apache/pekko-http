@@ -47,19 +47,14 @@ Note that, if you request pools with different configurations for the same targe
 This means that, in total, your application might open more concurrent HTTP connections to the target endpoint than any
 of the individual pool's `max-connections` settings allow!
 
-There is one setting that likely deserves a bit deeper explanation: `max-open-requests`.
-This setting limits the maximum number of requests that can be in-flight at any time for a single connection pool.
-If an application calls @scala[`Http().cachedHostConnectionPool(...)`]@java[`Http.get(system).cachedHostConnectionPool(...)`]
-3 times (with the same endpoint and settings) it will get
-back `3` different client flow instances for the same pool. If each of these client flows is then materialized `4` times
-(concurrently) the application will have 12 concurrently running client flow materializations.
-All of these share the resources of the single pool.
+`max-open-requests` limits how many requests can wait in a pool's input queue.
+A request can bypass the queue if the pool is ready to take it. A queued request frees its slot
+when the pool takes it, not when the response arrives.
 
-This means that no more than 12 requests can be open at any time.
-
-The `max-open-requests` config setting allows for applying a hard limit which serves mainly as a protection against
-erroneous connection pool use, e.g. because the application is materializing too many client flows that all compete for
-the same pooled connections.
+With the default `max-open-requests = 32`, all callers using the same pool share one queue of up to
+32 waiting requests. Each materialization of a pool client flow uses that same queue. The queue size
+is not a cap on the total number of outstanding requests. The setting must be a positive integer,
+not necessarily a power of two.
 
 <a id="using-a-host-connection-pool"></a>
 ## Using a Host Connection Pool
@@ -153,29 +148,25 @@ is currently unavailable, retries are attempted with exponential backoff delay. 
 
 ## Pool Shutdown
 
-Completing a pool client flow will simply detach the flow from the pool. The connection pool itself will continue to run
-as it may be serving other client flows concurrently or in the future. Only after the configured `idle-timeout` for
-the pool has expired will Apache Pekko HTTP automatically terminate the pool and free all its resources.
+Completing a pool client flow detaches it from the pool. Other flows can still use the same pool.
+Automatic idle shutdown requires a finite `idle-timeout` and a `min-connections` setting of zero.
+Both conditions hold by default.
 
-If a new client flow is requested with @scala[`Http().cachedHostConnectionPool(...)`]@java[`Http.get(system).cachedHostConnectionPool(...)`] or if an already existing client flow is
-re-materialized the respective pool is automatically and transparently restarted.
+To shut down **one pool**, call `shutdown()` on the `HostConnectionPool` that the client flow materializes.
+The returned @scala[`Future[Done]`]@java[`CompletionStage<Done>`] completes when that pool shuts down.
 
-In addition to the automatic shutdown via the configured idle timeouts it's also possible to trigger the immediate
-shutdown of a specific pool by calling `shutdown()` on the `HostConnectionPool` instance that the pool client
-flow materializes into. This `shutdown()` call produces a @scala[`Future[Unit]`]@java[`CompletionStage<Done>`] which is fulfilled when the pool
-termination has been completed.
+To shut down **all current pools** in an @apidoc[org.apache.pekko.actor.ActorSystem], call
+@scala[`Http().shutdownAllConnectionPools()`]@java[`Http.get(system).shutdownAllConnectionPools()`].
+The returned @scala[`Future[Unit]`]@java[`CompletionStage<scala.runtime.BoxedUnit>`] signals when those pools have shut down.
+@java[You can use `CompletionStage<?>` if you only need the completion signal.]
 
-It's also possible to trigger the immediate termination of *all* connection pools in the @apidoc[org.apache.pekko.actor.ActorSystem] at the same
-time by calling @scala[`Http().shutdownAllConnectionPools()`]@java[`Http.get(system).shutdownAllConnectionPools()`].
-This call too produces a @scala[`Future[Unit]`]@java[`CompletionStage<Done>`] which is fulfilled when all pools have terminated.
-
-@scala[`Http().addClientPoolsToCoordinatedShutdown()`]@java[`Http.get(system).addClientPoolsToCoordinatedShutdown()`] will add the client connection pool shutdown to Apache Pekko's @extref[coordinated shutdown](pekko-docs:coordinated-shutdown.html) so it will be called before the actor system disappears.
+Requesting a cached pool flow or sending a request through an existing or re-materialized flow can restart a pool.
+The completion signal covers the current pools, not new pools that these flows may start.
 
 @@@ note
-When encountering unexpected @apidoc[org.apache.pekko.stream.AbruptTerminationException] exceptions during @apidoc[org.apache.pekko.actor.ActorSystem] **shutdown**
-please make sure that active connections are shut down before shutting down the entire system, this can be done by
-calling the @scala[`Http().shutdownAllConnectionPools()`]@java[`Http.get(system).shutdownAllConnectionPools()`] method,
-and only once its @scala[`Future`]@java[`CompletionStage`] completes, shutting down the actor system.
+When shutting down your application, first stop submitting requests and stop creating or reusing pool client flows.
+Then call `shutdownAllConnectionPools()`. Terminate the actor system in a callback when the returned
+@scala[`Future`]@java[`CompletionStage`] completes.
 @@@
 
 ## Examples

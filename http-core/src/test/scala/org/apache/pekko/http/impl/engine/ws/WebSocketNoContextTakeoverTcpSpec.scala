@@ -51,6 +51,10 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
   private val random = new SecureRandom
   private val sharedText = (1 to 16).map(i => s"entry=$i; color=green; ").mkString
   private val messages = Vector(sharedText + "first", sharedText + "second")
+  // Start with the "Hello" from RFC 7692 section 7.2.3.2. The next payload was generated with a raw zlib
+  // compressor continuing from that message, so "Hello again" requires the first message's LZ77 history.
+  private val firstHistoryPayload = ByteString(0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
+  private val nextHistoryPayload = ByteString(0xF2, 0x00, 0x11, 0x0A, 0x89, 0xE9, 0x89, 0x99, 0x79, 0x00, 0x00)
 
   "WebSocket compression over TCP" must {
     "send independently decodable messages from the production server with both no-context parameters" in
@@ -69,6 +73,23 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
     Utils.assertAllStagesStopped {
       withEchoServer("permessage-deflate; server_no_context_takeover", preferNoClientContext = false)(
         expectIndependentRepliesToHistoryDependentMessages)
+    }
+
+    "retain compression history across a complete compressed empty message" in Utils.assertAllStagesStopped {
+      withEchoServer(deflate, preferNoClientContext = false) { peer =>
+        // A complete empty message ends a message but adds no bytes to the sliding window (RFC 7692 §7.2.2).
+        val emptyPayload = ByteString(0x00) // Empty DEFLATE block header, not an empty continuation frame.
+        val sequence = Vector(firstHistoryPayload -> "Hello", emptyPayload -> "", nextHistoryPayload -> "Hello again")
+        val inflater = new Inflater(true)
+        try {
+          for (((payload, text), index) <- sequence.zipWithIndex) {
+            peer.sendCompressedTextPayload(payload)
+            withClue(s"compressed server reply ${index + 1}: ") {
+              expectInflatedText(inflater, peer.readCompressedText(), text)
+            }
+          }
+        } finally inflater.end()
+      }
     }
 
     "send independently decodable messages from the production client with both no-context parameters" in
@@ -175,16 +196,12 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
   }
 
   private def expectIndependentRepliesToHistoryDependentMessages(peer: Peer): Unit = {
-    // Start with the "Hello" from RFC 7692 section 7.2.3.2. The second payload was generated with a raw zlib
-    // compressor continuing from that message, so "Hello again" requires the first message's LZ77 history.
-    val first = ByteString(0xF2, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
-    val second = ByteString(0xF2, 0x00, 0x11, 0x0A, 0x89, 0xE9, 0x89, 0x99, 0x79, 0x00, 0x00)
-    peer.sendCompressedTextPayload(first)
+    peer.sendCompressedTextPayload(firstHistoryPayload)
     withClue("first reply: ") {
       expectIndependentText(peer.readCompressedText(), "Hello")
     }
     // Finish the first echo before reusing the sender's history on the same connection.
-    peer.sendCompressedTextPayload(second)
+    peer.sendCompressedTextPayload(nextHistoryPayload)
     withClue("second reply: ") {
       expectIndependentText(peer.readCompressedText(), "Hello again")
     }
@@ -222,15 +239,18 @@ class WebSocketNoContextTakeoverTcpSpec extends PekkoSpecWithMaterializer {
   // each sender must produce messages that can be decoded without relying on prior messages.
   private def expectIndependentText(compressed: ByteString, expected: String): Unit = {
     val inflater = new Inflater(true)
+    try expectInflatedText(inflater, compressed, expected)
+    finally inflater.end()
+  }
+
+  private def expectInflatedText(inflater: Inflater, compressed: ByteString, expected: String): Unit = {
     val decoded = new Array[Byte](maxMessageBytes)
-    try {
-      inflater.setInput((compressed ++ trailer).toArray)
-      val size =
-        try inflater.inflate(decoded)
-        catch { case ex: DataFormatException => fail("Could not decode this as an independent DEFLATE message", ex) }
-      inflater.needsInput() shouldBe true
-      ByteString.fromArray(decoded, 0, size) shouldBe ByteString(expected)
-    } finally inflater.end()
+    inflater.setInput((compressed ++ trailer).toArray)
+    val size =
+      try inflater.inflate(decoded)
+      catch { case ex: DataFormatException => fail("Could not decode WebSocket DEFLATE message", ex) }
+    inflater.needsInput() shouldBe true
+    ByteString.fromArray(decoded, 0, size) shouldBe ByteString(expected)
   }
 
   private def compressWithFreshDictionary(text: String): ByteString = {

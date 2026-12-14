@@ -30,7 +30,7 @@ import scala.concurrent.Future;
  *
  * <p>An HttpEntity can be of several kinds:
  *
- * <p>- HttpEntity.Empty: the statically known empty entity - HttpEntity.Strict: an entity
+ * <p>- {@link HttpEntities#EMPTY}: the statically known empty entity - HttpEntity.Strict: an entity
  * containing already evaluated ByteString data - HttpEntity.Default: the default entity which has a
  * known length and which contains a stream of ByteStrings. - HttpEntity.Chunked: represents an
  * entity that is delivered using `Transfer-Encoding: chunked` - HttpEntity.CloseDelimited: an
@@ -58,24 +58,24 @@ public interface HttpEntity {
   HttpEntity withContentType(ContentType contentType);
 
   /**
-   * Returns if this entity is known to be empty. Open-ended entity types like HttpEntityChunked and
-   * HttpCloseDelimited will always return false here.
+   * Returns whether this entity is known to be empty. A {@code false} result does not imply that
+   * the entity contains data.
    */
   boolean isKnownEmpty();
 
-  /** Returns if this entity is a subtype of HttpEntityChunked. */
+  /** Returns whether this entity is an instance of {@link HttpEntity.Chunked}. */
   boolean isChunked();
 
-  /** Returns if this entity is a subtype of HttpEntityStrict. */
+  /** Returns whether this entity is an instance of {@link HttpEntity.Strict}. */
   boolean isStrict();
 
-  /** Returns if this entity is a subtype of HttpEntityDefault. */
+  /** Returns whether this entity is an instance of {@link HttpEntity.Default}. */
   boolean isDefault();
 
-  /** Returns if this entity is a subtype of HttpEntityCloseDelimited. */
+  /** Returns whether this entity is an instance of {@link HttpEntity.CloseDelimited}. */
   boolean isCloseDelimited();
 
-  /** Returns if this entity is a subtype of HttpEntityIndefiniteLength. */
+  /** Returns whether this entity is an instance of {@link HttpEntity.IndefiniteLength}. */
   boolean isIndefiniteLength();
 
   /** Returns Some(contentLength) if the length is defined and none otherwise. */
