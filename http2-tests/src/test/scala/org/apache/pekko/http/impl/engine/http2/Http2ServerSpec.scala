@@ -2473,6 +2473,28 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendFrame(PingFrame(ack = false, pingData))
           network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
         })
+      "not treat a mismatched PING ack as acknowledging an outstanding server ping" in StreamTestKit
+        .assertAllStagesStopped(
+          new TestSetup with RequestResponseProbes {
+            override def settings: ServerSettings = {
+              val default = super.settings
+              default.withHttp2Settings(default.http2Settings.withPingInterval(800.millis).withPingTimeout(400.millis))
+            }
+
+            network.sendRequestHEADERS(1, HttpRequest(protocol = HttpProtocols.`HTTP/2.0`), endStream = false)
+            user.expectRequest()
+
+            network.expectNoBytes(400.millis)
+            network.expectFrame(FrameType.PING, ByteFlag.Zero, 0, ConfigurablePing.Ping.data)
+            network.sendFrame(PingFrame(ack = true, bytes(8, 0x42)))
+            network.expectNoBytes(200.millis)
+            val payload = network.expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0)
+            val reader = new pekko.stream.impl.io.ByteStringParser.ByteReader(payload)
+            reader.readIntBE() should ===(1)
+            ErrorCode.byId(reader.readIntBE()) should ===(ErrorCode.PROTOCOL_ERROR)
+            reader.remainingData.utf8String should ===("Ping ack timeout")
+            network.expectComplete()
+          })
       "support trailing headers for chunked responses".inAssertAllStagesStopped(new WaitingForResponseSetup {
         val response = HttpResponse(entity = HttpEntity.Chunked(
           ContentTypes.`application/octet-stream`,
