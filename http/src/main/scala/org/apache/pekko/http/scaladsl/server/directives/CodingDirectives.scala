@@ -197,7 +197,7 @@ object CodingDirectives extends CodingDirectives {
     BasicDirectives.extractRequest.flatMap { request =>
       val negotiator = EncodingNegotiator(request.headers)
       val encodings: List[HttpEncoding] = encoders.map(_.encoding).toList
-      val bestEncoder = negotiator.pickEncoding(encodings).flatMap(be => encoders.find(_.encoding == be))
+      val bestEncoder = negotiator.pickRankedEncoding(encodings).flatMap(be => encoders.find(_.encoding == be))
       bestEncoder match {
         case Some(encoder) => mapResponse(encoder.encodeMessage(_))
         case _             =>

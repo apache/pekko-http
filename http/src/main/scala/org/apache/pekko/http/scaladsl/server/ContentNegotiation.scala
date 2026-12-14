@@ -253,8 +253,10 @@ final class EncodingNegotiator(requestHeaders: Seq[HttpHeader]) {
    * This default does not raise the quality used for ranking encodings.
    */
   def isAccepted(encoding: HttpEncoding): Boolean =
-    qValueFor(encoding) > 0f ||
-    (encoding.value.equalsIgnoreCase(HttpEncodings.identity.value) && !hasMatchingFor(encoding))
+    qValueFor(encoding) > 0f || acceptsImplicitIdentity(encoding)
+
+  private def acceptsImplicitIdentity(encoding: HttpEncoding): Boolean =
+    encoding.value.equalsIgnoreCase(HttpEncodings.identity.value) && !hasMatchingFor(encoding)
 
   /**
    * Determines whether the request has an `Accept-Encoding` clause matching the given encoding.
@@ -270,9 +272,15 @@ final class EncodingNegotiator(requestHeaders: Seq[HttpHeader]) {
    * If there are several best encoding alternatives that the client has equal preference for
    * the order of the given alternatives is used as a tie breaker (first one wins).
    *
-   * If none of the given alternatives is acceptable to the client the methods return `None`.
+   * If no alternative has positive quality, fall back to an offered `identity` unless excluded
+   * by the client. Return `None` when none of the offered alternatives is acceptable.
    */
   def pickEncoding(alternatives: List[HttpEncoding]): Option[HttpEncoding] =
+    pickRankedEncoding(alternatives).orElse(alternatives.find(acceptsImplicitIdentity))
+
+  /** INTERNAL API: CodingDirectives passes through implicit identity without invoking an encoder. */
+  @pekko.annotation.InternalApi
+  private[server] def pickRankedEncoding(alternatives: List[HttpEncoding]): Option[HttpEncoding] =
     alternatives
       .map(alt => alt -> qValueFor(alt))
       .sortBy(-_._2)
