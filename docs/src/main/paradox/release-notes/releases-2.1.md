@@ -128,8 +128,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   be modeled. As with ordinary HTTP dates, the calendar result can exceed `DateTime.MaxValue`
   (`2199-12-31T23:59:59Z`). `DateTime.plus` and `DateTime.minus` throw `IllegalArgumentException`
   if their calculated epoch millisecond value falls outside the narrower range from
-  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays, other date-valued fields such
-  as cookie expiry, and the public `DateTime` type are unchanged.
+  `DateTime.MinValue` through `DateTime.MaxValue`. Numeric delays and the public `DateTime` type
+  are unchanged.
+
+* An incoming `Expires` HTTP-date with a leap-second label accepted by the HTTP-date parser is
+  modeled as the preceding representable UTC second, so normalization does not extend the stated
+  expiry deadline. `Expires: 0` retains the existing already-expired value. Conditional validators
+  and cookie expiry are unchanged.
 
 * A received `Cache-Control` field with no directives is retained as a `RawHeader` without a parse warning.
   This includes an empty value or one containing only list delimiters. See [RFC 9111 §5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2)
