@@ -138,8 +138,8 @@ trait CacheConditionDirectives {
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && !unmodified(ius) => complete412()
-            case _                                                                              => step3()
+            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && lastModified.get > ius => complete412()
+            case _                                                                                    => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {
