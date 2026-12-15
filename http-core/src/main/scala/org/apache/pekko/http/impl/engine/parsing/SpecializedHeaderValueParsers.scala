@@ -20,7 +20,7 @@ import pekko.annotation.InternalApi
 import pekko.http.impl.model.parser.CharacterClasses._
 import pekko.http.impl.util.HttpConstants._
 import pekko.http.scaladsl.model.headers.`Content-Length`
-import pekko.http.scaladsl.model.{ ErrorInfo, HttpHeader }
+import pekko.http.scaladsl.model.{ ErrorInfo, HttpHeader, StatusCodes }
 import pekko.util.ByteString
 
 /**
@@ -38,10 +38,18 @@ private[parsing] object SpecializedHeaderValueParsers {
     // here while another implementation in the request path rejects it or reads it as `1`.
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
         : (HttpHeader, Int) = {
-      @tailrec def skipWhitespace(ix: Int): Int = if (WSP(byteChar(input, ix))) skipWhitespace(ix + 1) else ix
+      // The same bound that `scanHeaderValue` applies to every other header value. Without it, leading zeros or
+      // whitespace that are never followed by a line end would be buffered and rescanned without limit.
+      val limit = valueStart + hhp.settings.maxHeaderValueLength + 2
+      def charAt(ix: Int): Char =
+        if (ix < limit) byteChar(input, ix)
+        else fail(s"HTTP header value exceeds the configured limit of ${limit - valueStart - 2} characters",
+          StatusCodes.RequestHeaderFieldsTooLarge)
+
+      @tailrec def skipWhitespace(ix: Int): Int = if (WSP(charAt(ix))) skipWhitespace(ix + 1) else ix
 
       @tailrec def digits(ix: Int, result: Long, seenDigit: Boolean): (HttpHeader, Int) = {
-        val c = byteChar(input, ix)
+        val c = charAt(ix)
         if (DIGIT(c)) {
           val digit = c - '0'
           if (result > (Long.MaxValue - digit) / 10)
@@ -52,7 +60,7 @@ private[parsing] object SpecializedHeaderValueParsers {
       }
 
       def lineEnd(ix: Int, result: Long): (HttpHeader, Int) = {
-        val c = byteChar(input, ix)
+        val c = charAt(ix)
         if (c == '\r' && byteAt(input, ix + 1) == LF_BYTE) (`Content-Length`(result), ix + 2)
         else if (c == '\n') (`Content-Length`(result), ix + 1)
         else fail("Illegal `Content-Length` header value")
