@@ -1676,7 +1676,10 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         ("preserve an explicit raw value with no default", None, Some(raw),
           List("reports-client/3.1  (report viewer)")),
         ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
-          List("reports-client/3.1  (report viewer)")))
+          List("reports-client/3.1  (report viewer)")),
+        ("send a non-grammar raw value verbatim instead of a configured default", Some(configured),
+          Some(RawHeader("User-Agent", "Reports Client, Edition 3")),
+          List("Reports Client, Edition 3")))
 
       "apply a raw User-Agent only to its own request on one HTTP/2 TCP connection" in
       StreamTestKit.assertAllStagesStopped {
@@ -1727,11 +1730,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         name in checkRendered(defaultAgent, requestAgent, expected)
       }
 
-      "keep the configured default when the raw value does not parse as a User-Agent" in {
-        val rejected = RawHeader("User-Agent", "Reports Client, Edition 3")
-        EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
-          occurrences = 1).intercept {
-          checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
+      "keep the configured default when the raw value contains illegal HTTP/2 characters" in {
+        for (value <- Seq("bad\rvalue", "bad\nvalue", "bad\u0000value")) {
+          val rejected = RawHeader("User-Agent", value)
+          EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+            occurrences = 1).intercept {
+            checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
+          }
+        }
+      }
+
+      "keep the configured default when the raw value has surrounding whitespace" in {
+        for (value <- Seq(" leading", "trailing ", "\tleading", "trailing\t")) {
+          val rejected = RawHeader("User-Agent", value)
+          EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+            occurrences = 1).intercept {
+            checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
+          }
         }
       }
     }
