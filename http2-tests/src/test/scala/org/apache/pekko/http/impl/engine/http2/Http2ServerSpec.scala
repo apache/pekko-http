@@ -1790,7 +1790,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
 
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
@@ -1806,7 +1807,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
 
             user.emitResponse(TheStreamId, HttpResponse(entity = "done"))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
@@ -1821,14 +1823,18 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val data1 = ByteString("abcdef")
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
-            network.pollForWindowUpdates(10.millis)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
 
             // The request ends on the wire while data is still unread in the buffer: nothing reads the entity any
             // more, and these are more frames than the stages between the buffer and the entity's subscriber take
             // without demand.
             (1 to 200).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("x")))
             network.sendDATA(TheStreamId, endStream = true, ByteString("y"))
-            network.pollForWindowUpdates(10.millis)
+            // Ensure the server demux has processed DATA(endStream = true) before emitting the response and cancelling.
+            val pingData = ByteString("12345678")
+            network.sendFrame(PingFrame(ack = false, pingData))
+            network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
 
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
@@ -1837,6 +1843,23 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             // RFC 9113, section 5.1: the stream is closed in both directions, nothing but PRIORITY may be sent on it
             // The cancellation reaches the connection asynchronously, so a PING sent now could be answered before
             // it: wait for what the cancellation would send instead.
+            entityDataIn.cancel()
+            network.expectNoBytes(100.millis)
+          })
+        "not send a second RST_STREAM if entity stream is canceled after the stream was already reset"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+
+            // A zero-increment stream WINDOW_UPDATE triggers resetStream -> RST_STREAM(PROTOCOL_ERROR) and removes
+            // the stream from streamStates while leaving the incoming entity outlet open.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, 0))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+
+            // Cancelling the entity afterwards must not push another RST_STREAM on the already-closed stream.
             entityDataIn.cancel()
             network.expectNoBytes(100.millis)
           })
