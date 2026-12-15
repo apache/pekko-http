@@ -201,3 +201,9 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   calling the inner route and adding default validator headers instead of returning `412 Precondition Failed`,
   per [RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
   See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
+* The HTTP/2 server now rejects a request with `400 Bad Request` if it has both a non-empty `:authority` and a `Host`
+  header that names a different host or port, as recommended by
+  [RFC 9113 §8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). This includes requests from the Pekko
+  HTTP client with an absolute URI and a different explicit `Host` header. See
+  @ref[HTTP/2](../server-side/http2.md)
+  ([PR1535](https://github.com/apache/pekko-http/pull/1535)).

@@ -124,6 +124,22 @@ Built-in and registered methods still have to pass HTTP/2 request parsing and re
 before the request reaches the application. If the selected resource does not support a recognized method,
 the default routing rejection handler can return `405 Method Not Allowed` with an `Allow` header.
 
+## Requests with both `:authority` and `Host`
+
+The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty
+`:authority` and a `Host` header, the two are compared before the request is dispatched, and the request is rejected
+with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
+[RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
+case, IP addresses by value, and an empty port (as in `example.com:`) or a port equal to the default port of the scheme
+is the same as no port. A `Host` header whose value cannot be parsed otherwise is rejected as well. A `Host` header
+that passes the comparison remains available to the application in the request headers, as a modeled `Host` header
+unless it has an empty port, which is passed on as a raw header; it is not replaced with the value of `:authority`.
+A request without `:authority`, or with an empty one, is not compared.
+
+This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute
+request URI and sends an explicit `Host` header unchanged next to it, so a request whose explicit `Host` header names
+a different host or port than its URI is now rejected.
+
 ## Flow-control window updates
 
 Changes to a peer's `SETTINGS_INITIAL_WINDOW_SIZE` apply to existing HTTP/2 streams, including decreases.
