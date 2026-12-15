@@ -68,6 +68,14 @@ abstract class ParserSettings private[pekko] () extends pekko.http.javadsl.setti
   def customMediaTypes: MediaTypes.FindCustom
   def modeledHeaderParsing: Boolean
 
+  /**
+   * Whether the lines of the HTTP/1 start-line and header section must end with CRLF. When `false`, a bare LF is
+   * accepted as a line end as well.
+   *
+   * @since 2.1.0
+   */
+  def strictLineParsing: Boolean = true
+
   /* Java APIs */
   override def getCookieParsingMode: js.ParserSettings.CookieParsingMode = this.cookieParsingMode
   override def getHeaderValueCacheLimits: util.Map[String, Int] = this.headerValueCacheLimits.asJava
@@ -107,6 +115,11 @@ abstract class ParserSettings private[pekko] () extends pekko.http.javadsl.setti
       (self.customMediaTypes(mainType, subType): Option[pekko.http.javadsl.model.MediaType]).toJava
   def getModeledHeaderParsing: Boolean = this.modeledHeaderParsing
 
+  /**
+   * @since 2.1.0
+   */
+  override def getStrictLineParsing: Boolean = this.strictLineParsing
+
   // override for more specific return type
   override def withMaxUriLength(newValue: Int): ParserSettings = self.copy(maxUriLength = newValue)
   override def withMaxMethodLength(newValue: Int): ParserSettings = self.copy(maxMethodLength = newValue)
@@ -135,6 +148,11 @@ abstract class ParserSettings private[pekko] () extends pekko.http.javadsl.setti
   override def withIncludeSslSessionAttribute(newValue: Boolean): ParserSettings =
     self.copy(includeSslSessionAttribute = newValue)
   override def withModeledHeaderParsing(newValue: Boolean): ParserSettings = self.copy(modeledHeaderParsing = newValue)
+
+  /**
+   * @since 2.1.0
+   */
+  override def withStrictLineParsing(newValue: Boolean): ParserSettings = self.copy(strictLineParsing = newValue)
   override def withIgnoreIllegalHeaderFor(newValue: List[String]): ParserSettings =
     self.copy(ignoreIllegalHeaderFor = newValue.map(toRootLowerCase).toSet)
 

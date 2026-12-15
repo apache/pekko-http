@@ -13,6 +13,11 @@
 
 package org.apache.pekko.http.javadsl.settings;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import com.typesafe.config.ConfigFactory;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Test;
@@ -25,6 +30,42 @@ public class ParserSettingsTest {
     ActorSystem sys = ActorSystem.create("test");
     try {
       ParserSettings settings = ParserSettings.forServer(sys);
+    } finally {
+      TestKit.shutdownActorSystem(sys);
+    }
+  }
+
+  @Test
+  public void testStrictLineParsing() {
+    ActorSystem sys = ActorSystem.create("test");
+    try {
+      ParserSettings server = ParserSettings.forServer(sys);
+      ParserSettings client = ParserSettings.forClient(sys);
+      // CRLF line ends are required by default, on both sides
+      assertTrue(server.getStrictLineParsing());
+      assertTrue(client.getStrictLineParsing());
+
+      ParserSettings lenient = server.withStrictLineParsing(false);
+      assertFalse(lenient.getStrictLineParsing());
+      assertTrue(lenient.withStrictLineParsing(true).getStrictLineParsing());
+      // the other settings are kept
+      assertEquals(server.getMaxUriLength(), lenient.getMaxUriLength());
+      assertEquals(server.getModeledHeaderParsing(), lenient.getModeledHeaderParsing());
+    } finally {
+      TestKit.shutdownActorSystem(sys);
+    }
+  }
+
+  @Test
+  public void testStrictLineParsingFromConfig() {
+    ActorSystem sys =
+        ActorSystem.create(
+            "test",
+            ConfigFactory.parseString("pekko.http.parsing.strict-line-parsing = off")
+                .withFallback(ConfigFactory.load()));
+    try {
+      assertFalse(ParserSettings.forServer(sys).getStrictLineParsing());
+      assertFalse(ParserSettings.forClient(sys).getStrictLineParsing());
     } finally {
       TestKit.shutdownActorSystem(sys);
     }

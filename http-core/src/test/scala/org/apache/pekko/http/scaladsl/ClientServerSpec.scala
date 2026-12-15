@@ -1557,11 +1557,7 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
         Http().newServerAt(hostname, port).withSettings(serverSettings).bind(_ => responsePromise.future).futureValue
 
       try {
-        val result = Source.single(ByteString(
-          """GET / HTTP/1.1
-Host: example.com
-
-"""))
+        val result = Source.single(ByteString("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
           .via(Tcp(system).outgoingConnection(hostname, port))
           .runWith(Sink.reduce[ByteString](_ ++ _))
         Try(Await.result(result, 2.seconds).utf8String) match {

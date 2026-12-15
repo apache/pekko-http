@@ -603,6 +603,22 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
     }
 
+    "accept CRLF line ends when `strict-line-parsing = on`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") should rawMultiParseTo(HttpResponse())
+    }
+
+    "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("HTTP/1.1 200 OK\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+      Seq("HTTP/1.1 200\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+    }
+
+    "accept bare LF line ends in the status line and header section when `strict-line-parsing = off`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+      Seq("HTTP/1.1 200 OK\nContent-Length: 0\n\n") should rawMultiParseTo(HttpResponse())
+    }
+
     "reject a response with" should {
       "HTTP version 1.2" in new Test {
         Seq("HTTP/1.2 200 OK") should generalMultiParseTo(Left(MessageStartError(
@@ -620,6 +636,27 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         Seq("HTTP/1.1 204 12345678", s"90123456789012${newLine}") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode,
             ErrorInfo("Response reason phrase exceeds the configured limit of 21 characters"))))
+      }
+
+      // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
+      // line ends in both line-ending variants.
+      "a bare LF line end in the status line when `strict-line-parsing = on`" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        for (response <- Seq("HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200\nContent-Length: 0\r\n\r\n"))
+          Seq(response) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
+            ErrorInfo("Illegal line end in status line, CRLF is required"))))
+      }
+
+      "a bare LF line end in the header section when `strict-line-parsing = on`" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        for {
+          response <- Seq(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Test: a\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Test: a\n b\r\nContent-Length: 0\r\n\r\n", // line break of a folded value
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
+        } Seq(response) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
+          ErrorInfo("Illegal line end in header section, CRLF is required"))))
       }
 
       "a response one byte over the default reason phrase limit" in new DefaultReasonLimitTest {
@@ -698,7 +735,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
   }
 
   private class DefaultReasonLimitTest extends Test {
-    override protected val parserSettings: ParserSettings = ClientConnectionSettings("").parserSettings
+    override protected val parserSettings: ParserSettings =
+      ClientConnectionSettings("").parserSettings.withStrictLineParsing(newLine == "\r\n")
   }
 
   private class Test {
@@ -769,7 +807,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
     def collectBlocking[T](source: Source[T, Any]): Seq[T] =
       Await.result(source.limit(100000).runWith(Sink.seq), 2000.millis.dilated)
 
-    protected def parserSettings: ParserSettings = ParserSettings(system)
+    // the LF variant of this spec ends the start-line and header lines with a bare LF, which is only accepted with
+    // `strict-line-parsing = off`
+    protected def parserSettings: ParserSettings =
+      ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
 
     def newParserStage(requestMethod: HttpMethod = GET) = {
       val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
