@@ -815,6 +815,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a chunk size that passes Int.MaxValue once the chunk start is added" in new Test {
+        // only reachable when max-chunk-size is raised this far: the end index of the chunk data must not overflow
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
+
+        Seq("7fffffff\r\n", "7ffffff0;a=b\r\n").foreach { chunkLine =>
+          Seq(prep(start), chunkLine + "abc") should generalRawMultiParseTo(
+            Right(baseRequest),
+            Left(EntityStreamError(ErrorInfo(
+              s"HTTP chunk of ${java.lang.Integer.parseInt(chunkLine.takeWhile(_.isLetterOrDigit), 16)} bytes " +
+              "is too large to be buffered"))))
+        }
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
+      }
+
       "too many chunks" in new Test {
         override def parserSettings: ParserSettings =
           super.parserSettings.withMaxChunkCount(5)
