@@ -40,6 +40,7 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   section 2.2 permits, but a peer or intermediary that only recognizes CRLF can then disagree about where a header
   line or the header section ends. Set `pekko.http.parsing.strict-line-parsing = off` to restore the previous
   behavior ([PR2371](https://github.com/apache/pekko-http/pull/2371)).
+
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the

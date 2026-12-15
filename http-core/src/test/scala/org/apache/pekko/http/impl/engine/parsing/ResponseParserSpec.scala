@@ -611,6 +611,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
     "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
       override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
       Seq("HTTP/1.1 200 OK\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+      Seq("HTTP/1.1 200\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
     }
 
     "accept bare LF line ends in the status line and header section when `strict-line-parsing = off`" in new Test {
