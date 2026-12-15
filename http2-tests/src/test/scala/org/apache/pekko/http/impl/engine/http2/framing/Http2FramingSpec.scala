@@ -108,6 +108,38 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "HEADERS and PUSH_PROMISE frames with padding" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, sections 6.2 and 6.6: padding that exceeds the size remaining for the field block fragment is a
+      // PROTOCOL_ERROR. The payloads start with the Pad Length, followed by the fixed fields of the frame.
+      val priority = ByteString(0, 0, 0, 0, 16)
+      val promisedStreamId = ByteString(0, 0, 0, 2)
+      Seq(
+        ("HEADERS, padding longer than the rest of the frame", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS,
+          ByteString(3, 'a', 0)),
+        ("HEADERS, Pad Length only", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS, ByteString(1)),
+        ("HEADERS with PRIORITY, padding reaching into the priority field", FrameType.HEADERS,
+          Flags.PADDED | Flags.PRIORITY | Flags.END_HEADERS, ByteString(3) ++ priority ++ ByteString('a', 0)),
+        ("PUSH_PROMISE, padding reaching into the promised stream id", FrameType.PUSH_PROMISE,
+          Flags.PADDED | Flags.END_HEADERS, ByteString(3) ++ promisedStreamId ++ ByteString('a', 0))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, 1, payload))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
+
+      "be accepted when the padding fills the rest of the frame" in {
+        FrameRenderer.renderFrame(FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS, 1,
+          ByteString(2, 0, 0)) should parseTo(
+          HeadersFrame(1, endStream = false, endHeaders = true, ByteString.empty, None), checkRendering = false)
+        FrameRenderer.renderFrame(FrameType.PUSH_PROMISE, Flags.PADDED | Flags.END_HEADERS, 1,
+          ByteString(2) ++ promisedStreamId ++ ByteString(0, 0)) should parseTo(
+          PushPromiseFrame(1, endHeaders = true, 2, ByteString.empty), checkRendering = false)
+      }
+    }
     "frames too short for their mandatory fields" should {
       import Http2Protocol.{ Flags, FrameType }
 
