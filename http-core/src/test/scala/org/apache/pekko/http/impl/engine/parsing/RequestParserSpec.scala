@@ -355,6 +355,19 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq("name=\"caf\u00e9\"")
       }
 
+      "message chunk with a size as long as the limit" in new Test {
+        Seq(prep(start) + ("0" * 135) + "3" + (" " * 136) + "\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`, source(Chunk(ByteString("abc")), LastChunk)))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "message chunk when max-chunk-ext-length is Int.MaxValue" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(Int.MaxValue)
+        Seq(prep(start) + "3\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`, source(Chunk(ByteString("abc")), LastChunk)))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "message end" in new Test {
         Seq(
           prep(start),
@@ -608,6 +621,30 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           Right(baseRequest),
           Left(EntityStreamError(ErrorInfo("HTTP chunk extension length exceeds configured limit of 256 characters"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "more leading zeros in the chunk size than the limit" in new Test {
+        Seq(prep(start), ("0" * 272) + "3\r\nabc\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "more whitespace after the chunk size than the limit" in new Test {
+        Seq(prep(start), "3" + (" " * 272) + "\r\nabc\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a chunk size that passes the limit before its line ends" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the line end
+        for (filler <- Seq("0", " "))
+          withClue(s"filler '$filler': ") {
+            Seq(prep(start), "0" + filler * 136, filler * 136) should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+          }
       }
 
       "too-large chunk size (> Int.MaxValue)" in new Test {
