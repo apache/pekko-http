@@ -296,6 +296,18 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
       }
     }
 
+    "preserve 200 OK for a single fixed-charset alternative when Accept names a different charset" in {
+      val latin1 = `text/csv`.withCharset(`ISO-8859-1`)
+      val marshaller = Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value))
+      val route = complete(StatusCodes.OK, "café")(marshaller)
+
+      Get().addHeader(RawHeader("Accept", "text/csv; charset=utf-8")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual latin1
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+    }
+
     "honor charset aliases declared by a fixed representation over HTTP/1.1" in {
       val utf16be = `text/csv`.withCharset(HttpCharset.custom("UTF-16BE", "csUTF16BE"))
       val utf8 = ContentTypes.`text/csv(UTF-8)`

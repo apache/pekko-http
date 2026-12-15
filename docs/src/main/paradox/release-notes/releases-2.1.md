@@ -49,8 +49,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   recommended by [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
   Receiving either parameter order remains supported.
 
-* Server marshalling now matches `Accept` media-range `charset` parameters for fixed alternatives
-  constructed with `mediaType.withCharset(...)`, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+* Server marshalling now prefers fixed alternatives constructed with `mediaType.withCharset(...)` whose charset
+  matches an `Accept` media-range `charset` parameter, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  Existing single-alternative routes whose media type is accepted by `ContentNegotiator.qValueFor` still return
+  `200 OK` rather than `406 Not Acceptable` if no alternative matches the `Accept` `charset` parameter.
   `ContentNegotiator.qValueFor`, how open marshallers choose a charset, and the defaults for the separate
   `Accept-Charset` header are unchanged.
 

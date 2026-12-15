@@ -197,14 +197,9 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
       mediaType: MediaType,
       declaredCharset: HttpCharset,
       ranges: List[CharsetMediaRange]): Option[CharsetMediaRange] = {
-    lazy val registered = HttpCharsets.getForKeyCaseInsensitive(declaredCharset.value)
-    def matchesCharset(name: String): Boolean = {
-      val preferred = registered.getOrElse(declaredCharset)
-      equalsAsciiCaseInsensitive(name, preferred.value) ||
-      // Registered instances already had all their aliases normalized when collecting the ranges.
-      ((registered.orNull ne declaredCharset) &&
-      declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias))))
-    }
+    def matchesCharset(name: String): Boolean =
+      equalsAsciiCaseInsensitive(name, declaredCharset.value) ||
+      declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias)))
     ranges.find { entry =>
       MediaRange.Negotiation.matches(entry.range, mediaType) && entry.charsets.forall(matchesCharset)
     }
@@ -234,14 +229,21 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
    */
   def pickContentType(alternatives: List[Alternative]): Option[ContentType] = {
     lazy val openCharset = csn.pickBest
+    // Rank by Accept charset-parameter quality first, while preserving compatibility with qValueFor
+    // so an otherwise-acceptable fixed-charset alternative is not turned into a 406 when no alternative
+    // matches the Accept charset parameter.
     alternatives
-      .map(alt => alt -> selectionQuality(alt))
-      .sortBy(-_._2)
+      .flatMap { alt =>
+        val charsetQuality = selectionQuality(alt)
+        val baseQuality = qValueFor(alt)
+        if (charsetQuality > 0f || baseQuality > 0f) Some((alt, charsetQuality, baseQuality))
+        else None
+      }
+      .sortBy { case (_, charsetQuality, baseQuality) => (-charsetQuality, -baseQuality) }
       .iterator
-      .takeWhile(_._2 > 0f)
       .flatMap {
-        case (Alternative.ContentType(ct), _) => Some(ct)
-        case (Alternative.MediaType(mt), _)   => openCharset.map(mt.withCharset)
+        case (Alternative.ContentType(ct), _, _) => Some(ct)
+        case (Alternative.MediaType(mt), _, _)   => openCharset.map(mt.withCharset)
       }
       .nextOption()
   }
