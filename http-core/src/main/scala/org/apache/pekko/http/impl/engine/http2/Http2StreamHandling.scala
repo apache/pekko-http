@@ -963,10 +963,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       HalfClosedLocal(buffer)
     }
 
-    override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
-      buffer.onDataFrame(dataFrame)
-      afterBufferEvent
-    }
+    override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState =
+      if (buffer.onDataFrame(dataFrame)) afterBufferEvent
+      else {
+        // The frame did not fit the stream-level window. That is an error of this stream only (RFC 9113, section
+        // 6.9.1), and resetting the stream closes it in both directions (section 5.1): whatever this state still
+        // holds is shut down - the entity, and a response that is being sent or still expected from the application
+        // - so that nothing else goes out on the stream after its RST_STREAM. Going on to the state that follows the
+        // end of the peer's data would instead keep the stream open for the response.
+        // ReceivingData accounted for these bytes, but they are dropped with the stream
+        totalBufferedData -= dataFrame.payload.length
+        rejectStreamWindow(dataFrame.streamId)
+      }
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       buffer.onTrailingHeaders(parsedHeadersFrame)
       afterBufferEvent
@@ -1131,33 +1139,33 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       outstandingStreamWindow = window
     }
 
-    def onDataFrame(data: DataFrameEvent): Unit =
+    /**
+     * Returns `false` if the frame exceeds the stream-level window. The frame is not buffered then, and it is up to
+     * the caller to reset and close the stream.
+     */
+    def onDataFrame(data: DataFrameEvent): Boolean =
       if (wasClosed) {
         shutdown()
         pushGOAWAY(ErrorCode.PROTOCOL_ERROR, s"Received unexpected DATA frame after stream was already (half-)closed")
+        true
       } else {
         wasClosed = data.endStream
 
         outstandingStreamWindow -= data.sizeInWindow
-        if (outstandingStreamWindow < 0) {
-          // the frame is never buffered, so stop reserving connection-level window for it as well
-          totalBufferedData -= data.payload.length
-          shutdown()
-          multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
-          // also stop sending the response if that has already started
-          multiplexer.dequeueOutStream(streamId)
-        } else {
+        if (outstandingStreamWindow < 0) false
+        else {
           buffer ++= data.payload
           debug(
             s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
           dispatchNextChunk(replenishPadding = data.paddingSize != 0)
+          true
         }
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
       trailingHeaders = wrapTrailingHeaders(headers)
       if (headers.endStream)
-        // simulate end stream by empty dataframe
-        onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty))
+        // simulate end stream by empty dataframe, which takes nothing from the stream-level window
+        onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty)): Unit
       else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
