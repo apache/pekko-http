@@ -2521,10 +2521,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           })
         // The realistic upload: the entity fails while the peer is still sending the request. The stream must stay
         // usable for the response, which is what tells the peer that the request was too large.
-        abstract class OpenRequestOverSizeLimit extends WaitingForRequestDataWithSizeLimit(Some(6L)) {
+        abstract class OpenRequestOverSizeLimit(declaredLength: Long = 6L)
+            extends WaitingForRequestDataWithSizeLimit(Some(declaredLength)) {
           network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
           // the declared length is checked against the limit before any of the data is passed on
-          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, Some(6))
+          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, Some(declaredLength))
           // the buffered data was released, so its connection-level credit comes back (and the first DATA on the
           // connection tops up the connection-level window)
           network.expectWindowUpdate()
@@ -2578,6 +2579,32 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
             network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
             network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "reset an open request over max-content-length with FLOW_CONTROL_ERROR if the peer overruns the stream window"
+          // declares more than the stream window, so that the window is overrun before the content-length is
+          .inAssertAllStagesStopped(new OpenRequestOverSizeLimit(declaredLength = 1000000L) {
+            // dropped data of an abandoned entity does not replenish the stream-level window
+            network.sendWindowFullOfData(TheStreamId)
+            // sent as a raw frame: the test's window tracking does not let it overrun the window
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("x")))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+            // the stream is closed in both directions (RFC 9113, section 5.1): the response is not sent on it
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            // and DATA the peer sent before it saw the RST_STREAM does not fail the connection
+            network.sendFrame(DataFrame(TheStreamId, endStream = true, ByteString("def")))
+            network.pollForWindowUpdates(100.millis)
+            expectPingAck()
+          })
+        "let the application lift the limit of a request entity with a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+
+            // `entityDataIn` would read the entity with the configured limit, so it is not used here
+            val unlimited = ByteStringSinkProbe()
+            user.expectRequest().entity.withoutSizeLimit.dataBytes.runWith(unlimited.sink)
+            unlimited.expectBytes(ByteString("abcdef"))
+            unlimited.expectComplete()
           })
         "pass on a request entity whose declared content-length is within max-content-length"
           .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(4L)) {

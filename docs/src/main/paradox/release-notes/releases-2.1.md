@@ -30,6 +30,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 ### Behavior Changes
 
+* The configured `max-content-length` now applies to an HTTP/2 request or response entity that declares a
+  `content-length`, as it does for HTTP/1.1. Before, HTTP/2 entities were not limited. A request whose declared length
+  is over the limit fails its entity with an `EntityStreamSizeException` when the entity is first read, and the
+  server can still send the `413 Content Too Large` response, after which the stream is reset with `NO_ERROR`. An
+  HTTP/2 entity without a `content-length`, like a gRPC stream, is not limited unless the application calls
+  `withSizeLimit`; `withoutSizeLimit` lifts the limit
+  ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
 * `pekko.http.server.parsing.max-uri-length` now also applies to the `:path` pseudo-header of an HTTP/2 request.
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
   over-long request target is; before, the limit was not applied to HTTP/2
