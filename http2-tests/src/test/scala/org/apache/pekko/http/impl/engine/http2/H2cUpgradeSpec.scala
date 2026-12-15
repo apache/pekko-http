@@ -118,12 +118,7 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
 
     def testWith(settings: String) = {
       val upgradeRequest =
-        s"""GET / HTTP/1.1
-Host: localhost
-Upgrade: h2c
-HTTP2-Settings: $settings
-
-"""
+        Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
       val frameProbe = Http2FrameProbe()
 
       Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
