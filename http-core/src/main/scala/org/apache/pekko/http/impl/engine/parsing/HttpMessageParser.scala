@@ -544,22 +544,6 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     else continue(input, lineStart)(next)
 
   /**
-   * Whether `more` holds the end of a header line, if `last` is the byte before it. Only a character after the line
-   * break tells: whitespace there continues the line (obs-fold).
-   */
-  private def endsHeaderLine(last: Byte, more: ByteString): Boolean = {
-    var afterLf = last == LF_BYTE
-    var ix = 0
-    while (ix < more.length) {
-      val c = more(ix)
-      if (afterLf && !CharacterClasses.WSP((c & 0xFF).toChar)) return true
-      afterLf = c == LF_BYTE
-      ix += 1
-    }
-    false
-  }
-
-  /**
    * Like [[continue]], but collects input without calling `next` as long as `keepWaiting` says that this is of no use.
    * `keepWaiting` gets the length and the last byte of what has been collected, and the bytes that were just read. It
    * must not need more than that, so that the cost of a read does not depend on how much has been collected.
@@ -657,6 +641,23 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
  */
 @InternalApi
 private[http] object HttpMessageParser {
+
+  /**
+   * Whether `more` holds the end of a header line, if `last` is the byte before it. Only a character after the line
+   * break tells: whitespace there continues the line (obs-fold).
+   */
+  private[parsing] def endsHeaderLine(last: Byte, more: ByteString): Boolean = {
+    var afterLf = last == LF_BYTE
+    var ix = 0
+    while (ix < more.length) {
+      val c = more(ix)
+      if (afterLf && !CharacterClasses.WSP((c & 0xFF).toChar)) return true
+      afterLf = c == LF_BYTE
+      ix += 1
+    }
+    false
+  }
+
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
   final case class Trampoline(f: ByteString => StateResult) extends StateResult
 
