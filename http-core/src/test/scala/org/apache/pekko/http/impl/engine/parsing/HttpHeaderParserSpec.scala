@@ -147,6 +147,17 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         123)
     }
 
+    "publish a new result only after an incomplete header value is retried successfully" in new TestSetup() {
+      val (_, previous) = parseLine(s"Connection: close${newLine}x")
+      val partial = ByteString("X-Label: spr")
+      a[NotEnoughDataException.type] should be thrownBy parseLineFromBytes(partial)
+      (parser.resultHeader should be).theSameInstanceAs(previous)
+
+      val complete = partial ++ ByteString(s"ing$newLine")
+      parseLineFromBytes(complete ++ ByteString(newLine)) shouldEqual
+      (complete.length -> RawHeader("X-Label", "spring"))
+    }
+
     "retain zero-directive Cache-Control without warning alongside ordinary fields" in {
       for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
         val warnings = Vector.newBuilder[ErrorInfo]

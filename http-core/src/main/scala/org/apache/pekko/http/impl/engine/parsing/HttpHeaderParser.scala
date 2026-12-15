@@ -131,18 +131,17 @@ private[engine] final class HttpHeaderParser private (
   @tailrec
   private def parseHeaderLineAt(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int): Int = {
     def startValueBranch(rootValueIx: Int, valueParser: HeaderValueParser) = {
-      val (header, endIx) = valueParser(this, input, cursor, onIllegalHeader)
+      val endIx = valueParser(this, input, cursor, onIllegalHeader)
       if (valueParser.cachingEnabled && resultCanBeCached)
         try {
           val valueIx = newValueIndex // compute early in order to trigger OutOfTrieSpaceExceptions before any change
           unshareIfRequired()
           val nodeIx = nodeCount
-          insertRemainingCharsAsNewNodes(input, header)(cursor, endIx, valueIx)
+          insertRemainingCharsAsNewNodes(input, resultHeader)(cursor, endIx, valueIx)
           values(rootValueIx) = ValueBranch(rootValueIx, valueParser, branchRootNodeIx = nodeIx, valueCount = 1)
         } catch {
           case OutOfTrieSpaceException => // if we cannot insert a value then we simply don't
         }
-      resultHeader = header
       endIx
     }
     val node = nodes(nodeIx)
@@ -211,15 +210,14 @@ private[engine] final class HttpHeaderParser private (
   private def parseHeaderValue(input: ByteString, valueStart: Int, branch: ValueBranch)(cursor: Int = valueStart,
       nodeIx: Int = branch.branchRootNodeIx): Int = {
     def parseAndInsertHeader() = {
-      val (header, endIx) = branch.parser(this, input, valueStart, onIllegalHeader)
+      val endIx = branch.parser(this, input, valueStart, onIllegalHeader)
       if (branch.spaceLeft && resultCanBeCached)
         try {
-          insert(input, header)(cursor, endIx, nodeIx, colonIx = 0)
+          insert(input, resultHeader)(cursor, endIx, nodeIx, colonIx = 0)
           values(branch.valueIx) = branch.withValueCountIncreased
         } catch {
           case OutOfTrieSpaceException => /* if we cannot insert then we simply don't */
         }
-      resultHeader = header
       endIx
     }
     val char = byteChar(input, cursor)
@@ -233,11 +231,8 @@ private[engine] final class HttpHeaderParser private (
             // A cached value ends with its line end. If the next line starts with whitespace it continues this value
             // (obs-fold), so the value is a different one: parse it as if it were not cached, which joins the folded
             // line as the uncached path does, and leave the cache alone (the cached value is a prefix of this line).
-            if (WSP(byteChar(input, cursor))) {
-              val (header, endIx) = branch.parser(this, input, valueStart, onIllegalHeader)
-              resultHeader = header
-              endIx
-            } else {
+            if (WSP(byteChar(input, cursor))) branch.parser(this, input, valueStart, onIllegalHeader)
+            else {
               resultHeader = values(msb - 1).asInstanceOf[HttpHeader]
               cursor
             }
@@ -572,7 +567,7 @@ private[http] object HttpHeaderParser {
 
   private[parsing] abstract class HeaderValueParser(val headerName: String, val maxValueCount: Int) {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
-        : (HttpHeader, Int)
+        : Int
     override def toString: String = s"HeaderValueParser[$headerName]"
     def cachingEnabled = maxValueCount > 0
   }
@@ -584,12 +579,12 @@ private[http] object HttpHeaderParser {
       throw new IllegalStateException(s"Missing parser for modeled [$headerName]."))
 
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
-        : (HttpHeader, Int) = {
+        : Int = {
       // TODO: optimize by running the header value parser directly on the input ByteString (rather than an extracted String); seems done?
       val (headerValue, endIx) =
         tryFastScanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
           settings.illegalResponseHeaderValueProcessingMode)
-      val header = parser(headerValue, hhp.markTimeDependent) match {
+      hhp.resultHeader = parser(headerValue, hhp.markTimeDependent) match {
         case HeaderParser.Success(h)     => h
         case HeaderParser.Failure(error) =>
           onIllegalHeader(error.withSummaryPrepended(s"Illegal '$headerName' header").withErrorHeaderName(headerName))
@@ -597,7 +592,7 @@ private[http] object HttpHeaderParser {
         case HeaderParser.RuleNotFound =>
           throw new IllegalStateException(s"Unexpected RuleNotFound exception for modeled header [$headerName]")
       }
-      header -> endIx
+      endIx
     }
   }
 
@@ -605,10 +600,11 @@ private[http] object HttpHeaderParser {
       log: LoggingAdapter, mode: IllegalResponseHeaderValueProcessingMode)
       extends HeaderValueParser(headerName, maxValueCount) {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
-        : (HttpHeader, Int) = {
+        : Int = {
       val (headerValue, endIx) =
         tryFastScanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)
-      RawHeader(headerName, headerValue) -> endIx
+      hhp.resultHeader = RawHeader(headerName, headerValue)
+      endIx
     }
   }
 
