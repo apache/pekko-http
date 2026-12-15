@@ -158,6 +158,36 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         expectUriTooLong(parseWithPath("/" + "%" * 16))
       }
 
+      // ':path: /index.html' is an entry of the HPACK static table, which is shared by all connections and servers
+      // of the JVM, and the decoder keeps the parsed value of an entry with it. Neither may what one server made of
+      // the entry decide what a server with another limit makes of it.
+      "apply the limit of each server to a ':path' from the HPACK static table" in {
+        val lowLimit = ServerSettings(system).mapParserSettings(_.withMaxUriLength(5))
+        def parseIndexHtml(settings: ServerSettings): RequestParsing.ParseRequestResult =
+          parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com",
+            ":path" -> "/index.html"),
+            Source.empty, Attributes(), Uri.ParsingMode.Relaxed, settings)
+        def expectRefused(result: RequestParsing.ParseRequestResult) =
+          result match {
+            case RequestParsing.RefusedRequest(status, info, _, _) =>
+              status shouldBe StatusCodes.UriTooLong
+              info.summary shouldBe "URI length exceeds the configured limit of 5 characters"
+            case other => fail(s"Expected the request to be refused but got $other")
+          }
+        def expectAccepted(result: RequestParsing.ParseRequestResult) =
+          result match {
+            case RequestParsing.OkRequest(request) => request.uri.path.toString shouldBe "/index.html"
+            case other                             => fail(s"Expected the request to be accepted but got $other")
+          }
+
+        expectRefused(parseIndexHtml(lowLimit))
+        // not refused because the server with the low limit saw the entry first
+        expectAccepted(parseIndexHtml(ServerSettings(system)))
+        // not accepted because the server with the default limit parsed the entry before
+        expectRefused(parseIndexHtml(lowLimit))
+        expectAccepted(parseIndexHtml(ServerSettings(system)))
+      }
+
       // RFC 9113 section 8.3 and 8.3.1: these stay connection errors, the over-long ':path' does not turn them
       // into a 414 on the stream
       val tooLong = ":path" -> ("/" + "a" * 16)

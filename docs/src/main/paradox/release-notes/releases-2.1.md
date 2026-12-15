@@ -30,6 +30,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 ### Behavior Changes
 
+* `pekko.http.server.parsing.max-uri-length` now also applies to the `:path` pseudo-header of an HTTP/2 request.
+  A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
+  over-long request target is; before, the limit was not applied to HTTP/2
+  ([PR2304](https://github.com/apache/pekko-http/pull/2304)).
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the
