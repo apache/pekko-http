@@ -341,7 +341,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       var lf = input.indexOf(LF_BYTE, from)
       while (!bareLf && lf >= 0 && lf < until) {
         bareLf = lf == from || byteAt(input, lf - 1) != CR_BYTE
-        lf = input.indexOf(LF_BYTE, lf + 1)
+        lf = if (!bareLf && lf + 1 < until) input.indexOf(LF_BYTE, lf + 1) else -1
       }
       bareLf
     }

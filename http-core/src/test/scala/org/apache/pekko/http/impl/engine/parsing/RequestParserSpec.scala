@@ -451,6 +451,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "message end with trailer CRLF split across chunks" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\r", "\n\r", "\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(
+            `application/pdf`,
+            source(LastChunk("", List(RawHeader("Foo", "pip"))))))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "stop parsing a request that has more chunks than the configured limit" in new Test {
         override protected def parserSettings: ParserSettings = super.parserSettings.withMaxChunkCount(2)
 
