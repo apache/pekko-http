@@ -299,6 +299,7 @@ private[http] object HeaderParser {
     "upgrade",
     "use-as-dictionary",
     "user-agent",
+    "vary",
     "www-authenticate",
     "x-forwarded-for",
     "x-forwarded-host",
