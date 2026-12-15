@@ -197,8 +197,10 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
       mediaType: MediaType,
       declaredCharset: HttpCharset,
       ranges: List[CharsetMediaRange]): Option[CharsetMediaRange] = {
+    // Accept values are normalized via charsetName, so normalize the declared name the same way.
     def matchesCharset(name: String): Boolean =
       equalsAsciiCaseInsensitive(name, declaredCharset.value) ||
+      equalsAsciiCaseInsensitive(name, charsetName(declaredCharset.value)) ||
       declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias)))
     ranges.find { entry =>
       MediaRange.Negotiation.matches(entry.range, mediaType) && entry.charsets.forall(matchesCharset)
@@ -215,6 +217,15 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
         case None => qValueFor(alternative)
       }
     case alt => qValueFor(alt)
+  }
+
+  // True if the most specific Accept range that names the alternative's declared charset has `q=0`.
+  private def isCharsetExcluded(alternative: Alternative): Boolean = alternative match {
+    case Alternative.ContentType(ct: ContentType.WithCharset) =>
+      charsetMediaRanges.exists { ranges =>
+        matchingCharsetRange(ct.mediaType, ct.charset, ranges).exists(r => r.charsets.nonEmpty && r.quality == 0f)
+      }
+    case _ => false
   }
 
   /**
@@ -236,7 +247,8 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
       .flatMap { alt =>
         val charsetQuality = selectionQuality(alt)
         val baseQuality = qValueFor(alt)
-        if (charsetQuality > 0f || baseQuality > 0f) Some((alt, charsetQuality, baseQuality))
+        if ((charsetQuality > 0f || baseQuality > 0f) && !isCharsetExcluded(alt))
+          Some((alt, charsetQuality, baseQuality))
         else None
       }
       .sortBy { case (_, charsetQuality, baseQuality) => (-charsetQuality, -baseQuality) }

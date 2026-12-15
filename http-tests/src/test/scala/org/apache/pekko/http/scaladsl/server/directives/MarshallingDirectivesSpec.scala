@@ -331,6 +331,40 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
       }
     }
 
+    "reject a fixed charset that Accept excludes with q=0 over HTTP/1.1" in {
+      val latin1 = `text/csv`.withCharset(`ISO-8859-1`)
+      val marshaller = Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value))
+      val route = complete(StatusCodes.OK, "café")(marshaller)
+
+      for (range <- List("text/csv", "text/*")) {
+        Get().addHeader(RawHeader("Accept", s"$range;charset=iso-8859-1;q=0, $range;q=0.9")) ~!> route ~> check {
+          status shouldEqual StatusCodes.NotAcceptable
+        }
+      }
+      // A more specific range without a charset still wins over a wildcard exclusion.
+      Get().addHeader(RawHeader("Accept", "text/csv;q=0.9, text/*;charset=iso-8859-1;q=0")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual latin1
+      }
+    }
+
+    "match a fixed charset declared under an alias name over HTTP/1.1" in {
+      val latin1 = `text/csv`.withCharset(HttpCharset.custom("latin1"))
+      val utf8 = ContentTypes.`text/csv(UTF-8)`
+      val marshallers = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((s: String) => HttpEntity(utf8, s)),
+        Marshaller.withFixedContentType(latin1)((s: String) =>
+          HttpEntity(latin1, ByteString(s.getBytes("ISO-8859-1")))))
+      val route = complete(StatusCodes.OK, "café")(marshallers)
+
+      Get().addHeader(RawHeader("Accept", "text/csv;charset=latin1, text/csv;charset=utf-8;q=0.5")) ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        // The client-side parser normalizes the `latin1` alias to ISO-8859-1.
+        contentType shouldEqual `text/csv`.withCharset(`ISO-8859-1`)
+        responseAs[ByteString] shouldEqual ByteString.fromArray(Array[Byte](0x63, 0x61, 0x66, 0xE9.toByte))
+      }
+    }
+
     "retain unparameterized JSON representation behavior when Accept names a charset over HTTP/1.1" in {
       val json = ContentTypes.`application/json`
       val marshaller = Marshaller.withFixedContentType(json)((value: String) => HttpEntity(json, value))
