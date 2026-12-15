@@ -379,7 +379,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq(
           prep(start),
           crlf("""000;nice=true
-            |""") + prep("""Foo: pip
+            |Foo: pip
             | apo
             |Bar: xyz
             |
@@ -387,6 +387,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           Right(baseRequest.withEntity(Chunked(
             `application/pdf`,
             source(LastChunk("nice=true", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "message end with trailer CRLF split across chunks" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\r", "\n\r", "\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(
+            `application/pdf`,
+            source(LastChunk("", List(RawHeader("Foo", "pip"))))))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
@@ -682,6 +690,37 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq(prep(start), "3;a=\u0000\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
           Right(baseRequest),
           Left(EntityStreamError(ErrorInfo("Illegal character '\\u0000' in chunk extension"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // The trailer section and the empty line that ends the chunked body belong to the chunked coding as well. A peer
+      // that only knows CRLF reads on past a bare LF there, and so takes what follows it - here a second request - to
+      // be part of the first message.
+      "a chunked body that ends in a bare LF" in new Test {
+        Seq(prep(start), "0\r\n\nGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a trailer field line ending in a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a trailer field line that is folded with a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n apo\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a bare LF after a trailer field line that ends in CRLF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\r\n\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 

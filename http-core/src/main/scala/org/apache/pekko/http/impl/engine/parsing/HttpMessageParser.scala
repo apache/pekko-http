@@ -280,7 +280,9 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         try headerParser.parseHeaderLine(input, lineStart)()
         catch { case e: ParsingException => errorInfo = e.info; 0 }
       if (errorInfo eq null) {
-        headerParser.resultHeader match {
+        if (lineHasBareLf(lineStart, lineEnd))
+          failEntityStream("Illegal line end in chunk trailer, CRLF is required")
+        else headerParser.resultHeader match {
           case EmptyHeader =>
             val lastChunk =
               if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk
@@ -296,6 +298,22 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
               s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
         }
       } else failEntityStream(errorInfo)
+    }
+
+    // RFC 9112, section 7.1: the trailer section and the empty line that ends the chunked body are part of the chunked
+    // coding, so their lines end with CRLF like the chunk-size line and the chunk data do. The header line parser that
+    // reads them also takes a bare LF as a line end, and as the line break of a folded value. A peer that only knows
+    // CRLF reads on past such an LF, and so places the end of the message - and the start of the next one - somewhere
+    // else than this parser does. `from` until `until` is one line as the header line parser delimited it, including
+    // the lines folded into it.
+    def lineHasBareLf(from: Int, until: Int): Boolean = {
+      var bareLf = false
+      var lf = input.indexOf(LF_BYTE, from)
+      while (!bareLf && lf >= 0 && lf < until) {
+        bareLf = lf == from || byteAt(input, lf - 1) != CR_BYTE
+        lf = if (!bareLf && lf + 1 < until) input.indexOf(LF_BYTE, lf + 1) else -1
+      }
+      bareLf
     }
 
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
