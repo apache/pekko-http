@@ -71,7 +71,8 @@ private[http] object RenderSupport {
     else if (ct eq `text/html(UTF-8)`) r ~~ TextHtmlContentType
     else if (ct eq `text/csv(UTF-8)`) r ~~ TextCsvContentType
     else
-      r ~~ headers.`Content-Type` ~~ ct ~~ CrLf
+      // rendered as a header, so that it gets the same character check as the other headers
+      r ~~ headers.`Content-Type`(ct)
   }
 
   object ChunkTransformer {
