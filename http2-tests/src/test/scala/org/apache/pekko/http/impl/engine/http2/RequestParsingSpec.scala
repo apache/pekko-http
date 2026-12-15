@@ -260,6 +260,13 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           info.summary should include("Illegal character")
         }
       }
+      "a header value containing DEL" in {
+        // RFC 9110, section 5.5: DEL (0x7F) is a control character too, it is neither VCHAR nor obs-text
+        for (value <- Seq("foo\u007fbar", "\u007f")) {
+          val info = parseExpectError(request("x-a" -> value))
+          info.summary should include("Illegal character '\\u007f' in header value")
+        }
+      }
       "a header name containing ':'" in {
         // the HTTP/1.1 line parser this is handed to splits at the colon, so without the check the request was
         // accepted with a field named `x` carrying `a: v`
