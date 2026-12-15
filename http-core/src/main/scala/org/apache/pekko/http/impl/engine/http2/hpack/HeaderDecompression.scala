@@ -102,7 +102,19 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 "header field name must not contain control, whitespace, uppercase or non-ASCII characters"))
             if (HeaderCompression.hasSurroundingWhitespace(value))
               throw new ParsingException(ErrorInfo("header field value must not start or end with whitespace"))
-            if (parsed ne null) {
+            // `max-uri-length` bounds the request target as it does for HTTP/1.1. A longer value is not handed to
+            // the URI parser: the limit is there to bound the work and the size of the model that a single request
+            // target can cause.
+            //
+            // This comes before the use of `parsed`, and leaves the cached value as it is: the decoder keeps what
+            // is returned here with the table entry, and the entries of the HPACK static table (`:path: /index.html`
+            // is one) are shared by all connections and servers of the JVM. The marker must not get into an entry,
+            // where a server with a higher limit would find it, and an entry that a server with a higher limit
+            // parsed must not let the value past this server's limit.
+            if (value.length > parserSettings.maxUriLength && name == ":path") {
+              headers += name -> Http2HeaderParsing.PathAndQuery.TooLong
+              parsed
+            } else if (parsed ne null) {
               headers += name -> parsed
               parsed
             } else {

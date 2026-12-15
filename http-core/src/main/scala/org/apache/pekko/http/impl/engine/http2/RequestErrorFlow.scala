@@ -80,6 +80,11 @@ private[http2] final class RequestErrorFlow
               val _ = entity.discardBytes(subFusingMaterializer)
               respondWithoutDispatch(HttpResponse(StatusCodes.NotImplemented, entity = "Unsupported HTTP method"),
                 streamId)
+            case RequestParsing.RefusedRequest(status, info, streamId, entity) =>
+              // The request is well-formed, so its response is not marked as the one for a malformed request and
+              // the stream is not reset with PROTOCOL_ERROR. As above, the entity is drained instead.
+              val _ = entity.discardBytes(subFusingMaterializer)
+              respondWithoutDispatch(HttpResponse(status, entity = info.summary), streamId)
           }
         }
 

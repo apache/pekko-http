@@ -64,6 +64,13 @@ private[pekko] object Http2HeaderParsing {
       parseError(s"Unknown HTTP method: '$value'", ":method")
   }
   object PathAndQuery extends HeaderParser[(Uri.Path, Option[String])](":path") {
+
+    /**
+     * Takes the place of the parsed value of a `:path` that is longer than `max-uri-length`. Such a value is not
+     * parsed at all, `RequestParsing` refuses the request when it finds this instance (compared by reference).
+     */
+    val TooLong: (Uri.Path, Option[String]) = (Uri.Path.Empty, None)
+
     override def parse(name: String, value: String, parserSettings: ParserSettings): (Uri.Path, Option[String]) =
       try {
         Uri.parseHttp2PathPseudoHeader(value, mode = parserSettings.uriParsingMode)

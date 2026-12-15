@@ -104,7 +104,7 @@ Pekko HTTP's resistance to malformed and abusive input is a function of `pekko.h
 
 | Setting | Default | What it bounds |
 | --- | --- | --- |
-| `max-uri-length` | `2k` | Request-line URI |
+| `max-uri-length` | `2k` | Request-line URI; the `:path` of an HTTP/2 request |
 | `max-method-length` | `16` | Method token |
 | `max-header-name-length` | `64` | Single header name |
 | `max-header-value-length` | `8k` | Single header value |
