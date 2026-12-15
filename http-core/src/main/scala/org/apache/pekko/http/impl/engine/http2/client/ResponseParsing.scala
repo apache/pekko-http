@@ -127,9 +127,9 @@ private[http2] object ResponseParsing {
 
         case ("content-length", length: String) =>
           if (contentLength == -1) {
-            val contentLengthValue = length.toLong
+            val contentLengthValue = RequestParsing.parseContentLength(length)
             if (contentLengthValue < 0)
-              malformedResponse("HTTP message must not contain a negative content-length header")
+              malformedResponse(s"content-length must be a non-negative number of at most ${Long.MaxValue}")
             rec(remainingHeaders.tail, status, contentType, contentLengthValue, seenRegularHeader, headers)
           } else malformedResponse("HTTP message must not contain more than one content-length header")
 
