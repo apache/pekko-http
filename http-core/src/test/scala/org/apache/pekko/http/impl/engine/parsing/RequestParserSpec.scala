@@ -368,6 +368,25 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "message chunk with every form of chunk extension" in new Test {
+        // a name only, a token value, a quoted value holding `;`, `=` and an escaped quote, and whitespace around `;`
+        // and `=`; the extensions are handed on as they were received
+        val extensions = Seq(
+          "a",
+          "a=b",
+          "a;b=c;d",
+          """a="b; c=d \"e\" f"""",
+          """a="b\\c"""",
+          """a="";b""",
+          " a\t=\tb ; c = \"d\" ")
+        for (extension <- extensions)
+          withClue(s"extension '$extension': ") {
+            Seq(prep(start) + s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+              Right(baseRequest.withEntity(Chunked(`application/pdf`,
+                source(Chunk(ByteString("abc"), extension), LastChunk)))))
+          }
+      }
+
       "message end" in new Test {
         Seq(
           prep(start),
@@ -758,6 +777,50 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq(prep(start), "0\r\nFoo: pip\r\n\n") should generalRawMultiParseTo(
           Right(baseRequest),
           Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // RFC 9112, section 7.1.1: an extension is `;name`, `;name=token` or `;name="quoted string"`
+      "a chunk extension that does not follow the chunk-ext grammar" in new Test {
+        val illegal = Seq(
+          ("", "\\r"), // no name after the `;`
+          ("=b", "="), // no name before the `=`
+          ("a;", "\\r"), // no name after the second `;`
+          ("a=", "\\r"), // no value after the `=`
+          ("a=;b", ";"), // no value after the `=`
+          ("a b", "b"), // a second token without a `;`
+          ("a=b c", "c"), // a second token without a `;`
+          ("a=b/c", "/"), // a value that is not a token has to be quoted
+          ("a=b=c", "="), // a value that is not a token has to be quoted
+          ("a/b", "/"), // a name has to be a token
+          ("a=\"b\"c", "c"), // text after the closing quote
+          ("a=\"b", "\\r"), // no closing quote
+          ("a=\"b\\", "\\r"), // a backslash that escapes nothing
+          ("a=\"b\u007fc\"", "\\u007f"), // DEL is not qdtext
+          ("a=\"b\\\u007fc\"", "\\u007f"), // DEL cannot be escaped in quoted-pair
+          ("a=\"b\\\rc\"", "\\r")) // CR cannot be escaped in quoted-pair
+        for ((extension, char) <- illegal)
+          withClue(s"extension '$extension': ") {
+            Seq(prep(start), s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo(s"Illegal character '$char' in chunk extension"))))
+          }
+      }
+
+      "a line end inside a quoted chunk extension value" in new Test {
+        // a parser that skips to the next CRLF would take `"` as the whole extension and `abc` as the chunk data, one
+        // that reads the quoted string would go on to the closing quote
+        Seq(prep(start), "3;a=\"\r\nabc\r\n0\r\n\r\nGET /x HTTP/1.1\r\nA: \"\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal character '\\r' in chunk extension"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a quoted chunk extension value that is longer than the limit" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the quote
+        Seq(prep(start), "3;a=\"" + ("x" * 128), "x" * 128) should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk extension length exceeds configured limit of 256 characters"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
