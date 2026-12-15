@@ -152,8 +152,12 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
   protected final def startNewMessage(input: ByteString, offset: Int): StateResult = {
     if (offset < input.length) setCompletionHandling(completionIsMessageStartError)
     try parseMessage(input, offset)
-    catch { case NotEnoughDataException => continue(input, offset)(startNewMessage) }
+    catch { case NotEnoughDataException => continueStartLine(input, offset) }
   }
+
+  /** Waits for more of a start-line that is incomplete, and parses it again from `offset` then. */
+  protected def continueStartLine(input: ByteString, offset: Int): StateResult =
+    continue(input, offset)(startNewMessage)
 
   /**
    * Goes on to the message that follows the one just read from `input`.
@@ -195,7 +199,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         }
       resultHeader match {
         case null =>
-          continue(input, lineStart)(parseHeaderLinesAux(headers, headerCount, ch, clh, cth, isChunked, e100c, hh))
+          continueHeaderLine(input, lineStart)(parseHeaderLinesAux(headers, headerCount, ch, clh, cth, isChunked, e100c,
+            hh))
 
         case _ if settings.strictLineParsing && lineHasBareLf(input, lineStart, lineEnd) =>
           failMessageStart("Illegal line end in header section, CRLF is required")
@@ -359,7 +364,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
           case NotEnoughDataException => -1
         }
       if (errorInfo ne null) failEntityStream(errorInfo)
-      else if (lineEnd < 0) continue(input, lineStart)(resumeTrailer(extension, headers, headerCount))
+      else if (lineEnd < 0) continueHeaderLine(input, lineStart)(resumeTrailer(extension, headers, headerCount))
       else if (lineHasBareLf(input, lineStart, lineEnd))
         failEntityStream("Illegal line end in chunk trailer, CRLF is required")
       else headerParser.resultHeader match {
@@ -518,6 +523,60 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         case 1 => throw new IllegalStateException
       }
     done()
+  }
+
+  /**
+   * Like [[continue]], for a header or trailer line that is incomplete.
+   *
+   * The header parser always reads a line from its start, and how many reads the line is split into is up to the peer.
+   * So the line is not handed to it again on every read, but once it is complete. Two things are still left to the
+   * header parser right away, which are both bounded by the limits: the header name, as it is short, and a line that
+   * may exceed the length limit.
+   *
+   * A control character in the header value is therefore rejected when the line ends, unless it arrived in the same
+   * read as the start of the line.
+   */
+  private def continueHeaderLine(input: ByteString, lineStart: Int)(
+      next: (ByteString, Int) => StateResult): StateResult =
+    if (input.indexOf(COLON_BYTE, lineStart) > lineStart)
+      continueUnless(input, lineStart)((length, last, more) =>
+        length + more.length <= settings.maxHeaderValueLength && !endsHeaderLine(last, more))(next)
+    else continue(input, lineStart)(next)
+
+  /**
+   * Whether `more` holds the end of a header line, if `last` is the byte before it. Only a character after the line
+   * break tells: whitespace there continues the line (obs-fold).
+   */
+  private def endsHeaderLine(last: Byte, more: ByteString): Boolean = {
+    var afterLf = last == LF_BYTE
+    var ix = 0
+    while (ix < more.length) {
+      val c = more(ix)
+      if (afterLf && !CharacterClasses.WSP((c & 0xFF).toChar)) return true
+      afterLf = c == LF_BYTE
+      ix += 1
+    }
+    false
+  }
+
+  /**
+   * Like [[continue]], but collects input without calling `next` as long as `keepWaiting` says that this is of no use.
+   * `keepWaiting` gets the length and the last byte of what has been collected, and the bytes that were just read. It
+   * must not need more than that, so that the cost of a read does not depend on how much has been collected.
+   *
+   * @param offset where the input to keep starts, must be less than the length of `input`
+   */
+  protected final def continueUnless(input: ByteString, offset: Int)(keepWaiting: (Long, Byte, ByteString) => Boolean)(
+      next: (ByteString, Int) => StateResult): StateResult = {
+    def collect(collected: ByteString, last: Byte): StateResult = {
+      state = more =>
+        if (more.isEmpty) done()
+        else if (keepWaiting(collected.length, last, more)) collect(collected ++ more, more.last)
+        else next(collected.compact ++ more, 0)
+      done()
+    }
+    // what was parsed before `offset` must not be kept while waiting
+    collect(input.drop(offset), input.last)
   }
 
   protected final def continue(next: (ByteString, Int) => StateResult): StateResult = {

@@ -372,6 +372,77 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       }
     }
 
+    "properly parse a request that arrives in small pieces" - {
+      "when it is split at any position" in new Test {
+        val input = prep("""GET /abc?d=e%20f HTTP/1.1
+          |Host: x
+          |Foo: a: b
+          |\tc
+          | d
+          |Empty:
+          |User-Agent: pip\u00e4\u00f6
+          |Foo: a: b
+          |
+          |GET /next HTTP/1.1
+          |Host: x
+          |
+          |""".replace("\\t", "\t"))
+        val outputs = parseAll(Seq(input))
+        outputs.collect { case start: RequestStart => start.uri.path.toString } shouldEqual Seq("/abc", "/next")
+        outputs.collect { case start: RequestStart => start.headers }.head should contain(RawHeader("Foo", "a: b c d"))
+
+        for (ix <- 1 until input.length)
+          withClue(s"split at $ix: ")(
+            withoutEntityCreators(parseAll(Seq(input.take(ix), input.drop(ix)))) shouldEqual
+            withoutEntityCreators(outputs))
+        withClue("split everywhere: ")(
+          withoutEntityCreators(parseAll(input.map(_.toString))) shouldEqual withoutEntityCreators(outputs))
+      }
+
+      // The time to parse these used to grow with the square of their length, because every read started again at the
+      // beginning of the line. They are long enough for that to exceed the time allowed here, while looking at every
+      // byte a fixed number of times takes a fraction of it.
+      "with a long request target" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxUriLength(400000)
+
+        val target = "/" + "a" * 200000
+        val outputs = parseInSingleBytes("G", prep(s"ET $target HTTP/1.1\nHost: x\n\n"))
+        outputs.collect { case start: RequestStart => start.uri.path.toString } shouldEqual Seq(target)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      for ((name, filler) <- Seq("a long header value" -> "a", "a header value of many folded lines" -> "a\r\n "))
+        s"with $name" in new Test {
+          override val awaitAtMost = 10000.millis.dilated
+          override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderValueLength(400000)
+
+          val value = filler * (200000 / filler.length) + "a"
+          val outputs = parseInSingleBytes(prep("GET / HTTP/1.1\nHost: x\n"), prep(s"Foo: $value\n\n"))
+          outputs.collect { case start: RequestStart => start.headers } shouldEqual Seq(
+            List(Host("x"), RawHeader("Foo", value.replace("\r\n ", " "))))
+          outputs.collect { case error: ErrorOutput => error } shouldBe empty
+        }
+
+      "and stop at the limits" in new Test {
+        // the limit is reported as soon as it is exceeded, the line does not have to end for that
+        for ((head, rest, error) <- Seq(
+            ("GET /", "a" * 40, "URI length exceeds the configured limit of 40 characters"),
+            ("GET / HTTP/1.1\r\nFoo: ", "a" * 34, "HTTP header value exceeds the configured limit of 32 characters"),
+            ("GET / HTTP/1.1\r\n", "a" * 65, "HTTP header name exceeds the configured limit of 64 characters")))
+          withClue(s"$error: ") {
+            val errors = parseInSingleBytes(head, rest).collect { case error: MessageStartError => error.info }
+            errors.map(_.summary) shouldEqual Seq(error)
+          }
+      }
+
+      "and reject an illegal character in a header value" in new Test {
+        val errors = parseInSingleBytes(prep("GET / HTTP/1.1\nHost: x\n"), prep("Foo: a\u0000b\n\n"))
+          .collect { case error: MessageStartError => error.info }
+        errors.map(_.summary) shouldEqual Seq("Illegal character '\\u0000' in header value")
+      }
+    }
+
     "properly parse a chunked request" - {
       val start =
         """PATCH /data HTTP/1.1
@@ -526,6 +597,16 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         val outputs = parseInSingleBytes(prep(start), input)
         outputs.collect { case EntityChunk(chunk) => chunk } shouldEqual Seq(
           Chunk(ByteString(data), extension), LastChunk)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "a long trailer line that arrives in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderValueLength(200000)
+
+        val outputs = parseInSingleBytes(prep(start), "0\r\nFoo: " + "a" * 100000 + "\r\n\r\n")
+        outputs.collect { case EntityChunk(chunk: LastChunk) => chunk.trailer } shouldEqual Seq(
+          List(RawHeader("Foo", "a" * 100000)))
         outputs.collect { case error: ErrorOutput => error } shouldBe empty
       }
 
@@ -1578,9 +1659,18 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
     // `strict-line-parsing = off`
     /** The raw parser output for `head`, followed by `rest` one byte at a time */
     def parseInSingleBytes(head: String, rest: String): Seq[RequestOutput] =
-      Source(ByteString(head) +: rest.map(c => ByteString(c.toByte)))
-        .map(SessionBytes(TLSPlacebo.dummySession, _))
+      parseAll(head +: rest.map(_.toString))
+
+    /** The raw parser output for `input`, with one byte per character */
+    def parseAll(input: Seq[String]): Seq[RequestOutput] =
+      Source(input.toVector)
+        .map(part => SessionBytes(TLSPlacebo.dummySession, ByteString(part, "ISO-8859-1")))
         .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+
+    def withoutEntityCreators(outputs: Seq[RequestOutput]): Seq[Any] = outputs.map {
+      case start: RequestStart => (start.method, start.uri, start.protocol, start.headers, start.closeRequested)
+      case other               => other
+    }
 
     protected def parserSettings: ParserSettings =
       ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
