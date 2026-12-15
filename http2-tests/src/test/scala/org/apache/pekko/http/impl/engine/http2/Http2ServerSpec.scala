@@ -2712,6 +2712,14 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val (_, error) = network.expectGOAWAY()
           error should ===(ErrorCode.FRAME_SIZE_ERROR)
         })
+      "received WINDOW_UPDATE frame with a length other than 4 octets (invalid 6_9)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          // a valid increment followed by one more octet
+          network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 0, hex"00 00 00 01 00")
+
+          val (_, error) = network.expectGOAWAY()
+          error should ===(ErrorCode.FRAME_SIZE_ERROR)
+        })
       "received SETTINGS frame with a length other than a multiple of 6 octets (invalid 6_5)".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val data = hex"00 00 02 04 00 00 00 00 00"
