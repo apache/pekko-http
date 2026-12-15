@@ -365,6 +365,19 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         if (chunkCount >= settings.maxChunkCount)
           failEntityStream(
             s"HTTP chunk count exceeds the configured limit of ${settings.maxChunkCount} chunks")
+        // The chunk data and the CRLF after it are buffered as a whole, and a buffer is indexed with an `Int`. The end
+        // index is computed as a `Long` so that a chunk size close to `Int.MaxValue` - only accepted when
+        // `max-chunk-size` is set that high - is rejected here rather than turned into a negative index.
+        //
+        // `cursor` counts from the start of `input`, which still holds what was parsed before this chunk (from
+        // `offset` back). Whether a chunk can be buffered must not depend on how much of that happens to be there, so
+        // the limit is applied to the chunk as it will be buffered on its own, from `offset` on.
+        else if ((cursor - offset).toLong + chunkSize + 2 > Int.MaxValue)
+          failEntityStream(s"HTTP chunk of $chunkSize bytes is too large to be buffered")
+        // The chunk fits once the bytes before it are dropped. They are dropped by waiting for more data, and the
+        // rest of the chunk cannot have arrived yet: it would not fit into `input`.
+        else if (cursor.toLong + chunkSize + 2 > Int.MaxValue)
+          throw NotEnoughDataException
         else {
           val chunkBodyEnd = cursor + chunkSize
           def result() = {

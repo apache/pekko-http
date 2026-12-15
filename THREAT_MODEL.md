@@ -110,7 +110,7 @@ Pekko HTTP's resistance to malformed and abusive input is a function of `pekko.h
 | `max-header-value-length` | `8k` | Single header value |
 | `max-header-count` | `64` | Headers per message |
 | `max-content-length` | `8m` (server) | Entity size |
-| `max-chunk-size` | `1m` | Single chunk |
+| `max-chunk-size` | `1m` | Single chunk, **and** the memory one connection can hold for a chunk that is still arriving: a chunk is buffered whole before `max-content-length` sees it |
 | `max-chunk-count` | `100000` | Chunks per message |
 | `max-chunk-ext-length` | `256` | Chunk extension |
 | `max-part-count` | `10000` | Parts in one multipart entity — the amplification `max-content-length` does not bound |
