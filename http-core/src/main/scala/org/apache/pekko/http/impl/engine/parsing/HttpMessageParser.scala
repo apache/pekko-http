@@ -435,9 +435,10 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
                 val tokenEnd = skipToken(valueStart)
                 if (tokenEnd == valueStart) -valueStart else tokenEnd
               }
-            } else nameEnd
+            } else afterName
           if (valueEnd < 0) reject(-valueEnd)
           else {
+            // Trailing whitespace before CRLF is tolerated here, consistent with trailing whitespace after chunk-size.
             val next = skipWhitespace(valueEnd)
             charAt(next) match {
               case ';'                                        => parseExtension(next + 1)

@@ -437,6 +437,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           "a=b",
           "a;b=c;d",
           """a="b; c=d \"e\" f"""",
+          """a="b\\c"""",
           """a="";b""",
           " a\t=\tb ; c = \"d\" ")
         for (extension <- extensions)
@@ -924,7 +925,10 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ("a/b", "/"), // a name has to be a token
           ("a=\"b\"c", "c"), // text after the closing quote
           ("a=\"b", "\\r"), // no closing quote
-          ("a=\"b\\", "\\r")) // a backslash that escapes nothing
+          ("a=\"b\\", "\\r"), // a backslash that escapes nothing
+          ("a=\"b\u007fc\"", "\\u007f"), // DEL is not qdtext
+          ("a=\"b\\\u007fc\"", "\\u007f"), // DEL cannot be escaped in quoted-pair
+          ("a=\"b\\\rc\"", "\\r")) // CR cannot be escaped in quoted-pair
         for ((extension, char) <- illegal)
           withClue(s"extension '$extension': ") {
             Seq(prep(start), s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
