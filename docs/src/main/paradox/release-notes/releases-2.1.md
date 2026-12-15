@@ -174,6 +174,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
   value follows it. A `type` hint in the last position renders as before.
 
+* The SSE event stream parser now preserves empty `data:` and bare `data` fields during event assembly
+  and counts them toward `pekko.http.sse.max-event-size`, per the
+  [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
+  Multiline payloads retain leading, internal, and trailing blank lines, and events with two or more empty
+  `data` fields are emitted as newlines even when `pekko.http.sse.emit-empty-events` is `off`. A single
+  empty `data` or `data:` field is still treated as a heartbeat and filtered by default unless
+  `emit-empty-events` is enabled; partial events produced by `oversized-event-handling = "truncate"` are
+  unchanged. See @ref[Server-Sent Events Support](../common/sse-support.md).
 * The `conditional` directive no longer adds default `ETag` or `Last-Modified` headers to successful
   (`2xx`) `PUT` responses. Headers supplied explicitly by the route are still preserved. Send validators only
   when the submitted representation data was saved unchanged and the validators describe the new representation,
