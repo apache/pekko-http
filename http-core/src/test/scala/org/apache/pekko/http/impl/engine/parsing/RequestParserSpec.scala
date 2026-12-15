@@ -702,6 +702,24 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           HttpEntity(ContentType(openJson, HttpCharsets.`US-ASCII`), "abcdefgh")))
     }
 
+    "accept CRLF line ends, including a folded header value, when `strict-line-parsing = on`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a b"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
+    }
+
+    "require CRLF line ends by default" in {
+      ParserSettings(system).strictLineParsing shouldEqual true
+    }
+
+    "accept bare LF line ends in the request line and header section when `strict-line-parsing = off`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+      Seq("GET / HTTP/1.1\nHost: x\nX-Test: a\n\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
+    }
+
     "reject a message chunk with" - {
       val start =
         """PATCH /data HTTP/1.1
@@ -1082,6 +1100,22 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "a VT or FF byte in the request target" in new Test {
         for (control <- Seq("\u000b", "\u000c"))
           rejectRawRequestLine(s"GET /$control HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+      }
+
+      // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
+      // line ends in both line-ending variants.
+      "a bare LF line end in the request line or header section when `strict-line-parsing = on`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        rejectRawRequestLine("GET / HTTP/1.1\nHost: x\r\n\r\n", BadRequest,
+          "Illegal line end in request line, CRLF is required")
+        for {
+          request <- Seq(
+            "GET / HTTP/1.1\r\nHost: x\nX-Test: a\r\n\r\n", // modelled header
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\nX-Other: b\r\n\r\n", // raw header
+            "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\n\r\n", // header with a specialized value parser
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\n b\r\n\r\n", // line break of a folded value
+            "GET / HTTP/1.1\r\nHost: x\r\n\n") // empty line ending the header section
+        } rejectRawRequestLine(request, BadRequest, "Illegal line end in header section, CRLF is required")
       }
 
       "with an illegal char in a header name" in new Test {
@@ -1487,7 +1521,10 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         .limit(100000).runWith(Sink.seq)
         .awaitResult(awaitAtMost)
 
-    protected def parserSettings: ParserSettings = ParserSettings(system)
+    // the LF variant of this spec ends the start-line and header lines with a bare LF, which is only accepted with
+    // `strict-line-parsing = off`
+    protected def parserSettings: ParserSettings =
+      ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
     protected def websocketSettings: WebSocketSettings = WebSocketSettingsImpl.serverFromRoot(system.settings.config)
     protected def newParser =
       new HttpRequestParser(parserSettings, websocketSettings, false, HttpHeaderParser(parserSettings, system.log))

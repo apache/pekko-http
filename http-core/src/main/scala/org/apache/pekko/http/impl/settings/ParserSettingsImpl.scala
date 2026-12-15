@@ -60,6 +60,7 @@ private[pekko] final case class ParserSettingsImpl(
     includeTlsSessionInfoHeader: Boolean,
     includeSslSessionAttribute: Boolean,
     modeledHeaderParsing: Boolean,
+    strictLineParsing: Boolean,
     customMethods: String => Option[HttpMethod],
     customStatusCodes: Int => Option[StatusCode],
     customMediaTypes: MediaTypes.FindCustom)
@@ -132,6 +133,7 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       c.getBoolean("tls-session-info-header"),
       c.getBoolean("ssl-session-attribute"),
       c.getBoolean("modeled-header-parsing"),
+      c.getBoolean("strict-line-parsing"),
       noCustomMethods,
       noCustomStatusCodes,
       noCustomMediaTypes)

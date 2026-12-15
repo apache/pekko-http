@@ -34,6 +34,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
   over-long request target is; before, the limit was not applied to HTTP/2
   ([PR2304](https://github.com/apache/pekko-http/pull/2304)).
+* The HTTP/1 parser now requires CRLF line ends in the start-line (request-line or status-line) and the header
+  section. A message with a bare LF line end there is rejected: the server answers such a request with
+  `400 Bad Request`, and the client fails such a response. Bare LF line ends were accepted before, as RFC 9112
+  section 2.2 permits, but a peer or intermediary that only recognizes CRLF can then disagree about where a header
+  line or the header section ends. Set `pekko.http.parsing.strict-line-parsing = off` to restore the previous
+  behavior ([PR2371](https://github.com/apache/pekko-http/pull/2371)).
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the

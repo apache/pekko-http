@@ -111,7 +111,8 @@ private[http] final class HttpRequestParser(
           if (byteAt(input, cursor) == CR_BYTE && byteAt(input, cursor + 1) == LF_BYTE)
             parseHeaderLines(input, cursor + 2)
           else if (byteAt(input, cursor) == LF_BYTE)
-            parseHeaderLines(input, cursor + 1)
+            if (settings.strictLineParsing) failMessageStart("Illegal line end in request line, CRLF is required")
+            else parseHeaderLines(input, cursor + 1)
           else onBadProtocol(input.drop(cursor))
         } else
           // Without HTTP pipelining it's likely that buffer is exhausted after reading one message,

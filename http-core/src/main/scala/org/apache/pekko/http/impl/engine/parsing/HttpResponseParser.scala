@@ -130,7 +130,9 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
 
     def skipNewLine(idx: Int) = {
       if (isCRLF(idx)) idx + 2
-      else if (isLF(idx)) idx + 1
+      else if (isLF(idx))
+        if (settings.strictLineParsing) throw new ParsingException("Illegal line end in status line, CRLF is required")
+        else idx + 1
       else idx
     }
 

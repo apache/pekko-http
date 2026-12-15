@@ -196,6 +196,9 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         case null =>
           continue(input, lineStart)(parseHeaderLinesAux(headers, headerCount, ch, clh, cth, isChunked, e100c, hh))
 
+        case _ if settings.strictLineParsing && lineHasBareLf(input, lineStart, lineEnd) =>
+          failMessageStart("Illegal line end in header section, CRLF is required")
+
         case EmptyHeader =>
           val explicitHttp10Close = protocol == `HTTP/1.0` && !isResponseParser && ch.exists(_.hasClose)
           if (explicitHttp10Close) onExplicitHttp10Close()
@@ -289,6 +292,22 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     } else
       failMessageStart(s"HTTP message contains more than the configured limit of ${settings.maxHeaderCount} headers")
 
+  /**
+   * Whether the header line `from` until `until` - one line as the header line parser delimited it, including the lines
+   * folded into it - has an LF that no CR precedes. The header line parser takes a bare LF as a line end, and as the
+   * line break of a folded value. A peer that only knows CRLF reads on past such an LF, and so places the end of the
+   * line, of the header section or of the message somewhere else than this parser does.
+   */
+  protected final def lineHasBareLf(input: ByteString, from: Int, until: Int): Boolean = {
+    var bareLf = false
+    var lf = input.indexOf(LF_BYTE, from)
+    while (!bareLf && lf >= 0 && lf < until) {
+      bareLf = lf == from || byteAt(input, lf - 1) != CR_BYTE
+      lf = if (!bareLf && lf + 1 < until) input.indexOf(LF_BYTE, lf + 1) else -1
+    }
+    bareLf
+  }
+
   // work-around for compiler complaining about non-tail-recursion if we inline this method
   private def parseHeaderLinesAux(headers: ListBuffer[HttpHeader], headerCount: Int, ch: Option[Connection],
       clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
@@ -324,7 +343,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         try headerParser.parseHeaderLine(input, lineStart)()
         catch { case e: ParsingException => errorInfo = e.info; 0 }
       if (errorInfo eq null) {
-        if (lineHasBareLf(lineStart, lineEnd))
+        if (lineHasBareLf(input, lineStart, lineEnd))
           failEntityStream("Illegal line end in chunk trailer, CRLF is required")
         else headerParser.resultHeader match {
           case EmptyHeader =>
@@ -345,20 +364,8 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     }
 
     // RFC 9112, section 7.1: the trailer section and the empty line that ends the chunked body are part of the chunked
-    // coding, so their lines end with CRLF like the chunk-size line and the chunk data do. The header line parser that
-    // reads them also takes a bare LF as a line end, and as the line break of a folded value. A peer that only knows
-    // CRLF reads on past such an LF, and so places the end of the message - and the start of the next one - somewhere
-    // else than this parser does. `from` until `until` is one line as the header line parser delimited it, including
-    // the lines folded into it.
-    def lineHasBareLf(from: Int, until: Int): Boolean = {
-      var bareLf = false
-      var lf = input.indexOf(LF_BYTE, from)
-      while (!bareLf && lf >= 0 && lf < until) {
-        bareLf = lf == from || byteAt(input, lf - 1) != CR_BYTE
-        lf = if (!bareLf && lf + 1 < until) input.indexOf(LF_BYTE, lf + 1) else -1
-      }
-      bareLf
-    }
+    // coding, so their lines end with CRLF like the chunk-size line and the chunk data do, whatever
+    // `strict-line-parsing` is set to. See `lineHasBareLf`.
 
     def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
       if (chunkSize > 0) {
