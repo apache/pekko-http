@@ -68,6 +68,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The `Accept`, `Accept-Charset`, `Accept-Encoding`, and `Accept-Language` headers now recognize an uppercase
   `Q` parameter as a quality weight, just like lowercase `q`, as specified by [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
 
+* The server no longer performs the legacy `h2c` Upgrade for a request that has a body. Such a request is handled as
+  a regular HTTP/1.1 request, with the `Upgrade` header field ignored. Before, the connection was switched to HTTP/2
+  while the request body was still arriving, so the body did not reach the handler and could be read as HTTP/2
+  frames. Requests without a body are upgraded as before
+  ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
+
 * Pekko HTTP now renders modeled `Accept-Encoding` headers in initial HTTP/1.1 and HTTP/2 responses when
   supplied by an application, including when a handler copies the header from the request. The renderer
   does not add this header on its own.

@@ -87,10 +87,11 @@ The legacy Upgrade mechanism allows HTTP/1.1 and HTTP/2 clients to connect to th
 which protocol the server supports.
 
 The disadvantage is that relatively few clients support switching to HTTP/2
-in this way. Additionally, HTTP/2 communication cannot start until the first
-request has been completely sent. This means if your first request may be
-large, it might be worth it to start with an empty OPTIONS request to switch
-to HTTP/2 before sending your first 'real' request, at the cost of a roundtrip.
+in this way. Additionally, a request that has a body is never upgraded: the
+server ignores the `Upgrade` header field and handles it as a regular HTTP/1.1
+request. A client therefore has to start with a request without a body (for
+example, an empty `OPTIONS` request) to switch to HTTP/2 before sending a
+request with a body, at the cost of a roundtrip.
 
 #### Cleartext HTTP/2 with Prior Knowledge
 
