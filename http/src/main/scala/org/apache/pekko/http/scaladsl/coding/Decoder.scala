@@ -73,6 +73,13 @@ object Decoder {
   private[coding] def isGzipAlias(encoding: HttpEncoding): Boolean =
     encoding.value.equalsIgnoreCase("x-gzip")
 
+  @InternalApi
+  private[scaladsl] def hasSingleModeledGzipAlias(message: HttpMessage): Boolean =
+    Coders.singleContentEncodingHeader(message).exists {
+      case `Content-Encoding`(Seq(encoding)) => isGzipAlias(encoding)
+      case _                                 => false
+    }
+
   private[coding] def decodeBuiltInMessage(decoder: Decoder, message: HttpMessage): message.Self = {
     val headers = message.headers
     // List-valued fields preserve their order across field lines (RFC 9110 sections 5.3 and 8.4).
