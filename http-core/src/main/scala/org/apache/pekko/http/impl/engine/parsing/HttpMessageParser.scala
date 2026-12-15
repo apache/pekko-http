@@ -353,20 +353,77 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         }
       } else parseTrailer(extension, cursor)
 
-    @tailrec def parseChunkExtensions(chunkSize: Int, cursor: Int)(startIx: Int = cursor): StateResult =
-      if (cursor - startIx <= settings.maxChunkExtLength) {
-        def extension = asciiString(input, startIx, cursor)
-        // The chunk line ends with CRLF only. Control characters, a bare CR or LF in particular, are rejected rather
-        // than taken as extension content or as a line end, so that this parser and a fronting proxy cannot disagree
-        // on where the chunk data starts.
-        byteChar(input, cursor) match {
-          case '\r' if byteAt(input, cursor + 1) == LF_BYTE => parseChunkBody(chunkSize, extension, cursor + 2)
-          case c if (c < ' ' && c != '\t') || c == '\u007f' =>
-            failEntityStream(s"Illegal character '${escape(c)}' in chunk extension")
-          case _ => parseChunkExtensions(chunkSize, cursor + 1)(startIx)
+    // RFC 9112, section 7.1.1:
+    //
+    //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+    //   chunk-ext-name = token
+    //   chunk-ext-val  = token / quoted-string
+    //
+    // `startIx` is the index after the `;` that ends the chunk size. The extensions are checked against this grammar
+    // rather than skipped up to the next CRLF, so that this parser and a fronting proxy that does read them cannot
+    // take a different CRLF - one inside what the other regards as a quoted string, say - as the end of the chunk
+    // line. The chunk line ends with CRLF only, a bare CR or LF is rejected like any other character that the grammar
+    // has no place for.
+    def parseChunkExtensions(chunkSize: Int, startIx: Int): StateResult = {
+      // No rule of the grammar accepts NUL, so handing it out for every index beyond the length limit stops the scan
+      // there, whatever it is reading at that point, without looking at (or waiting for) more input.
+      def charAt(ix: Int): Char = if (ix - startIx <= settings.maxChunkExtLength) byteChar(input, ix) else '\u0000'
+      def reject(ix: Int): StateResult =
+        if (ix - startIx > settings.maxChunkExtLength)
+          failEntityStream(
+            s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
+        else failEntityStream(s"Illegal character '${escape(byteChar(input, ix))}' in chunk extension")
+
+      @tailrec def skipWhitespace(ix: Int): Int = if (CharacterClasses.WSP(charAt(ix))) skipWhitespace(ix + 1) else ix
+      @tailrec def skipToken(ix: Int): Int = if (CharacterClasses.tchar(charAt(ix))) skipToken(ix + 1) else ix
+      def isObsText(c: Char) = c >= '\u0080'
+      def isQdText(c: Char) =
+        c == '\t' || c == ' ' || c == '!' ||
+        (c >= '#' && c <= '[') ||
+        (c >= ']' && c <= '~') || isObsText(c)
+      def isQuotedPairChar(c: Char) = c == '\t' || (c >= ' ' && c <= '~') || isObsText(c)
+      // `ix` is inside a quoted string. The result is the index after its closing quote, or, when the string is not
+      // a legal one, the index of the offending character as a negative number.
+      @tailrec def skipQuotedString(ix: Int): Int =
+        charAt(ix) match {
+          case '"'              => ix + 1
+          case '\\'             => if (isQuotedPairChar(charAt(ix + 1))) skipQuotedString(ix + 2) else -(ix + 1)
+          case c if isQdText(c) => skipQuotedString(ix + 1)
+          case _                => -ix
         }
-      } else failEntityStream(
-        s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
+
+      // `ix` is the index after the `;` that starts an extension
+      @tailrec def parseExtension(ix: Int): StateResult = {
+        val nameStart = skipWhitespace(ix)
+        val nameEnd = skipToken(nameStart)
+        if (nameEnd == nameStart) reject(nameStart)
+        else {
+          val afterName = skipWhitespace(nameEnd)
+          val valueEnd =
+            if (charAt(afterName) == '=') {
+              val valueStart = skipWhitespace(afterName + 1)
+              if (charAt(valueStart) == '"') skipQuotedString(valueStart + 1)
+              else {
+                val tokenEnd = skipToken(valueStart)
+                if (tokenEnd == valueStart) -valueStart else tokenEnd
+              }
+            } else afterName
+          if (valueEnd < 0) reject(-valueEnd)
+          else {
+            // Trailing whitespace before CRLF is tolerated here, consistent with trailing whitespace after chunk-size.
+            val next = skipWhitespace(valueEnd)
+            charAt(next) match {
+              case ';'                                        => parseExtension(next + 1)
+              case '\r' if byteAt(input, next + 1) == LF_BYTE =>
+                parseChunkBody(chunkSize, asciiString(input, startIx, next), next + 2)
+              case _ => reject(next)
+            }
+          }
+        }
+      }
+
+      parseExtension(startIx)
+    }
 
     // `sawWhitespace` records that the size digits are over and we are in trailing whitespace. Whitespace after the
     // size is tolerated (illegal per the spec but seen in the wild, see issue #1812), but whitespace *between* size
@@ -388,7 +445,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
           case c if size > settings.maxChunkSize =>
             failEntityStream(
               s"HTTP chunk of $size bytes exceeds the configured limit of ${settings.maxChunkSize} bytes")
-          case ';' if cursor > offset => parseChunkExtensions(size.toInt, cursor + 1)()
+          case ';' if cursor > offset => parseChunkExtensions(size.toInt, cursor + 1)
           // only CRLF ends the chunk-size line, a bare LF falls through to the illegal-character case
           case '\r' if cursor > offset && byteAt(input, cursor + 1) == LF_BYTE =>
             parseChunkBody(size.toInt, "", cursor + 2)
