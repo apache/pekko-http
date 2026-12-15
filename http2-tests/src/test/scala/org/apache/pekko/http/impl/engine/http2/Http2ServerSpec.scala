@@ -1816,6 +1816,30 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             entityDataIn.cancel()
             network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
           })
+        "not send RST_STREAM if entity stream is canceled after both the request and the response have ended"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+            network.pollForWindowUpdates(10.millis)
+
+            // The request ends on the wire while data is still unread in the buffer: nothing reads the entity any
+            // more, and these are more frames than the stages between the buffer and the entity's subscriber take
+            // without demand.
+            (1 to 200).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("x")))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("y"))
+            network.pollForWindowUpdates(10.millis)
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
+              ":status" -> "204")
+
+            // RFC 9113, section 5.1: the stream is closed in both directions, nothing but PRIORITY may be sent on it
+            // The cancellation reaches the connection asynchronously, so a PING sent now could be answered before
+            // it: wait for what the cancellation would send instead.
+            entityDataIn.cancel()
+            network.expectNoBytes(100.millis)
+          })
         "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall".inAssertAllStagesStopped(
           new WaitingForRequestData {
             (1 to 10).foreach { _ =>
