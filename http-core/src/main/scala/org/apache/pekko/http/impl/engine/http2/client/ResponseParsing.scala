@@ -86,7 +86,7 @@ private[http2] object ResponseParsing {
           if (exposeZeroLengthResponseTrailers && contentLength == 0 && subStream.hasEntity &&
             status.allowsEntity && !isHeadResponse)
             subStream.createResponseEntityWithTrailers(contentType)
-          else subStream.createEntity(contentLength, contentType)
+          else subStream.createEntity(contentLength, contentType, settings.maxContentLength)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get

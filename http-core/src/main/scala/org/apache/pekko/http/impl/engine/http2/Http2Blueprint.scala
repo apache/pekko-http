@@ -131,6 +131,21 @@ private[http2] case class Http2SubStream(
   def createEntity(contentLength: Long, contentTypeOption: OptionVal[ContentType]): RequestEntity =
     createEntity(contentTypeOption, knownEmpty = contentLength == 0)
 
+  /**
+   * Like [[createEntity]], but with the `max-content-length` of the parser settings attached to an entity whose
+   * message declared a `content-length` (`contentLength` is -1 if it did not).
+   *
+   * The limit is attached the way the HTTP/1.1 engines attach it: it is only checked once the entity data is read,
+   * and the application can still replace it with `withSizeLimit` or `withoutSizeLimit` before that. An entity
+   * without a declared length is left alone. Such a message is an open-ended stream more often than not over
+   * HTTP/2 - a gRPC call, for one - and a default limit on the total of its bytes would end it at some point.
+   */
+  def createEntity(
+      contentLength: Long, contentTypeOption: OptionVal[ContentType], maxContentLength: Long): RequestEntity = {
+    val entity = createEntity(contentLength, contentTypeOption)
+    if (contentLength >= 0) entity.withSizeLimit(maxContentLength) else entity
+  }
+
   def createResponseEntityWithTrailers(contentTypeOption: OptionVal[ContentType]): ResponseEntity =
     createEntity(contentTypeOption, knownEmpty = false)
 

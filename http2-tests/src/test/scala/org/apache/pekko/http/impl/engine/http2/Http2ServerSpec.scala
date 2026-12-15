@@ -2497,6 +2497,51 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
             entityDataIn.expectError().getMessage should include("does not match its content-length")
           })
+        // `max-content-length` is attached to a request entity with a declared content-length, as it is for HTTP/1.1
+        abstract class WaitingForRequestDataWithSizeLimit(declaredLength: Option[Long]) extends WaitingForRequestData {
+          override def settings: ServerSettings = super.settings.mapParserSettings(_.withMaxContentLength(4))
+          override lazy val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",
+            entity = declaredLength match {
+              case Some(length) => HttpEntity(ContentTypes.`application/octet-stream`, length, Source.empty)
+              case None         => HttpEntity.Empty
+            },
+            protocol = HttpProtocols.`HTTP/2.0`)
+        }
+        "fail the entity stream of a request whose declared content-length exceeds max-content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+            entityDataIn.expectError() match {
+              case EntityStreamSizeException(limit, _) => limit shouldBe 4
+              case other                               => fail(s"Expected an EntityStreamSizeException but got $other")
+            }
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
+          })
+        "pass on a request entity whose declared content-length is within max-content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(4L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcd"))
+            entityDataIn.expectBytes(ByteString("abcd"))
+            entityDataIn.expectComplete()
+          })
+        "let the application raise the limit of a request entity with a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+
+            // `entityDataIn` would read the entity with the configured limit, so it is not used here
+            val raised = ByteStringSinkProbe()
+            user.expectRequest().entity.withSizeLimit(6).dataBytes.runWith(raised.sink)
+            raised.expectBytes(ByteString("abcdef"))
+            raised.expectComplete()
+          })
+        "not apply max-content-length to a request entity without a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(None) {
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+            entityDataIn.expectBytes(ByteString("abcdef"))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("ghijkl"))
+            entityDataIn.expectBytes(ByteString("ghijkl"))
+            entityDataIn.expectComplete()
+          })
         "reset the stream if it ends before a content-length of Long.MaxValue is reached"
           .inAssertAllStagesStopped(new WaitingForRequestData {
             override lazy val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",

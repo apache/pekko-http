@@ -273,6 +273,12 @@ content-length. If the entity is transformed in a way that changes the content-l
 then the previous limit will be applied against the previous content-length.
 Generally this behavior should be in line with your expectations.
 
+Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. It is checked while the
+entity data is read, so the stream is terminated with an `EntityStreamSizeException` once more data than the limit
+allows has arrived. The entity of an HTTP/2 message without a `content-length` does not carry the configured limit,
+because such a message is often an open-ended stream, a gRPC call for example. Apply a limit to it yourself with
+`withSizeLimit` where you need one.
+
 > <a id="1" href="#^1">[1]</a> *pekko.http.parsing.max-content-length* (applying to server- as well as client-side),
 *pekko.http.server.parsing.max-content-length* (server-side only),
 *pekko.http.client.parsing.max-content-length* (client-side only) or

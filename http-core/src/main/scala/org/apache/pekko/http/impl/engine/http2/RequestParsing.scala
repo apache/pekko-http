@@ -153,7 +153,8 @@ private[http2] object RequestParsing {
             HttpRequest.verifyUri(targetUri)
             MethodNotImplemented(subStream.streamId, subStream.createEntity(contentLength, contentType))
           case supported: HttpMethod =>
-            val entity = subStream.createEntity(contentLength, contentType)
+            val entity =
+              subStream.createEntity(contentLength, contentType, serverSettings.parserSettings.maxContentLength)
 
             // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
             // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
