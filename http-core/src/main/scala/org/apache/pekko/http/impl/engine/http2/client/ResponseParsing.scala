@@ -85,8 +85,10 @@ private[http2] object ResponseParsing {
         val entity =
           if (exposeZeroLengthResponseTrailers && contentLength == 0 && subStream.hasEntity &&
             status.allowsEntity && !isHeadResponse)
-            subStream.createResponseEntityWithTrailers(contentType)
-          else subStream.createEntity(contentLength, contentType, settings.maxContentLength)
+            subStream.createResponseEntityWithTrailers(contentType, settings.maxContentLength)
+          // the DATA of a response is not checked against its content-length, so the limit has to count it
+          else subStream.createEntity(contentLength, contentType, settings.maxContentLength,
+            contentLengthEnforced = false)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get

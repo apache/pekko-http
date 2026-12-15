@@ -1973,6 +1973,17 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.expectDecodedHEADERS(streamId, endStream = true)
       }
 
+      "apply max-content-length to a response that declares a zero content-length and sends content anyway"
+        .inAssertAllStagesStopped(new WithZeroLengthResponseTrailers {
+          override def settings: ClientConnectionSettings =
+            super.settings.withParserSettings(super.settings.parserSettings.withMaxContentLength(4))
+
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendDATA(streamId, endStream = true, ByteString("abcdef"))
+          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, None)
+        })
+
       "expose zero-length response trailers when explicitly enabled".inAssertAllStagesStopped(
         new WithZeroLengthResponseTrailers {
           val javaSettings: pekko.http.javadsl.settings.Http2ClientSettings = settings.http2Settings

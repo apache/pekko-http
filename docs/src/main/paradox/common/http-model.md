@@ -273,9 +273,12 @@ content-length. If the entity is transformed in a way that changes the content-l
 then the previous limit will be applied against the previous content-length.
 Generally this behavior should be in line with your expectations.
 
-Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. It is checked while the
-entity data is read, so the stream is terminated with an `EntityStreamSizeException` once more data than the limit
-allows has arrived. The entity of an HTTP/2 message without a `content-length` does not carry the configured limit,
+Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. For a request the
+declared length is checked against the limit when the entity data is first read, as for HTTP/1.1. For a response the
+data is counted while it is read. Either way the entity stream is terminated with an `EntityStreamSizeException`.
+A server can still answer a request whose entity failed like this, with the `413` of the routing DSL for example,
+even if the client has not finished sending the request: the response is sent, and the HTTP/2 stream is then reset
+with `NO_ERROR` to stop the client from sending the rest. The entity of an HTTP/2 message without a `content-length` does not carry the configured limit,
 because such a message is often an open-ended stream, a gRPC call for example. Apply a limit to it yourself with
 `withSizeLimit` where you need one.
 

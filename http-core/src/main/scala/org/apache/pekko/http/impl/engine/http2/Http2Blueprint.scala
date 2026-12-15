@@ -139,15 +139,29 @@ private[http2] case class Http2SubStream(
    * and the application can still replace it with `withSizeLimit` or `withoutSizeLimit` before that. An entity
    * without a declared length is left alone. Such a message is an open-ended stream more often than not over
    * HTTP/2 - a gRPC call, for one - and a default limit on the total of its bytes would end it at some point.
+   *
+   * With `contentLengthEnforced` the caller states that the DATA of the stream cannot add up to more than
+   * `contentLength`, which the server-side stream handling makes sure of. The declared length is then checked
+   * against the limit when the entity data is first read, as for an HTTP/1.1 entity with a `Content-Length`,
+   * rather than after the limit's worth of data has been passed on.
    */
   def createEntity(
-      contentLength: Long, contentTypeOption: OptionVal[ContentType], maxContentLength: Long): RequestEntity = {
-    val entity = createEntity(contentLength, contentTypeOption)
-    if (contentLength >= 0) entity.withSizeLimit(maxContentLength) else entity
-  }
+      contentLength: Long,
+      contentTypeOption: OptionVal[ContentType],
+      maxContentLength: Long,
+      contentLengthEnforced: Boolean): RequestEntity =
+    if (contentLength < 0) createEntity(contentLength, contentTypeOption)
+    else
+      createEntity(contentLength, contentTypeOption) match {
+        case chunked: HttpEntity.Chunked if contentLengthEnforced =>
+          HttpEntity.limitChunkedWithContentLength(chunked, maxContentLength, contentLength)
+        case entity => entity.withSizeLimit(maxContentLength)
+      }
 
-  def createResponseEntityWithTrailers(contentTypeOption: OptionVal[ContentType]): ResponseEntity =
-    createEntity(contentTypeOption, knownEmpty = false)
+  /** The `max-content-length` is attached as well: the peer declared that there is no content. */
+  def createResponseEntityWithTrailers(
+      contentTypeOption: OptionVal[ContentType], maxContentLength: Long): ResponseEntity =
+    createEntity(contentTypeOption, knownEmpty = false).withSizeLimit(maxContentLength)
 
   private def createEntity(contentTypeOption: OptionVal[ContentType], knownEmpty: Boolean): RequestEntity = {
     def contentType: ContentType = contentTypeOption.getOrElse(ContentTypes.`application/octet-stream`)

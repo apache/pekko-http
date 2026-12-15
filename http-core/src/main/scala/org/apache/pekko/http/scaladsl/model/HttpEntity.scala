@@ -624,6 +624,17 @@ object HttpEntity {
   }
   object LastChunk extends LastChunk("", Nil)
 
+  /**
+   * INTERNAL API
+   *
+   * Attaches a size limit to a chunked entity whose total size is known to be `contentLength`, an HTTP/2 entity with
+   * a `content-length` for one. As for a [[Default]] entity, the length is checked against the limit when the data
+   * stream is materialized. A limit that is set afterwards with `withSizeLimit` replaces this one.
+   */
+  @InternalApi
+  private[http] def limitChunkedWithContentLength(entity: Chunked, maxBytes: Long, contentLength: Long): Chunked =
+    entity.copy(chunks = Limitable.applyForChunks(entity.chunks, SizeLimit(maxBytes, Some(contentLength))))
+
   private final case class SizeLimit(maxBytes: Long, contentLength: Option[Long] = None) extends Attributes.Attribute {
     def isDisabled = maxBytes < 0
   }
