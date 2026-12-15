@@ -46,6 +46,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   supply an entity with the media type of the query instead of using an untyped request. See the
   @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
 
+* The HTTP/1 client now reads the content of a non-2xx response to a `CONNECT` request as its `Content-Length` or
+  `Transfer-Encoding` says, and delivers it as the entity of that response. Before, every response to `CONNECT` was
+  taken to end after its header section. A 2xx response still does
+  ([PR2389](https://github.com/apache/pekko-http/pull/2389)).
+
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.

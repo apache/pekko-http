@@ -110,6 +110,50 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
 
       // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+      "a 2xx response to a CONNECT request, without the content its header fields declare" in new Test {
+        """HTTP/1.1 200 OK
+          |Content-Length: 4
+          |
+          |""" should parseTo(CONNECT, HttpResponse())
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+      "a non-2xx response to a CONNECT request with its Content-Length content" in new Test {
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(CONNECT, None))
+        val start = parser.parseBytes(ByteString(
+          prep("HTTP/1.1 403 Forbidden\nContent-Length: 4\n\n") + "body")).asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual Forbidden
+        start.createEntity shouldEqual
+        StrictEntityCreator(HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("body")))
+        parser.onPull() shouldEqual MessageEnd
+        // the content is not left on the connection to be taken for the next response
+        parser.onPull() shouldEqual NeedNextRequestMethod
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        parser.onPull() shouldEqual NeedMoreData
+        parser.parseBytes(ByteString(prep("HTTP/1.1 404 Not Found\nContent-Length: 0\n\n")))
+          .asInstanceOf[ResponseStart].statusCode shouldEqual NotFound
+      }
+
+      "a non-2xx response to a CONNECT request with its chunked content" in new Test {
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(CONNECT, None))
+        val start = parser.parseBytes(ByteString(
+          prep("HTTP/1.1 403 Forbidden\nTransfer-Encoding: chunked\n\n") +
+          "4\r\nbody\r\n0\r\n\r\n")).asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual Forbidden
+        parser.onPull() shouldEqual EntityChunk(HttpEntity.Chunk(ByteString("body")))
+        parser.onPull() shouldEqual EntityChunk(HttpEntity.LastChunk)
+        parser.onPull() shouldEqual MessageEnd
+        parser.onPull() shouldEqual NeedNextRequestMethod
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        parser.onPull() shouldEqual NeedMoreData
+        parser.parseBytes(ByteString(prep("HTTP/1.1 404 Not Found\nContent-Length: 0\n\n")))
+          .asInstanceOf[ResponseStart].statusCode shouldEqual NotFound
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       "a 204 response" in new Test {
         """HTTP/1.1 204 OK
           |
