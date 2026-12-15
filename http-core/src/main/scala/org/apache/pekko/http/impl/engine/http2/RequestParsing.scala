@@ -85,6 +85,10 @@ private[http2] object RequestParsing {
     }
 
     { subStream =>
+      // `hostHeaders` holds all the `host` headers of the request, most recent first, including raw ones whose value
+      // did not parse. They are also in `headers`, at their original position. `rec` collects them while it traverses
+      // the header block, so that they can be compared with `:authority` here without scanning all the headers a
+      // second time.
       def createRequest(
           method: AnyRef,
           scheme: String,
@@ -93,7 +97,8 @@ private[http2] object RequestParsing {
           contentType: OptionVal[ContentType],
           contentLength: Long,
           cookies: StringBuilder,
-          headers: VectorBuilder[HttpHeader]): ParseRequestResult = {
+          headers: VectorBuilder[HttpHeader],
+          hostHeaders: List[HttpHeader]): ParseRequestResult = {
         // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
         checkRequiredPseudoHeader(":scheme", scheme)
         checkRequiredPseudoHeader(":method", method)
@@ -120,6 +125,11 @@ private[http2] object RequestParsing {
         }
 
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
+
+        // A `host` header must identify the same entity as `:authority`:
+        // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+        if (hostHeaders.nonEmpty && (authority ne null) && !authority.isEmpty)
+          checkHostMatchesAuthority(scheme, authority, hostHeaders)
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
@@ -174,9 +184,11 @@ private[http2] object RequestParsing {
           contentLength: Long = -1,
           cookies: StringBuilder = null,
           seenRegularHeader: Boolean = false,
-          headers: VectorBuilder[HttpHeader] = new VectorBuilder[HttpHeader]): ParseRequestResult =
+          headers: VectorBuilder[HttpHeader] = new VectorBuilder[HttpHeader],
+          hostHeaders: List[HttpHeader] = Nil): ParseRequestResult =
         if (offset == incomingHeaders.size)
-          createRequest(method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookies, headers)
+          createRequest(method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookies, headers,
+            hostHeaders)
         else {
           import hpack.Http2HeaderParsing._
           val (name, value) = incomingHeaders(offset)
@@ -185,32 +197,32 @@ private[http2] object RequestParsing {
               checkUniquePseudoHeader(":scheme", scheme)
               checkNoRegularHeadersBeforePseudoHeader(":scheme", seenRegularHeader)
               rec(incomingHeaders, offset + 1, method, Scheme.get(value), authority, pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
 
             case ":method" =>
               checkUniquePseudoHeader(":method", method)
               checkNoRegularHeadersBeforePseudoHeader(":method", seenRegularHeader)
 
               rec(incomingHeaders, offset + 1, value, scheme, authority, pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
 
             case ":path" =>
               checkUniquePseudoHeader(":path", pathAndRawQuery)
               checkNoRegularHeadersBeforePseudoHeader(":path", seenRegularHeader)
               rec(incomingHeaders, offset + 1, method, scheme, authority, PathAndQuery.get(value), contentType,
-                contentLength, cookies, seenRegularHeader, headers)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
 
             case ":authority" =>
               checkUniquePseudoHeader(":authority", authority)
               checkNoRegularHeadersBeforePseudoHeader(":authority", seenRegularHeader)
 
               rec(incomingHeaders, offset + 1, method, scheme, Authority.get(value), pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
 
             case "content-type" =>
               if (contentType.isEmpty)
                 rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery,
-                  OptionVal.Some(ContentType.get(value)), contentLength, cookies, true, headers)
+                  OptionVal.Some(ContentType.get(value)), contentLength, cookies, true, headers, hostHeaders)
               else
                 parseError("HTTP message must not contain more than one content-type header", "content-type")
 
@@ -227,7 +239,7 @@ private[http2] object RequestParsing {
                   parseError(
                     s"content-length must be a non-negative number of at most ${Long.MaxValue}", "content-length")
                 rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType,
-                  contentLengthValue, cookies, true, headers)
+                  contentLengthValue, cookies, true, headers, hostHeaders)
               } else parseError("HTTP message must not contain more than one content-length header", "content-length")
 
             case "cookie" =>
@@ -239,11 +251,16 @@ private[http2] object RequestParsing {
               }
               cookiesBuilder.append(Cookie.get(value))
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
-                cookiesBuilder, true, headers)
+                cookiesBuilder, true, headers, hostHeaders)
+
+            case "host" =>
+              val header = OtherHeader.get(value)
+              rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
+                cookies, true, headers += header, header :: hostHeaders)
 
             case _ =>
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
-                cookies, true, headers += OtherHeader.get(value))
+                cookies, true, headers += OtherHeader.get(value), hostHeaders)
           }
         }
 
@@ -303,6 +320,53 @@ private[http2] object RequestParsing {
       }
     if (value.isEmpty) -1L else rec(0, 0L)
   }
+
+  /**
+   * RFC 9113 section 8.3.1: a server should treat a request as malformed if it has a `Host` header that identifies
+   * a different entity than `:authority`. The request URI is built from `:authority`, so without this check the
+   * application could see one authority in `request.uri` and another in the `Host` header. Host names are compared
+   * ignoring case and IP addresses by their bytes, so two spellings of one IPv6 address match. Ports are compared after
+   * dropping the default port of the scheme, so `example.com:443` and `example.com` match for `https`.
+   *
+   * A `Host` value with an empty port, such as `example.com:` or `[::1]:`, is allowed by RFC 9110 section 7.2 with
+   * the port grammar of RFC 3986 section 3.2.3, and means the same as no port. The modeled `Host` parser does not
+   * accept it and leaves it as a `RawHeader`, so it is compared here as a host without a port.
+   */
+  private[http2] def checkHostMatchesAuthority(
+      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit = {
+    val authorityPort = Uri.normalizePort(authority.port, scheme)
+    def matches(host: Uri.Host, port: Int): Boolean =
+      host.equalsIgnoreCase(authority.host) && Uri.normalizePort(port, scheme) == authorityPort
+    def mismatch(): Nothing = parseError("'host' header does not match the ':authority' pseudo-header", "host")
+
+    hostHeaders.foreach {
+      case model.headers.Host(host, port) =>
+        if (!matches(host, port)) mismatch()
+      // `host` is always modelled, so a raw header means its value did not parse. Only the empty-port form is still
+      // compared; any other value cannot be shown to match.
+      case raw: model.headers.RawHeader =>
+        hostWithEmptyPort(raw.value) match {
+          case OptionVal.Some(host) => if (!matches(host, 0)) mismatch()
+          case _                    => mismatch()
+        }
+      case _ => mismatch()
+    }
+  }
+
+  /** The host of a `Host` value of the form `host ":"`, which has an empty port. */
+  private def hostWithEmptyPort(value: String): OptionVal[Uri.Host] =
+    if (value.endsWith(":")) {
+      val host = value.substring(0, value.length - 1)
+      // what is left must be a host on its own: a colon is only allowed inside an IP literal
+      if ((host.startsWith("[") && host.endsWith("]")) || host.indexOf(':') < 0)
+        try {
+          val parsed = Uri.parseHttp2AuthorityPseudoHeader(host)
+          if (parsed.port == 0) OptionVal.Some(parsed.host) else OptionVal.None
+        } catch {
+          case _: IllegalUriException => OptionVal.None
+        }
+      else OptionVal.None
+    } else OptionVal.None
 
   private[http2] def checkRequiredPseudoHeader(name: String, value: AnyRef): Unit =
     if (value eq null) protocolError(s"Mandatory pseudo-header '$name' missing")
