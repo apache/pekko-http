@@ -663,15 +663,101 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
     "return normally for matching If-Match/If-Unmodified" in {
       Put() ~> `If-Match`.`*` ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs responseHeaders
+        headers shouldEqual Nil
       }
       Put() ~> `If-Match`(tag) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs responseHeaders
+        headers shouldEqual Nil
       }
       Put() ~> ifUnmodifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
-        headers should contain theSameElementsAs responseHeaders
+        headers shouldEqual Nil
+      }
+    }
+
+    "omit pre-write validators after transforming a PUT representation over HTTP/1.1" in {
+      val stored = new java.util.concurrent.atomic.AtomicReference(pekko.util.ByteString("original"))
+      val route = put {
+        conditional(tag, timestamp) {
+          entity(as[pekko.util.ByteString]) { bytes =>
+            stored.set(bytes ++ pekko.util.ByteString("!"))
+            complete(NoContent)
+          }
+        }
+      }
+      val request = Put("/report", HttpEntity("replacement"))
+      request.withHeaders(`If-Match`(EntityTag("stale"))) ~!> route ~> check {
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        stored.get() shouldBe pekko.util.ByteString("original")
+      }
+      request.withHeaders(`If-Match`(tag)) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NoContent
+        header[ETag] shouldBe None
+        header[`Last-Modified`] shouldBe None
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        stored.get() shouldBe pekko.util.ByteString("replacement!")
+      }
+    }
+
+    "omit pre-write validators on unconditional 201 Created PUT responses" in {
+      val route = put {
+        conditional(tag, timestamp) {
+          complete(HttpResponse(Created))
+        }
+      }
+      Put("/report", HttpEntity("created")) ~> route ~> check {
+        status shouldEqual Created
+        headers shouldEqual Nil
+      }
+    }
+
+    "keep only the route's explicit validators after storing a PUT unchanged over HTTP/1.1" in {
+      val previous = DateTime(2024, 1, 1, 3, 4, 5)
+      val storedValidatorSets = List(
+        List[HttpHeader](ETag(EntityTag("stored"))),
+        List[HttpHeader](`Last-Modified`(previous + 1000)),
+        List[HttpHeader](ETag(EntityTag("stored")), `Last-Modified`(previous + 1000)))
+      for (validators <- storedValidatorSets) {
+        val stored = new java.util.concurrent.atomic.AtomicReference(pekko.util.ByteString("original"))
+        val writtenHeaders = validators :+ RawHeader("X-Revision", "2")
+        val route = put {
+          conditional(tag, previous) {
+            entity(as[pekko.util.ByteString]) { bytes =>
+              stored.set(bytes)
+              complete(HttpResponse(NoContent, headers = writtenHeaders))
+            }
+          }
+        }
+
+        Put("/report", HttpEntity("replacement")).withHeaders(`If-Match`(tag)) ~!> route ~> check {
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          status shouldBe NoContent
+          headers.filter(h => h.is("etag") || h.is("last-modified")) shouldEqual validators
+          headers.filter(_.is("x-revision")).map(_.value) shouldEqual List("2")
+          responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+          stored.get() shouldBe pekko.util.ByteString("replacement")
+        }
+      }
+    }
+
+    "keep validator defaults on redirects and failures from the inner PUT route" in {
+      for (result <- List(HttpResponse(SeeOther, headers = List(Location("/report"))), HttpResponse(Conflict))) {
+        val route = conditional(tag, timestamp) { complete(result) }
+        Put("/report", HttpEntity("replacement")) ~> `If-Match`(tag) ~> route ~> check {
+          status shouldEqual result.status
+          headers should contain allElementsOf responseHeaders
+        }
+      }
+    }
+
+    "keep validator defaults on successful GET, HEAD, PATCH, and DELETE responses" in {
+      for (method <- List(HttpMethods.GET, HttpMethods.HEAD, HttpMethods.PATCH, HttpMethods.DELETE)) {
+        HttpRequest(method = method, uri = "/report") ~> taggedAndTimestamped ~> check {
+          status shouldEqual OK
+          headers should contain theSameElementsAs responseHeaders
+        }
       }
     }
 
