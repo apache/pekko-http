@@ -1784,6 +1784,38 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           entityDataIn.cancel()
           network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
         })
+        "send RST_STREAM with NO_ERROR if entity stream is canceled after the complete response was sent"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+
+            network.pollForWindowUpdates(10.millis)
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
+              ":status" -> "204")
+
+            // RFC 9113, section 8.1: the request is not needed any more, but the response stands
+            entityDataIn.cancel()
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "send RST_STREAM with NO_ERROR if entity stream is canceled after a response with content was sent"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+
+            network.pollForWindowUpdates(10.millis)
+
+            user.emitResponse(TheStreamId, HttpResponse(entity = "done"))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+            network.expectDATA(TheStreamId, endStream = true, ByteString("done"))
+
+            entityDataIn.cancel()
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
         "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall".inAssertAllStagesStopped(
           new WaitingForRequestData {
             (1 to 10).foreach { _ =>
