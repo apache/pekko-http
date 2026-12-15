@@ -61,6 +61,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`
   (`partitioned()` in Java) instead ([PR1562](https://github.com/apache/pekko-http/pull/1562)).
 
+* When the connection closes or fails before the WebSocket client opening handshake completes,
+  the upgrade result now fails with `WebSocketUpgradeConnectionException` (a `RuntimeException`
+  subtype), with any underlying transport failure preserved as its cause
+  ([PR1964](https://github.com/apache/pekko-http/pull/1964)). See @ref[Client-Side WebSocket Support](../client-side/websocket-support.md).
+
 * Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
   The boundary value remains case-sensitive.
 
