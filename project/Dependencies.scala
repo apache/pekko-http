@@ -143,7 +143,10 @@ object Dependencies {
     l ++= Seq(zstdJni % Optional))
 
   lazy val http2Tests = Seq(
-    l ++= Seq(Test.h2spec) ++ junitJupiterTestDeps.value)
+    l ++= junitJupiterTestDeps.value)
+
+  lazy val http2H2spec = Seq(
+    l ++= Seq(Test.h2spec))
 
   lazy val httpTestkit = Seq(
     versionDependentDeps(

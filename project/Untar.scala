@@ -26,16 +26,16 @@ object Untar {
 
   // extracts files from `.tar.gz` / `.tgz` files
   def unTarGz(tarFile: File, toDirectory: File): Unit = {
-    Using(new FileInputStream(tarFile)) { tarFileStream =>
+    Using.resource(new FileInputStream(tarFile)) { tarFileStream =>
       val buffIn = new BufferedInputStream(tarFileStream)
       val gzIn = new GzipCompressorInputStream(buffIn)
-      Using(new TarArchiveInputStream(gzIn)) { tis =>
+      Using.resource(new TarArchiveInputStream(gzIn)) { tis =>
         toDirectory.mkdirs()
         var entry = tis.getNextEntry
         while (entry ne null) {
           val name = entry.getName
           val outFile = new File(toDirectory, name)
-          Using(new FileOutputStream(outFile)) { fos =>
+          Using.resource(new FileOutputStream(outFile)) { fos =>
             IOUtils.copy(tis, fos)
           }
           entry = tis.getNextEntry

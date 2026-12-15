@@ -155,21 +155,57 @@ lazy val http = project("http")
   .enablePlugins(BootstrapGenjavadoc, BoilerplatePlugin)
   .enablePlugins(ReproducibleBuildsPlugin)
 
+lazy val h2specSuite = "org.apache.pekko.http.impl.engine.http2.H2SpecIntegrationSpec"
+lazy val h2specProject = LocalProject("http2-h2spec")
+lazy val http2DefinedTests = taskKey[Seq[TestDefinition]]("Discover the HTTP/2 suites")
+lazy val h2specPrResults = taskKey[Tests.Output]("Run the existing HTTP/2 conformance suite during PR validation")
+
 lazy val http2Tests = project("http2-tests")
   .settings(AutomaticModuleName.settings("pekko.http.http2"))
   .dependsOn(httpCore, httpTestkit % "test", httpCore % "test->test")
   .addPekkoModuleDependency("pekko-stream", "provided", PekkoCoreDependency.default)
   .addPekkoModuleDependency("pekko-stream-testkit", "test", PekkoCoreDependency.default)
   .settings(Dependencies.http2Tests)
+  .settings(inConfig(Test)(Seq(http2DefinedTests := Defaults.detectTests.value)))
+  .settings(
+    Test / run / fork := true,
+    Test / fork := true,
+    Test / run / sbt.Keys.connectInput := true,
+    Test / definedTests := (Test / http2DefinedTests).value.filterNot(_.name == h2specSuite),
+    ValidatePR / definedTests := (Test / definedTests).value,
+    ValidatePR / additionalTasks += h2specPrResults,
+    h2specPrResults := Def.taskDyn {
+      (ValidatePR / validatePRprojectBuildMode).value match {
+        case _: BuildCommentForcedAll => Def.task((h2specProject / Test / executeTests).value)
+        case _                        => Def.task((h2specProject / ValidatePR / executeTests).value)
+      }
+    }.value)
+  .enablePlugins(NoPublish) // only contains tests these days
+  .disablePlugins(MimaPlugin) // experimental module still
+
+// Not aggregated: ordinary tests and benchmarks have no dependency on the native tool.
+lazy val http2H2spec = project("http2-h2spec")
+  .dependsOn(http2Tests % "test->compile,test")
+  .settings(Dependencies.http2H2spec)
+  .enablePlugins(NoPublish)
+  .disablePlugins(MimaPlugin)
   .settings {
     lazy val h2specPath = Def.task {
       (Test / target).value / h2specName / h2specExe
     }
+
     Seq(
-      Test / run / fork := true,
       Test / fork := true,
-      Test / run / sbt.Keys.connectInput := true,
       Test / javaOptions += "-Dh2spec.path=" + h2specPath.value,
+      Test / forkOptions := (Test / forkOptions).value.withWorkingDirectory((http2Tests / baseDirectory).value),
+      ValidatePR / forkOptions := (Test / forkOptions).value,
+      Test / definedTests := {
+        val selected = (http2Tests / Test / http2DefinedTests).value.filter(_.name == h2specSuite)
+        require(selected.size == 1, s"Expected one compiled suite for $h2specSuite, found ${selected.size}")
+        selected
+      },
+      ValidatePR / definedTests := (Test / definedTests).value,
+      ValidatePR / fullClasspath := (Test / fullClasspath).value,
       Test / resourceGenerators += Def.task {
         val log = streams.value.log
         val h2spec = h2specPath.value
@@ -191,10 +227,16 @@ lazy val http2Tests = project("http2-tests")
           }
         }
         Seq(h2spec)
-      })
+      },
+      Test / executeTests := checkedH2specResults((Test / executeTests).value),
+      ValidatePR / executeTests := checkedH2specResults((ValidatePR / executeTests).value))
   }
-  .enablePlugins(NoPublish) // only contains tests these days
-  .disablePlugins(MimaPlugin) // experimental module still
+
+def checkedH2specResults(results: Tests.Output): Tests.Output = {
+  if (results.overall == TestResult.Passed)
+    require(results.events.values.exists(_.passedCount > 0), s"The conformance task did not run $h2specSuite")
+  results
+}
 
 lazy val httpTestkit = project("http-testkit")
   .settings(AutomaticModuleName.settings("pekko.http.testkit"))
