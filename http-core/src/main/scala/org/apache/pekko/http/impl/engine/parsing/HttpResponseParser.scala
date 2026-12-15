@@ -198,7 +198,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
     if (code >= 100 && code < 200 && handleInformationalResponses) {
       if (statusCode == StatusCodes.Continue)
         contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
-      startNewMessage(input, bodyStart)
+      startNextMessage(input, bodyStart)
     } else if (statusCode == StatusCodes.ResetContent &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.HEAD &&
       contextForCurrentResponse.get.requestMethod != HttpMethods.CONNECT) {
