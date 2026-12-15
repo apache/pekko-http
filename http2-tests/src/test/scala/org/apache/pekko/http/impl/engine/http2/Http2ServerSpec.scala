@@ -2605,6 +2605,9 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           })
         "reset the stream if it ends before a content-length of Long.MaxValue is reached"
           .inAssertAllStagesStopped(new WaitingForRequestData {
+            // the declared length is far over the default max-content-length, which would fail the entity at once
+            override def settings: ServerSettings =
+              super.settings.mapParserSettings(_.withMaxContentLength(Long.MaxValue))
             override lazy val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",
               entity = HttpEntity(ContentTypes.`application/octet-stream`, Long.MaxValue, Source.empty),
               protocol = HttpProtocols.`HTTP/2.0`)
