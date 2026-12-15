@@ -267,8 +267,31 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
             // The independent application sink proves that clean network EOF has propagated.
             // Keep the application publisher open until after observing the upgrade result.
             messagesIn.expectComplete()
-            response.failed.awaitResult(1.second.dilated).getMessage shouldEqual
-            "Connection closed before WebSocket upgrade completed."
+            val failure = response.failed.awaitResult(1.second.dilated)
+            failure shouldBe a[WebSocketUpgradeConnectionException]
+            failure.getMessage shouldBe "Connection closed before WebSocket upgrade completed."
+            failure.getCause shouldBe null
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
+    }
+
+    "retain the transport failure as the cause when the connection fails before the upgrade" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            val cause = new RuntimeException("transport failure")
+            netIn.sendError(cause)
+            val failure = response.failed.awaitResult(1.second.dilated)
+            failure shouldBe a[WebSocketUpgradeConnectionException]
+            failure.getMessage shouldBe "Connection failed."
+            (failure.getCause should be).theSameInstanceAs(cause)
           } finally {
             messagesOut.sendComplete()
             messagesIn.cancel()
