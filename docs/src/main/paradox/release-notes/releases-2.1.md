@@ -60,6 +60,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.
 
+* A carriage return in the `data` of a `ServerSentEvent` now ends a data line when the event is sent, like a line
+  feed does, and a carriage return followed by a line feed ends one line. Before, a lone carriage return was sent as it
+  is, and the receiver took the text after it for a new line of the event
+  ([PR2384](https://github.com/apache/pekko-http/pull/2384)).
+
 * The `Accept`, `Accept-Charset`, `Accept-Encoding`, and `Accept-Language` headers now recognize an uppercase
   `Q` parameter as a quality weight, just like lowercase `q`, as specified by [RFC 9110 §12.4.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.4.2).
 
