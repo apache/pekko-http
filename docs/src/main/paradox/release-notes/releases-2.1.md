@@ -41,6 +41,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   line or the header section ends. Set `pekko.http.parsing.strict-line-parsing = off` to restore the previous
   behavior ([PR2371](https://github.com/apache/pekko-http/pull/2371)).
 
+* The HTTP/1 renderers now also leave out a header whose rendered name or value contains a control character other
+  than HTAB, or DEL, and a `RawHeader` or custom header whose name is empty or not a token. Before, only CR, LF and NUL
+  were checked. A warning is logged as for those. A chunk extension with such a character is left out as well
+  ([PR2391](https://github.com/apache/pekko-http/pull/2391)).
+
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the

@@ -15,7 +15,7 @@ package org.apache.pekko.http.impl.util
 
 import org.apache.pekko
 import pekko.event.Logging
-import pekko.http.scaladsl.model.headers.RawHeader
+import pekko.http.scaladsl.model.headers.{ CustomHeader, RawHeader }
 import pekko.testkit.EventFilter
 import org.scalatest.matchers.should.Matchers
 
@@ -56,21 +56,27 @@ class RenderingSpec extends PekkoSpecWithMaterializer with Matchers {
       def create(): R
       def result(r: R): String
       def tag: String
+      def logsWarning: Boolean
     }
-    def setup[_R <: Rendering: ClassTag](_create: => _R)(_result: _R => String): RenderingSetup =
+    def setup[_R <: Rendering: ClassTag](_create: => _R, _logsWarning: Boolean)(_result: _R => String): RenderingSetup =
       new RenderingSetup {
         override type R = _R
         override def create(): _R = _create
         override def result(r: _R): String = _result(r)
         override val tag: String = classTag[R].runtimeClass.getSimpleName
+        override val logsWarning: Boolean = _logsWarning
       }
 
     val renderings: Seq[RenderingSetup] = Seq(
-      setup(new StringRendering)(_.get),
-      setup(new ByteArrayRendering(1000, Logging(system, "test").warning))(r => new String(r.get)),
-      setup(new ByteStringRendering(1000, Logging(system, "test").warning))(_.get.utf8String))
+      setup(new StringRendering, _logsWarning = false)(_.get),
+      setup(new ByteArrayRendering(1000, Logging(system, "test").warning), _logsWarning = true)(r => new String(r.get)),
+      setup(new ByteStringRendering(1000, Logging(system, "test").warning), _logsWarning = true)(_.get.utf8String))
 
     renderings.foreach { setup =>
+      def expectWarning[T](pattern: String)(block: => T): T =
+        if (setup.logsWarning) EventFilter.warning(pattern = pattern, occurrences = 1).intercept(block)
+        else block
+
       setup.tag should {
         "render correct headers correctly" in {
           val r = setup.create()
@@ -106,6 +112,64 @@ class RenderingSpec extends PekkoSpecWithMaterializer with Matchers {
             }
 
           rendered shouldBe ""
+        }
+        "do not render header with another control character or DEL in the value" in {
+          Seq("broken\u0001value", "broken\u001bvalue", "broken\u007fvalue").foreach { value =>
+            val r = setup.create()
+            val rendered =
+              expectWarning("Invalid outgoing header was discarded") {
+                setup.result(r ~~ RawHeader("Test", value))
+              }
+
+            rendered shouldBe ""
+          }
+        }
+        "do not render header with a non-Latin-1 character whose low byte is a control character or DEL" in {
+          Seq("broken\u0100value", "broken\u0101value", "broken\u010dvalue", "broken\u010avalue",
+            "broken\u017fvalue").foreach { value =>
+            val r = setup.create()
+            val rendered =
+              expectWarning("Invalid outgoing header was discarded") {
+                setup.result(r ~~ RawHeader("Test", value))
+              }
+
+            rendered shouldBe ""
+          }
+        }
+        "render header with HTAB and with characters above DEL in the value" in {
+          val r = setup.create()
+          val rendered = setup.result(r ~~ RawHeader("Test", "a\tb \u00e9"))
+
+          rendered should startWith("Test: a\tb ")
+          rendered should endWith("\r\n")
+        }
+        "do not render header with a name that is not a token" in {
+          Seq("", "Bad Name", "Bad:Name", "Bad\u0001Name", "B\u00e4d").foreach { name =>
+            val r = setup.create()
+            val rendered =
+              expectWarning("Invalid outgoing header was discarded. Illegal header name:") {
+                setup.result(r ~~ RawHeader(name, "value"))
+              }
+
+            rendered shouldBe ""
+          }
+        }
+        "do not render a custom header with an illegal or null name" in {
+          Seq("Bad Name", null).foreach { invalidName =>
+            val header = new CustomHeader {
+              override def name(): String = invalidName
+              override def value(): String = "value"
+              override def renderInRequests(): Boolean = true
+              override def renderInResponses(): Boolean = true
+            }
+            val r = setup.create()
+            val rendered =
+              expectWarning("Invalid outgoing header was discarded. Illegal header name:") {
+                setup.result(r ~~ header)
+              }
+
+            rendered shouldBe ""
+          }
         }
       }
     }
