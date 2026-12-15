@@ -35,7 +35,7 @@ import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpProtocols, Stat
 import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings, RawHeader }
 import pekko.http.scaladsl.server.{ Route, RoutingSpec, UnsupportedRequestEncodingRejection }
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit.TestDuration
 import pekko.util.ByteString
 
@@ -76,20 +76,6 @@ class Http11LegacyGzipRequestSpec extends RoutingSpec {
     "decode a modeled legacy gzip coding with a Java coder list" in {
       val coders = Collections.singletonList(javadsl.coding.Coder.Gzip)
       checkLegacyGzip(JavaDirectives.decodeRequestWith(coders, () => javaEchoEntity).asScala)
-    }
-
-    "prefer an exact x-gzip decoder registered after Gzip" in {
-      val calls = new AtomicInteger
-      val custom = Coders.fromFlows(
-        HttpEncoding.custom("x-gzip"),
-        Flow[ByteString],
-        size => {
-          calls.incrementAndGet()
-          Coders.Gzip.withMaxBytesPerChunk(size).decoderFlow
-        })
-
-      checkLegacyGzip(decodeRequestWith(Coders.Gzip, custom) { echoEntity })
-      calls.get() shouldBe 1
     }
   }
 

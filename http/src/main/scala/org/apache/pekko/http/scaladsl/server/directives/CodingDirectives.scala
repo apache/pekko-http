@@ -148,20 +148,11 @@ trait CodingDirectives {
    * encoders. If the request encoding doesn't match one of the given encoders
    * the request is rejected with an `UnsupportedRequestEncodingRejection`.
    * If no decoders are given the default decoders (`Gzip`, `Deflate`, `NoCoding`) are used.
-   * A decoder registered for `x-gzip` takes precedence over the built-in gzip alias.
    *
    * @group coding
    */
-  def decodeRequestWith(decoders: Decoder*): Directive0 = {
-    // Keep an explicitly registered x-gzip decoder reachable even if Gzip comes first.
-    val explicitAlias = decoders.exists(_.encoding.value.equalsIgnoreCase("x-gzip"))
-    theseOrDefault(decoders).map { decoder =>
-      val branch = decodeRequestWith(decoder)
-      if (explicitAlias && Decoder.isBuiltIn(decoder) && decoder.encoding == HttpEncodings.gzip)
-        (requestEntityEmpty | requestEncodedWith(HttpEncodings.gzip)) & branch
-      else branch
-    }.reduce(_ | _)
-  }
+  def decodeRequestWith(decoders: Decoder*): Directive0 =
+    theseOrDefault(decoders).map(decodeRequestWith).reduce(_ | _)
 
   /**
    * Decompresses the incoming request if it is `gzip` or `deflate` compressed. Also accepts `x-gzip`
