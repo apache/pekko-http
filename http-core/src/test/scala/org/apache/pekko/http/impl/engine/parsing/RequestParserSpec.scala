@@ -474,6 +474,31 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("HTTP chunk count exceeds the configured limit of 2 chunks"))
       }
 
+      "don't overflow the stack for a buffer of many pipelined requests" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+
+        // every request used to add the stack frames of its own parse to those of the requests before it
+        val numRequests = 50000
+        val input = ByteString("GET / HTTP/1.1\r\nHost: x\r\n\r\n" * numRequests)
+
+        val outputs = Source.single(SessionBytes(TLSPlacebo.dummySession, input))
+          .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+        outputs.count(_.isInstanceOf[RequestStart]) shouldEqual numRequests
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "don't overflow the stack for a buffer of many pipelined requests with a body" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+
+        val numRequests = 50000
+        val input = ByteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nz" * numRequests)
+
+        val outputs = Source.single(SessionBytes(TLSPlacebo.dummySession, input))
+          .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+        outputs.count(_.isInstanceOf[RequestStart]) shouldEqual numRequests
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
       "don't overflow the stack for large buffers of chunks" in new Test {
         override val awaitAtMost = 10000.millis.dilated
 
