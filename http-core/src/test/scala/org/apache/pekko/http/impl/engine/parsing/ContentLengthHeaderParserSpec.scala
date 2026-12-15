@@ -14,9 +14,12 @@
 package org.apache.pekko.http.impl.engine.parsing
 
 import org.apache.pekko
+import pekko.event.NoLogging
 import pekko.util.ByteString
 import pekko.http.scaladsl.model.headers.`Content-Length`
 import pekko.http.impl.engine.parsing.SpecializedHeaderValueParsers.ContentLengthParser
+import pekko.http.impl.settings.ParserSettingsImpl
+import com.typesafe.config.ConfigFactory
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 
@@ -42,8 +45,13 @@ abstract class ContentLengthHeaderParserSpec(mode: String, newLine: String) exte
     }
   }
 
+  // the parser reads `max-header-value-length` from the settings of the header parser it is called by
+  private val headerParser =
+    HttpHeaderParser.unprimed(ParserSettingsImpl.forServer(ConfigFactory.load()), NoLogging, _ => ())
+
   def parse(bigint: String): Long = {
-    val (`Content-Length`(length), _) = ContentLengthParser(null, ByteString(bigint + newLine).compact, 0, _ => ())
+    val (`Content-Length`(length), _) =
+      ContentLengthParser(headerParser, ByteString(bigint + newLine).compact, 0, _ => ())
     length
   }
 
