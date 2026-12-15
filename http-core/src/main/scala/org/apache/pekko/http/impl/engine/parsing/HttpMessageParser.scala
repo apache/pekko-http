@@ -174,14 +174,17 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         case h: `Content-Length` => clh match {
             case None =>
               parseHeaderLines(input, lineEnd, headers, headerCount + 1, ch, Some(h), cth, isChunked, e100c, hh)
-            case Some(`h`) => parseHeaderLines(input, lineEnd, headers, headerCount, ch, clh, cth, isChunked, e100c, hh)
-            case _         => failMessageStart("HTTP message must not contain more than one Content-Length header")
+            // a repeated identical header is dropped, but it still counts towards maxHeaderCount, like every other
+            // header line of the message
+            case Some(`h`) =>
+              parseHeaderLines(input, lineEnd, headers, headerCount + 1, ch, clh, cth, isChunked, e100c, hh)
+            case _ => failMessageStart("HTTP message must not contain more than one Content-Length header")
           }
         case h: `Content-Type` => cth match {
             case None =>
               parseHeaderLines(input, lineEnd, headers, headerCount + 1, ch, clh, Some(h), isChunked, e100c, hh)
-            case Some(`h`) =>
-              parseHeaderLines(input, lineEnd, headers, headerCount, ch, clh, cth, isChunked, e100c, hh)
+            case Some(`h`) => // dropped, but counted, see above
+              parseHeaderLines(input, lineEnd, headers, headerCount + 1, ch, clh, cth, isChunked, e100c, hh)
             case Some(`Content-Type`(ContentTypes.`NoContentType`)) => // never encountered except when parsing conflicting headers (see below)
               parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, ch, clh, cth, isChunked, e100c, hh)
             case Some(x) =>
