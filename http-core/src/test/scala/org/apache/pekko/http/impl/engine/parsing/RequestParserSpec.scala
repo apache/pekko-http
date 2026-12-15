@@ -491,6 +491,53 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a chunked body that is split at any position" in new Test {
+        val body = "3\r\nabc\r\n" +
+          "004 \t;a ; b=c;d = \"e;\\\"f\\\\\" \r\n\r\n\r\n\r\n" +
+          "0;last\r\nFoo: pip\r\n apo\r\nBar: xyz\r\n\r\n"
+        val expected = Seq(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`,
+            source(
+              Chunk(ByteString("abc")),
+              Chunk(ByteString("\r\n\r\n"), "a ; b=c;d = \"e;\\\"f\\\\\" "),
+              LastChunk("last", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))),
+          Right(HttpRequest(uri = "/next", headers = List(Host("x")))))
+        val input = body + "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+
+        for (ix <- 0 to body.length)
+          withClue(s"split at $ix: ") {
+            Seq(prep(start) + input.take(ix), input.drop(ix)) should generalRawMultiParseTo(expected: _*)
+          }
+        withClue("split everywhere: ") {
+          (prep(start) +: input.map(_.toString)) should generalRawMultiParseTo(expected: _*)
+        }
+      }
+
+      // The time to parse the two bodies below used to grow with (at least) the square of their length, because every
+      // read started again at the chunk size. They are long enough for that to exceed the time allowed here by far,
+      // while going on from where the last read ended takes a fraction of it.
+      "a long chunk line and chunk data that arrive in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(10000)
+
+        val extension = "a=" + "b" * 9998
+        val data = "z" * 10000
+        val input = "0" * 10000 + s"2710;$extension\r\n$data\r\n0\r\n\r\n"
+        val outputs = parseInSingleBytes(prep(start), input)
+        outputs.collect { case EntityChunk(chunk) => chunk } shouldEqual Seq(
+          Chunk(ByteString(data), extension), LastChunk)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "a long trailer section that arrives in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(5000)
+
+        val outputs = parseInSingleBytes(prep(start), "0\r\n" + "Foo: a\r\n" * 5000 + "\r\n")
+        outputs.collect { case EntityChunk(chunk: LastChunk) => chunk.trailer.size } shouldEqual Seq(5000)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
       "stop parsing a request that has more chunks than the configured limit" in new Test {
         override protected def parserSettings: ParserSettings = super.parserSettings.withMaxChunkCount(2)
 
@@ -836,11 +883,11 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
-      "a chunk size that passes Int.MaxValue once the chunk start is added" in new Test {
+      "a chunk size that passes Int.MaxValue once the line end after the data is added" in new Test {
         // only reachable when max-chunk-size is raised this far: the end index of the chunk data must not overflow
         override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
 
-        Seq("7fffffff\r\n", "7ffffff0;a=b\r\n").foreach { chunkLine =>
+        Seq("7fffffff\r\n", "7ffffffe;a=b\r\n").foreach { chunkLine =>
           Seq(prep(start), chunkLine + "abc") should generalRawMultiParseTo(
             Right(baseRequest),
             Left(EntityStreamError(ErrorInfo(
@@ -853,15 +900,15 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "a chunk size that only passes Int.MaxValue with the bytes before the chunk" in new Test {
         override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
 
-        // The chunk line and the CRLF after the data leave 4 bytes of room for this size. In one buffer with the
-        // request head the end index of the chunk would be past Int.MaxValue, but the chunk fits once the head is
-        // dropped: it is not rejected for its size, and the parser waits for the rest of it.
-        Seq(prep(start) + "7ffffff0\r\nabc") should generalRawMultiParseTo(
-          Right(baseRequest),
-          Left(EntityStreamError(ErrorInfo(
-            "Entity stream truncation. The HTTP parser was receiving an entity when the underlying connection was " +
-            "closed unexpectedly."))))
-        closeAfterResponseCompletion shouldEqual Seq(false)
+        // In one buffer with the request head or the chunk line the end index of the chunk would be past Int.MaxValue,
+        // but neither is kept while the parser waits for the chunk data: the chunk is not rejected for its size.
+        for (chunkLine <- Seq("7ffffff0\r\n", "7ffffffd;a=b\r\n"))
+          Seq(prep(start) + chunkLine + "abc") should generalRawMultiParseTo(
+            Right(baseRequest),
+            Left(EntityStreamError(ErrorInfo(
+              "Entity stream truncation. The HTTP parser was receiving an entity when the underlying connection was " +
+              "closed unexpectedly."))))
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
       }
 
       "too many chunks" in new Test {
@@ -981,6 +1028,9 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         for ((extension, char) <- illegal)
           withClue(s"extension '$extension': ") {
             Seq(prep(start), s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo(s"Illegal character '$char' in chunk extension"))))
+            (prep(start) +: s"3;$extension\r\nabc\r\n0\r\n\r\n".map(_.toString)) should generalRawMultiParseTo(
               Right(baseRequest),
               Left(EntityStreamError(ErrorInfo(s"Illegal character '$char' in chunk extension"))))
           }
@@ -1526,6 +1576,12 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
 
     // the LF variant of this spec ends the start-line and header lines with a bare LF, which is only accepted with
     // `strict-line-parsing = off`
+    /** The raw parser output for `head`, followed by `rest` one byte at a time */
+    def parseInSingleBytes(head: String, rest: String): Seq[RequestOutput] =
+      Source(ByteString(head) +: rest.map(c => ByteString(c.toByte)))
+        .map(SessionBytes(TLSPlacebo.dummySession, _))
+        .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+
     protected def parserSettings: ParserSettings =
       ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
     protected def websocketSettings: WebSocketSettings = WebSocketSettingsImpl.serverFromRoot(system.settings.config)

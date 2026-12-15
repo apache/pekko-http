@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.parsing
 
+import java.lang.{ StringBuilder => JStringBuilder }
 import javax.net.ssl.SSLSession
 
 import scala.annotation.tailrec
@@ -333,145 +334,129 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     } else continue(input, bodyStart)(parseFixedLengthBody(remainingBodyBytes, isLastMessage))
   }
 
+  /**
+   * Parses a chunk, and the chunks after it.
+   *
+   * A chunk can arrive in any number of reads, and how often it is split is up to the peer. Each of the steps below
+   * therefore goes on where it stopped when `input` runs out, instead of starting again at the chunk size: what has
+   * been read of the chunk line is neither kept in the buffer nor looked at again, whether the read ended inside of
+   * the line, the chunk data or the trailer section.
+   */
   protected final def parseChunk(
       input: ByteString, offset: Int, isLastMessage: Boolean, totalBytesRead: Long, chunkCount: Int = 0)
       : StateResult = {
-    @tailrec def parseTrailer(extension: String, lineStart: Int, headers: List[HttpHeader] = Nil,
-        headerCount: Int = 0): StateResult = {
-      var errorInfo: ErrorInfo = null
-      val lineEnd =
-        try headerParser.parseHeaderLine(input, lineStart)()
-        catch { case e: ParsingException => errorInfo = e.info; 0 }
-      if (errorInfo eq null) {
-        if (lineHasBareLf(input, lineStart, lineEnd))
-          failEntityStream("Illegal line end in chunk trailer, CRLF is required")
-        else headerParser.resultHeader match {
-          case EmptyHeader =>
-            val lastChunk =
-              if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk
-              else HttpEntity.LastChunk(extension, headers.reverse)
-            emit(EntityChunk(lastChunk))
-            emit(MessageEnd)
-            setCompletionHandling(CompletionOk)
-            if (isLastMessage) terminate()
-            else startNextMessage(input, lineEnd)
-          case header if headerCount < settings.maxHeaderCount =>
-            parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
-          case _ => failEntityStream(
-              s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
-        }
-      } else failEntityStream(errorInfo)
-    }
 
     // RFC 9112, section 7.1: the trailer section and the empty line that ends the chunked body are part of the chunked
     // coding, so their lines end with CRLF like the chunk-size line and the chunk data do, whatever
     // `strict-line-parsing` is set to. See `lineHasBareLf`.
-
-    def parseChunkBody(chunkSize: Int, extension: String, cursor: Int): StateResult =
-      if (chunkSize > 0) {
-        if (chunkCount >= settings.maxChunkCount)
-          failEntityStream(
-            s"HTTP chunk count exceeds the configured limit of ${settings.maxChunkCount} chunks")
-        // The chunk data and the CRLF after it are buffered as a whole, and a buffer is indexed with an `Int`. The end
-        // index is computed as a `Long` so that a chunk size close to `Int.MaxValue` - only accepted when
-        // `max-chunk-size` is set that high - is rejected here rather than turned into a negative index.
-        //
-        // `cursor` counts from the start of `input`, which still holds what was parsed before this chunk (from
-        // `offset` back). Whether a chunk can be buffered must not depend on how much of that happens to be there, so
-        // the limit is applied to the chunk as it will be buffered on its own, from `offset` on.
-        else if ((cursor - offset).toLong + chunkSize + 2 > Int.MaxValue)
-          failEntityStream(s"HTTP chunk of $chunkSize bytes is too large to be buffered")
-        // The chunk fits once the bytes before it are dropped. They are dropped by waiting for more data, and the
-        // rest of the chunk cannot have arrived yet: it would not fit into `input`.
-        else if (cursor.toLong + chunkSize + 2 > Int.MaxValue)
-          throw NotEnoughDataException
-        else {
-          val chunkBodyEnd = cursor + chunkSize
-          def result() = {
-            emit(EntityChunk(HttpEntity.Chunk(input.slice(cursor, chunkBodyEnd).compact, extension)))
-            Trampoline(_ =>
-              parseChunk(input, chunkBodyEnd + 2, isLastMessage, totalBytesRead + chunkSize,
-                chunkCount + 1))
-          }
-          // RFC 9112, section 7.1: chunk data is followed by CRLF. A bare LF is not accepted here (the leniency of
-          // section 2.2 covers the start-line and fields only): a fronting proxy that skips two bytes after the chunk
-          // data, or that only knows CRLF, would otherwise disagree on where the next chunk starts.
-          if (byteAt(input, chunkBodyEnd) == CR_BYTE && byteAt(input, chunkBodyEnd + 1) == LF_BYTE) result()
-          else failEntityStream("Illegal chunk termination")
+    @tailrec def parseTrailer(input: ByteString, lineStart: Int, extension: String, headers: List[HttpHeader],
+        headerCount: Int): StateResult = {
+      var errorInfo: ErrorInfo = null
+      val lineEnd =
+        try headerParser.parseHeaderLine(input, lineStart)()
+        catch {
+          case e: ParsingException    => errorInfo = e.info; 0
+          case NotEnoughDataException => -1
         }
-      } else parseTrailer(extension, cursor)
+      if (errorInfo ne null) failEntityStream(errorInfo)
+      else if (lineEnd < 0) continue(input, lineStart)(resumeTrailer(extension, headers, headerCount))
+      else if (lineHasBareLf(input, lineStart, lineEnd))
+        failEntityStream("Illegal line end in chunk trailer, CRLF is required")
+      else headerParser.resultHeader match {
+        case EmptyHeader =>
+          val lastChunk =
+            if (extension.isEmpty && headers.isEmpty) HttpEntity.LastChunk
+            else HttpEntity.LastChunk(extension, headers.reverse)
+          emit(EntityChunk(lastChunk))
+          emit(MessageEnd)
+          setCompletionHandling(CompletionOk)
+          if (isLastMessage) terminate()
+          else startNextMessage(input, lineEnd)
+        case header if headerCount < settings.maxHeaderCount =>
+          parseTrailer(input, lineEnd, extension, header :: headers, headerCount + 1)
+        case _ => failEntityStream(
+            s"Chunk trailer contains more than the configured limit of ${settings.maxHeaderCount} headers")
+      }
+    }
+    // work-around for compiler complaining about non-tail-recursion if we inline this method
+    def resumeTrailer(extension: String, headers: List[HttpHeader], headerCount: Int)(
+        input: ByteString, lineStart: Int): StateResult =
+      parseTrailer(input, lineStart, extension, headers, headerCount)
 
-    // RFC 9112, section 7.1.1:
-    //
-    //   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
-    //   chunk-ext-name = token
-    //   chunk-ext-val  = token / quoted-string
-    //
-    // `startIx` is the index after the `;` that ends the chunk size. The extensions are checked against this grammar
-    // rather than skipped up to the next CRLF, so that this parser and a fronting proxy that does read them cannot
-    // take a different CRLF - one inside what the other regards as a quoted string, say - as the end of the chunk
-    // line. The chunk line ends with CRLF only, a bare CR or LF is rejected like any other character that the grammar
-    // has no place for.
-    def parseChunkExtensions(chunkSize: Int, startIx: Int): StateResult = {
-      // No rule of the grammar accepts NUL, so handing it out for every index beyond the length limit stops the scan
-      // there, whatever it is reading at that point, without looking at (or waiting for) more input.
-      def charAt(ix: Int): Char = if (ix - startIx <= settings.maxChunkExtLength) byteChar(input, ix) else '\u0000'
-      def reject(ix: Int): StateResult =
-        if (ix - startIx > settings.maxChunkExtLength)
-          failEntityStream(
-            s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
-        else failEntityStream(s"Illegal character '${escape(byteChar(input, ix))}' in chunk extension")
+    // `start` is the index of the first byte of the chunk data
+    def parseChunkData(input: ByteString, start: Int, chunkSize: Int, extension: String): StateResult = {
+      def waitForMore(): StateResult = continue(input, start)(parseChunkData(_, _, chunkSize, extension))
 
-      @tailrec def skipWhitespace(ix: Int): Int = if (CharacterClasses.WSP(charAt(ix))) skipWhitespace(ix + 1) else ix
-      @tailrec def skipToken(ix: Int): Int = if (CharacterClasses.tchar(charAt(ix))) skipToken(ix + 1) else ix
-      def isObsText(c: Char) = c >= '\u0080'
-      def isQdText(c: Char) =
-        c == '\t' || c == ' ' || c == '!' ||
-        (c >= '#' && c <= '[') ||
-        (c >= ']' && c <= '~') || isObsText(c)
-      def isQuotedPairChar(c: Char) = c == '\t' || (c >= ' ' && c <= '~') || isObsText(c)
-      // `ix` is inside a quoted string. The result is the index after its closing quote, or, when the string is not
-      // a legal one, the index of the offending character as a negative number.
-      @tailrec def skipQuotedString(ix: Int): Int =
-        charAt(ix) match {
-          case '"'              => ix + 1
-          case '\\'             => if (isQuotedPairChar(charAt(ix + 1))) skipQuotedString(ix + 2) else -(ix + 1)
-          case c if isQdText(c) => skipQuotedString(ix + 1)
-          case _                => -ix
-        }
+      // A `Long`, because `input` still holds what was parsed before the chunk data: for a chunk size close to
+      // `Int.MaxValue` the index is past anything that `input` can hold, until these bytes have been dropped by
+      // waiting for more data.
+      val end = start.toLong + chunkSize
+      // RFC 9112, section 7.1: chunk data is followed by CRLF. A bare LF is not accepted here (the leniency of
+      // section 2.2 covers the start-line and fields only): a fronting proxy that skips two bytes after the chunk
+      // data, or that only knows CRLF, would otherwise disagree on where the next chunk starts.
+      if (end >= input.length) waitForMore()
+      else if (input(end.toInt) != CR_BYTE) failEntityStream("Illegal chunk termination")
+      else if (end + 1 >= input.length) waitForMore()
+      else if (input(end.toInt + 1) != LF_BYTE) failEntityStream("Illegal chunk termination")
+      else {
+        emit(EntityChunk(HttpEntity.Chunk(input.slice(start, end.toInt).compact, extension)))
+        Trampoline(_ =>
+          parseChunk(input, end.toInt + 2, isLastMessage, totalBytesRead + chunkSize, chunkCount + 1))
+      }
+    }
 
-      // `ix` is the index after the `;` that starts an extension
-      @tailrec def parseExtension(ix: Int): StateResult = {
-        val nameStart = skipWhitespace(ix)
-        val nameEnd = skipToken(nameStart)
-        if (nameEnd == nameStart) reject(nameStart)
-        else {
-          val afterName = skipWhitespace(nameEnd)
-          val valueEnd =
-            if (charAt(afterName) == '=') {
-              val valueStart = skipWhitespace(afterName + 1)
-              if (charAt(valueStart) == '"') skipQuotedString(valueStart + 1)
-              else {
-                val tokenEnd = skipToken(valueStart)
-                if (tokenEnd == valueStart) -valueStart else tokenEnd
-              }
-            } else afterName
-          if (valueEnd < 0) reject(-valueEnd)
-          else {
-            // Trailing whitespace before CRLF is tolerated here, consistent with trailing whitespace after chunk-size.
-            val next = skipWhitespace(valueEnd)
-            charAt(next) match {
-              case ';'                                        => parseExtension(next + 1)
-              case '\r' if byteAt(input, next + 1) == LF_BYTE =>
-                parseChunkBody(chunkSize, asciiString(input, startIx, next), next + 2)
-              case _ => reject(next)
-            }
-          }
-        }
+    // `cursor` is the index after the CRLF of the chunk line
+    def parseChunkBody(input: ByteString, cursor: Int, chunkSize: Int, extension: String): StateResult =
+      if (chunkSize == 0) parseTrailer(input, cursor, extension, Nil, 0)
+      else if (chunkCount >= settings.maxChunkCount)
+        failEntityStream(
+          s"HTTP chunk count exceeds the configured limit of ${settings.maxChunkCount} chunks")
+      // The chunk data and the CRLF after it are buffered as a whole, and a buffer is indexed with an `Int`. This
+      // rejects a chunk size close to `Int.MaxValue`, which is only accepted when `max-chunk-size` is set that high.
+      else if (chunkSize.toLong + 2 > Int.MaxValue)
+        failEntityStream(s"HTTP chunk of $chunkSize bytes is too large to be buffered")
+      else parseChunkData(input, cursor, chunkSize, extension)
+
+    // `cursor` is the index after the CR that ends the chunk line. Only CRLF does that, a bare CR is rejected.
+    def parseChunkLineEnd(input: ByteString, cursor: Int, chunkSize: Int, extension: String): StateResult =
+      if (cursor >= input.length) continue(input, cursor)(parseChunkLineEnd(_, _, chunkSize, extension))
+      else if (input(cursor) == LF_BYTE) parseChunkBody(input, cursor + 1, chunkSize, extension)
+      else {
+        // an extension is never empty, it has a name at least
+        val place = if (extension.isEmpty) "chunk start" else "chunk extension"
+        failEntityStream(s"Illegal character '\\r' in $place")
       }
 
-      parseExtension(startIx)
-    }
+    // Reads the extensions, from the `;` that ends the chunk size (exclusively) up to the CR that ends the chunk line.
+    // They are checked against the grammar (see `ChunkExtState`) rather than skipped up to the next CRLF, so that this
+    // parser and a fronting proxy that does read them cannot take a different CRLF - one inside what the other regards
+    // as a quoted string, say - as the end of the chunk line.
+    //
+    // `previous` holds what earlier reads brought of the extensions, `input` the rest from `start` on. The length limit
+    // comes first, so that it stops the scan without looking at (or waiting for) more input.
+    @tailrec def parseExtensions(input: ByteString, start: Int, cursor: Int, chunkSize: Int, state: Int,
+        previous: JStringBuilder): StateResult =
+      if (previous.length.toLong + (cursor - start) > settings.maxChunkExtLength)
+        failEntityStream(
+          s"HTTP chunk extension length exceeds configured limit of ${settings.maxChunkExtLength} characters")
+      else if (cursor >= input.length)
+        continue(input, cursor)(
+          resumeExtensions(chunkSize, state, previous.append(asciiString(input, start, cursor))))
+      else {
+        val c = byteChar(input, cursor)
+        ChunkExtState.next(state, c) match {
+          case ChunkExtState.Illegal =>
+            failEntityStream(s"Illegal character '${escape(c)}' in chunk extension")
+          case ChunkExtState.End =>
+            parseChunkLineEnd(input, cursor + 1, chunkSize,
+              previous.append(asciiString(input, start, cursor)).toString)
+          case nextState => parseExtensions(input, start, cursor + 1, chunkSize, nextState, previous)
+        }
+      }
+    // work-around for compiler complaining about non-tail-recursion if we inline this method
+    def resumeExtensions(chunkSize: Int, state: Int, previous: JStringBuilder)(
+        input: ByteString, start: Int): StateResult =
+      parseExtensions(input, start, start, chunkSize, state, previous)
 
     // `sawWhitespace` records that the size digits are over and we are in trailing whitespace. Whitespace after the
     // size is tolerated (illegal per the spec but seen in the wild, see issue #1812), but whitespace *between* size
@@ -481,32 +466,36 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     //
     // The size and the whitespace after it are bounded like the chunk extension is: leading zeros and trailing
     // whitespace change neither `size` nor the parser state, so without a length limit a chunk size line that never
-    // ends would be buffered and rescanned without limit. 16 hex digits already cover more than any size accepted.
+    // ends would be read without limit. 16 hex digits already cover more than any size accepted. `length` is the
+    // number of characters read so far, in this and in earlier reads.
     val maxSizeLength: Long = 16L + settings.maxChunkExtLength
-    @tailrec def parseSize(cursor: Int, size: Long, sawWhitespace: Boolean): StateResult =
-      if (cursor - offset > maxSizeLength)
+    @tailrec def parseSize(input: ByteString, cursor: Int, size: Long, length: Long, sawWhitespace: Boolean)
+        : StateResult =
+      if (length > maxSizeLength)
         failEntityStream(s"HTTP chunk size length exceeds the limit of $maxSizeLength characters")
-      else if (size <= Int.MaxValue) {
+      else if (size > Int.MaxValue)
+        failEntityStream(s"HTTP chunk size exceeds Integer.MAX_VALUE (${Int.MaxValue}) bytes")
+      else if (cursor >= input.length) continue(input, cursor)(resumeSize(size, length, sawWhitespace))
+      else
         byteChar(input, cursor) match {
           case c if CharacterClasses.HEXDIG(c) && !sawWhitespace =>
-            parseSize(cursor + 1, size * 16 + CharUtils.hexValue(c), sawWhitespace = false)
+            parseSize(input, cursor + 1, size * 16 + CharUtils.hexValue(c), length + 1, sawWhitespace = false)
           case c if size > settings.maxChunkSize =>
             failEntityStream(
               s"HTTP chunk of $size bytes exceeds the configured limit of ${settings.maxChunkSize} bytes")
-          case ';' if cursor > offset => parseChunkExtensions(size.toInt, cursor + 1)
+          case ';' if length > 0 =>
+            parseExtensions(input, cursor + 1, cursor + 1, size.toInt, ChunkExtState.NameStart, new JStringBuilder)
           // only CRLF ends the chunk-size line, a bare LF falls through to the illegal-character case
-          case '\r' if cursor > offset && byteAt(input, cursor + 1) == LF_BYTE =>
-            parseChunkBody(size.toInt, "", cursor + 2)
-          case c if CharacterClasses.WSP(c) && cursor > offset => parseSize(cursor + 1, size, sawWhitespace = true)
-          case c                                               => failEntityStream(s"Illegal character '${escape(c)}' in chunk start")
+          case '\r' if length > 0                         => parseChunkLineEnd(input, cursor + 1, size.toInt, "")
+          case c if CharacterClasses.WSP(c) && length > 0 =>
+            parseSize(input, cursor + 1, size, length + 1, sawWhitespace = true)
+          case c => failEntityStream(s"Illegal character '${escape(c)}' in chunk start")
         }
-      } else failEntityStream(s"HTTP chunk size exceeds Integer.MAX_VALUE (${Int.MaxValue}) bytes")
+    // work-around for compiler complaining about non-tail-recursion if we inline this method
+    def resumeSize(size: Long, length: Long, sawWhitespace: Boolean)(input: ByteString, cursor: Int): StateResult =
+      parseSize(input, cursor, size, length, sawWhitespace)
 
-    try parseSize(offset, 0, sawWhitespace = false)
-    catch {
-      case NotEnoughDataException =>
-        continue(input, offset)(parseChunk(_, _, isLastMessage, totalBytesRead, chunkCount))
-    }
+    parseSize(input, offset, 0, 0, sawWhitespace = false)
   }
 
   protected def emit(output: Output): Unit = result match {
@@ -611,6 +600,71 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
 private[http] object HttpMessageParser {
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
   final case class Trampoline(f: ByteString => StateResult) extends StateResult
+
+  /**
+   * The grammar of the chunk extensions, as the states of a scanner that takes one character at a time.
+   *
+   * RFC 9112, section 7.1.1:
+   * {{{
+   *   chunk-ext      = *( BWS ";" BWS chunk-ext-name [ BWS "=" BWS chunk-ext-val ] )
+   *   chunk-ext-name = token
+   *   chunk-ext-val  = token / quoted-string
+   * }}}
+   *
+   * The scan starts in `NameStart`, after the first `;`. Trailing whitespace before the CR is tolerated, consistent
+   * with trailing whitespace after the chunk size.
+   */
+  private object ChunkExtState {
+    final val Illegal = -1 // the character is not allowed here
+    final val End = 0 // the character is the CR that ends the chunk line
+    final val NameStart = 1 // before a name
+    final val Name = 2 // inside of a name
+    final val AfterName = 3 // in whitespace after a name
+    final val ValueStart = 4 // after the `=`, before a value
+    final val Token = 5 // inside of a token value
+    final val Quoted = 6 // inside of a quoted string
+    final val QuotedPair = 7 // after a backslash in a quoted string
+    final val AfterValue = 8 // after a quoted string, or in whitespace after any value
+
+    /** The state after reading `c` in `state` */
+    def next(state: Int, c: Char): Int = state match {
+      case NameStart =>
+        if (CharacterClasses.tchar(c)) Name
+        else if (CharacterClasses.WSP(c)) NameStart
+        else Illegal
+      case Name =>
+        if (CharacterClasses.tchar(c)) Name
+        else if (c == '=') ValueStart
+        else separator(c, AfterName)
+      case AfterName =>
+        if (c == '=') ValueStart
+        else separator(c, AfterName)
+      case ValueStart =>
+        if (CharacterClasses.tchar(c)) Token
+        else if (c == '"') Quoted
+        else if (CharacterClasses.WSP(c)) ValueStart
+        else Illegal
+      case Token =>
+        if (CharacterClasses.tchar(c)) Token
+        else separator(c, AfterValue)
+      case Quoted =>
+        if (c == '"') AfterValue
+        else if (c == '\\') QuotedPair
+        else if (isQuotable(c)) Quoted
+        else Illegal
+      case QuotedPair => if (isQuotable(c)) Quoted else Illegal
+      case AfterValue => separator(c, AfterValue)
+    }
+
+    private def separator(c: Char, whitespaceState: Int): Int =
+      if (c == ';') NameStart
+      else if (c == '\r') End
+      else if (CharacterClasses.WSP(c)) whitespaceState
+      else Illegal
+
+    // What can follow a backslash. Apart from `"` and `\`, which `Quoted` handles first, this is qdtext as well.
+    private def isQuotable(c: Char): Boolean = c == '\t' || (c >= ' ' && c <= '~') || c >= '\u0080'
+  }
 
   type CompletionHandling = () => Option[ErrorOutput]
   val CompletionOk: CompletionHandling = () => None
