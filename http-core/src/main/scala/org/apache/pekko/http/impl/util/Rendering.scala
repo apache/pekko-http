@@ -276,17 +276,22 @@ private[http] object Rendering {
    * can truncate the value in a consumer that treats it as a C string. The other control characters except HTAB, and
    * DEL, are not legal in a field value either (RFC 9110, section 5.5), and a recipient may reject the message for
    * them, as the parser of this library does.
-   * Takes an `Int` so that both the `Char` and the `Byte` based renderings can pass their element in directly; a byte
-   * above 0x7F arrives as a negative value and is legal (`obs-text`).
+   * Takes an `Int` so that both `Char` and signed `Byte` values can be passed in directly, and inspects the low 8 bits
+   * (`ch & 0xFF`) that the byte-based renderings actually write to the wire: bytes above 0x7F remain legal (`obs-text`),
+   * while a `Char` above 0xFF whose low byte truncates to a control character or DEL (e.g. `\u010d` -> CR) is rejected.
    */
-  def isIllegalHeaderChar(ch: Int): Boolean = (ch >= 0 && ch < 0x20 && ch != '\t') || ch == 0x7F
+  def isIllegalHeaderChar(ch: Int): Boolean = {
+    val b = ch & 0xFF
+    (b < 0x20 && b != '\t') || b == 0x7F
+  }
 
   /** A field name is a token (RFC 9110, section 5.1) */
-  def isLegalHeaderName(name: String): Boolean = name.nonEmpty && CharacterClasses.tchar.matchesAll(name)
+  def isLegalHeaderName(name: String): Boolean =
+    (name ne null) && name.nonEmpty && CharacterClasses.tchar.matchesAll(name)
 
   def illegalHeaderNameMessage(name: String): String =
     "Invalid outgoing header was discarded. Illegal header name: " +
-    LogByteStringTools.printByteString(ByteString(name))
+    (if (name eq null) "<null>" else LogByteStringTools.printByteString(ByteString(name)))
 
   // US-ASCII printable chars except for '"' and escape chars '\' and (for faulty clients) '%'
   // https://tools.ietf.org/html/rfc6266#appendix-D

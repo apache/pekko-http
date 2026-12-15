@@ -792,6 +792,29 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "dropping a chunk extension with a control character, DEL, or a character whose low byte is illegal" in
+      new TestSetup() {
+        Seq("ok\u0001bad", "ok\u007fbad", "ok\u010d\u010aSet-Cookie: injected=1").foreach { extension =>
+          HttpResponse(entity = Chunked(
+            ContentTypes.`text/plain(UTF-8)`,
+            source(
+              Chunk(ByteString("body123"), extension),
+              LastChunk))) should renderTo {
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Transfer-Encoding: chunked
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |7
+              |body123
+              |0
+              |
+              |"""
+          }
+        }
+      }
+
       "with one chunk and and extra LastChunks at the end (which should be ignored)" in new TestSetup() {
         HttpResponse(entity = Chunked(
           ContentTypes.`text/plain(UTF-8)`,
