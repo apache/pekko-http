@@ -829,6 +829,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false, false)
       }
 
+      "a chunk size that only passes Int.MaxValue with the bytes before the chunk" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
+
+        // The chunk line and the CRLF after the data leave 4 bytes of room for this size. In one buffer with the
+        // request head the end index of the chunk would be past Int.MaxValue, but the chunk fits once the head is
+        // dropped: it is not rejected for its size, and the parser waits for the rest of it.
+        Seq(prep(start) + "7ffffff0\r\nabc") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo(
+            "Entity stream truncation. The HTTP parser was receiving an entity when the underlying connection was " +
+            "closed unexpectedly."))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "too many chunks" in new Test {
         override def parserSettings: ParserSettings =
           super.parserSettings.withMaxChunkCount(5)
