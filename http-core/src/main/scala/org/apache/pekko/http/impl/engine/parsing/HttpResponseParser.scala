@@ -202,7 +202,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
       if (handleInformationalResponses) {
         if (statusCode == StatusCodes.Continue)
           contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
-        return startNewMessage(input, bodyStart)
+        return startNextMessage(input, bodyStart)
       }
       // A specialized upgrade parser can opt in to selected interim responses without accepting body framing.
       if (clh.isEmpty && !isChunked && ignoreBodylessInformationalResponse(statusCode, protocol))
