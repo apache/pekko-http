@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -267,6 +268,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (malformedRequestStreamIds.remove(streamId)) retireRequestStream(streamId, ErrorCode.PROTOCOL_ERROR)
     else retireAbandonedRequestStream(streamId)
   }
+
+  /**
+   * Called on a server when the response of a request has ended while its entity is still open for the application.
+   * To be answered with a call to `requestEntitySubscriptionTimedOut` for that stream once the time in which the
+   * application has to start reading the entity is over. Not scheduling anything keeps the entity open for good.
+   */
+  protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Unit = ()
+
+  /**
+   * The response of the request has been sent for `timeout`, and the stream is still open for the request entity. If
+   * the application has not started to read the entity by now it is taken not to be interested in it - an early
+   * response, which RFC 9113, section 8.1 lets a server follow up with a NO_ERROR reset. The entity is failed for a
+   * late reader, and the stream is closed like one whose entity was cancelled. Without this the stream of a request
+   * that is answered without its entity being read or discarded would stay open, and count against
+   * `max-concurrent-streams`, for as long as the connection lives.
+   *
+   * An entity that the application is reading is left alone, however slowly it is read.
+   */
+  def requestEntitySubscriptionTimedOut(streamId: Int, timeout: FiniteDuration): Unit =
+    streamStates.getOrNull(streamId) match {
+      case HalfClosedLocal(buffer) if isServer && buffer.failIfUnsubscribed(timeout) =>
+        debug(s"Request entity of stream [$streamId] was not subscribed to within $timeout after its response ended")
+        retireRequestStream(streamId, ErrorCode.NO_ERROR)
+      case _ => // closed in the meantime, or the entity is being read
+    }
 
   /**
    * Whether `state` is that of a request whose response has been sent completely while the application has given up
@@ -734,7 +760,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
-      HalfClosedLocal(buffer)
+      buffer.responseEnded()
     override def handleOutgoingEnded(): StreamState = Closed
 
     override def incrementWindow(delta: Int): StreamState = copy(extraInitialWindow = extraInitialWindow + delta)
@@ -1042,7 +1068,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
   case class Open(buffer: IncomingStreamBuffer, outStream: OutStream)
       extends ReceivingDataWithBuffer(HalfClosedRemoteSendingData(outStream)) with Sending {
-    override def handleOutgoingEnded(): StreamState = HalfClosedLocal(buffer)
+    override def handleOutgoingEnded(): StreamState = buffer.responseEnded()
 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState = {
       val nextState = super.onRstStreamFrame(rstStreamFrame)
@@ -1141,6 +1167,22 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     /** Whether the application cancelled the request entity while the stream was kept for the response. */
     def abandonedByApplication: Boolean = abandoned
+
+    /** The state after our side of the stream has ended while the peer's side is still open or unread. */
+    def responseEnded(): StreamState = {
+      if (isServer && !abandoned && !outlet.isClosed) scheduleRequestEntitySubscriptionTimeout(streamId)
+      HalfClosedLocal(this)
+    }
+
+    /**
+     * Fails the entity for whoever subscribes to it later if nobody has subscribed to it so far, and reports whether
+     * it did. `timeout` is only used for the message of that failure.
+     */
+    def failIfUnsubscribed(timeout: FiniteDuration): Boolean =
+      !outlet.isClosed && {
+        outlet.timeout(timeout)
+        outlet.isClosed
+      }
 
     def onPull(): Unit = incomingStreamPulled(streamId)
     override def onDownstreamFinish(cause: Throwable): Unit = {

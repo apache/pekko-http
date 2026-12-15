@@ -30,8 +30,9 @@ import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
-import pekko.stream.OverflowStrategy
-import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source, SourceQueueWithComplete, Tcp }
+import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy, StreamSubscriptionTimeoutTerminationMode }
+import pekko.stream.impl.SubscriptionTimeoutException
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, SourceQueueWithComplete, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -2067,6 +2068,58 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
             user.emitResponse(TheStreamId, HttpResponse(entity = "too late"))
             nextFramesShouldBelongToNextRequest()
+          })
+        "end the request with NO_ERROR if its entity is not subscribed to in time after the response was sent"
+          .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+            // a `def`: it is read while the setup is being constructed
+            private def subscriptionTimeout = 200.millis.dilated
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(minCollectStrictEntityBytes))
+            override def modifyServer(
+                server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) =
+              server.addAttributes(Attributes(ActorAttributes.StreamSubscriptionTimeout(
+                subscriptionTimeout, StreamSubscriptionTimeoutTerminationMode.cancel)))
+
+            val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",
+              protocol = HttpProtocols.`HTTP/2.0`)
+            network.sendRequestHEADERS(1, request, endStream = false)
+            network.sendDATA(1, endStream = false, ByteString("abcdef"))
+            network.pollForWindowUpdates(100.millis)
+
+            // the application answers without reading or discarding the request entity
+            val entity = user.expectRequest().entity
+            user.emitResponse(1, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true) should contain(":status" -> "204")
+
+            // RFC 9113, section 8.1: nobody is going to read the rest of the request
+            network.expectRST_STREAM(1, ErrorCode.NO_ERROR)
+
+            // too late: the entity is gone
+            entity.dataBytes.runWith(Sink.ignore).failed.futureValue shouldBe a[SubscriptionTimeoutException]
+          })
+        "keep a request whose entity is being read after the response was sent"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // a `def`: it is read while the setup is being constructed
+            private def subscriptionTimeout = 200.millis.dilated
+            override def modifyServer(
+                server: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator]) =
+              server.addAttributes(Attributes(ActorAttributes.StreamSubscriptionTimeout(
+                subscriptionTimeout, StreamSubscriptionTimeoutTerminationMode.cancel)))
+
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+            network.pollForWindowUpdates(10.millis)
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
+              ":status" -> "204")
+
+            // the timeout passes without a reset, and the rest of the request still reaches the application
+            network.expectNoBytes(subscriptionTimeout * 2)
+            network.sendDATA(TheStreamId, endStream = true, ByteString("ghijkl"))
+            entityDataIn.expectBytes(ByteString("ghijkl"))
+            entityDataIn.expectComplete()
           })
         "send RST_STREAM with NO_ERROR if entity stream is canceled after the complete response was sent"
           .inAssertAllStagesStopped(new WaitingForRequestData {
