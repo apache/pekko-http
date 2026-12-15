@@ -161,6 +161,98 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "not upgrade a request whose Content-Length body arrives after the headers, and handle it as HTTP/1.1" in {
+      val handlerStarted = Promise[Unit]()
+      val receivedBody = Promise[ByteString]()
+      val binding = Http2().bindAndHandleAsync(
+        request => {
+          handlerStarted.trySuccess(())
+          request.entity.toStrict(5.seconds).map { entity =>
+            receivedBody.trySuccess(entity.data)
+            HttpResponse(entity = "handled")
+          }(system.dispatcher)
+        },
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext()).awaitResult(5.seconds)
+
+      val outgoing = TestPublisher.probe[ByteString]()
+      val frameProbe = Http2FrameProbe()
+      try {
+        val body = Http2Protocol.ClientConnectionPreface ++
+          FrameRenderer.render(SettingsFrame(Seq(Setting(SETTINGS_ENABLE_PUSH, 0))))
+        val requestHeaders = ByteString(s"POST /upgrade HTTP/1.1\r\nHost: localhost\r\nUpgrade: h2c\r\n" +
+          s"HTTP2-Settings: ${encode(Nil)}\r\nConnection: Upgrade, HTTP2-Settings\r\n" +
+          s"Content-Length: ${body.length}\r\n\r\n")
+
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          outgoing.sendNext(requestHeaders)
+          // Wait until the handler has been invoked with the streamed (HttpEntity.Default) entity before sending body.
+          handlerStarted.future.awaitResult(5.seconds)
+          outgoing.sendNext(body)
+
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 200 OK")
+          (headers should not).include("Upgrade: h2c")
+          frameProbe.plainDataProbe.expectBytes(ByteString("handled"))
+          receivedBody.future.awaitResult(5.seconds) shouldEqual body
+          frameProbe.plainDataProbe.expectNoBytes(100.millis)
+        } finally frameProbe.plainDataProbe.cancel()
+      } finally binding.terminate(1.second).awaitResult(5.seconds)
+    }
+
+    "upgrade a POST request with Content-Length: 0" in {
+      val receivedRequest = Promise[HttpRequest]()
+      val applicationResponse = Promise[HttpResponse]()
+      val binding = Http2().bindAndHandleAsync(
+        request => {
+          receivedRequest.trySuccess(request)
+          applicationResponse.future
+        },
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext()).awaitResult(5.seconds)
+
+      val outgoing = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+      }
+      try {
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          val request = Seq(
+            "POST /upgrade HTTP/1.1",
+            "Host: localhost",
+            "Upgrade: h2c",
+            s"HTTP2-Settings: ${encode(Nil)}",
+            "Connection: Upgrade, HTTP2-Settings",
+            "Content-Length: 0",
+            "",
+            "").mkString("\r\n")
+          network.sendBytes(ByteString(request))
+          expectSwitchingProtocols(network)
+
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++
+            FrameRenderer.render(SettingsFrame(Seq(Setting(SETTINGS_ENABLE_PUSH, 0)))))
+          network.expectSETTINGS()
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          receivedRequest.future.awaitResult(5.seconds).method shouldBe HttpMethods.POST
+          applicationResponse.success(HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
+        } finally network.plainDataProbe.cancel()
+      } finally binding.terminate(1.second).awaitResult(5.seconds)
+    }
+
     def testWith(settings: String) = {
       val upgradeRequest =
         Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
