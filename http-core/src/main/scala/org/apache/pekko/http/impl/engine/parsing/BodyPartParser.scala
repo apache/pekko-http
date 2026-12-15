@@ -211,17 +211,16 @@ private[http] final class BodyPartParser(
 
           case EmptyHeader => parseEntity(headers.toList, contentType)(input, lineEnd)
 
+          case _ if headerCount >= maxHeaderCount => failMaxHeaderCount()
+
           case h: `Content-Type` =>
             if (cth.isEmpty) parseHeaderLines(input, lineEnd, headers, headerCount + 1, Some(h))
             else if (cth.get != h) fail("multipart part must not contain more than one Content-Type header")
             // a repeated identical header is dropped, but it still counts towards maxHeaderCount
-            else if (headerCount < maxHeaderCount) parseHeaderLines(input, lineEnd, headers, headerCount + 1, cth)
-            else failMaxHeaderCount()
+            else parseHeaderLines(input, lineEnd, headers, headerCount + 1, cth)
 
-          case h if headerCount < maxHeaderCount =>
+          case h =>
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, cth)
-
-          case _ => failMaxHeaderCount()
         }
       }
 
