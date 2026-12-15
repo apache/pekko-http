@@ -422,6 +422,13 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "message chunk when max-chunk-ext-length is Int.MaxValue" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(Int.MaxValue)
+        Seq(prep(start) + "3\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`, source(Chunk(ByteString("abc")), LastChunk)))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "message end" in new Test {
         Seq(
           prep(start),

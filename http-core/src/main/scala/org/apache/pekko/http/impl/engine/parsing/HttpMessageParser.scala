@@ -373,7 +373,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     // The size and the whitespace after it are bounded like the chunk extension is: leading zeros and trailing
     // whitespace change neither `size` nor the parser state, so without a length limit a chunk size line that never
     // ends would be buffered and rescanned without limit. 16 hex digits already cover more than any size accepted.
-    val maxSizeLength = 16 + settings.maxChunkExtLength
+    val maxSizeLength: Long = 16L + settings.maxChunkExtLength
     @tailrec def parseSize(cursor: Int, size: Long, sawWhitespace: Boolean): StateResult =
       if (cursor - offset > maxSizeLength)
         failEntityStream(s"HTTP chunk size length exceeds the limit of $maxSizeLength characters")
