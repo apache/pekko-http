@@ -353,8 +353,15 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     // digits is not: without this a chunk size such as `5 0` would be read here as 0x50 = 80 bytes while a proxy that
     // stops at the space reads 5, a request-smuggling discrepancy. Once whitespace is seen only more whitespace or a
     // terminator may follow; a further hex digit falls through to the illegal-character case.
+    //
+    // The size and the whitespace after it are bounded like the chunk extension is: leading zeros and trailing
+    // whitespace change neither `size` nor the parser state, so without a length limit a chunk size line that never
+    // ends would be buffered and rescanned without limit. 16 hex digits already cover more than any size accepted.
+    val maxSizeLength: Long = 16L + settings.maxChunkExtLength
     @tailrec def parseSize(cursor: Int, size: Long, sawWhitespace: Boolean): StateResult =
-      if (size <= Int.MaxValue) {
+      if (cursor - offset > maxSizeLength)
+        failEntityStream(s"HTTP chunk size length exceeds the limit of $maxSizeLength characters")
+      else if (size <= Int.MaxValue) {
         byteChar(input, cursor) match {
           case c if CharacterClasses.HEXDIG(c) && !sawWhitespace =>
             parseSize(cursor + 1, size * 16 + CharUtils.hexValue(c), sawWhitespace = false)
