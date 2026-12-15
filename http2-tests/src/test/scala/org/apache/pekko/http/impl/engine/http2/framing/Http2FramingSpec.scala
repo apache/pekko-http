@@ -481,6 +481,28 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
           xxxxxxxx=2   # error code = 0x2 = INTERNAL_ERROR
          """ should parseTo(RstStreamFrame(0x23, ErrorCode.INTERNAL_ERROR))
     }
+    "RST_STREAM and GOAWAY frames with an error code that has no name" should {
+      // RFC 9113, section 7: unknown or unsupported error codes must not trigger any special behavior. The code is
+      // 32 bits wide, the last two values have the high bit set.
+      Seq(0xE, 0x1234, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF).foreach { code =>
+        val codeBytes = ByteString((code >>> 24).toByte, (code >>> 16).toByte, (code >>> 8).toByte, code.toByte)
+
+        f"be parsed with their error code kept: 0x$code%08x" in {
+          val rst = FrameRenderer.renderFrame(Http2Protocol.FrameType.RST_STREAM, Http2Protocol.Flags.NO_FLAGS, 1,
+            codeBytes)
+          val goAway = FrameRenderer.renderFrame(Http2Protocol.FrameType.GOAWAY, Http2Protocol.Flags.NO_FLAGS, 0,
+            ByteString(0, 0, 0, 1) ++ codeBytes)
+
+          val events = parseToEvents(Seq(rst ++ goAway))
+          events.collect {
+            case RstStreamFrame(1, errorCode) => errorCode.id
+            case GoAwayFrame(1, errorCode, _) => errorCode.id
+          } shouldEqual Seq(code, code)
+          // the code is written back unchanged
+          renderToByteString(events) shouldEqual rst ++ goAway
+        }
+      }
+    }
     "PRIORITY_FRAME" in {
       b"""xxxxxxxx
           xxxxxxxx

@@ -356,8 +356,11 @@ private[http] object Http2Protocol {
     // make sure that lookup works and `All` ordering isn't broken
     All.foreach(f => require(f == byId(f.id), s"ErrorCode $f with id ${f.id} must be found"))
 
+    // An error code is an unsigned 32-bit value on the wire, so one with the high bit set arrives here as a negative
+    // `Int`. RFC 9113, section 7: unknown error codes must not trigger any special behavior, so it is kept as an
+    // `Unknown` code like any other value that has no name.
     def byId(id: Int): ErrorCode =
-      if (id < All.size) All(id) else Unknown(id)
+      if (id >= 0 && id < All.size) All(id) else Unknown(id)
   }
 
   /**
