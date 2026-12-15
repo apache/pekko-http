@@ -115,6 +115,17 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         parser.onPull() shouldEqual MessageEnd
       }
 
+      "a final response after a buffer of many interim responses without overflowing the stack" in new Test {
+        // every interim response used to add the stack frames of its own parse to those of the ones before it
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        val interim = "HTTP/1.1 100 Continue\r\n\r\n" * 50000
+        val start = parser.parseBytes(ByteString(interim + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+          .asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual OK
+        parser.onPull() shouldEqual MessageEnd
+      }
+
       "an empty 205 response without framing headers immediately" in new Test {
         "HTTP/1.1 205 Reset Content\n\n" should parseTo(GET, HttpResponse(ResetContent))
       }

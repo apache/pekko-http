@@ -147,6 +147,17 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     catch { case NotEnoughDataException => continue(input, offset)(startNewMessage) }
   }
 
+  /**
+   * Goes on to the message that follows the one just read from `input`.
+   *
+   * Handing the step back to the loop in `parseBytes`, rather than calling `startNewMessage` from here, keeps the
+   * stack depth independent of the number of messages in `input`. Called directly, every message adds the frames of
+   * its own parse to those of the ones before it, and a peer that fills one buffer with enough small messages -
+   * pipelined requests, or interim responses - overflows the stack.
+   */
+  protected final def startNextMessage(input: ByteString, offset: Int): StateResult =
+    Trampoline(_ => startNewMessage(input, offset))
+
   protected final def parseProtocol(input: ByteString, cursor: Int): Int = {
     def c(ix: Int) = byteChar(input, cursor + ix)
     if (c(0) == 'H' && c(1) == 'T' && c(2) == 'T' && c(3) == 'P' && c(4) == '/' && c(5) == '1' && c(6) == '.') {
@@ -281,7 +292,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         emit(MessageEnd)
         setCompletionHandling(CompletionOk)
         if (isLastMessage) terminate()
-        else startNewMessage(input, offset)
+        else startNextMessage(input, offset)
       }
     } else continue(input, bodyStart)(parseFixedLengthBody(remainingBodyBytes, isLastMessage))
   }
@@ -307,7 +318,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             emit(MessageEnd)
             setCompletionHandling(CompletionOk)
             if (isLastMessage) terminate()
-            else startNewMessage(input, lineEnd)
+            else startNextMessage(input, lineEnd)
           case header if headerCount < settings.maxHeaderCount =>
             parseTrailer(extension, lineEnd, header :: headers, headerCount + 1)
           case _ => failEntityStream(
