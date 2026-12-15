@@ -503,6 +503,16 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "show an error code that has no name as an unsigned value" in {
+      ErrorCode.byId(0xE).toString shouldEqual "Unknown(14)"
+      ErrorCode.byId(0x80000000).toString shouldEqual "Unknown(2147483648)"
+      ErrorCode.byId(0xFFFFFFFF).toString shouldEqual "Unknown(4294967295)"
+    }
+    "not find a frame type for an id outside of the known range" in {
+      Http2Protocol.FrameType.byId(-1).isEmpty shouldBe true
+      Http2Protocol.FrameType.byId(0xA).isEmpty shouldBe true
+      Http2Protocol.FrameType.byId(0xFF).isEmpty shouldBe true
+    }
     "PRIORITY_FRAME" in {
       b"""xxxxxxxx
           xxxxxxxx

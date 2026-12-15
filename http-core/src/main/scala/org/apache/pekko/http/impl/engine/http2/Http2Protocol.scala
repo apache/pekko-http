@@ -140,7 +140,7 @@ private[http] object Http2Protocol {
     All.foreach(f => require(OptionVal.Some(f) == byId(f.id), s"FrameType $f with id ${f.id} must be found"))
 
     def byId(id: Int): OptionVal[FrameType] =
-      if (id < All.size) OptionVal.Some(All(id)) else OptionVal.None
+      if (id >= 0 && id < All.size) OptionVal.Some(All(id)) else OptionVal.None
   }
 
   sealed abstract class SettingIdentifier(val id: Int) extends Product
@@ -334,7 +334,10 @@ private[http] object Http2Protocol {
      */
     case object HTTP_1_1_REQUIRED extends ErrorCode(0xD)
 
-    case class Unknown private[ErrorCode] (override val id: Int) extends ErrorCode(id)
+    case class Unknown private[ErrorCode] (override val id: Int) extends ErrorCode(id) {
+      // the code is an unsigned 32-bit value, show it as such in logs and exception messages
+      override def toString: String = s"Unknown(${Integer.toUnsignedString(id)})"
+    }
 
     val All =
       Array( // must start with id = 0 and don't have holes between ids
