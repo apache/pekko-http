@@ -123,9 +123,9 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         parser.parseBytes(ByteString(prep("HTTP/1.1 205 Reset Content\nTransfer-Encoding: chunked\n\n"))) shouldEqual
         NeedMoreData
         parser.parseBytes(ByteString("0")) shouldEqual NeedMoreData
-        // the last-chunk line ends with CRLF whatever the line ends of the header section
+        // the lines of the chunked coding end with CRLF whatever the line ends of the header section
         parser.parseBytes(ByteString("\r\n")) shouldEqual NeedMoreData
-        val start = parser.parseBytes(ByteString(newLine)).asInstanceOf[ResponseStart]
+        val start = parser.parseBytes(ByteString("\r\n")).asInstanceOf[ResponseStart]
         start.statusCode shouldEqual ResetContent
         start.createEntity shouldEqual StrictEntityCreator(HttpEntity.Empty)
         parser.onPull() shouldEqual MessageEnd
@@ -462,11 +462,11 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           |Trailer: ${field.name}
           |
           |""")
-        // Chunk sizes use CRLF; header and trailer fields use the suite's line ending.
-        val beforeEmptyLine = responseStart + crlf("0\n") + prep(s"${field.name}: ${field.value}\n")
+        // The chunked coding, trailer fields included, uses CRLF; header fields use the suite's line ending.
+        val beforeEmptyLine = responseStart + crlf(s"0\n${field.name}: ${field.value}\n")
 
         val parsed = collectBlocking(
-          Source(List(beforeEmptyLine, newLine))
+          Source(List(beforeEmptyLine, "\r\n"))
             .map(input => SessionBytes(TLSPlacebo.dummySession, ByteString(input)))
             .via(newParserStage())
             .filterNot(_ == NeedNextRequestMethod))
@@ -498,7 +498,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           |Trailer: X-Menu-Order, X-Menu-Note
           |
           |""")
-        val input = head + crlf("4\nmenu\n0\n") + prep("""X-Menu-Order: starter
+        val input = head + crlf("""4
+          |menu
+          |0
+          |X-Menu-Order: starter
           |X-Menu-Note: seasonal
           |X-Menu-Order: dessert
           |
@@ -522,7 +525,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         Seq(
           prep(start),
           crlf("""000;nice=true
-            |""") + prep("""Foo: pip
+            |Foo: pip
             | apo
             |Bar: xyz
             |
@@ -550,6 +553,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         Seq(prep(start), "3;a\rb\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
           Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
           Left(EntityStreamError(ErrorInfo("Illegal character '\\r' in chunk extension"))))
+      }
+
+      "reject a chunked body that ends in a bare LF" in new Test {
+        Seq(prep(start), "0\r\n\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+      }
+
+      "reject a trailer field line ending in a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n\r\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
       }
 
       "a response configured to override a built-in media type" in new Test {
