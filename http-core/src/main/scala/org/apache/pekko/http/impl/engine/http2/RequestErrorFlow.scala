@@ -18,7 +18,7 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.RequestParsing.ParseRequestResult
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
-import pekko.stream.scaladsl.BidiFlow
+import pekko.stream.scaladsl.{ BidiFlow, Sink }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 
@@ -82,8 +82,10 @@ private[http2] final class RequestErrorFlow
                 streamId)
             case RequestParsing.RefusedRequest(status, info, streamId, entity) =>
               // The request is well-formed, so its response is not marked as the one for a malformed request and
-              // the stream is not reset with PROTOCOL_ERROR. As above, the entity is drained instead.
-              val _ = entity.discardBytes(subFusingMaterializer)
+              // the stream is not reset with PROTOCOL_ERROR. Nobody wants the entity either: once it is cancelled, the
+              // stream handling ends the request with NO_ERROR after the response if the peer is still sending it
+              // (RFC 9113, 8.1).
+              entity.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer)
               respondWithoutDispatch(HttpResponse(status, entity = info.summary), streamId)
           }
         }

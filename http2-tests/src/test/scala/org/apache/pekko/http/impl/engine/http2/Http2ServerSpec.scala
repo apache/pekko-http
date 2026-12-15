@@ -136,7 +136,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap should contain(":status" -> "414")
           network.expectDATAFrame(3)._1 shouldBe true
         })
-      "without resetting the stream if the request is still open, draining its body instead"
+      "and then end the request with NO_ERROR if it is still open"
         .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings =
             super.settings.mapParserSettings(_.withMaxUriLength(16))
@@ -151,13 +151,11 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDATA(1, endStream = true,
             ByteString("URI length exceeds the configured limit of 16 characters"))
 
-          // The request is well-formed, so there is no RST_STREAM(PROTOCOL_ERROR) as after the 400 for a malformed
-          // one. A PING is answered ahead of other frames, so its ACK directly after the response shows that.
-          val pingData = ByteString("12345678")
-          network.sendFrame(PingFrame(ack = false, pingData))
-          network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+          // The request is well-formed, so the code is not PROTOCOL_ERROR as after the 400 for a malformed one. The
+          // peer is asked to stop sending a body that nobody is going to read.
+          network.expectRST_STREAM(1, ErrorCode.NO_ERROR)
 
-          // the rest of the request is accepted and discarded, so its connection-level credit comes back, and the
+          // what the peer sent before it saw that is discarded, so its connection-level credit comes back, and the
           // connection keeps serving
           network.sendDATA(1, endStream = true, ByteString("late"))
           network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0,
