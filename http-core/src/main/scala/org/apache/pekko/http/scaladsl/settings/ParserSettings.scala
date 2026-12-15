@@ -74,7 +74,7 @@ abstract class ParserSettings private[pekko] () extends pekko.http.javadsl.setti
    *
    * @since 2.1.0
    */
-  def strictLineParsing: Boolean
+  def strictLineParsing: Boolean = true
 
   /* Java APIs */
   override def getCookieParsingMode: js.ParserSettings.CookieParsingMode = this.cookieParsingMode

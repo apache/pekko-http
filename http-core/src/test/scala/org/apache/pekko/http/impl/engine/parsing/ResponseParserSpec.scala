@@ -608,6 +608,11 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       Seq("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") should rawMultiParseTo(HttpResponse())
     }
 
+    "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("HTTP/1.1 200 OK\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+    }
+
     "accept bare LF line ends in the status line and header section when `strict-line-parsing = off`" in new Test {
       override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
       Seq("HTTP/1.1 200 OK\nContent-Length: 0\n\n") should rawMultiParseTo(HttpResponse())
@@ -647,6 +652,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           response <- Seq(
             "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n",
             "HTTP/1.1 200 OK\r\nX-Test: a\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Test: a\n b\r\nContent-Length: 0\r\n\r\n", // line break of a folded value
             "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
         } Seq(response) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
           ErrorInfo("Illegal line end in header section, CRLF is required"))))

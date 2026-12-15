@@ -60,11 +60,134 @@ private[pekko] final case class ParserSettingsImpl(
     includeTlsSessionInfoHeader: Boolean,
     includeSslSessionAttribute: Boolean,
     modeledHeaderParsing: Boolean,
-    strictLineParsing: Boolean,
     customMethods: String => Option[HttpMethod],
     customStatusCodes: Int => Option[StatusCode],
-    customMediaTypes: MediaTypes.FindCustom)
+    customMediaTypes: MediaTypes.FindCustom,
+    override val strictLineParsing: Boolean)
     extends pekko.http.scaladsl.settings.ParserSettings {
+
+  // `strictLineParsing` was added in 2.1.0, as the last parameter. The constructor, `copy` and (in the companion)
+  // `apply` without it preserve the descriptors that code compiled against 2.0.x uses.
+  def this(
+      maxUriLength: Int,
+      maxMethodLength: Int,
+      maxResponseReasonLength: Int,
+      maxHeaderNameLength: Int,
+      maxHeaderValueLength: Int,
+      maxHeaderCount: Int,
+      maxContentLengthSetting: Option[Long],
+      maxToStrictBytes: Long,
+      maxChunkExtLength: Int,
+      maxChunkSize: Int,
+      maxChunkCount: Int,
+      maxPartCount: Int,
+      maxCommentParsingDepth: Int,
+      uriParsingMode: Uri.ParsingMode,
+      cookieParsingMode: CookieParsingMode,
+      illegalHeaderWarnings: Boolean,
+      ignoreIllegalHeaderFor: Set[String],
+      errorLoggingVerbosity: ErrorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode: IllegalResponseHeaderNameProcessingMode,
+      illegalResponseHeaderValueProcessingMode: IllegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode: ConflictingContentTypeHeaderProcessingMode,
+      headerValueCacheLimits: Map[String, Int],
+      includeTlsSessionInfoHeader: Boolean,
+      includeSslSessionAttribute: Boolean,
+      modeledHeaderParsing: Boolean,
+      customMethods: String => Option[HttpMethod],
+      customStatusCodes: Int => Option[StatusCode],
+      customMediaTypes: MediaTypes.FindCustom) =
+    this(
+      maxUriLength, maxMethodLength, maxResponseReasonLength, maxHeaderNameLength, maxHeaderValueLength,
+      maxHeaderCount, maxContentLengthSetting, maxToStrictBytes, maxChunkExtLength, maxChunkSize,
+      maxChunkCount, maxPartCount, maxCommentParsingDepth, uriParsingMode, cookieParsingMode,
+      illegalHeaderWarnings, ignoreIllegalHeaderFor, errorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
+      includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
+      ParserSettingsImpl.DefaultStrictLineParsing)
+
+  def copy(
+      maxUriLength: Int,
+      maxMethodLength: Int,
+      maxResponseReasonLength: Int,
+      maxHeaderNameLength: Int,
+      maxHeaderValueLength: Int,
+      maxHeaderCount: Int,
+      maxContentLengthSetting: Option[Long],
+      maxToStrictBytes: Long,
+      maxChunkExtLength: Int,
+      maxChunkSize: Int,
+      maxChunkCount: Int,
+      maxPartCount: Int,
+      maxCommentParsingDepth: Int,
+      uriParsingMode: Uri.ParsingMode,
+      cookieParsingMode: CookieParsingMode,
+      illegalHeaderWarnings: Boolean,
+      ignoreIllegalHeaderFor: Set[String],
+      errorLoggingVerbosity: ErrorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode: IllegalResponseHeaderNameProcessingMode,
+      illegalResponseHeaderValueProcessingMode: IllegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode: ConflictingContentTypeHeaderProcessingMode,
+      headerValueCacheLimits: Map[String, Int],
+      includeTlsSessionInfoHeader: Boolean,
+      includeSslSessionAttribute: Boolean,
+      modeledHeaderParsing: Boolean,
+      customMethods: String => Option[HttpMethod],
+      customStatusCodes: Int => Option[StatusCode],
+      customMediaTypes: MediaTypes.FindCustom): ParserSettingsImpl =
+    new ParserSettingsImpl(
+      maxUriLength, maxMethodLength, maxResponseReasonLength, maxHeaderNameLength, maxHeaderValueLength,
+      maxHeaderCount, maxContentLengthSetting, maxToStrictBytes, maxChunkExtLength, maxChunkSize,
+      maxChunkCount, maxPartCount, maxCommentParsingDepth, uriParsingMode, cookieParsingMode,
+      illegalHeaderWarnings, ignoreIllegalHeaderFor, errorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
+      includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
+      strictLineParsing)
+
+  def copy(
+      maxUriLength: Int = this.maxUriLength,
+      maxMethodLength: Int = this.maxMethodLength,
+      maxResponseReasonLength: Int = this.maxResponseReasonLength,
+      maxHeaderNameLength: Int = this.maxHeaderNameLength,
+      maxHeaderValueLength: Int = this.maxHeaderValueLength,
+      maxHeaderCount: Int = this.maxHeaderCount,
+      maxContentLengthSetting: Option[Long] = this.maxContentLengthSetting,
+      maxToStrictBytes: Long = this.maxToStrictBytes,
+      maxChunkExtLength: Int = this.maxChunkExtLength,
+      maxChunkSize: Int = this.maxChunkSize,
+      maxChunkCount: Int = this.maxChunkCount,
+      maxPartCount: Int = this.maxPartCount,
+      maxCommentParsingDepth: Int = this.maxCommentParsingDepth,
+      uriParsingMode: Uri.ParsingMode = this.uriParsingMode,
+      cookieParsingMode: CookieParsingMode = this.cookieParsingMode,
+      illegalHeaderWarnings: Boolean = this.illegalHeaderWarnings,
+      ignoreIllegalHeaderFor: Set[String] = this.ignoreIllegalHeaderFor,
+      errorLoggingVerbosity: ErrorLoggingVerbosity = this.errorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode: IllegalResponseHeaderNameProcessingMode =
+        this.illegalResponseHeaderNameProcessingMode,
+      illegalResponseHeaderValueProcessingMode: IllegalResponseHeaderValueProcessingMode =
+        this.illegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode: ConflictingContentTypeHeaderProcessingMode =
+        this.conflictingContentTypeHeaderProcessingMode,
+      headerValueCacheLimits: Map[String, Int] = this.headerValueCacheLimits,
+      includeTlsSessionInfoHeader: Boolean = this.includeTlsSessionInfoHeader,
+      includeSslSessionAttribute: Boolean = this.includeSslSessionAttribute,
+      modeledHeaderParsing: Boolean = this.modeledHeaderParsing,
+      customMethods: String => Option[HttpMethod] = this.customMethods,
+      customStatusCodes: Int => Option[StatusCode] = this.customStatusCodes,
+      customMediaTypes: MediaTypes.FindCustom = this.customMediaTypes,
+      strictLineParsing: Boolean = this.strictLineParsing): ParserSettingsImpl =
+    new ParserSettingsImpl(
+      maxUriLength, maxMethodLength, maxResponseReasonLength, maxHeaderNameLength, maxHeaderValueLength,
+      maxHeaderCount, maxContentLengthSetting, maxToStrictBytes, maxChunkExtLength, maxChunkSize,
+      maxChunkCount, maxPartCount, maxCommentParsingDepth, uriParsingMode, cookieParsingMode,
+      illegalHeaderWarnings, ignoreIllegalHeaderFor, errorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
+      includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
+      strictLineParsing)
 
   require(maxUriLength > 0, "max-uri-length must be > 0")
   require(maxMethodLength > 0, "max-method-length must be > 0")
@@ -94,6 +217,49 @@ private[pekko] final case class ParserSettingsImpl(
 }
 
 object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pekko.http.parsing") {
+
+  /** What `strict-line-parsing` is in `reference.conf`, for the 2.0.x constructor and `apply` that do not take it. */
+  private[settings] final val DefaultStrictLineParsing = true
+
+  // Preserve the 2.0.x `apply` descriptor, see the class.
+  def apply(
+      maxUriLength: Int,
+      maxMethodLength: Int,
+      maxResponseReasonLength: Int,
+      maxHeaderNameLength: Int,
+      maxHeaderValueLength: Int,
+      maxHeaderCount: Int,
+      maxContentLengthSetting: Option[Long],
+      maxToStrictBytes: Long,
+      maxChunkExtLength: Int,
+      maxChunkSize: Int,
+      maxChunkCount: Int,
+      maxPartCount: Int,
+      maxCommentParsingDepth: Int,
+      uriParsingMode: Uri.ParsingMode,
+      cookieParsingMode: CookieParsingMode,
+      illegalHeaderWarnings: Boolean,
+      ignoreIllegalHeaderFor: Set[String],
+      errorLoggingVerbosity: ErrorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode: IllegalResponseHeaderNameProcessingMode,
+      illegalResponseHeaderValueProcessingMode: IllegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode: ConflictingContentTypeHeaderProcessingMode,
+      headerValueCacheLimits: Map[String, Int],
+      includeTlsSessionInfoHeader: Boolean,
+      includeSslSessionAttribute: Boolean,
+      modeledHeaderParsing: Boolean,
+      customMethods: String => Option[HttpMethod],
+      customStatusCodes: Int => Option[StatusCode],
+      customMediaTypes: MediaTypes.FindCustom): ParserSettingsImpl =
+    new ParserSettingsImpl(
+      maxUriLength, maxMethodLength, maxResponseReasonLength, maxHeaderNameLength, maxHeaderValueLength,
+      maxHeaderCount, maxContentLengthSetting, maxToStrictBytes, maxChunkExtLength, maxChunkSize,
+      maxChunkCount, maxPartCount, maxCommentParsingDepth, uriParsingMode, cookieParsingMode,
+      illegalHeaderWarnings, ignoreIllegalHeaderFor, errorLoggingVerbosity,
+      illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
+      conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
+      includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
+      DefaultStrictLineParsing)
 
   private val noCustomMethods: String => Option[HttpMethod] = ConstantFun.scalaAnyToNone
   private val noCustomStatusCodes: Int => Option[StatusCode] = ConstantFun.scalaAnyToNone
@@ -133,10 +299,10 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       c.getBoolean("tls-session-info-header"),
       c.getBoolean("ssl-session-attribute"),
       c.getBoolean("modeled-header-parsing"),
-      c.getBoolean("strict-line-parsing"),
       noCustomMethods,
       noCustomStatusCodes,
-      noCustomMediaTypes)
+      noCustomMediaTypes,
+      c.getBoolean("strict-line-parsing"))
   }
 
 }

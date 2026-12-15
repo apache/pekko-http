@@ -709,8 +709,11 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       closeAfterResponseCompletion shouldEqual Seq(false)
     }
 
-    "require CRLF line ends by default" in {
-      ParserSettings(system).strictLineParsing shouldEqual true
+    "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("GET / HTTP/1.1\r", "\nHost: x\r", "\nX-Test: a\r", "\n b\r", "\n\r", "\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a b"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
     }
 
     "accept bare LF line ends in the request line and header section when `strict-line-parsing = off`" in new Test {

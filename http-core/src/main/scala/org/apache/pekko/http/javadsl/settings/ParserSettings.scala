@@ -47,14 +47,6 @@ abstract class ParserSettings private[pekko] () extends BodyPartParser.Settings 
    */
   def getMaxPartCount: Int
   def getMaxContentLength: Long
-
-  /**
-   * Whether the lines of the HTTP/1 start-line and header section must end with CRLF. When `false`, a bare LF is
-   * accepted as a line end as well.
-   *
-   * @since 2.1.0
-   */
-  def getStrictLineParsing: Boolean
   def getMaxToStrictBytes: Long
   def getMaxChunkExtLength: Int
   def getMaxChunkSize: Int
@@ -76,6 +68,14 @@ abstract class ParserSettings private[pekko] () extends BodyPartParser.Settings 
   def getCustomStatusCodes: java.util.function.Function[Int, Optional[StatusCode]]
   def getCustomMediaTypes: pekko.japi.function.Function2[String, String, Optional[MediaType]]
   def getModeledHeaderParsing: Boolean
+
+  /**
+   * Whether the lines of the HTTP/1 start-line and header section must end with CRLF. When `false`, a bare LF is
+   * accepted as a line end as well.
+   *
+   * @since 2.1.0
+   */
+  def getStrictLineParsing: Boolean = self.strictLineParsing
 
   // ---
 
