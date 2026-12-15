@@ -320,8 +320,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
           case _ => None
         }
 
-      override protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Unit =
-        requestEntitySubscriptionTimeout.foreach(scheduleOnce(RequestEntitySubscriptionTimeout(streamId), _))
+      override protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Boolean =
+        requestEntitySubscriptionTimeout match {
+          case Some(timeout) =>
+            scheduleOnce(RequestEntitySubscriptionTimeout(streamId), timeout)
+            true
+          case None => false
+        }
+
+      override protected def cancelRequestEntitySubscriptionTimeout(streamId: Int): Unit =
+        cancelTimer(RequestEntitySubscriptionTimeout(streamId))
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
