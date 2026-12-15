@@ -578,6 +578,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
       }
 
+      "reject a chunk extension that does not follow the chunk-ext grammar" in new Test {
+        Seq(prep(start), "3;a=b/c\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal character '/' in chunk extension"))))
+      }
+
       "a response configured to override a built-in media type" in new Test {
         // Override the application/json media type and give it an open instead of fixed charset.
         // This allows us to support various third-party agents which use an explicit charset.
