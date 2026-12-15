@@ -2514,6 +2514,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               case EntityStreamSizeException(limit, _) => limit shouldBe 4
               case other                               => fail(s"Expected an EntityStreamSizeException but got $other")
             }
+            network.expectWindowUpdate() // the first DATA on the connection tops up the connection-level window
 
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
             network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
