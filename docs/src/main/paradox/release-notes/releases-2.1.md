@@ -110,6 +110,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
 
+* HTTP/2 servers now answer otherwise valid requests whose `:method` is a valid HTTP token that is neither
+  built in nor registered in the server's parser settings with `501 Not Implemented` instead of
+  `400 Bad Request`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
+  Malformed methods and invalid request targets still receive `400 Bad Request`, HTTP/1.1 behavior is
+  unchanged, and recognized methods unsupported by a route continue to use normal routing rejections.
+  See @ref[Request methods](../server-side/http2.md#request-methods).
+
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
   response. Prefer a strong entity tag for range revalidation.
