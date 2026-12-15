@@ -174,6 +174,11 @@ Scala
 Java
 :   @@snip [HttpServerExampleDocTest.java](/docs/src/test/java/docs/http/javadsl/server/HttpServerExampleDocTest.java) { #discard-close-connections }
 
+On an HTTP/2 connection, cancelling the entity stream affects only the stream of that request, the connection and its other
+requests carry on. The data the client still sends for the request is dropped, and the response to the request is sent
+as usual. If the client has not finished its request by the time the response has been sent, the server then resets the
+stream with `NO_ERROR`, which asks the client to stop sending the request.
+
 See also the @ref[Closing a connection](server-side/low-level-api.md#http-closing-connection-low-level) section for an 
 in-depth explanation on closing connection.
 
