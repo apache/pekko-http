@@ -463,6 +463,10 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         "something; something")
     }
 
+    "keep a malformed Vary line raw instead of using a partial field list" in new TestSetup() {
+      parseAndCache(s"Vary: Origin, bad name, *${newLine}x")() shouldEqual RawHeader("vary", "Origin, bad name, *")
+    }
+
     "model a valid Content-Language field by default" in new TestSetup() {
       val parsed = parseAndCache(s"Content-Language: mi, en${newLine}x")()
       val expected = Seq(Language("mi"), Language("en"))
@@ -489,6 +493,7 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         Seq(WebSocketExtension("permessage-deflate")))
 
       // don't parse other headers
+      parseAndCache(s"Vary: *${newLine}x")() shouldEqual RawHeader("Vary", "*")
       parseAndCache(s"User-Agent: hmpf${newLine}x")(s"USER-AGENT: hmpf${newLine}x") shouldEqual RawHeader("User-Agent",
         "hmpf")
       parseAndCache(s"X-Forwarded-Host: localhost:8888${newLine}x")(

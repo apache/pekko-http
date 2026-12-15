@@ -291,6 +291,11 @@ private[parser] trait SimpleHeaders {
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5
   def `user-agent` = rule { products ~ EOI ~> (`User-Agent`(_)) }
 
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
+  def vary = rule {
+    listStart ~ zeroOrMore(token).separatedBy(listSep) ~ listEnd ~ EOI ~> (Vary(_))
+  }
+
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.1
   def `www-authenticate` = rule {
     listStart ~ oneOrMore(challenge).separatedBy(listSep) ~ listEnd ~ EOI ~> (`WWW-Authenticate`(_))

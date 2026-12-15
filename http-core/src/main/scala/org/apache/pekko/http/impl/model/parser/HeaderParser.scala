@@ -295,6 +295,7 @@ private[http] object HeaderParser {
     "transfer-encoding",
     "upgrade",
     "user-agent",
+    "vary",
     "www-authenticate",
     "x-forwarded-for",
     "x-forwarded-host",

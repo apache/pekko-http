@@ -35,9 +35,28 @@ import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Language;
 import org.apache.pekko.http.javadsl.model.headers.Location;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
+import org.apache.pekko.http.javadsl.model.headers.Vary;
 import org.junit.jupiter.api.Test;
 
 public class HttpMessageTest {
+  @Test
+  public void testVary() {
+    final HttpHeader parsed = HttpHeader.parse("Vary", "Origin, Accept-Encoding");
+    final Vary first = assertInstanceOf(Vary.class, parsed);
+    assertEquals("Origin, Accept-Encoding", first.value());
+    assertFalse(first.isWildcard());
+    final Vary wildcard = assertInstanceOf(Vary.class, HttpHeader.parse("Vary", "*"));
+    assertEquals("*", wildcard.value());
+    assertTrue(wildcard.isWildcard());
+
+    final HttpResponse response =
+        HttpResponse.create().withHeaders(List.of(first, Vary.create("Accept"), wildcard));
+    final Vary combined = Vary.combine(response.getHeaders(Vary.class));
+    assertIterableEquals(
+        List.of("Origin", "Accept-Encoding", "Accept", "*"), combined.getFieldNames());
+    assertTrue(combined.isWildcard());
+  }
+
   @Test
   public void testContentLanguageOffersTypedAndByNameAccess() {
     final ContentLanguage first =

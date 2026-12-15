@@ -480,7 +480,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
           else (EntityTag("greeting-en-v1"), "Hello from Pekko!")
         // RFC 9110 sections 13.1.2 and 15.4.5: validate the selected representation and keep
         // the same Vary field on an otherwise bodyless 304.
-        respondWithHeader(RawHeader("Vary", "Accept-Language")) {
+        respondWithHeader(Vary("Accept-Language")) {
           conditional(revision) {
             respondWithHeader(`Content-Language`(selected)) {
               complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, greeting))
@@ -533,7 +533,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       val route = selectPreferredLanguage(Language("en"), Language("fr")) { selected =>
         // RFC 9110 section 15.4.5: include these fields on a 304 if the corresponding 200 sends them.
         respondWithHeaders(
-          RawHeader("Vary", "Accept-Language"),
+          Vary("Accept-Language"),
           `Content-Location`(Uri(s"/greeting/${selected.primaryTag}")),
           `Cache-Control`(CacheDirectives.`max-age`(120)),
           Expires(DateTime(2037, 1, 1))) {

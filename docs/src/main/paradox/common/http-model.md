@@ -413,6 +413,22 @@ Pekko HTTP accepts quoted decimal arguments when receiving modeled `max-age`, `s
 `min-fresh` directives for interoperability. It still renders their numeric arguments as unquoted tokens, as required
 for senders by [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
 
+[Vary](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5) lists the request fields that influenced
+the choice of representation. With modeled header parsing enabled, each valid line produces a separate
+`Vary` header. Combine all lines with
+@scala[`Vary.combine(response.headers[Vary])`]@java[`Vary.combine(response.getHeaders(Vary.class))`].
+The result preserves field order and spelling, including duplicates.
+
+If @scala[`isWildcard`]@java[`isWildcard()`] is true, at least one line contains `*` and the stored response
+never matches. Otherwise, compare the request fields listed by @scala[`fieldNames`]@java[`getFieldNames()`]
+using case-insensitive field names and the matching rules in
+[RFC 9111, Section 4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1).
+Malformed lines and fields received with modeled parsing disabled remain raw. Typed lookup skips them,
+so check for raw lines before reusing a cached response.
+
+The `cache` and `alwaysCache` directives use the cache key you supply. They do not automatically
+inspect `Vary` or change the key when you call `Vary.combine`.
+
 [Content-Language](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5) describes the intended audience
 of a representation. With modeled header parsing enabled, read its ordered language tags through
 @scala[`message.headers[T]`, with the modeled `Content-Language` as the type]@java[`message.getHeaders(ContentLanguage.class)`].

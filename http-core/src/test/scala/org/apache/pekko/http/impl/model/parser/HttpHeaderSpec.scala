@@ -913,6 +913,22 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "Vary preserves field names and detects a wildcard on any line" in {
+      val fields = Vary("Origin", "Accept-Encoding")
+      "Vary: Origin, Accept-Encoding" =!= fields
+      "Vary: *" =!= Vary("*")
+      "Vary: " =!= Vary(Seq.empty).renderedTo("")
+      "Vary: X-*, origin, Origin" =!= Vary("X-*", "origin", "Origin")
+      Vary("X-*").isWildcard shouldBe false
+      val combined = Vary.combine(Seq(fields, Vary("Accept")))
+      combined.fieldNames shouldBe Seq("Origin", "Accept-Encoding", "Accept")
+      combined.isWildcard shouldBe false
+      Vary.combine(Seq(Vary("*"), combined)).isWildcard shouldBe true
+      Vary.parseFromValueString("Origin, *").map(_.isWildcard) shouldBe Right(true)
+      Vary.parseFromValueString("bad name").isLeft shouldBe true
+      an[IllegalArgumentException] should be thrownBy Vary("bad name")
+    }
+
     "Content-Language parses ordered language tags and renders their original spelling" in {
       val expected = `Content-Language`(
         Language("zh-Hant-TW"),

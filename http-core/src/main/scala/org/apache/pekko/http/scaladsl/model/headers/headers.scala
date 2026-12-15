@@ -1249,6 +1249,35 @@ final case class `User-Agent`(products: Seq[ProductVersion]) extends jm.headers.
   def getProducts: Iterable[jm.headers.ProductVersion] = products.asJava
 }
 
+// https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.5
+object Vary extends ModeledCompanion[Vary] {
+  def apply(first: String, more: String*): Vary = apply(first +: more)
+
+  /** Combines all Vary lines in response order (RFC 9111 section 4.1). */
+  def combine(lines: Seq[Vary]): Vary = Vary(lines.flatMap(_.fieldNames))
+
+  private val fieldNamesRenderer = Renderer.defaultSeqRenderer[String]
+}
+
+/**
+ * Request fields used to select a representation (RFC 9110 section 12.5.5).
+ *
+ * @since 2.1.0
+ */
+final case class Vary(fieldNames: Seq[String]) extends jm.headers.Vary with ResponseHeader {
+  require(
+    fieldNames.forall(name => name.nonEmpty && name.forall(CharacterClasses.tchar.apply)), "Invalid Vary field name")
+
+  /** A wildcard anywhere in the combined field prevents a cache match. */
+  def isWildcard: Boolean = fieldNames.contains("*")
+
+  def renderValue[R <: Rendering](r: R): r.type = Vary.fieldNamesRenderer.render(r, fieldNames)
+  protected def companion = Vary
+
+  /** Java API */
+  def getFieldNames: Iterable[String] = fieldNames.asJava
+}
+
 // https://www.rfc-editor.org/rfc/rfc9110.html#section-11.6.1
 object `WWW-Authenticate` extends ModeledCompanion[`WWW-Authenticate`] {
   def apply(first: HttpChallenge, more: HttpChallenge*): `WWW-Authenticate` = apply(Seq(first +: more: _*))
