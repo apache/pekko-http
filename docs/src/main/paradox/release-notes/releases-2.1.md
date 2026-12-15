@@ -192,3 +192,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   when the submitted representation data was saved unchanged and the validators describe the new representation,
   as required by [RFC 9110 §9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
   See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
+
+* The `conditional` directive now skips request precondition evaluation for `OPTIONS` and `TRACE` requests,
+  calling the inner route and adding default validator headers instead of returning `412 Precondition Failed`,
+  per [RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).

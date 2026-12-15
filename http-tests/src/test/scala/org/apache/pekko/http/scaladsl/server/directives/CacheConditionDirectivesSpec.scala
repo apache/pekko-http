@@ -126,6 +126,75 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "preserve the OPTIONS handler and default date for a wildcard with no ETag" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val route = conditional(lastModified) {
+        options {
+          respondWithHeader(Allow(HttpMethods.OPTIONS)) {
+            complete("report capabilities")
+          }
+        }
+      }
+
+      Options("/report") ~> `If-None-Match`.`*` ~> route ~> check {
+        status shouldBe OK
+        header[Allow] shouldBe Some(Allow(HttpMethods.OPTIONS))
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        header[ETag] shouldBe None
+        responseAs[String] shouldBe "report capabilities"
+      }
+    }
+
+    "ignore conditional request fields on resource OPTIONS over HTTP/1.1" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val route = path("report") {
+        extractRequest { request =>
+          request.header[`If-None-Match`] shouldBe Some(`If-None-Match`(EntityTag("fresh")))
+          conditional(tag, lastModified) {
+            options {
+              respondWithHeader(Allow(HttpMethods.OPTIONS)) {
+                complete("report capabilities")
+              }
+            }
+          }
+        }
+      }
+
+      Options("/report").addHeader(RawHeader("If-None-Match", "\"fresh\"")) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        header[Allow] shouldBe Some(Allow(HttpMethods.OPTIONS))
+        header[ETag] shouldBe Some(ETag("fresh"))
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldBe "report capabilities"
+      }
+    }
+
+    "ignore conditional request fields on TRACE" in {
+      val lastModified = DateTime(2024, 6, 3)
+      val route = path("report") {
+        conditional(tag, lastModified) {
+          method(HttpMethods.TRACE) {
+            complete("trace response")
+          }
+        }
+      }
+
+      HttpRequest(HttpMethods.TRACE, "/report").addHeader(`If-None-Match`(tag)) ~> route ~> check {
+        status shouldBe OK
+        header[ETag] shouldBe Some(ETag(tag))
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldBe "trace response"
+      }
+
+      HttpRequest(HttpMethods.TRACE, "/report").addHeader(`If-Match`(EntityTag("stale"))) ~> route ~> check {
+        status shouldBe OK
+        header[ETag] shouldBe Some(ETag(tag))
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldBe "trace response"
+      }
+    }
+
     "return OK for non-matching resources" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
