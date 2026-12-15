@@ -17,6 +17,7 @@ import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.event.LoggingAdapter
 import pekko.http.{ IllegalRequestContext, ParsingErrorHandler }
+import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http.ServerLayer
@@ -714,6 +715,7 @@ class HttpServerSpec extends PekkoSpec(
              |""")
         expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual HttpRequest(GET,
           uri = "http://example.com/", headers = List(Host("example.com")))
+          .addAttribute(ParserOutput.TranslatedHeadRequest, ())
         shutdownBlueprint()
       })
 
