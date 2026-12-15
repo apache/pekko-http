@@ -86,16 +86,37 @@ and some preliminary work in [PR #19787](https://github.com/akka/akka/pull/19787
 <a id="ml-kem"></a>
 ## ML-KEM key exchange
 
-A hybrid ML-KEM key exchange for TLS 1.3 ([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)), such as
-`X25519MLKEM768`, protects recorded traffic against being decrypted later by a quantum computer.
+Wherever TLS is terminated, you should strongly consider enabling a hybrid key exchange for TLS 1.3
+([RFC 10024](https://www.rfc-editor.org/rfc/rfc10024.html)) that combines a classical algorithm with ML-KEM
+([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)), such as `X25519MLKEM768`. An attacker can record traffic
+that is protected by a classical key exchange today and decrypt it later, once a sufficiently capable quantum
+computer exists. A hybrid key exchange is at least as strong as its classical part and adds protection against that
+attack.
 
-Whether you need to do anything depends on the TLS implementation (the JSSE provider) of your Java runtime, not only
-on its major version. JDK 27 supports the hybrid groups and prefers `X25519MLKEM768` by default
+ * If a reverse proxy or load balancer terminates TLS, enable ML-KEM there. OpenSSL 3.5 and later include
+   `X25519MLKEM768` in the default list of groups, so a proxy built on it can offer the group as long as its
+   configuration does not set an explicit list that leaves it out.
+ * If Apache Pekko HTTP terminates TLS itself, or uses TLS for the connection from the proxy, the key exchange is
+   that of the TLS implementation (the JSSE provider) behind the `SSLContext` you supply. Apache Pekko HTTP does not
+   select the named groups. The rest of this section is about this case. It applies to
+   @ref[client-side HTTPS](../client-side/client-https-support.md) connections as well.
+
+Whether the hybrid groups are available depends on the JSSE provider of your Java runtime, not only on its major
+version. JDK 27 supports the hybrid groups and prefers `X25519MLKEM768` by default
 ([JEP 527](https://openjdk.org/jeps/527)), and some vendors ship the same support in update releases of earlier JDKs.
-If your runtime supports them, the plain `ConnectionContext.httpsServer` and `ConnectionContext.httpsClient` are all
-you need.
 
-If it does not, which includes the JDK 17 baseline of Apache Pekko HTTP, you can use another JSSE provider.
+That a provider implements the hybrid groups does not mean that a connection uses one. Three things have to hold:
+the provider implements the group, the group is enabled by the TLS configuration in effect, and the peer negotiates
+it. The plain `ConnectionContext.httpsServer` and `ConnectionContext.httpsClient` take the configuration of the
+provider as it is. They do not enable ML-KEM and they do not require it. They are sufficient when TLS 1.3 and a
+hybrid group are enabled in that configuration and the peer supports the same group. Even then, a group that both
+sides have enabled is not necessarily the one that is selected, and a classical group can be negotiated instead.
+If you need the guarantee that ML-KEM is used, configure the provider explicitly so that it only allows TLS 1.3 and
+the hybrid groups (with the JDK's own provider, the `jdk.tls.namedGroups` system property or
+`SSLParameters.setNamedGroups`), and verify the group that is negotiated, with a peer or a tool that reports it.
+
+If your runtime does not support the hybrid groups, which includes the JDK 17 baseline of Apache Pekko HTTP, you can
+use another JSSE provider, or terminate TLS in a proxy that supports ML-KEM.
 Apache Pekko HTTP accepts the `SSLContext` or `SSLEngine` of any provider, so this needs no additional
 Apache Pekko HTTP module. The examples below for [Bouncy Castle](#ml-kem-bouncy-castle) and
 [Conscrypt](#ml-kem-conscrypt) are complete and can be copied into your project. They are run as tests in the

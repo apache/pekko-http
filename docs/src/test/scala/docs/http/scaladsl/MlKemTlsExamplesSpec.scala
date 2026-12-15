@@ -205,9 +205,11 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
   }
 
   /** The group that a Conscrypt client negotiates with the given server. */
-  private def groupNegotiatedWith(server: HttpsConnectionContext): String = {
+  private def groupNegotiatedWith(server: HttpsConnectionContext, http2: Boolean = false): String = {
     val (client, engine) = conscryptClient()
-    exchange(server, client).futureValue.tlsProtocol shouldEqual "TLSv1.3"
+    val expected = Exchange(if (http2) "HTTP/2.0" else "HTTP/1.1", "TLSv1.3")
+    exchange(server, client, http2).futureValue shouldEqual expected
+    // the engine of the connection that carried the exchange
     Conscrypt.getGroupName(engine.futureValue).toLowerCase
   }
 
@@ -368,6 +370,17 @@ class MlKemTlsExamplesSpec extends AnyWordSpec with Matchers with ScalaFutures w
 
       "negotiate X25519MLKEM768 by default" in {
         groupNegotiatedWith(server) shouldEqual "x25519mlkem768"
+      }
+
+      "negotiate X25519MLKEM768 by default on an HTTP/2 connection" in {
+        // HTTP/2 over TLS 1.3 also completes with a classical group, so the group is read from that connection
+        groupNegotiatedWith(server, http2 = true) shouldEqual "x25519mlkem768"
+      }
+
+      "complete an HTTP/2 request with a Bouncy Castle client that requires ML-KEM" in {
+        val requiringClient = BouncyCastleTls.httpsClient(
+          BouncyCastleTls.sslContext(null, null, trustStore), BouncyCastleTls.MlKemGroups, tls13Only = true)
+        exchange(server, requiringClient, http2 = true).futureValue shouldEqual Exchange("HTTP/2.0", "TLSv1.3")
       }
 
       "accept a client that does not offer ML-KEM" in {
