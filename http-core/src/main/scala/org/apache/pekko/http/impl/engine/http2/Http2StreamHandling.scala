@@ -1108,8 +1108,24 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
       // Do not send another reset for an already wire-closed response or after a client read EOF.
-      if (!isClientReadClosed && !streamStates.getOrNull(streamId).isInstanceOf[DrainingCompletedClientResponse])
-        multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+      val state = streamStates.getOrNull(streamId)
+      // RFC 9113, section 5.1: the stream is closed once both sides have ended it, and nothing but PRIORITY may be
+      // sent on a closed stream. `state eq null` means the stream was already closed and removed from `streamStates`
+      // (for example via `resetStream` or an outgoing failure/window overflow). `HalfClosedLocal` means that this side
+      // has ended it, and `wasClosed` that the peer has as well - the stream is only still here because data of it is
+      // buffered and unread. In the other states with `wasClosed` set this side has not ended the stream, so the reset
+      // is still due there.
+      val closedByBothSides = wasClosed && state.isInstanceOf[HalfClosedLocal]
+      if ((state ne null) && !isClientReadClosed && !state.isInstanceOf[DrainingCompletedClientResponse] &&
+        !closedByBothSides) {
+        // RFC 9113, section 8.1: a server that has sent a complete response asks the client to stop sending the rest
+        // of the request with NO_ERROR. The client then knows that the response it got stands, which another code
+        // does not tell it. A server is in `HalfClosedLocal` exactly when its response has ended.
+        val errorCode =
+          if (isServer && state.isInstanceOf[HalfClosedLocal]) ErrorCode.NO_ERROR
+          else ErrorCode.CANCEL
+        multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+      }
       wasClosed = true
       val hadBufferedData = buffer.nonEmpty
       discardBuffer()

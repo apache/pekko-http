@@ -1888,6 +1888,85 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           entityDataIn.cancel()
           network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
         })
+        "send RST_STREAM with NO_ERROR if entity stream is canceled after the complete response was sent"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
+              ":status" -> "204")
+
+            // RFC 9113, section 8.1: the request is not needed any more, but the response stands
+            entityDataIn.cancel()
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "send RST_STREAM with NO_ERROR if entity stream is canceled after a response with content was sent"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+
+            user.emitResponse(TheStreamId, HttpResponse(entity = "done"))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+            network.expectDATA(TheStreamId, endStream = true, ByteString("done"))
+
+            entityDataIn.cancel()
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "not send RST_STREAM if entity stream is canceled after both the request and the response have ended"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+
+            // The request ends on the wire while data is still unread in the buffer: nothing reads the entity any
+            // more, and these are more frames than the stages between the buffer and the entity's subscriber take
+            // without demand.
+            (1 to 200).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("x")))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("y"))
+            // Ensure the server demux has processed DATA(endStream = true) before emitting the response and cancelling.
+            val pingData = ByteString("12345678")
+            network.sendFrame(PingFrame(ack = false, pingData))
+            network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
+              ":status" -> "204")
+
+            // RFC 9113, section 5.1: the stream is closed in both directions, nothing but PRIORITY may be sent on it
+            // The cancellation reaches the connection asynchronously, so a PING sent now could be answered before
+            // it: wait for what the cancellation would send instead.
+            entityDataIn.cancel()
+            network.expectNoBytes(100.millis)
+          })
+        "not send a second RST_STREAM if entity stream is canceled after the stream was already reset"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
+
+            // A zero-increment stream WINDOW_UPDATE triggers resetStream -> RST_STREAM(PROTOCOL_ERROR) and removes
+            // the stream from streamStates while leaving the incoming entity outlet open.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, 0))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+
+            // Cancelling the entity afterwards must not push another RST_STREAM on the already-closed stream.
+            entityDataIn.cancel()
+            network.expectNoBytes(100.millis)
+          })
         "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall".inAssertAllStagesStopped(
           new WaitingForRequestData {
             (1 to 10).foreach { _ =>
