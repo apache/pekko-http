@@ -1843,6 +1843,50 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001))) // more than default `incoming-stream-level-buffer-size = 512kB`
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
           })
+        "not send a response on a stream that was reset for exceeding its stream-level window"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
+
+            network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
+            entityDataIn.expectUtf8EncodedString("0000")
+            network.pollForWindowUpdates(500.millis)
+
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001)))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            entityDataIn.expectError()
+            network.pollForWindowUpdates(500.millis)
+
+            // RFC 9113, section 5.1: the reset closed the stream, so the response the application comes up with
+            // afterwards is dropped. The next frames on the connection belong to the next request.
+            user.emitResponse(TheStreamId, HttpResponse(entity = "too late"))
+
+            val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+            network.sendRequest(3, nextRequest)
+            user.expectRequest() shouldBe nextRequest
+            user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+          })
+        "stop a response that is being sent when its stream is reset for exceeding its stream-level window"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
+
+            network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
+            entityDataIn.expectUtf8EncodedString("0000")
+            network.pollForWindowUpdates(500.millis)
+
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            user.emitResponse(TheStreamId,
+              HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+                Source.fromPublisher(entityDataOut))))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001)))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            entityDataIn.expectError()
+            // the stream is closed, so nobody is left to send the rest of the response to
+            entityDataOut.expectCancellation()
+          })
         // The connection-level window is only replenished while `outstanding + buffered` stays below half of the
         // buffer size, so a buffer of a bit more than twice the discarded frame makes the release observable: the
         // WINDOW_UPDATE below can only arrive when the frame the server dropped stopped counting as buffered.
