@@ -26,7 +26,7 @@ import pekko.stream.Attributes
 import pekko.stream.impl.io.ByteStringParser
 import pekko.stream.impl.io.ByteStringParser.ByteReader
 import pekko.stream.stage.GraphStageLogic
-import pekko.util.OptionVal
+import pekko.util.{ ByteString, OptionVal }
 
 /** INTERNAL API */
 @InternalApi
@@ -48,6 +48,22 @@ private[http] object Http2FrameParsing {
       } else read.reverse
 
     readSettings(Nil)
+  }
+
+  /**
+   * What is left of a HEADERS or PUSH_PROMISE payload once its fixed fields were read: the field block fragment,
+   * followed by `paddingLength` octets of padding.
+   *
+   * RFC 9113, sections 6.2 and 6.6: padding that exceeds the size remaining for the field block fragment is a
+   * connection error of type PROTOCOL_ERROR. Without the check the fragment length would be negative, which reads as
+   * an empty fragment and silently drops the frame's content.
+   */
+  private def fieldBlockFragment(payload: ByteReader, paddingLength: Int, frameName: String): ByteString = {
+    val fragmentLength = payload.remainingSize - paddingLength
+    if (fragmentLength < 0)
+      throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR,
+        s"HTTP/2 $frameName padding exceeds the frame payload")
+    payload.take(fragmentLength)
   }
 
   def parseFrame(
@@ -82,7 +98,8 @@ private[http] object Http2FrameParsing {
           } else
             None
 
-        HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
+        HeadersFrame(streamId, endStream, endHeaders, fieldBlockFragment(payload, paddingLength, "HEADERS"),
+          priorityInfo)
 
       case FrameType.DATA =>
         val endStream = Flags.END_STREAM.isSet(flags)
@@ -160,7 +177,8 @@ private[http] object Http2FrameParsing {
 
         val promisedStreamId = payload.readIntBE()
 
-        PushPromiseFrame(streamId, endHeaders, promisedStreamId, payload.take(payload.remainingSize - paddingLength))
+        PushPromiseFrame(streamId, endHeaders, promisedStreamId,
+          fieldBlockFragment(payload, paddingLength, "PUSH_PROMISE"))
 
       case tpe => // TODO: remove once all stream types are defined
         UnknownFrameEvent(tpe, flags, streamId, payload.remainingData)
