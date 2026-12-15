@@ -341,6 +341,17 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         "Illegal character '\\u0001' in header value")
     }
 
+    "reject DEL in a header value" in new TestSetup() {
+      // RFC 9110, section 5.5: DEL (0x7F) is a control character too, it is neither VCHAR nor obs-text
+      for (line <- Seq(s"X-A: a\u007fb${newLine}x", s"X-A: \u007f${newLine}x", s"Accept: text/\u007fplain${newLine}x"))
+        (the[ParsingException] thrownBy parseLine(line) should have).message(
+          "Illegal character '\\u007f' in header value")
+    }
+
+    "accept the visible characters next to DEL in a header value" in new TestSetup() {
+      parseLine(s"X-A: a~b${newLine}x")._2 shouldEqual RawHeader("X-A", "a~b")
+    }
+
     "parse multiple header lines subsequently with UTF-8 characters one after another without crashing" in
     new TestSetup {
       parseLine(s"""Content-Disposition: form-data; name="test"; filename="λ"${newLine}x""")

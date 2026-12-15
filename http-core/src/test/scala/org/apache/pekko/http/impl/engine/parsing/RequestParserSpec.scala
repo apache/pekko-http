@@ -973,6 +973,14 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
       }
 
+      "with DEL in a header value" in new Test {
+        s"""GET / HTTP/1.1
+           |X-Test: a\u007fb
+           |Host: x
+           |
+           |""" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
+      }
+
       "with a too-long header name" in new Test {
         """|GET / HTTP/1.1
           |UserxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxAgent: curl/7.19.7""" should parseToError(
