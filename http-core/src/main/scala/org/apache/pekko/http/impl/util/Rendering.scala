@@ -25,6 +25,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.scaladsl.model.HttpHeader
+import pekko.http.scaladsl.model.headers.ModeledHeader
 import pekko.util.{ ByteString, ByteStringBuilder }
 
 /**
@@ -214,12 +215,20 @@ private[http] trait Rendering {
    * Renders a header safely, i.e. checking that it does not contain any CR of LF characters. If it does
    * the header should be discarded.
    */
-  def ~~(header: HttpHeader): this.type = {
-    val m = mark
-    header.render(this)
-    if (check(m)) this ~~ Rendering.CrLf
-    else this
-  }
+  def ~~(header: HttpHeader): this.type =
+    // the name of a modeled header is a constant of its companion, so only the other names are checked
+    if (!header.isInstanceOf[ModeledHeader] && !Rendering.isLegalHeaderName(header.name)) {
+      illegalHeaderNameDiscarded(header.name)
+      this
+    } else {
+      val m = mark
+      header.render(this)
+      if (check(m)) this ~~ Rendering.CrLf
+      else this
+    }
+
+  /** Called for a header that is left out because its name is not a token */
+  protected def illegalHeaderNameDiscarded(name: String): Unit = ()
 
   def ~~[T](value: T)(implicit ev: Renderer[T]): this.type = ev.render(this, value)
 
@@ -264,10 +273,20 @@ private[http] object Rendering {
 
   /**
    * Characters that must never reach the wire inside a rendered header: CR and LF would split the message, and NUL
-   * is not a legal field-value character and can truncate the value in a consumer that treats it as a C string.
-   * Takes an `Int` so that both the `Char` and the `Byte` based renderings can pass their element in directly.
+   * can truncate the value in a consumer that treats it as a C string. The other control characters except HTAB, and
+   * DEL, are not legal in a field value either (RFC 9110, section 5.5), and a recipient may reject the message for
+   * them, as the parser of this library does.
+   * Takes an `Int` so that both the `Char` and the `Byte` based renderings can pass their element in directly; a byte
+   * above 0x7F arrives as a negative value and is legal (`obs-text`).
    */
-  def isIllegalHeaderChar(ch: Int): Boolean = ch == '\r' || ch == '\n' || ch == 0
+  def isIllegalHeaderChar(ch: Int): Boolean = (ch >= 0 && ch < 0x20 && ch != '\t') || ch == 0x7F
+
+  /** A field name is a token (RFC 9110, section 5.1) */
+  def isLegalHeaderName(name: String): Boolean = name.nonEmpty && CharacterClasses.tchar.matchesAll(name)
+
+  def illegalHeaderNameMessage(name: String): String =
+    "Invalid outgoing header was discarded. Illegal header name: " +
+    LogByteStringTools.printByteString(ByteString(name))
 
   // US-ASCII printable chars except for '"' and escape chars '\' and (for faulty clients) '%'
   // https://tools.ietf.org/html/rfc6266#appendix-D
@@ -377,6 +396,9 @@ private[http] class ByteArrayRendering(sizeHint: Int, logDiscardedHeader: String
     size > before
   }
 
+  override protected def illegalHeaderNameDiscarded(name: String): Unit =
+    logDiscardedHeader(Rendering.illegalHeaderNameMessage(name))
+
   override protected def mark: Int = size
   override protected def check(mark: Int): Boolean = {
     val origMark = mark
@@ -421,6 +443,9 @@ private[http] class ByteStringRendering(sizeHint: Int, logDiscardedHeader: Strin
     if (bytes.length > 0) builder ++= bytes
     this
   }
+
+  override protected def illegalHeaderNameDiscarded(name: String): Unit =
+    logDiscardedHeader(Rendering.illegalHeaderNameMessage(name))
 
   override protected def mark: Int = builder.length
   override protected def check(mark: Int): Boolean = {

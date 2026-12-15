@@ -107,6 +107,35 @@ class RenderingSpec extends PekkoSpecWithMaterializer with Matchers {
 
           rendered shouldBe ""
         }
+        "do not render header with another control character or DEL in the value" in {
+          Seq("broken\u0001value", "broken\u001bvalue", "broken\u007fvalue").foreach { value =>
+            val r = setup.create()
+            val rendered =
+              EventFilter.warning(pattern = "Invalid outgoing header was discarded").intercept {
+                setup.result(r ~~ RawHeader("Test", value))
+              }
+
+            rendered shouldBe ""
+          }
+        }
+        "render header with HTAB and with characters above DEL in the value" in {
+          val r = setup.create()
+          val rendered = setup.result(r ~~ RawHeader("Test", "a\tb \u00e9"))
+
+          rendered should startWith("Test: a\tb ")
+          rendered should endWith("\r\n")
+        }
+        "do not render header with a name that is not a token" in {
+          Seq("", "Bad Name", "Bad:Name", "Bad\u0001Name", "B\u00e4d").foreach { name =>
+            val r = setup.create()
+            val rendered =
+              EventFilter.warning(pattern = "Invalid outgoing header was discarded").intercept {
+                setup.result(r ~~ RawHeader(name, "value"))
+              }
+
+            rendered shouldBe ""
+          }
+        }
       }
     }
   }
