@@ -162,16 +162,6 @@ jobs:
       - name: Enable jvm-opts
         run: cp .jvmopts-ci .jvmopts
 
-      - name: Cache the h2spec release archive
-        if: steps.pr_scope.outputs.skip_compile_all != 'true'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            http2-h2spec/target/h2spec/**/*.tar.gz
-            http2-h2spec/target/h2spec/**/*.zip
-          # Dependencies.scala pins the release version and archive checksums.
-          key: h2spec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('project/Dependencies.scala') }}
-
       - name: Compile everything
         if: steps.pr_scope.outputs.skip_compile_all != 'true'
         run: |-
