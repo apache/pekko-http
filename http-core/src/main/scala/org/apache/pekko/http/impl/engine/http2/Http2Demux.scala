@@ -514,7 +514,14 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                   handleStreamEvent(s)
                 else {
                   // make clear that we are not accepting any more data on other streams
-                  multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
+                  val exceedsWindow = s match {
+                    case data: DataFrameEvent => exceedsConnectionWindow(data)
+                    case _                    => false
+                  }
+                  // DATA beyond the connection window is a connection error, which drops the frames that are still
+                  // queued. Do not queue the RST_STREAM then: it would be sent or not depending on the demand.
+                  if (!exceedsWindow)
+                    multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
                   // The refused stream never enters the state machine, but its DATA was still charged to the
                   // connection window by the peer. Without this, uploads on the streams still being served stall.
                   s match {
@@ -639,6 +646,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       }
 
       private def completeIfDone(): Unit = {
+        // Closing the last stream gets here before the running handler reaches `closeOnConnectionError`. The
+        // connection error has to fail the stage, a normal completion would close the connection without the GOAWAY.
+        if (connectionError.isDefined) return
         if (clientReadClosed) {
           if (!closingClientStreams) {
             if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {

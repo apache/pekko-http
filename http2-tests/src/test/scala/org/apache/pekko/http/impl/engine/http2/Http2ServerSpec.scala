@@ -3512,8 +3512,28 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           // Sent as a raw frame, since the test side's window tracking would reject it.
           network.sendFrame(FrameType.DATA, ByteFlag.Zero, 3,
             ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
-          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          // The connection error closes the connection, so the refused stream is not reset on its own.
           network.expectGOAWAY(1)._2 shouldBe ErrorCode.FLOW_CONTROL_ERROR
+          network.expectComplete()
+        })
+      "fail the connection when a connection error closes the last stream during graceful shutdown"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
+
+          network.sendRequestHEADERS(1, HttpRequest(method = HttpMethods.POST), endStream = false)
+          user.expectRequest()
+
+          serverTerminator.terminate(1.minute)
+          network.expectGOAWAY(1)
+
+          // The error closes the only stream that was left to drain. That must not complete the graceful shutdown:
+          // the peer still has to get the GOAWAY that carries the error.
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(FrameType.DATA, ByteFlag.Zero, 1,
+            ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.FLOW_CONTROL_ERROR
+          network.expectComplete()
         })
       "immediately shutdown when no requests are pending".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {

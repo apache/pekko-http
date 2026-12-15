@@ -192,6 +192,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
+  /** Whether `data` is more than the peer may send, which `handleDiscardedData` turns into a connection error. */
+  def exceedsConnectionWindow(data: DataFrameEvent): Boolean = data.sizeInWindow > outstandingConnectionLevelWindow
+
   /**
    * Accounts for DATA that is discarded without reaching a stream: the stream is closed, or it was refused and never
    * entered the state machine. RFC 9113 sections 5.1 and 6.9: such DATA still consumes connection credit.

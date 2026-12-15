@@ -661,6 +661,33 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.toNet.expectComplete()
       })
 
+      "GOAWAY when a connection error closes the last stream after the request source has completed"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          val streamId = 0x1
+          user.emitRequest(Get("/"))
+          network.expectDecodedHEADERS(streamId, endStream = true)
+          user.requestOut.sendComplete()
+
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(
+              RawHeader(":status", "200"),
+              RawHeader("content-type", "application/octet-stream")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+
+          // The error closes the only stream, with no more requests to come. That must not complete the connection
+          // normally: the peer still has to get the GOAWAY, and the response entity has to fail.
+          // No connection credit has been granted beyond the initial window yet.
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(FrameType.DATA, ByteFlag.Zero, streamId,
+            ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+
+          val goAwayFrame = network.expect[GoAwayFrame]()
+          goAwayFrame.errorCode should ===(ErrorCode.FLOW_CONTROL_ERROR)
+          goAwayFrame.debug.utf8String should ===("Received more data than connection-level window would allow")
+          network.toNet.expectComplete()
+          entityDataIn.expectError()
+        })
+
       "Three consecutive GET requests".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         import headers.`Cache-Control`
 
