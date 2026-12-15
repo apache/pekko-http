@@ -628,8 +628,7 @@ private[http] object HttpHeaderParser {
         case c @ ('\r' | '\n') if c == '\n' || byteAt(input, ix + 1) == LF_BYTE =>
           val next = if (c == '\n') ix + 1 else ix + 2
           val endOfValue = !WSP(byteChar(input, next))
-          val trimmedValue = if (sb != null) sb.toString.trim else trimHeaderValue(start, ix)
-          if (endOfValue) (trimmedValue, next)
+          if (endOfValue) (if (sb != null) sb.toString.trim else trimHeaderValue(start, ix), next)
           else scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), next + 1)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
           hhp.byteBuffer.clear()
