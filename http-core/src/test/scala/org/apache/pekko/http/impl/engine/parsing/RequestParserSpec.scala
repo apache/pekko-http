@@ -826,6 +826,52 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("`Content-Length` header value must not exceed 63-bit integer range"))
       }
 
+      "with a Content-Length header value as long as the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${"0" * 31}3
+           |Host: x
+           |
+           |abc""" should parseTo(HttpRequest(PUT, "/", List(Host("x")), "abc".getBytes))
+      }
+
+      "with more leading zeros in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${"0" * 32}3
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with more leading whitespace in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${" " * 32}3
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with more trailing whitespace in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: 3${" " * 32}
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with a Content-Length header value that passes the configured limit before its line ends" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the line end
+        for (filler <- Seq("0", " ", "3 "))
+          withClue(s"filler '$filler': ") {
+            Seq("PUT / HTTP/1.1\r\nContent-Length: ", filler.take(1) + filler.takeRight(1) * 16,
+              filler.takeRight(1) * 16) should generalRawMultiParseTo(
+              Left(MessageStartError(RequestHeaderFieldsTooLarge,
+                ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))))
+          }
+      }
+
       "with several conflicting `Content-Type` headers" in new Test {
         """GET /data HTTP/1.1
           |Host: x
