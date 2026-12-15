@@ -1435,6 +1435,50 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 11
           network.expect[HeadersFrame]().streamId shouldBe 13
         })
+      abstract class RequestsBeforeServerSettings extends TestSetupWithoutHandshake with NetProbes {
+        network.toNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+
+        // one more than the client may send, this emit succeeds but is buffered
+        (1 to 101).foreach(_ => user.emitRequest(HttpRequest(uri = "https://www.example.com/")))
+        (1 to 100).foreach(n => network.expect[HeadersFrame]().streamId shouldBe 2 * n - 1)
+        network.expectNoBytes(100.millis)
+
+        def respondTo(streamId: Int): Unit = {
+          network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          user.expectResponse().status shouldBe StatusCodes.OK
+        }
+      }
+      "open at most 100 streams before the SETTINGS of the server, and any number after SETTINGS without a limit"
+        .inAssertAllStagesStopped(new RequestsBeforeServerSettings {
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSettingsAck()
+          network.expect[HeadersFrame]().streamId shouldBe 201
+          (102 to 150).foreach { n =>
+            user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 2 * n - 1
+          }
+
+          // later SETTINGS that do not mention the limit do not change it
+          network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 151)
+          network.expectSettingsAck()
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSettingsAck()
+          user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 301
+          user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+          network.expectNoBytes(100.millis)
+        })
+      "apply the limit in the SETTINGS of the server to the streams opened before they arrived"
+        .inAssertAllStagesStopped(new RequestsBeforeServerSettings {
+          network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 99)
+          network.expectSettingsAck()
+          respondTo(1)
+          // 99 streams are open
+          network.expectNoBytes(100.millis)
+          respondTo(3)
+          network.expect[HeadersFrame]().streamId shouldBe 201
+        })
       def withPendingRequestAtZero(request: HttpRequest)(
           verify: (NetworkSide, TestSubscriber.Probe[HttpResponse]) => Unit): Unit = {
         val frames = Http2FrameProbe()
@@ -2803,7 +2847,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
   }
 
   implicit class InWithStoppedStages(name: String) {
-    def inAssertAllStagesStopped(runTest: => TestSetup) =
+    def inAssertAllStagesStopped(runTest: => TestSetupWithoutHandshake with NetProbes) =
       name in StreamTestKit.assertAllStagesStopped {
         val setup = runTest
 

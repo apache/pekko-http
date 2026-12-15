@@ -45,6 +45,13 @@ private[http] object Http2Protocol {
   final val InitialMaxConcurrentStreams = Int.MaxValue
 
   /**
+   * The number of concurrent streams a client opens before it has received the SETTINGS of the server, and with them
+   * the limit the server really has. A client may send requests before that (RFC 9113, section 3.4), but streams beyond
+   * the limit of the server are refused. This is the smallest limit that section 6.5.2 recommends.
+   */
+  final val MaxConcurrentStreamsBeforeSettings = 100
+
+  /**
    * The initial flow-control window for both new streams and the overall connection.
    *
    * @see https://www.rfc-editor.org/rfc/rfc9113.html#section-5.2.1
