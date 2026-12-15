@@ -85,5 +85,21 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
       val event = ServerSentEvent("data1\ndata2", "")
       event.encode shouldBe ByteString.fromString("data:data1\ndata:data2\n\n")
     }
+
+    "return a data line for each line that ends with a \\r" in {
+      val event = ServerSentEvent("data1\rdata2\r")
+      event.encode shouldBe ByteString.fromString("data:data1\ndata:data2\ndata:\n\n")
+    }
+
+    "return a single line end for a \\r\\n" in {
+      val event = ServerSentEvent("data1\r\ndata2\n\rdata3")
+      event.encode shouldBe ByteString.fromString("data:data1\ndata:data2\ndata:\ndata:data3\n\n")
+    }
+
+    "keep text after a \\r in the data of the event" in {
+      val event = ServerSentEvent("data\revent:other\r\rdata:more", "type", "id")
+      event.encode shouldBe ByteString.fromString(
+        "data:data\ndata:event:other\ndata:\ndata:data:more\nevent:type\nid:id\n\n")
+    }
   }
 }

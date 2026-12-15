@@ -115,8 +115,17 @@ final case class ServerSentEvent(
             -1
           else {
             val c = s.charAt(index)
-            builder.append(c)
-            if (c == '\n') index + 1 else addLine(index + 1)
+            // a receiver ends a line at CR LF, LF or CR, so each of them starts a new data line
+            if (c == '\n') {
+              builder.append('\n')
+              index + 1
+            } else if (c == '\r') {
+              builder.append('\n')
+              if (index + 1 < s.length && s.charAt(index + 1) == '\n') index + 2 else index + 1
+            } else {
+              builder.append(c)
+              addLine(index + 1)
+            }
           }
         builder.append("data:")
         addLine(index) match {
