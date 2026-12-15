@@ -92,6 +92,9 @@ request has been completely sent. This means if your first request may be
 large, it might be worth it to start with an empty OPTIONS request to switch
 to HTTP/2 before sending your first 'real' request, at the cost of a roundtrip.
 
+A request that has a body is never upgraded: the server ignores the `Upgrade` header field and handles it as a regular
+HTTP/1.1 request, so a client has to send a request without a body to switch to HTTP/2.
+
 #### Cleartext HTTP/2 with Prior Knowledge
 
 The other option is to connect and start communicating in HTTP/2 immediately.
