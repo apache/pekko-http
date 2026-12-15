@@ -29,6 +29,7 @@ import pekko.http.scaladsl.model.{
   HttpHeader,
   HttpMethod,
   HttpMethods,
+  HttpProtocols,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
@@ -37,6 +38,7 @@ import pekko.http.scaladsl.model.{
   Uri
 }
 import pekko.http.scaladsl.model.headers.HttpEncodings
+import pekko.http.scaladsl.server.{ Directives, Route }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
@@ -114,6 +116,39 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       val response1 = expectClientResponse()
       response1.attribute(requestIdAttr).get.id shouldBe "request-1"
       Unmarshal(response1.entity).to[String].futureValue shouldBe "pong"
+    }
+    "dispatch a request whose Host header carries the default port that :authority leaves out" in {
+      val http = Http()
+      val seen = Promise[HttpRequest]()
+      val route: Route = {
+        import Directives._
+        (get & path("host") & host("pekko.example.org") & extractRequest) { request =>
+          seen.trySuccess(request)
+          complete("dispatched")
+        }
+      }
+      val binding = http.newServerAt("127.0.0.1", 0).bind(Route.toFunction(route)).futureValue
+
+      try {
+        // the client renders ':authority' from the URI and the explicit Host header next to it
+        val request =
+          HttpRequest(uri = "http://pekko.example.org/host", headers = headers.Host("pekko.example.org", 80) :: Nil)
+        val response = Source.single(request)
+          .via(http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledge())
+          .runWith(Sink.head)
+          .futureValue
+
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "dispatched"
+
+        val dispatched = seen.future.futureValue
+        dispatched.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        // the URI authority comes from ':authority', which has no port
+        dispatched.uri.authority shouldBe Uri.Authority(Uri.Host("pekko.example.org"))
+        // the modelled Host header is still available to the route and is not replaced with ':authority'
+        dispatched.headers.collect { case h: headers.Host => h } shouldBe Seq(headers.Host("pekko.example.org", 80))
+      } finally binding.terminate(1.second).futureValue
     }
     "support server-side idle-timeout" in new TestSetup {
       override def serverSettings: ServerSettings = super.serverSettings.mapTimeouts(_.withIdleTimeout(100.millis))
