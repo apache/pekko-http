@@ -1138,6 +1138,42 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
 
+      "fail a compressed message that inflates beyond max-allocation before its frame is complete" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
+
+          val request = expectRequest()
+          val upgrade = request.attribute(webSocketUpgrade)
+          val response = upgrade.get.handleMessages(Flow[Message])
+          responses.sendNext(response)
+
+          expectResponseWithWipedDate(
+            """HTTP/1.1 101 Switching Protocols
+              |Upgrade: websocket
+              |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+              |Sec-WebSocket-Extensions: permessage-deflate
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: upgrade
+              |
+              |""")
+
+          // 1 MiB of zeros, four times the default max-allocation of 256k, in about 1 kB of compressed data
+          val compressed = deflatePerMessage(ByteString(new Array[Byte](1024 * 1024)))
+          // The frame announces more data than is sent, so it is never complete: the limit has to be applied to
+          // the data as it arrives, not once the whole frame has been received.
+          val maskValue = 0x12345678
+          send(
+            WSTestUtils.frameHeader(Protocol.Opcode.Binary, compressed.length + 1024, fin = true,
+              Some(maskValue), rsv1 = true) ++ WSTestUtils.maskedBytes(compressed, maskValue)._1)
+          expectWSCloseFrame(Protocol.CloseCodes.ProtocolError)
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
+
       "fail invalid compressed messages with a protocol error" in Utils.assertAllStagesStopped {
         new TestSetup {
           sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
