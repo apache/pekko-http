@@ -118,7 +118,11 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 case ":path"        =>
                   if (value.isEmpty)
                     throw new Http2ProtocolException("Malformed request: ':path' must not be empty")
-                  handle(PathAndQuery.parse(name, value, parserSettings))
+                  // `max-uri-length` bounds the request target as it does for HTTP/1.1. A longer value is not
+                  // handed to the URI parser: the limit is there to bound the work and the size of the model that
+                  // a single request target can cause.
+                  if (value.length > parserSettings.maxUriLength) handle(PathAndQuery.TooLong)
+                  else handle(PathAndQuery.parse(name, value, parserSettings))
                 case ":method" if acceptUnregisteredRequestMethods =>
                   val method = handle(Method.parseRequestMethod(value, parserSettings))
                   // A miss in the server's custom lookup was never cached; recheck the next indexed use.

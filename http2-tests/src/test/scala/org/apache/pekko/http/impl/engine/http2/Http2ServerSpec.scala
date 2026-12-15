@@ -96,6 +96,80 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       })
     }
 
+    "answer a request whose ':path' is longer than max-uri-length with a 414 on its stream" should {
+      "and keep the connection".inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapParserSettings(_.withMaxUriLength(16))
+
+        // the 414 is produced where the parsed request would otherwise be handed to the handler, so the handler has
+        // to be asking for one
+        user.requestIn.request(1)
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(":method" -> "GET", ":scheme" -> "https", ":path" -> ("/" + "a" * 16),
+            ":authority" -> "www.example.com")))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "414")
+        network.expectDATA(1, endStream = true, ByteString("URI length exceeds the configured limit of 16 characters"))
+
+        // the connection is still open and serving: the next stream gets through to the handler
+        network.sendRequest(3,
+          HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+        user.expectRequest()
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+      })
+      "again when the ':path' is referenced from the HPACK dynamic table".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapParserSettings(_.withMaxUriLength(16))
+
+          val headerPairs = Seq(":method" -> "GET", ":scheme" -> "https", ":path" -> ("/" + "a" * 16),
+            ":authority" -> "www.example.com")
+          // the test encoder adds the ':path' to the dynamic table with the first block and sends only its index
+          // with the second, which is therefore shorter than the path itself
+          val first = network.encodeHeaderPairs(headerPairs)
+          val second = network.encodeHeaderPairs(headerPairs)
+          second.length should be < 17
+
+          user.requestIn.request(1)
+          network.sendHEADERS(1, endStream = true, endHeaders = true, first)
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "414")
+          network.expectDATAFrame(1)._1 shouldBe true
+          network.sendHEADERS(3, endStream = true, endHeaders = true, second)
+          network.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap should contain(":status" -> "414")
+          network.expectDATAFrame(3)._1 shouldBe true
+        })
+      "without resetting the stream if the request is still open, draining its body instead"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapParserSettings(_.withMaxUriLength(16))
+              .mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+          user.requestIn.request(1)
+          // the request has a body that the peer has not sent yet
+          network.sendHEADERS(1, endStream = false, endHeaders = true,
+            network.encodeHeaderPairs(Seq(":method" -> "POST", ":scheme" -> "https", ":path" -> ("/" + "a" * 16),
+              ":authority" -> "www.example.com")))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "414")
+          network.expectDATA(1, endStream = true,
+            ByteString("URI length exceeds the configured limit of 16 characters"))
+
+          // The request is well-formed, so there is no RST_STREAM(PROTOCOL_ERROR) as after the 400 for a malformed
+          // one. A PING is answered ahead of other frames, so its ACK directly after the response shows that.
+          val pingData = ByteString("12345678")
+          network.sendFrame(PingFrame(ack = false, pingData))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+
+          // the rest of the request is accepted and discarded, so its connection-level credit comes back, and the
+          // connection keeps serving
+          network.sendDATA(1, endStream = true, ByteString("late"))
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0,
+            settings.http2Settings.incomingConnectionLevelBufferSize - Http2Protocol.InitialWindowSize + 4)
+          network.sendRequest(3,
+            HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+          user.expectRequest()
+          user.emitResponse(3, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+        })
+    }
+
     "reset a malformed request stream with PROTOCOL_ERROR after the 400 if the request is still open" should {
       // RFC 9113 section 8.1.1: a malformed request is a stream error of type PROTOCOL_ERROR, and a server may send
       // a response before resetting the stream

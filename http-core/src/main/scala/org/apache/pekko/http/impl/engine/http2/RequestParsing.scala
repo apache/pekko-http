@@ -44,6 +44,13 @@ private[http2] object RequestParsing {
   final case class BadRequest(info: ErrorInfo, streamId: Int) extends ParseRequestResult
   final case class MethodNotImplemented(streamId: Int, entity: RequestEntity) extends ParseRequestResult
 
+  /**
+   * A request that is well-formed but is answered with `status` without being passed to the application. Nothing
+   * else reads `entity`, so whoever answers the request has to drain it.
+   */
+  final case class RefusedRequest(status: StatusCode, info: ErrorInfo, streamId: Int, entity: RequestEntity)
+      extends ParseRequestResult
+
   def parseRequest(httpHeaderParser: HttpHeaderParser, serverSettings: ServerSettings, streamAttributes: Attributes)
       : Http2SubStream => ParseRequestResult = {
 
@@ -91,6 +98,17 @@ private[http2] object RequestParsing {
         checkRequiredPseudoHeader(":scheme", scheme)
         checkRequiredPseudoHeader(":method", method)
         checkRequiredPseudoHeader(":path", pathAndRawQuery)
+
+        // A `:path` longer than `max-uri-length` was not parsed. It is only looked at here, once the whole header
+        // list went through the pseudo-header checks above and in `rec`: those are connection errors and stay so.
+        if (pathAndRawQuery eq hpack.Http2HeaderParsing.PathAndQuery.TooLong)
+          // the status and the message of the HTTP/1.1 request parser
+          return RefusedRequest(
+            StatusCodes.UriTooLong,
+            ErrorInfo(
+              s"URI length exceeds the configured limit of ${serverSettings.parserSettings.maxUriLength} characters"),
+            subStream.streamId,
+            subStream.createEntity(contentLength, contentType))
 
         // RFC 10008 sections 2 and 2.1: check before entity construction can supply a fallback type.
         if (method == HttpMethods.QUERY && contentType.isEmpty)

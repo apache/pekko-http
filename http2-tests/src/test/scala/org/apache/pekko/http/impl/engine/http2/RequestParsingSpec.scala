@@ -95,9 +95,10 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         settings: ServerSettings = ServerSettings(system),
         onIllegalHeader: Option[ErrorInfo => Unit] = None): HttpRequest =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings, onIllegalHeader) match {
-        case RequestParsing.OkRequest(req)             => req
-        case RequestParsing.BadRequest(info, _)        => fail(s"Failed parsing request: $info")
-        case RequestParsing.MethodNotImplemented(_, _) => fail("Request method is not implemented")
+        case RequestParsing.OkRequest(req)                => req
+        case RequestParsing.BadRequest(info, _)           => fail(s"Failed parsing request: $info")
+        case RequestParsing.MethodNotImplemented(_, _)    => fail("Request method is not implemented")
+        case RequestParsing.RefusedRequest(_, info, _, _) => fail(s"Request was refused: $info")
       }
 
     def parseExpectError(
@@ -107,9 +108,10 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         uriParsingMode: Uri.ParsingMode = Uri.ParsingMode.Relaxed,
         settings: ServerSettings = ServerSettings(system)): ErrorInfo =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
-        case RequestParsing.OkRequest(req)             => fail("Unexpectedly succeeded parsing request")
-        case RequestParsing.BadRequest(info, _)        => info
-        case RequestParsing.MethodNotImplemented(_, _) => fail("Expected a parse error, not an unregistered method")
+        case RequestParsing.OkRequest(req)                => fail("Unexpectedly succeeded parsing request")
+        case RequestParsing.BadRequest(info, _)           => info
+        case RequestParsing.MethodNotImplemented(_, _)    => fail("Expected a parse error, not an unregistered method")
+        case RequestParsing.RefusedRequest(_, info, _, _) => fail(s"Request was refused instead of rejected: $info")
       }
 
     def parseExpectProtocolError(
@@ -125,6 +127,67 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         case futureValueEx: TestFailedException if futureValueEx.getCause.isInstanceOf[Http2ProtocolException] =>
           futureValueEx.getCause.asInstanceOf[Http2ProtocolException]
       }
+
+    "apply max-uri-length to the ':path' pseudo-header" should {
+      val settings = ServerSettings(system).mapParserSettings(_.withMaxUriLength(16))
+      def parseWithPath(path: String): RequestParsing.ParseRequestResult =
+        parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> path),
+          Source.empty, Attributes(), Uri.ParsingMode.Relaxed, settings)
+      def expectUriTooLong(result: RequestParsing.ParseRequestResult) =
+        result match {
+          case RequestParsing.RefusedRequest(status, info, _, _) =>
+            status shouldBe StatusCodes.UriTooLong
+            info.summary shouldBe "URI length exceeds the configured limit of 16 characters"
+          case other => fail(s"Expected the request to be refused but got $other")
+        }
+
+      "accept a ':path' as long as the limit" in {
+        parseWithPath("/" + "a" * 15) match {
+          case RequestParsing.OkRequest(request) => request.uri.path.toString shouldBe "/" + "a" * 15
+          case other                             => fail(s"Expected the request to be accepted but got $other")
+        }
+      }
+      "refuse a ':path' longer than the limit" in {
+        expectUriTooLong(parseWithPath("/" + "a" * 16))
+      }
+      "count the query of a ':path' against the limit" in {
+        expectUriTooLong(parseWithPath("/a?" + "b" * 14))
+      }
+      "refuse a ':path' longer than the limit that could not be parsed as a path" in {
+        // the value is not handed to the URI parser, so what is reported is its length
+        expectUriTooLong(parseWithPath("/" + "%" * 16))
+      }
+
+      // RFC 9113 section 8.3 and 8.3.1: these stay connection errors, the over-long ':path' does not turn them
+      // into a 414 on the stream
+      val tooLong = ":path" -> ("/" + "a" * 16)
+      def expectProtocolError(headers: (String, String)*): String =
+        parseExpectProtocolError(headers.toVector, settings = settings).getMessage
+      "still fail the connection for a second ':path'" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, tooLong) shouldBe
+        "Malformed request: Pseudo-header ':path' must not occur more than once"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", ":path" -> "/", tooLong) shouldBe
+        "Malformed request: Pseudo-header ':path' must not occur more than once"
+      }
+      "still fail the connection for a ':path' after a regular header" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", "x-a" -> "b", tooLong) shouldBe
+        "Malformed request: Pseudo-header field ':path' must not appear after a regular header"
+      }
+      "still fail the connection for a pseudo-header that follows the ':path' and is not allowed" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":method" -> "GET") shouldBe
+        "Malformed request: Pseudo-header ':method' must not occur more than once"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":status" -> "200") shouldBe
+        "Malformed request: Pseudo-header ':status' is for responses only; it cannot appear in a request"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":foo" -> "bar") shouldBe
+        "Malformed request: Unexpected pseudo-header ':foo' in request"
+      }
+      "still fail the connection for a missing mandatory pseudo-header" in {
+        expectProtocolError(":scheme" -> "https", tooLong) shouldBe
+        "Malformed request: Mandatory pseudo-header ':method' missing"
+        expectProtocolError(":method" -> "GET", tooLong) shouldBe
+        "Malformed request: Mandatory pseudo-header ':scheme' missing"
+      }
+    }
 
     "count each field name once against the local decompressed header budget" in {
       val fields = Vector("x-request-correlation" -> "abc-123", "x-request-label" -> "primary")
