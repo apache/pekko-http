@@ -43,6 +43,11 @@ private[http] object ParserOutput {
   private[http] val ExplicitHttp10Close: AttributeKey[Unit] =
     AttributeKey[Unit]("pekko.http.internal.explicit-http10-close")
 
+  // Private server-to-routing marker for requests whose wire method was HEAD and was rewritten to GET
+  // under `transparent-head-requests`.
+  private[http] val TranslatedHeadRequest: AttributeKey[Unit] =
+    AttributeKey[Unit]("pekko.http.internal.translated-head-request")
+
   final case class RequestStart(
       method: HttpMethod,
       uri: Uri,

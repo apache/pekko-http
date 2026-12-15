@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.DateTime
 import pekko.http.scaladsl.model.HttpMethods._
@@ -191,7 +192,7 @@ trait CacheConditionDirectives {
             }
           } else step5()
         def step5(): Route =
-          if (method == GET && header[Range].isDefined)
+          if (method == GET && attribute(ParserOutput.TranslatedHeadRequest).isEmpty && header[Range].isDefined)
             header[`If-Range`] match {
               case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
                 innerRouteWithRangeHeaderFilteredOut
