@@ -322,6 +322,20 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       }
     }
 
+    "preserve a quoted Link extension octet through parsing and rendering" in new TestSetup() {
+      val line =
+        ByteString("Link: </site.css>; rel=preload; x-label=\"") ++ ByteString(0xA3.toByte) ++ ByteString("5\"")
+      val (_, header) = parseLineFromBytes(line ++ ByteString(s"${newLine}x"))
+      header shouldBe a[Link]
+      val param = header.asInstanceOf[Link].values.head.params(1).asInstanceOf[LinkParams.Extension]
+      param.key shouldBe "x-label"
+      param.valueOption shouldBe Some("\u00a35")
+
+      val rendering = new ByteStringRendering(64)
+      rendering ~~ header
+      rendering.get shouldEqual (line ++ ByteString("\r\n"))
+    }
+
     "still reject a control character in a header value" in new TestSetup() {
       (the[ParsingException] thrownBy parseLine(s"X-A: a\u0001b${newLine}x") should have).message(
         "Illegal character '\\u0001' in header value")

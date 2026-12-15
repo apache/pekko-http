@@ -289,6 +289,9 @@ A HEAD response can still carry [`Content-Length`](https://www.rfc-editor.org/rf
 response. In Pekko HTTP, *HttpEntity.Default* and
 *HttpEntity.Chunked* can represent these headers without sending a body.
 
+When an HTTP/1.1 handler returns `205 Reset Content` with a chunked entity backed by `Source.empty`,
+a GET response uses `Content-Length: 0`; a HEAD response omits that header. Neither sends a body.
+
 For an incoming HTTP/1.1 `200 OK` response to HEAD, a positive `Content-Length` is available through
 @scala[`entity.contentLengthOption`]@java[`entity.getContentLengthOption()`] without any body bytes.
 If that header is absent or explicitly zero, both cases produce an empty entity with length zero.
@@ -312,6 +315,31 @@ Choose a value that does not occur as a delimiter within any of the parts.
 
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`
 case-insensitively. The parameter value is the form field name and retains its original case.
+
+### Link extension attributes
+
+A modeled `Link` preserves extension attributes such as `as=style` on a preload link. Standard attributes
+such as `rel` still use their dedicated types. Extension names are normalized to lowercase, and values retain
+their original case. An attribute with no value is distinct from one with an explicitly empty value.
+
+Quote the media type in a `type` attribute, as required by [RFC 8288, section 3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+With `type="text/css"; as=style`, `as` is a separate link attribute. Pekko HTTP also accepts the legacy unquoted form:
+with `type=text/css; as=style`, it parses `as` as a media-type parameter instead.
+
+@scala[Use `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` with `LinkValue`.
+Read an extension's value as an `Option[String]` with `valueOption`.]
+@java[Pass `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` to `LinkValue.create`.
+Call `getExtensionValueOption()` directly on either a created or parsed parameter. Standard attributes also return
+an empty optional; use `param instanceof LinkParam.Extension` to identify an extension.]
+
+The untyped @scala[`value`]@java[`value()`] accessor returns an empty string for a bare extension.
+Use the typed optional accessor to distinguish a bare extension from an explicit empty string.
+
+Ordinary extension values must be representable in an HTTP quoted string, including opaque octets
+`0x80` through `0xFF`. The factory rejects values outside that repertoire. An incoming field accepted by
+the generic header scanner, but with a value the `Link` model cannot represent, can fall back to `RawHeader`.
+The generic model keeps a `name*` extension opaque: it does not encode or decode RFC 8187 values or
+choose between the plain and extended forms.
 
 ### Multipart form-data filenames
 
@@ -372,7 +400,10 @@ When parsing an obsolete RFC 850 HTTP date, Pekko HTTP interprets its two-digit 
 time: if the resolved time would be more than 50 years ahead, it uses the preceding century, as specified in
 [RFC 9110, Section 5.6.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). This does not change
 the two-digit year rule for `Set-Cookie` expiry dates. In its supported `Set-Cookie` expiry date formats, Apache Pekko
-HTTP accepts full English month names and abbreviations case-insensitively. This does not change other HTTP date parsing.
+HTTP recognizes the month by the first three letters of its date token, case-insensitively, as specified in
+[RFC 6265, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1). For example,
+`Sep`, `Sept`, and `September` all mean September. Other HTTP dates are unchanged. Disabling modeled header parsing
+(`modeled-header-parsing = off`) skips cookie modeling and exposes a raw header.
 
 Pekko HTTP matches modeled `Cache-Control` directive names case-insensitively, as specified in
 [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
@@ -573,10 +604,17 @@ well-known status codes, however sometimes you may need to use a custom one (or 
 Custom status reasons may be empty and may contain horizontal tabs, printable ASCII and ISO-8859-1
 characters above DEL, as specified by RFC 9112 section 4. Other control characters, DEL and characters
 outside the ISO-8859-1 range are rejected with `IllegalArgumentException` at construction, including
-when copying a status code. When parsing a response with an unregistered status code, invalid characters are
-dropped from the received reason; for registered status codes the parser uses the registered reason instead.
+when copying a status code. For an unregistered status code, HTTP/1.1 drops invalid characters from the
+received reason; HTTP/2 has no reason phrase and uses an empty string. Both clients preserve an unknown
+three-digit code in the 100–599 range and interpret it according to its class (RFC 9110 section 15).
+If a code is not predefined, both use the configured reason and entity semantics when a custom status is registered.
+HTTP/2 applies custom registrations only within 100–599; a registration outside that range does not make it a valid HTTP/2 status.
+For compatibility, the HTTP/1.1 parser still honors explicitly registered three-digit status values outside that range.
 
-Similarly to the media types registration, you can register custom status codes by configuring @apidoc[ParserSettings] like this:
+The Scala and Java examples below use `777` and therefore demonstrate HTTP/1.1 compatibility only.
+To register a custom final status for HTTP/2, use a non-predefined code in the 200–599 range.
+
+You can register custom status codes by configuring @apidoc[ParserSettings] like this:
 
 Scala
 :   @@snip [CustomStatusCodesSpec.scala](/http-tests/src/test/scala/org/apache/pekko/http/scaladsl/CustomStatusCodesSpec.scala) { #application-custom }

@@ -26,7 +26,7 @@ import org.scalatest.wordspec.AsyncWordSpec
 final class ServerSentEventParserSpec extends AsyncWordSpec with Matchers with BaseUnmarshallingSpec {
 
   "A ServerSentEventParser" should {
-    "parse ServerSentEvents correctly (and emit empty events)" in {
+    "parse ServerSentEvents correctly (and filter empty events)" in {
       val input = """|data: event 1 line 1
                      |data:event 1 line 2
                      |
@@ -148,10 +148,59 @@ final class ServerSentEventParserSpec extends AsyncWordSpec with Matchers with B
           _ shouldBe Vector(
             ServerSentEvent("event 1 line 1\nevent 1 line 2"),
             ServerSentEvent("event 2", Some("event 2 event"), Some("42"), Some(512)),
+            // Separate blocks with `data:`, bare `data` and `data:` each dispatch a heartbeat.
+            ServerSentEvent.heartbeat,
             ServerSentEvent.heartbeat,
             ServerSentEvent.heartbeat,
             ServerSentEvent("event 3", None, Some("")),
             ServerSentEvent("event 4")))
+    }
+    "preserve leading, internal, and trailing empty data fields while ignoring comment-only events" in {
+      val input = Vector(
+        ": comment only",
+        "",
+        "event: no-data",
+        "",
+        "data:",
+        "",
+        "data",
+        "",
+        "data: ",
+        "",
+        "data:  ",
+        "",
+        "data:",
+        "data: leading",
+        "",
+        "data: a",
+        "data:",
+        "data",
+        "data: b",
+        "",
+        "data: trailing",
+        "data:",
+        "",
+        "data",
+        "data:",
+        "")
+      val nonEmpty = Vector(
+        ServerSentEvent(" "),
+        ServerSentEvent("\nleading"),
+        ServerSentEvent("a\n\n\nb"),
+        ServerSentEvent("trailing\n"),
+        ServerSentEvent("\n"))
+
+      for {
+        filtered <- Source(input)
+          .via(new ServerSentEventParser(1048576, emitEmptyEvents = false))
+          .runWith(Sink.seq)
+        all <- Source(input)
+          .via(new ServerSentEventParser(1048576, emitEmptyEvents = true))
+          .runWith(Sink.seq)
+      } yield {
+        filtered shouldBe nonEmpty
+        all shouldBe (Vector.fill(3)(ServerSentEvent.heartbeat) ++ nonEmpty)
+      }
     }
   }
 }

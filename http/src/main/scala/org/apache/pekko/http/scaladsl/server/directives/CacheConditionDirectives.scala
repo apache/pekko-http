@@ -81,8 +81,8 @@ trait CacheConditionDirectives {
    *
    * See https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2
    * for the specification's precondition evaluation order.
-   * OPTIONS ignores request preconditions per https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1
-   * but still gets the response's validator headers from this directive.
+   * OPTIONS and TRACE ignore request preconditions per https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1
+   * but still get the response's validator headers from this directive.
    *
    * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
    * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
@@ -91,8 +91,10 @@ trait CacheConditionDirectives {
    * @group cachecondition
    */
   def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 = {
-    def addResponseHeaders: Directive0 =
-      mapResponse(_.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList))
+    def addDefaultValidators(response: HttpResponse): HttpResponse =
+      response.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList)
+
+    def addResponseHeaders: Directive0 = mapResponse(addDefaultValidators)
 
     // TODO: also handle Cache-Control and Vary
     def complete304(): Route = addResponseHeaders(complete(HttpResponse(NotModified)))
@@ -140,8 +142,8 @@ trait CacheConditionDirectives {
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && !unmodified(ius) => complete412()
-            case _                                                                              => step3()
+            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && lastModified.get > ius => complete412()
+            case _                                                                                    => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {
@@ -180,9 +182,17 @@ trait CacheConditionDirectives {
               case _ => step6()
             }
           else step6()
-        def step6(): Route = addResponseHeaders(route)
+        def step6(): Route =
+          if (method == PUT)
+            mapResponse { response =>
+              val code = response.status.intValue
+              // On success, only the route can attest to an unchanged saved representation (RFC 9110 section 9.3.4).
+              if (code >= 200 && code < 300) response
+              else addDefaultValidators(response)
+            }(route)
+          else addResponseHeaders(route)
 
-        if (method.value == OPTIONS.value) step6()
+        if (method == OPTIONS || method == TRACE) step6()
         else step1()
       }
     }

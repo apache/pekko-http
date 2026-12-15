@@ -258,24 +258,68 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "cookie expiry full month names work in the supported date shapes" in {
+  "cookie expiry month token prefixes work in the supported date shapes" in {
     val expected = DateTime(2024, 3, 12, 10, 20, 30)
     for (date <- Seq(
         "Tue, 12 March 2024 10:20:30 GMT",
         "Tue, 12 mArCh 2024 10:20:30 GMT",
         "Tue, 12 mAR 2024 10:20:30 GMT",
+        "Tue, 12 MarchExtra 2024 10:20:30 GMT",
+        "Tue, 12 Març 2024 10:20:30 GMT",
         "Tuesday, 12-March-24 10:20:30 GMT",
-        "Tue March 12 10:20:30 2024")) {
+        "Tuesday, 12-mAr9:extra-24 10:20:30 GMT",
+        "Tue March 12 10:20:30 2024",
+        "Tue Mar9 12 10:20:30 2024")) {
       s"Set-Cookie: sid=value; Expires=$date; Path=/" =!=
         `Set-Cookie`(HttpCookie("sid", "value", expires = Some(expected), path = Some("/")))
           .renderedTo("sid=value; Expires=Tue, 12 Mar 2024 10:20:30 GMT; Path=/")
     }
   }
 
-  "cookie expiry full month names do not extend shared HTTP dates" in {
-    HttpHeader.parse("Date", "Tue, 12 March 2024 10:20:30 GMT") match {
-      case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
-      case other                                             => fail(s"Expected an unmodeled Date with errors, got $other")
+  "cookie expiry month token prefixes retain the date at the end of the header" in {
+    "Set-Cookie: sid=value; Expires=Thu, 24-Sept-2026 20:48:10 GMT" =!=
+      `Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime(2026, 9, 24, 20, 48, 10))))
+        .renderedTo("sid=value; Expires=Thu, 24 Sep 2026 20:48:10 GMT")
+  }
+
+  "report invalid recognized cookie dates with or without a month suffix" in {
+    val dates = Seq(
+      "Sat, 31 Feb 2024 10:20:30 GMT" -> "Sat, 31 FebruaryExtra 2024 10:20:30 GMT",
+      "Mon, 12 Mar 2024 10:20:30 GMT" -> "Mon, 12 MarchExtra 2024 10:20:30 GMT",
+      "Tue, 12 Mar 2024 24:20:30 GMT" -> "Tue, 12 Mar9 2024 24:20:30 GMT",
+      "Tue Mar 12 10:20:60 2024" -> "Tue Mar9 12 10:20:60 2024",
+      "Saturday, 31-Feb-24 10:20:30 GMT" -> "Saturday, 31-FebruaryExtra-24 10:20:30 GMT")
+    for ((short, extended) <- dates; date <- Seq(short, extended); attributes <- Seq("", "; Path=/; HttpOnly")) {
+      val value = s"sid=value; Expires=$date$attributes"
+      HttpHeader.parse("Set-Cookie", value) match {
+        case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
+          header.value shouldBe value
+          errors should not be empty
+        case other => fail(s"Expected the original Set-Cookie with parsing errors, got $other")
+      }
+    }
+  }
+
+  "cookie expiry month token prefixes retain the fallback for incomplete dates" in {
+    for (date <- Seq(
+        "Tue, 12 MarchExtra 2024 10:20:30 GMT trailing",
+        "Sat, 31 FebruaryExtra 2024 10:20:30 GMT trailing",
+        "Tue Mar9 12 10:20:60 2024 trailing")) {
+      HttpHeader.parse("Set-Cookie", s"sid=value; Expires=$date; Path=/") match {
+        case HttpHeader.ParsingResult.Ok(h: `Set-Cookie`, errors) =>
+          errors shouldBe empty
+          h.cookie shouldBe HttpCookie("sid", "value", expires = Some(DateTime.MinValue))
+        case other => fail(s"Expected the existing fallback for an incomplete date, got $other")
+      }
+    }
+  }
+
+  "cookie expiry month token prefixes do not extend shared HTTP dates" in {
+    for (month <- Seq("March", "MarchExtra")) {
+      HttpHeader.parse("Date", s"Tue, 12 $month 2024 10:20:30 GMT") match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected an unmodeled Date with errors, got $other")
+      }
     }
     "Date: Tue, 12 Mar 2024 10:20:30 GMT" =!= Date(DateTime(2024, 3, 12, 10, 20, 30))
   }
@@ -515,6 +559,41 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     "Age" in {
       "Age: 3600" =!= Age(3600)
+    }
+
+    "leading-zero modeled durations" - {
+      val values = Seq(
+        "000000000007" -> 7L,
+        "000000000000" -> 0L,
+        "7" -> 7L,
+        "0002147483647" -> Int.MaxValue.toLong,
+        "0002147483648" -> Int.MaxValue.toLong)
+
+      val fields = Seq[(String, String => String, Long => HttpHeader)](
+        ("Age", value => value, Age(_)),
+        ("Cache-Control", value => s"max-age=$value", seconds => `Cache-Control`(`max-age`(seconds))),
+        ("quoted Cache-Control", value => s"""max-age="$value"""", seconds => `Cache-Control`(`max-age`(seconds))),
+        ("Access-Control-Max-Age", value => value, `Access-Control-Max-Age`(_)),
+        ("Strict-Transport-Security", value => s"max-age=$value; includeSubDomains",
+          seconds =>
+            `Strict-Transport-Security`(seconds, includeSubDomains = true)),
+        ("Set-Cookie", value => s"session=example; Max-Age=$value; Path=/",
+          seconds =>
+            `Set-Cookie`(HttpCookie("session", "example", maxAge = Some(seconds), path = Some("/")))),
+        ("Retry-After", value => value, `Retry-After`(_)))
+
+      for ((label, fieldValue, expectedHeader) <- fields) {
+        s"preserve the value of $label" in {
+          for ((value, seconds) <- values) {
+            val expected = expectedHeader(seconds)
+            val input = fieldValue(value)
+            withClue(s"$label: $input: ") {
+              HttpHeader.parse(expected.name, input) shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
+              pekko.http.javadsl.model.HttpHeader.parse(expected.name, input) shouldBe expected
+            }
+          }
+        }
+      }
     }
 
     "Allow" in {
@@ -1251,6 +1330,123 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       // make sure we still parse unquoted rel uri
       """Link: <http://example.org/>; rel=http://example.net/relation/other""" =!=> """<http://example.org/>; rel="http://example.net/relation/other""""
       """Link: </>; rev=http://example.net/foo""" =!=> """</>; rev="http://example.net/foo""""
+    }
+
+    "Link extension attributes" in {
+      val expected = Link(Uri("/site.css"), LinkParams.rel("preload"), LinkParams.extension("as", "style"),
+        LinkParams.extension("x-enabled"), LinkParams.title("Styles"), LinkParams.extension("x-empty", ""),
+        LinkParams.extension("x-label", "team \"blue\""), LinkParams.extension("x-tag", "first"),
+        LinkParams.extension("x-tag", "second"))
+      val value =
+        """</site.css>; rel=preload; as=style; x-enabled; title="Styles"; x-empty=""; x-label="team \"blue\""; x-tag=first; x-tag=second"""
+
+      s"Link: $value" =!= expected.renderedTo(value)
+      s"Link: ${value.replace("as=style", "As = \"style\"")}" =!= expected.renderedTo(value)
+
+      val spaced = Link(Uri("/site.css"), LinkParams.rel("preload"), LinkParams.extension("x-label", "team  notes"))
+      HeaderParser.parseFull("link", "</site.css>; rel=preload; x-label=\"team  notes\"",
+        HeaderParser.DefaultSettings) shouldBe HeaderParser.Success(spaced)
+    }
+
+    "Link model keeps a bare extension after a media type hint" in {
+      val link = Link(LinkValue(Uri("/site.css"),
+        List(
+          LinkParams.rel("preload"), LinkParams.`type`(`text/css`),
+          LinkParams.extension("x-enabled"), LinkParams.extension("as", "style"))))
+
+      HttpHeader.parse("Link", link.value) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          parsed.values should have size 1
+          val params = parsed.values.head.params
+          params.map(_.key) shouldBe Seq("rel", "type", "x-enabled", "as")
+          params.head.value shouldBe "preload"
+          params(1).value match {
+            case mediaType: MediaType =>
+              mediaType.value shouldBe "text/css"
+              mediaType.params shouldBe empty
+            case other => fail(s"Expected a plain media type, got $other")
+          }
+          params.drop(2).collect { case p: LinkParams.Extension => p.valueOption } shouldBe Seq(None, Some("style"))
+        case other => fail(s"Expected a modeled Link without warnings, got $other")
+      }
+      link.value shouldBe """</site.css>; rel=preload; type="text/css"; x-enabled; as=style"""
+    }
+
+    "Link type round-trips quoted MIME parameters with escaping and following extensions" in {
+      val mediaType = MediaType.customMultipart("mixed", Map("boundary" -> """a"b\c"""))
+      val link = Link(
+        Uri("/calendar"),
+        LinkParams.rel("alternate"),
+        LinkParams.`type`(mediaType),
+        LinkParams.extension("as", "fetch"))
+      val expected =
+        """</calendar>; rel=alternate; type="multipart/mixed; boundary=\"a\\\"b\\\\c\""; as=fetch"""
+      link.value shouldBe expected
+      s"Link: $expected" =!= link
+
+      val emptyParamType = `application/json`.withParams(Map("profile" -> ""))
+      val emptyParamLink = Link(Uri("/schema"), LinkParams.rel("describedby"), LinkParams.`type`(emptyParamType))
+      val expectedEmpty = """</schema>; rel=describedby; type="application/json; profile=\"\"""""
+      emptyParamLink.value shouldBe expectedEmpty
+      s"Link: $expectedEmpty" =!= emptyParamLink
+    }
+
+    "Link quoted type forwards customMediaTypes settings" in {
+      val customType =
+        MediaType.customWithFixedCharset("application", "vnd.example.report", HttpCharsets.`UTF-8`)
+      val settings = HeaderParser.Settings(customMediaTypes = {
+        case ("application", "vnd.example.report") => Some(customType)
+        case _                                     => None
+      })
+      val raw =
+        """</report>; rel=alternate; type="application/vnd.example.report; profile=\"spring report\""; as=fetch"""
+
+      HttpHeader.parse("Link", raw, settings) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          val params = parsed.values.head.params
+          params.map(_.key) shouldBe Seq("rel", "type", "as")
+          params(1) match {
+            case LinkParams.`type`(mt: MediaType.WithFixedCharset) =>
+              mt.mainType shouldBe "application"
+              mt.subType shouldBe "vnd.example.report"
+              mt.charset shouldBe HttpCharsets.`UTF-8`
+              mt.params shouldBe Map("profile" -> "spring report")
+            case other => fail(s"Expected registered custom MediaType.WithFixedCharset, got $other")
+          }
+          params(2) shouldBe LinkParams.extension("as", "fetch")
+        case other => fail(s"Expected modeled Link with custom media type, got $other")
+      }
+
+      HttpHeader.parse("Link", raw, HeaderParser.DefaultSettings) match {
+        case HttpHeader.ParsingResult.Ok(parsed: Link, Nil) =>
+          parsed.values.head.params(1) match {
+            case LinkParams.`type`(mt) => mt.binary shouldBe true
+            case other                 => fail(s"Expected fallback binary MediaType, got $other")
+          }
+        case other => fail(s"Expected modeled Link with default settings, got $other")
+      }
+    }
+
+    "Link invalid quoted type falls back to RawHeader" in {
+      for (raw <- Seq(
+          """</site.css>; rel=preload; type="not-a-media-type"""",
+          """</site.css>; rel=preload; type=""""",
+          """</site.css>; rel=preload; type="multipart/mixed; boundary=\"spring fair\" trailing"""")) {
+        HttpHeader.parse("Link", raw) match {
+          case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
+            header shouldBe RawHeader("Link", raw)
+            errors shouldBe List(ErrorInfo("Illegal HTTP header 'Link'", "Illegal Link type parameter"))
+          case other => fail(s"Expected RawHeader fallback for $raw, got $other")
+        }
+      }
+
+      val unterminated = """</site.css>; rel=preload; type="text/css; broken=\"unterminated"""
+      HttpHeader.parse("Link", unterminated) match {
+        case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
+          header shouldBe RawHeader("Link", unterminated)
+          errors should not be empty
+        case other => fail(s"Expected RawHeader fallback for $unterminated, got $other")
+      }
     }
 
     "Origin" in {

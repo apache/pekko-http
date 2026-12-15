@@ -1001,14 +1001,22 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
           ByteString(0xC1.toByte, payload.length.toByte) ++ payload
         }
 
+        def readMaskedPayload(lengthByte: Byte): ByteString = {
+          (lengthByte & 0x80) shouldBe 0x80
+          val length = (lengthByte & 0x7F) match {
+            case 126 => expectBytes(2).asByteBuffer.getShort() & 0xFFFF
+            case 127 => Math.toIntExact(expectBytes(8).asByteBuffer.getLong())
+            case n   => n
+          }
+          val key = expectBytes(4)
+          val payload = expectBytes(length)
+          ByteString.fromArray(payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray)
+        }
+
         def expectCompressedClientText(text: String, inflater: Inflater): Unit = {
           val header = expectBytes(2)
           header(0) shouldBe 0xC1.toByte // FIN, RSV1, text
-          (header(1) & 0x80) shouldBe 0x80
-          val key = expectBytes(4)
-          val payload = expectBytes(header(1) & 0x7F)
-          val unmasked = payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray
-          inflater.setInput(unmasked ++ Array[Byte](0, 0, -1, -1))
+          inflater.setInput((readMaskedPayload(header(1)) ++ ByteString(0, 0, -1, -1)).toArray)
           val decoded = new Array[Byte](1024)
           val count = inflater.inflate(decoded)
           ByteString.fromArray(decoded, 0, count).utf8String shouldBe text
@@ -1087,6 +1095,57 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               closeNetworkInput()
               expectNetworkClose()
             } finally cleanup()
+          }
+        }
+      }
+
+      "compress a streamed binary message before the next text message" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            val tail = Promise[ByteString]()
+            val inflater = new Inflater(true)
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              def readMessage(first: ByteString): ByteString = {
+                val compressed = ByteString.newBuilder
+                compressed ++= readMaskedPayload(first(1))
+                var finished = (first(0) & 0x80) != 0
+                while (!finished) {
+                  val header = expectBytes(2)
+                  (header(0) & 0x7F) shouldBe 0 // Continuation, no RSV bits
+                  compressed ++= readMaskedPayload(header(1))
+                  finished = (header(0) & 0x80) != 0
+                }
+
+                // RFC 7692 §7.2.2: restore the tail once for the complete message.
+                inflater.setInput((compressed.result() ++ ByteString(0, 0, -1, -1)).toArray)
+                val decoded = new Array[Byte](16)
+                val count = inflater.inflate(decoded)
+                inflater.needsInput() shouldBe true
+                ByteString.fromArray(decoded, 0, count)
+              }
+
+              // Wait for the first frame header before making the rest of the message available.
+              val chunks = Source.single(ByteString(0, 0xFF)).concat(Source.future(tail.future))
+              messagesOut.sendNext(BinaryMessage(chunks))
+              val binary = expectBytes(2)
+              binary(0) shouldBe 0x42.toByte // Binary, RSV1, not FIN
+              tail.success(ByteString(0x80, 0x7F, 1))
+              readMessage(binary) shouldBe ByteString(0, 0xFF, 0x80, 0x7F, 1)
+
+              messagesOut.sendNext(TextMessage("next"))
+              val text = expectBytes(2)
+              (text(0) & 0x7F) shouldBe 0x41 // Text, RSV1
+              readMessage(text) shouldBe ByteString("next")
+            } finally {
+              tail.trySuccess(ByteString.empty)
+              inflater.end()
+              cleanup()
+            }
           }
         }
       }

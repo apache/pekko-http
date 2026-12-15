@@ -185,10 +185,19 @@ class WebSocketDirectivesSpec extends RoutingSpec {
       }
     }
     "select the case-exact WebSocket subprotocol from a later offer field over TCP" in {
-      val host = "127.0.0.1"
-      val timeout = 5.seconds.dilated
       val route = handleWebSocketMessagesForProtocol(greeter, "chat") ~
         handleWebSocketMessagesForProtocol(echo, "Chat")
+      checkTcpSubprotocol(route, "Sec-WebSocket-Protocol: diagnostics\r\nsEc-WebSocket-Protocol: Chat\r\n", "Chat")
+    }
+
+    "prefer the first matching route when both subprotocols are offered over TCP" in {
+      // Both protocols match; the application chooses the order of its routes.
+      checkTcpSubprotocol(websocketMultipleProtocolRoute, "Sec-WebSocket-Protocol: greeter, echo\r\n", "echo")
+    }
+
+    def checkTcpSubprotocol(route: Route, offers: String, selectedProtocol: String): Unit = {
+      val host = "127.0.0.1"
+      val timeout = 5.seconds.dilated
       val binding = Await.result(Http().newServerAt(host, 0).bind(Route.toFunction(route)), timeout)
       try {
         Using.resource(new Socket) { socket =>
@@ -205,7 +214,7 @@ class WebSocketDirectivesSpec extends RoutingSpec {
           // RFC 6455 section 11.3.4 allows multiple request fields but at most one response field.
           val request = s"GET / HTTP/1.1\r\nHost: $authority\r\n" +
             s"Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\n" +
-            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: diagnostics\r\nsEc-WebSocket-Protocol: Chat\r\n\r\n"
+            s"Sec-WebSocket-Version: 13\r\n$offers\r\n"
           out.write(request.getBytes(US_ASCII))
 
           val response = new StringBuilder
@@ -222,7 +231,7 @@ class WebSocketDirectivesSpec extends RoutingSpec {
             val (name, value) = line.span(_ != ':')
             Option.when(name.equalsIgnoreCase("Sec-WebSocket-Protocol"))(value.drop(1).trim)
           }.toList
-          protocols shouldBe List("Chat")
+          protocols shouldBe List(selectedProtocol)
 
           def sendMasked(opcode: Opcode, payload: ByteString): Unit = {
             val mask = random.nextInt()
@@ -231,7 +240,7 @@ class WebSocketDirectivesSpec extends RoutingSpec {
           }
 
           sendMasked(Opcode.Text, ByteString("Peter"))
-          // The earlier case-distinct route would greet instead of echoing this message.
+          // The greeter route would prefix the message instead of echoing it unchanged.
           val reply = ByteString(0x81, 0x05) ++ ByteString("Peter")
           ByteString(in.readNBytes(reply.length)) shouldBe reply
 

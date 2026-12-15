@@ -30,6 +30,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 
 ### Behavior Changes
 
+* HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
+  This happens before routing and does not require a directive or setting. Client request construction is unchanged;
+  supply an entity with the media type of the query instead of using an untyped request. See the
+  @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
+
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.
@@ -105,6 +110,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
 
+* HTTP/2 servers now answer otherwise valid requests whose `:method` is a valid HTTP token that is neither
+  built in nor registered in the server's parser settings with `501 Not Implemented` instead of
+  `400 Bad Request`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
+  Malformed methods and invalid request targets still receive `400 Bad Request`, HTTP/1.1 behavior is
+  unchanged, and recognized methods unsupported by a route continue to use normal routing rejections.
+  See @ref[Request methods](../server-side/http2.md#request-methods).
+
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
   response. Prefer a strong entity tag for range revalidation.
@@ -144,8 +156,39 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
   The typed `Content-Encoding` header still requires at least one coding.
 
+* Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
+  `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
+  `Retry-After` handling are unchanged.
+
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
   A `415` for an unsupported content type does not add this field. Update clients or tests that expect
   `400` for an unsupported request content coding. Custom rejection handlers still control their own responses.
+
+* A `Link` header with an extension attribute such as `as=style` now parses to the `Link` model instead of a
+  raw header. Scala and Java can also create extension attributes with `LinkParams.extension`.
+  The untyped value accessor is non-null. Use the typed optional accessor to distinguish a bare extension
+  from an explicitly empty value. Scala callers that exhaustively match the original variants should also
+  handle `LinkParams.Extension` when reading modeled headers.
+  In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
+  value follows it. A `type` hint in the last position renders as before.
+
+* The SSE event stream parser now preserves empty `data:` and bare `data` fields during event assembly
+  and counts them toward `pekko.http.sse.max-event-size`, per the
+  [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).
+  Multiline payloads retain leading, internal, and trailing blank lines, and events with two or more empty
+  `data` fields are emitted as newlines even when `pekko.http.sse.emit-empty-events` is `off`. A single
+  empty `data` or `data:` field is still treated as a heartbeat and filtered by default unless
+  `emit-empty-events` is enabled; partial events produced by `oversized-event-handling = "truncate"` are
+  unchanged. See @ref[Server-Sent Events Support](../common/sse-support.md).
+* The `conditional` directive no longer adds default `ETag` or `Last-Modified` headers to successful
+  (`2xx`) `PUT` responses. Headers supplied explicitly by the route are still preserved. Send validators only
+  when the submitted representation data was saved unchanged and the validators describe the new representation,
+  as required by [RFC 9110 §9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
+
+* The `conditional` directive now skips request precondition evaluation for `OPTIONS` and `TRACE` requests,
+  calling the inner route and adding default validator headers instead of returning `412 Precondition Failed`,
+  per [RFC 9110 §13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).

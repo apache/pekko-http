@@ -33,7 +33,7 @@ import org.apache.pekko.testkit.TestKit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
-import scala.jdk.javaapi.DurationConverters;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 public class TimeoutDirectivesExamplesTest extends AllDirectives {
   // #testSetup
@@ -211,15 +211,13 @@ public class TimeoutDirectivesExamplesTest extends AllDirectives {
                                     () ->
                                         extractRequestTimeout(
                                             t2 -> {
-                                              if (t1.equals(DurationConverters.toScala(timeout1))
-                                                  && t2.equals(
-                                                      DurationConverters.toScala(timeout2)))
+                                              if (t1.equals(timeout1) && t2.equals(timeout2))
                                                 return complete(StatusCodes.OK);
                                               else
                                                 return complete(StatusCodes.INTERNAL_SERVER_ERROR);
                                             })))));
     // #extractRequestTimeout
     StatusCode statusCode = runRoute(route, "timeout").get().status();
-    assert (StatusCodes.OK.equals(statusCode));
+    assertEquals(StatusCodes.OK, statusCode);
   }
 }

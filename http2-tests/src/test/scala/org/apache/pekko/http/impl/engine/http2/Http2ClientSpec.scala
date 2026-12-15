@@ -138,7 +138,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
     }
 
     for {
-      interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103))
+      interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103), Seq(103, 199))
       finalBody <- Seq(ByteString.empty, ByteString("final response"))
     } {
       s"retain the final response after ordinary interim statuses ${interimStatuses.mkString(",")} with ${finalBody.length} bytes" in
@@ -348,6 +348,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.sendFrame(FrameType.DATA, Flags.PADDED, 1, paddingOnly)
           network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
         })
+
+      "use the registered status and its content-free semantics before stream end".inAssertAllStagesStopped {
+        val custom = StatusCodes.custom(299, "Custom final status", "", isSuccess = false, allowsEntity = false)
+        new TestSetup with NetProbes {
+          override def settings: ClientConnectionSettings = {
+            val base = super.settings
+            base.withParserSettings(base.parserSettings.withCustomStatusCodes(custom))
+          }
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "299")))
+          val response = user.expectResponse()
+          response.status shouldBe theSameInstanceAs(custom)
+          response.entity shouldBe HttpEntity.Empty
+          network.sendDATA(1, endStream = true, ByteString.empty)
+        }
+      }
 
       for (status <- Seq(StatusCodes.NoContent, StatusCodes.ResetContent, StatusCodes.NotModified);
         endInHeaders <- Seq(true, false)) {
@@ -677,7 +694,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
         val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
-        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        // Unbinding the listener does not wait for either half of the accepted peer.
+        val peerInputDone = Promise[pekko.Done]()
+        val peerOutputDone = Promise[pekko.Done]()
+        val peer = Flow.fromSinkAndSource(
+          Flow[ByteString].watchTermination((_, done) => peerInputDone.completeWith(done)).to(network.sink),
+          Source.fromPublisher(network.fromNet).watchTermination((_, done) => peerOutputDone.completeWith(done)))
         val requestOut = TestPublisher.probe[HttpRequest]()
         val responseIn = TestSubscriber.probe[HttpResponse]()
         val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
@@ -740,6 +762,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             finally binding.unbind().futureValue
           }
         }
+        peerInputDone.future.futureValue shouldBe pekko.Done
+        peerOutputDone.future.futureValue shouldBe pekko.Done
       }
 
       "accept response with one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(

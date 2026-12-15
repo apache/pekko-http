@@ -42,6 +42,8 @@ import pekko.util.OptionVal
 @InternalApi
 private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper { self =>
   // required API from demux
+  def isContentFreeFinalStatus(status: String): Boolean =
+    Http2ResponseStatus.isContentFreeFinal(status, _ => None)
   def isServer: Boolean
   def multiplexer: Http2Multiplexer
   def settings: Http2CommonSettings
@@ -518,13 +520,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * A final response whose built-in status forbids content (`allowsEntity == false`), e.g. 204, 205 or 304. Such a response can
+     * A final response whose status forbids content (`allowsEntity == false`), e.g. 204, 205 or 304. Such a response can
      * end in a later empty DATA frame. Informational (1xx) responses are not final and are excluded.
      */
     protected def isContentFreeFinalResponse(frame: ParsedHeadersFrame): Boolean =
       frame.keyValuePairs.exists {
         case (":status", status: String) =>
-          Http2ResponseStatus.isContentFreeFinal(status)
+          isContentFreeFinalStatus(status)
         case _ => false
       }
 
@@ -640,11 +642,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         rejectStreamWindow(dataFrame.streamId)
       } else {
         val newData = collectedData ++ dataFrame.payload
-        if (dataFrame.endStream) {
-          totalBufferedData -= newData.length
-          dispatchSubstream(headers, Left(newData), correlationAttributes)
-          HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-        } else {
+        if (dataFrame.endStream)
+          finishCollectedData(newData)
+        else {
           val nextWindow = replenishDiscardedPadding(dataFrame, remainingWindow, newData.length)
           if (newData.length >= settings.minCollectStrictEntitySize)
             dispatchCollectedStream(dataFrame.streamId, headers, newData, nextWindow, correlationAttributes,
@@ -655,7 +655,40 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (!parsedHeadersFrame.endStream) {
+        totalBufferedData -= collectedData.length
+        pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
+        Closed
+      } else if (isMalformedTrailer(parsedHeadersFrame)) {
+        // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR.
+        totalBufferedData -= collectedData.length
+        multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        Closed
+      } else {
+        // RFC 9113 section 8.1: trailing HEADERS end the stream without adding to its strict entity.
+        val hadCollectedData = collectedData.nonEmpty
+        val nextState = finishCollectedData(collectedData)
+        // Unlike the final DATA path, the caller does not reconcile connection credit.
+        if (hadCollectedData) reconcileConnectionReceiveCredit()
+        nextState
+      }
+
+    private def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
+      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
+      parsedHeadersFrame.keyValuePairs.exists {
+        // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+        case (name, _)                                                                               => name.startsWith(":")
+      }
+
+    private def finishCollectedData(data: ByteString): StreamState = {
+      totalBufferedData -= data.length
+      dispatchSubstream(headers, Left(data), correlationAttributes)
+      HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+    }
+
     override protected def incrementWindow(delta: Int): StreamState =
       copy(extraInitialWindow = extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
