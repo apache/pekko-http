@@ -132,6 +132,32 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
           }
       }
     }
+    "WINDOW_UPDATE frames" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, section 6.9: a length other than 4 octets is a connection error of type FRAME_SIZE_ERROR
+      Seq(
+        ("no payload", ByteString.empty),
+        ("a truncated increment", ByteString(0, 0, 1)),
+        ("one octet after the increment", ByteString(0, 0, 0, 1, 0)),
+        ("a second increment", ByteString(0, 0, 0, 1, 0, 0, 0, 1))).foreach {
+        case (name, payload) =>
+          s"be rejected with $name" in {
+            for (streamId <- Seq(0, 1)) {
+              val failure = parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+                payload))
+              failure shouldBe a[Http2Compliance.Http2ProtocolException]
+              failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+              ErrorCode.FRAME_SIZE_ERROR
+            }
+          }
+      }
+
+      "be accepted with a payload of exactly 4 octets" in {
+        FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, ByteString(0, 0, 0, 1)) should
+        parseTo(WindowUpdateFrame(1, 1))
+      }
+    }
     "HEADER frames" should {
       "without padding + priority settings" in {
         b"""xxxxxxxx

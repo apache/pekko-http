@@ -114,7 +114,10 @@ private[http] object Http2FrameParsing {
         }
 
       case FrameType.WINDOW_UPDATE =>
-        // TODO: check frame size
+        // RFC 9113, section 6.9: a WINDOW_UPDATE frame with a length other than 4 octets is a connection error of
+        // type FRAME_SIZE_ERROR. Checked before the increment is looked at, so that what follows the first 4 octets
+        // of an overlong frame is not silently dropped.
+        Http2Compliance.requireFrameSize(payload.remainingSize, 4)
         // TODO: check flags
         val increment = payload.readIntBE()
         Http2Compliance.requirePositiveWindowUpdateIncrement(streamId, increment)
