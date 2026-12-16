@@ -240,6 +240,11 @@ streams are not affected.
 A `Connection` or `Transfer-Encoding` field, and a `TE` field with a value other than `trailers`, are rejected
 earlier, when the field block is decoded: the client closes the connection with a `PROTOCOL_ERROR` GOAWAY frame.
 
+A response to a `HEAD` request has no content. The client always delivers it with a known-empty strict entity, even if
+the server does not end the stream with the response headers. The fields of a trailer section that follows are dropped.
+If that trailer section is malformed, the client resets the stream, but the application does not see a failure because
+the entity is already complete.
+
 ## HPACK dynamic table insertion
 
 If an outgoing field usually carries a new value, adding it to the HPACK dynamic table can push out entries

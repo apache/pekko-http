@@ -112,7 +112,7 @@ private[http2] final class ClientRequestRendering(
       private val lastStreamId = ClientStreamIds.last(inheritedAttributes)
       private val renderRequest: HttpRequest => Http2SubStream = request => {
         val stream = render(request)
-        if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream
+        if (request.method.value == HttpMethods.HEAD.value) ResponseParsing.expectHeadResponse(stream) else stream
       }
       private lazy val decider = inheritedAttributes.mandatoryAttribute[SupervisionStrategy].decider
 

@@ -310,6 +310,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   frames. Requests without a body are upgraded as before
   ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
 
+* The HTTP/2 client now delivers every final response to a `HEAD` request with a known-empty strict entity. Before, a
+  response whose `HEADERS` frame did not end the stream had a chunked entity, with the fields of a trailer section in
+  its `LastChunk`. Such trailer fields are now dropped, and `DATA` with content after a `HEAD` response resets the
+  stream with `PROTOCOL_ERROR`. The client also rejects a `:status` pseudo-header that follows `content-type` or
+  `content-length`, as it already did after any other header field. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#malformed-response-trailers)
+  ([PR2426](https://github.com/apache/pekko-http/pull/2426)).
+
 * The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
   generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
   Before, such a reset was treated as a connection error (`GOAWAY(PROTOCOL_ERROR)`) if the request had been sent

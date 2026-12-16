@@ -1321,12 +1321,130 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             network.sendHEADERS(1, endStream = endStream,
               Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
             val response = user.expectResponse()
+            response.entity shouldBe HttpEntity.Empty
             if (!endStream) {
               network.sendDATA(1, endStream = true, ByteString.empty)
               network.pollForWindowUpdates(10.millis)
             }
-            response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
             connectionShouldStillBeUsable()
+          })
+      for (withEmptyData <- Seq(false, true))
+        s"accept trailing HEADERS with END_STREAM on a response to HEAD (empty DATA first = $withEmptyData)"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.entity shouldBe HttpEntity.Empty
+            if (withEmptyData) {
+              network.sendDATA(1, endStream = false, ByteString.empty)
+              network.pollForWindowUpdates(10.millis)
+            }
+            network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
+            connectionShouldStillBeUsable()
+          })
+      for (remoteEndsFirst <- Seq(true, false))
+        s"finish an active upload around a HEAD response ended by trailing HEADERS (remote first = $remoteEndsFirst)"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            val upload = TestPublisher.probe[ByteString]()
+            user.emitRequest(HttpRequest(
+              HttpMethod.custom("HEAD"),
+              "https://www.example.com/",
+              entity = HttpEntity.Chunked.fromData(
+                ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.entity shouldBe HttpEntity.Empty
+            if (remoteEndsFirst)
+              network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
+            upload.sendNext(ByteString("tail"))
+            network.expectDATA(1, endStream = false, ByteString("tail"))
+            upload.sendComplete()
+            network.expectDATA(1, endStream = true, ByteString.empty)
+            if (!remoteEndsFirst)
+              network.sendHEADERS(1, endStream = true, Seq(RawHeader("grpc-status", "0")))
+            connectionShouldStillBeUsable()
+          })
+      "cancel an active upload when a malformed trailer follows a response to HEAD"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          val upload = TestPublisher.probe[ByteString]()
+          user.emitRequest(HttpRequest(
+            HttpMethod.custom("HEAD"),
+            "https://www.example.com/",
+            entity = HttpEntity.Chunked.fromData(
+              ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+          user.expectResponse().entity shouldBe HttpEntity.Empty
+          network.sendHEADERS(1, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(":status" -> "200")))
+          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          upload.expectCancellation()
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+      for ((label, badTrailer) <- Seq(
+          "pseudo-header" -> (":status" -> "200"),
+          "connection-specific field" -> ("keep-alive" -> "timeout=5"),
+          "response TE field" -> ("te" -> "trailers"),
+          "invalid field value" -> ("x-result" -> " ok")))
+        s"reset the stream on a malformed END_STREAM trailer ($label) after a response to HEAD"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.entity shouldBe HttpEntity.Empty
+            network.sendHEADERS(1, endStream = true, endHeaders = true,
+              network.encodeHeaderPairs(Seq(badTrailer)))
+            network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+            network.pollForWindowUpdates(10.millis)
+            connectionShouldStillBeUsable()
+          })
+      "fail the connection on a mid-stream HEADERS frame without END_STREAM after a response to HEAD"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          response.entity shouldBe HttpEntity.Empty
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader("x-mid-stream", "badvalue")))
+          val goAway = network.expect[GoAwayFrame]()
+          goAway.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          goAway.debug.utf8String should ===("Got unexpected mid-stream HEADERS frame")
+          network.toNet.expectComplete()
+        })
+      for (endInData <- Seq(false, true))
+        s"reset the stream if non-empty DATA follows a response to HEAD (END_STREAM in DATA = $endInData)"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.entity shouldBe HttpEntity.Empty
+            network.sendDATA(1, endStream = endInData, ByteString("abcdef"))
+            network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+            network.pollForWindowUpdates(10.millis)
+            connectionShouldStillBeUsable()
+          })
+      for (regularHeader <- Seq(RawHeader("content-length", "0"), RawHeader("content-type", "text/plain")))
+        s"fail the connection if :status appears after ${regularHeader.lowercaseName}"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = true,
+              Seq(regularHeader, RawHeader(":status", "200")))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
           })
       for (length <- Seq("+6", "-6", "six", "9223372036854775808"))
         s"reject a response with the invalid content-length '$length'"
@@ -2454,6 +2572,29 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             response.attributes shouldBe Map(key -> association)
           })
       }
+
+      for ((label, headMethod) <- Seq(
+          "standard HEAD" -> HttpMethods.HEAD,
+          "custom HEAD" -> HttpMethod.custom("HEAD")))
+        s"remain known-empty and accept trailing HEADERS for an opted-in $label 200"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            override def settings: ClientConnectionSettings =
+              super.settings.mapHttp2Settings(_.withExposeZeroLengthResponseTrailers(true))
+
+            val key = AttributeKey[SimpleRequestResponseAttribute[String]]("zero-length-head-caller")
+            val association = SimpleRequestResponseAttribute(label)
+            user.emitRequest(HttpRequest(headMethod, "https://www.example.com/").addAttribute(key, association))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+
+            network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+            val response = user.expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.entity shouldBe HttpEntity.Empty
+            response.attributes shouldBe Map(key -> association)
+
+            network.sendHEADERS(1, endStream = true, Seq(RawHeader("x-processing-result", "saved")))
+            connectionShouldStillBeUsable()
+          })
 
       "complete an opted-in zero-length entity when there are no trailers".inAssertAllStagesStopped(
         new WithZeroLengthResponseTrailers {
