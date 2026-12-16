@@ -120,6 +120,23 @@ private[http] final class HttpRequestParser(
           // when continuing to parse.
           continue(startNewMessage)
 
+      /**
+       * The request target is the one part of the request line that can be long. While it is incomplete, all that the
+       * next read can change is that the target ends or becomes too long, so it is not read again before that.
+       */
+      override protected def continueStartLine(input: ByteString, offset: Int): StateResult = {
+        val methodEnd = input.indexOf(SPACE_BYTE, offset)
+        if (methodEnd > offset && !endsRequestTarget(input, methodEnd + 1))
+          continueUnless(input, offset)((length, _, more) =>
+            length + more.length <= maxUriLength && !endsRequestTarget(more, 0))(startNewMessage)
+        else super.continueStartLine(input, offset)
+      }
+
+      /** Whether a character that ends the request target is in `input`, at `from` or after it */
+      @tailrec private def endsRequestTarget(input: ByteString, from: Int): Boolean =
+        from < input.length &&
+        (CharacterClasses.WSPCRLF(byteChar(input, from)) || endsRequestTarget(input, from + 1))
+
       def parseMethod(input: ByteString, cursor: Int): Int = {
         @tailrec def parseCustomMethod(ix: Int = 0, sb: JStringBuilder = new JStringBuilder(16)): Int =
           if (ix < maxMethodLength) {

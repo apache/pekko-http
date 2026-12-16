@@ -31,4 +31,5 @@ private[http] object HttpConstants {
   final val LF_BYTE: Byte = 10
   final val SPACE_BYTE: Byte = 32
   final val DASH_BYTE: Byte = 45 // '-' (minus, dash, hyphen)
+  final val COLON_BYTE: Byte = 58 // ':'
 }
