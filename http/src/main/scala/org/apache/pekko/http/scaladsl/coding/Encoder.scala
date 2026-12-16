@@ -33,6 +33,7 @@ trait Encoder {
 
   /**
    * Encodes a message unless it already declares a Content-Encoding, including an application-provided raw header.
+   * HTTP/1.0 messages with a known entity length are left unchanged.
    */
   def encodeMessage(message: HttpMessage): message.Self =
     Encoder.encodeMessageWithFlow(message, encoding, messageFilter)(singleUseEncoderFlow())
@@ -66,7 +67,11 @@ object Encoder {
       encoding: => HttpEncoding,
       messageFilter: HttpMessage => Boolean)(
       flow: => Graph[FlowShape[ByteString, ByteString], ?]): message.Self =
-    if (messageFilter(message) && !message.headers.exists(isContentEncodingHeader))
+    // Encoding a known-length entity would produce a chunked entity,
+    // which HTTP/1.0 does not support.
+    if (message.protocol == HttpProtocols.`HTTP/1.0` && message.entity.contentLengthOption.isDefined)
+      message.self
+    else if (messageFilter(message) && !message.headers.exists(isContentEncodingHeader))
       message.transformEntityDataBytes(Flow.fromGraph(flow)).withHeaders(
         `Content-Encoding`(encoding) +: message.headers)
     else message.self
