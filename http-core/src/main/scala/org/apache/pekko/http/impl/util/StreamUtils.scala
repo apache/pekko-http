@@ -25,7 +25,6 @@ import pekko.NotUsed
 import pekko.actor.Cancellable
 import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model.HttpEntity
-import pekko.http.scaladsl.util.FastFuture
 import pekko.stream._
 import pekko.stream.impl.fusing.GraphInterpreter
 import pekko.stream.impl.fusing.GraphStages.SimpleLinearGraphStage
@@ -345,19 +344,6 @@ private[http] object StreamUtils {
         val (newData, whenCompleted) = streamOp(x.data)
         x.copy(data = newData).asInstanceOf[T] -> whenCompleted
     }
-
-  /**
-   * Small helper necessary to deal with errors happening during IO operations like FileIO.toPath.
-   * In these operations, a failure during writing data will be turn into a successful IOResult containing
-   * a nested failure.
-   *
-   * Here we make sure to unnest errors.
-   *
-   * Can be removed when https://github.com/akka/akka/issues/23951 is finally fixed.
-   */
-  def handleIOResult(ioResult: IOResult): Future[IOResult] =
-    if (ioResult.wasSuccessful) FastFuture.successful(ioResult)
-    else FastFuture.failed(ioResult.getError)
 
   def encodeErrorAndComplete[T](f: Throwable => T): Flow[T, T, NotUsed] =
     Flow[T].recoverWithRetries(1,
