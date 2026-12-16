@@ -29,6 +29,7 @@ import org.apache.pekko.NotUsed;
 import org.apache.pekko.http.javadsl.coding.Coder;
 import org.apache.pekko.http.javadsl.coding.DictionaryCoder;
 import org.apache.pekko.http.javadsl.coding.FlowCoder;
+import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
@@ -318,7 +319,7 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
     Assertions.assertEquals(HttpEncodings.DCZ, encoded.encoding());
     Assertions.assertEquals(32, coder.getDictionaryHash().length());
 
-    HttpResponse decoded = coder.decodeResponse(encoded);
+    HttpResponse decoded = coder.decodeMessage(encoded);
     Assertions.assertEquals(HttpEncodings.IDENTITY, decoded.encoding());
     Assertions.assertEquals(
         "tester",
@@ -332,7 +333,41 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
 
     // a message with another encoding is not decoded
     HttpResponse gzipped = Coder.Gzip.encodeMessage(HttpResponse.create().withEntity("tester"));
-    Assertions.assertEquals(HttpEncodings.GZIP, coder.decodeResponse(gzipped).encoding());
+    Assertions.assertSame(gzipped, coder.decodeMessage(gzipped));
+  }
+
+  @Test
+  public void testDictionaryCoderDecodesOnlyTheOutermostCoding() throws Exception {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    ByteString gzipped = compress("two-layer response", Compression.gzip());
+    // a compressible content type, so that the message filter does not decline it
+    HttpResponse dczOverGzip =
+        coder.encodeMessage(
+            HttpResponse.create().withEntity(ContentTypes.TEXT_PLAIN_UTF8, gzipped));
+    Assertions.assertEquals(HttpEncodings.DCZ, dczOverGzip.encoding());
+    HttpResponse response =
+        dczOverGzip.withHeaders(
+            List.of(
+                ContentEncoding.create(HttpEncodings.GZIP),
+                ContentEncoding.create(HttpEncodings.DCZ)));
+
+    HttpResponse partiallyDecoded = coder.decodeMessage(response);
+    Assertions.assertEquals(
+        ContentEncoding.create(HttpEncodings.GZIP),
+        partiallyDecoded.getHeader(ContentEncoding.class).orElseThrow());
+    // dcz is not the outermost coding any more
+    Assertions.assertSame(partiallyDecoded, coder.decodeMessage(partiallyDecoded));
+
+    HttpResponse decoded = Coder.Gzip.decodeMessage(partiallyDecoded);
+    Assertions.assertEquals(
+        "two-layer response",
+        decoded
+            .entity()
+            .toStrict(3000, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .getData()
+            .utf8String());
   }
 
   @Test

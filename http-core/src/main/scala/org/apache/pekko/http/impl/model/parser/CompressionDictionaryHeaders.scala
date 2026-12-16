@@ -38,12 +38,13 @@ private[parser] trait CompressionDictionaryHeaders {
   import CompressionDictionaryHeaders._
 
   // https://www.rfc-editor.org/rfc/rfc9842#section-2.2
+  // Both are Items (RFC 9651 section 3.3), so they may have parameters, which are ignored as none are defined
   def `available-dictionary` = rule {
-    `sf-binary` ~ EOI ~> (hash => `Available-Dictionary`(ByteString(Base64.getDecoder.decode(hash))))
+    `sf-binary` ~ `sf-parameters` ~ EOI ~> (hash => `Available-Dictionary`(ByteString(Base64.getDecoder.decode(hash))))
   }
 
   // https://www.rfc-editor.org/rfc/rfc9842#section-2.3
-  def `dictionary-id` = rule { `sf-string` ~ EOI ~> (`Dictionary-ID`(_)) }
+  def `dictionary-id` = rule { `sf-string` ~ `sf-parameters` ~ EOI ~> (`Dictionary-ID`(_)) }
 
   // https://www.rfc-editor.org/rfc/rfc9842#section-2.1
   def `use-as-dictionary` = rule {

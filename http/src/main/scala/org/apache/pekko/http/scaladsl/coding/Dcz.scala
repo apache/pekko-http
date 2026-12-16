@@ -175,7 +175,9 @@ private[coding] final class DczCompressor(dictionary: DczDictionary, compression
  * INTERNAL API
  *
  * Checks and removes the header. Input without any bytes is passed on, as it is for the other coders, because a message
- * that has no entity like a response to a HEAD request can have a `Content-Encoding` header.
+ * that has no entity like a response to a HEAD request can have a `Content-Encoding` header. Input that ends right
+ * after the header is rejected: RFC 9842 section 5 requires a Zstandard frame after it, and the zstd decompressor would
+ * take the empty rest for an empty entity.
  */
 @InternalApi
 private[coding] final class DczHeaderCheck(header: ByteString) extends SimpleLinearGraphStage[ByteString] {
@@ -183,10 +185,14 @@ private[coding] final class DczHeaderCheck(header: ByteString) extends SimpleLin
     new GraphStageLogic(shape) with InHandler with OutHandler {
       private var checked = false
       private var buffered = ByteString.empty
+      private var frameBytesSeen = false
 
       override def onPush(): Unit =
-        if (checked) push(out, grab(in))
-        else {
+        if (checked) {
+          val bytes = grab(in)
+          if (bytes.nonEmpty) frameBytesSeen = true
+          push(out, bytes)
+        } else {
           buffered ++= grab(in)
           if (buffered.length < header.length) pull(in)
           else if (buffered.take(Dcz.HeaderPrefix.length) != Dcz.HeaderPrefix)
@@ -197,15 +203,22 @@ private[coding] final class DczHeaderCheck(header: ByteString) extends SimpleLin
             val remaining = buffered.drop(header.length)
             checked = true
             buffered = ByteString.empty
-            if (remaining.nonEmpty) push(out, remaining) else pull(in)
+            if (remaining.nonEmpty) {
+              frameBytesSeen = true
+              push(out, remaining)
+            } else pull(in)
           }
         }
 
       override def onPull(): Unit = pull(in)
 
       override def onUpstreamFinish(): Unit =
-        if (buffered.isEmpty) completeStage()
-        else failStage(new DataFormatException("Truncated 'dcz' header"))
+        if (!checked) {
+          if (buffered.isEmpty) completeStage()
+          else failStage(new DataFormatException("Truncated 'dcz' header"))
+        } else if (!frameBytesSeen)
+          failStage(new DataFormatException("The 'dcz' header is not followed by a Zstandard frame"))
+        else completeStage()
 
       setHandlers(in, out, this)
     }

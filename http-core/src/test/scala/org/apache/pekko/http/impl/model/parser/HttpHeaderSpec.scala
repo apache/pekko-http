@@ -1495,6 +1495,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       HttpHeader.parse("Available-Dictionary", "pZGm1Av0IEBKARczz7exkNYsZb8LzaMrV7J32a2fFG4=") should beInvalid
       HttpHeader.parse("Available-Dictionary", ":AAAA:") should beInvalid
       HttpHeader.parse("Available-Dictionary", ":not base64:") should beInvalid
+      // parameters are ignored (RFC 9651 section 3.3)
+      "Available-Dictionary: :pZGm1Av0IEBKARczz7exkNYsZb8LzaMrV7J32a2fFG4=:;a=1;b" =!=
+        `Available-Dictionary`(hash).renderedTo(":pZGm1Av0IEBKARczz7exkNYsZb8LzaMrV7J32a2fFG4=:")
     }
 
     "Dictionary-ID" in {
@@ -1503,6 +1506,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       an[IllegalArgumentException] should be thrownBy `Dictionary-ID`("a" * 1025)
       an[IllegalArgumentException] should be thrownBy `Dictionary-ID`("caf\u00e9")
       HttpHeader.parse("Dictionary-ID", "token") should beInvalid
+      // parameters are ignored (RFC 9651 section 3.3)
+      """Dictionary-ID: "dictionary-12345";a=1;b""" =!=
+        `Dictionary-ID`("dictionary-12345").renderedTo("\"dictionary-12345\"")
     }
 
     "Use-As-Dictionary" in {

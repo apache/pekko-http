@@ -33,7 +33,7 @@ The application decides how dictionaries are stored, see @ref[Compression dictio
 
 Otherwise the response is encoded like in @ref[encodeResponse](encodeResponse.md), or like in @ref[encodeResponseWith](encodeResponseWith.md) if encoders are given. If the dictionary cannot be used and the client accepts none of the encoders, the request is rejected with an `UnacceptedResponseEncodingRejection`, as it is by those directives. This includes a response with content that the message filter of the dictionary coder excludes, which could otherwise only be sent unencoded. Whether a dictionary can be used for a cross-origin request in the `cors` mode is only known once there is a response, so in that case the response is dropped and the request is rejected after the inner route has run.
 
-All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, so that caches do not reuse a response for another dictionary.
+All responses vary by `Accept-Encoding` and `Available-Dictionary`, so that caches do not reuse a response for another dictionary. The fields that a `Vary` header of the response does not list yet are added; nothing is added to a response with `Vary: *`.
 
 As RFC 9842 requires, the dictionary is not used for a cross-origin request whose response cannot be read by the client, based on the `Sec-Fetch-Site`, `Sec-Fetch-Mode` and `Origin` request headers and the `Access-Control-Allow-Origin` response header. A directive that adds `Access-Control-Allow-Origin` has to be inside this one, otherwise cross-origin requests do not use the dictionary. RFC 9842 also requires HTTPS, which this directive cannot check as it may be behind a proxy that terminates TLS.
 

@@ -17,18 +17,15 @@
 
 package org.apache.pekko.http.javadsl.coding;
 
-import java.util.Collections;
 import java.util.concurrent.CompletionStage;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.scaladsl.coding.Coders$;
-import org.apache.pekko.http.scaladsl.coding.Decoder;
 import org.apache.pekko.http.scaladsl.coding.Encoder$;
 import org.apache.pekko.http.scaladsl.coding.Zstd$;
 import org.apache.pekko.http.scaladsl.model.HttpMessage;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.util.ByteString;
-import scala.jdk.javaapi.CollectionConverters;
 import scala.jdk.javaapi.FutureConverters;
 
 /**
@@ -82,19 +79,21 @@ public final class DictionaryCoder {
   }
 
   /**
-   * Decodes the response if its {@code Content-Encoding} header is {@code dcz}, and otherwise
-   * returns it unchanged.
+   * Decodes one layer of the response only when its outermost content coding is {@code dcz}, as
+   * {@link Coder#decodeMessage(HttpResponse)} does. Any remaining content codings are kept in their
+   * original order. A response without a matching outermost coding is returned unchanged.
    */
-  public HttpResponse decodeResponse(HttpResponse response) {
-    return (HttpResponse) Coders$.MODULE$.decodeMessage((HttpMessage) response, decoders());
+  public HttpResponse decodeMessage(HttpResponse message) {
+    return (HttpResponse) underlying.decodeMessage((HttpMessage) message);
   }
 
   /**
-   * Decodes the request if its {@code Content-Encoding} header is {@code dcz}, and otherwise
-   * returns it unchanged.
+   * Decodes one layer of the request only when its outermost content coding is {@code dcz}, as
+   * {@link Coder#decodeMessage(HttpRequest)} does. Any remaining content codings keep their
+   * original order. Otherwise the request is unchanged.
    */
-  public HttpRequest decodeRequest(HttpRequest request) {
-    return (HttpRequest) Coders$.MODULE$.decodeMessage((HttpMessage) request, decoders());
+  public HttpRequest decodeMessage(HttpRequest message) {
+    return (HttpRequest) underlying.decodeMessage((HttpMessage) message);
   }
 
   public CompletionStage<ByteString> decode(ByteString input, Materializer mat) {
@@ -103,9 +102,5 @@ public final class DictionaryCoder {
 
   public org.apache.pekko.http.scaladsl.coding.DictionaryCoder _underlyingScalaCoder() {
     return underlying;
-  }
-
-  private scala.collection.immutable.Seq<Decoder> decoders() {
-    return CollectionConverters.asScala(Collections.<Decoder>singletonList(underlying)).toList();
   }
 }

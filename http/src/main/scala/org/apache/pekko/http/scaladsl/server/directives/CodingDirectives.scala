@@ -82,8 +82,9 @@ trait CodingDirectives {
    * in [[encodeResponse]]. 'dcz' is ranked with the other encoders by the quality values of `Accept-Encoding`; on
    * equal quality the dictionary wins.
    *
-   * All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, as caches must not reuse them for other
-   * dictionaries. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
+   * All responses vary by `Accept-Encoding` and `Available-Dictionary`, as caches must not reuse them for other
+   * dictionaries: the fields that a `Vary` header of the response does not list yet are added, and none to a response
+   * with `Vary: *`. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
    * response cannot be read by the client. This looks at `Access-Control-Allow-Origin`, so a directive that adds this
    * header has to be inside this one.
    *
@@ -252,12 +253,24 @@ object CodingDirectives extends CodingDirectives {
       }
     }
 
-  private val DictionaryVaryHeader = headers.RawHeader("Vary", "Accept-Encoding, Available-Dictionary")
+  private val DictionaryVaryFields = List("Accept-Encoding", "Available-Dictionary")
+
+  /** Adds the fields that are not listed in a `Vary` header of the response yet, and nothing if it has `Vary: *`. */
+  private def addDictionaryVary(response: HttpResponse): HttpResponse = {
+    val listed = response.headers.iterator.filter(_.is("vary")).flatMap(_.value.split(',').iterator.map(_.trim))
+      .toList
+    if (listed.contains("*")) response
+    else
+      DictionaryVaryFields.filterNot(field => listed.exists(_.equalsIgnoreCase(field))) match {
+        case Nil     => response
+        case missing => response.addHeader(headers.RawHeader("Vary", missing.mkString(", ")))
+      }
+  }
 
   private def _encodeResponseWithDictionary(
       lookup: ByteString => Option[DictionaryCoder], encoders: Seq[Encoder]): Directive0 =
     BasicDirectives.extractRequest.flatMap { request =>
-      def addVary(response: HttpResponse): HttpResponse = response.addHeader(DictionaryVaryHeader)
+      def addVary(response: HttpResponse): HttpResponse = addDictionaryVary(response)
 
       val dczQuality = explicitDczQuality(request)
       val dictionaryCoder =
@@ -335,24 +348,29 @@ object CodingDirectives extends CodingDirectives {
     case object Cors extends DictionaryUse
   }
 
+  // Found by name, so that raw headers count too: an inner route may add a RawHeader, and a request has one when
+  // modeled header parsing is off
+  private def headerValue(message: HttpMessage, lowercaseName: String): Option[String] =
+    message.headers.find(_.is(lowercaseName)).map(_.value.trim)
+
   // https://www.rfc-editor.org/rfc/rfc9842#section-9.3.3
   private def dictionaryUse(request: HttpRequest): DictionaryUse = {
-    def headerValue(lowercaseName: String) = request.headers.find(_.is(lowercaseName)).map(_.value)
+    def requestHeader(lowercaseName: String) = headerValue(request, lowercaseName)
 
-    headerValue("sec-fetch-site") match {
+    requestHeader("sec-fetch-site") match {
       case None | Some("same-origin") => DictionaryUse.Allowed
       case _                          =>
-        headerValue("sec-fetch-mode") match {
-          case None | Some("navigate") | Some("same-origin")            => DictionaryUse.Allowed
-          case Some("cors") if request.header[headers.Origin].isDefined => DictionaryUse.Cors
-          case _                                                        => DictionaryUse.Denied
+        requestHeader("sec-fetch-mode") match {
+          case None | Some("navigate") | Some("same-origin")     => DictionaryUse.Allowed
+          case Some("cors") if requestHeader("origin").isDefined => DictionaryUse.Cors
+          case _                                                 => DictionaryUse.Denied
         }
     }
   }
 
   private def corsAllows(request: HttpRequest, response: HttpResponse): Boolean =
-    (response.header[headers.`Access-Control-Allow-Origin`], request.header[headers.Origin]) match {
-      case (Some(allowed), Some(origin)) => allowed.value == "*" || allowed.value == origin.value
+    (headerValue(response, "access-control-allow-origin"), headerValue(request, "origin")) match {
+      case (Some(allowed), Some(origin)) => allowed == "*" || allowed == origin
       case _                             => false
     }
 }

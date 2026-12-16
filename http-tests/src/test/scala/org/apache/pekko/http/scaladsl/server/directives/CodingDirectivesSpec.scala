@@ -1076,6 +1076,43 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         response should haveContentEncoding(gzip)
       }
     }
+    "match Origin and Access-Control-Allow-Origin that are raw headers" in {
+      def withCors = Get() ~> `Accept-Encoding`(dcz, gzip) ~> available ~> site ~> RawHeader("Sec-Fetch-Mode", "cors")
+      def rawCorsRoute(allowed: String) =
+        encodeResponseWithDictionary(_ => Some(coder)) {
+          respondWithHeader(RawHeader("Access-Control-Allow-Origin", allowed)) { yeah }
+        }
+      val rawOrigin = RawHeader("Origin", "https://example.com")
+
+      withCors ~> rawOrigin ~> rawCorsRoute("*")                     ~> check { shouldBeDcz() }
+      withCors ~> rawOrigin ~> rawCorsRoute(" https://example.com ") ~> check { shouldBeDcz() }
+      withCors ~> origin    ~> rawCorsRoute("https://example.com")   ~> check { shouldBeDcz() }
+      withCors ~> rawOrigin ~> rawCorsRoute("https://other.org")     ~> check { response should haveContentEncoding(gzip) }
+    }
+    "add only the Vary fields that the response does not list yet" in {
+      def withVary(vary: String*) =
+        encodeResponseWithDictionary(_ => Some(coder)) { respondWithHeaders(vary.map(RawHeader("Vary", _))) { yeah } }
+      def dczWithVary(expected: String*) = {
+        response should haveContentEncoding(dcz)
+        varyHeader should contain theSameElementsAs expected
+      }
+
+      Get() ~> `Accept-Encoding`(dcz) ~> available ~> withVary("Origin") ~> check {
+        dczWithVary("Origin", "Accept-Encoding, Available-Dictionary")
+      }
+      Get() ~> `Accept-Encoding`(dcz) ~> available ~> withVary("origin, accept-encoding") ~> check {
+        dczWithVary("origin, accept-encoding", "Available-Dictionary")
+      }
+      Get() ~> `Accept-Encoding`(dcz) ~> available ~> withVary("Accept-Encoding", "Available-Dictionary") ~> check {
+        dczWithVary("Accept-Encoding", "Available-Dictionary")
+      }
+      Get() ~> `Accept-Encoding`(dcz) ~> available ~> withVary("*") ~> check { dczWithVary("*") }
+      // also without the dictionary
+      Get() ~> `Accept-Encoding`(gzip) ~> available ~> withVary("*") ~> check {
+        response should haveContentEncoding(gzip)
+        varyHeader shouldEqual Seq("*")
+      }
+    }
   }
 
   "the Dcz coder" should {

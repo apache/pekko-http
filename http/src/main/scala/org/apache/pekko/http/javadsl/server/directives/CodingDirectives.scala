@@ -83,8 +83,9 @@ abstract class CodingDirectives extends CacheConditionDirectives {
    * in [[encodeResponse]]. 'dcz' is ranked with the other encoders by the quality values of `Accept-Encoding`; on
    * equal quality the dictionary wins.
    *
-   * All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, as caches must not reuse them for other
-   * dictionaries. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
+   * All responses vary by `Accept-Encoding` and `Available-Dictionary`, as caches must not reuse them for other
+   * dictionaries: the fields that a `Vary` header of the response does not list yet are added, and none to a response
+   * with `Vary: *`. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
    * response cannot be read by the client. This looks at `Access-Control-Allow-Origin`, so a directive that adds this
    * header has to be inside this one.
    *

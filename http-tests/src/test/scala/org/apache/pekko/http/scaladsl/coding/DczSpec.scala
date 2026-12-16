@@ -119,6 +119,12 @@ class DczSpec extends CoderSpec {
       (the[RuntimeException] thrownBy ourDecode(headerPrefix ++ dictionaryHash.take(10))).ultimateCause should
       be(a[DataFormatException])
     }
+    "reject input that ends right after the header" in {
+      val headerOnly = ourEncode(smallTextBytes).take(40)
+      (the[RuntimeException] thrownBy ourDecode(headerOnly)).ultimateCause should be(a[DataFormatException])
+      (the[RuntimeException] thrownBy decodeChunks(Source(headerOnly.grouped(8).toVector :+ ByteString.empty)))
+        .ultimateCause should be(a[DataFormatException])
+    }
     "reject a truncated frame" in {
       an[Exception] should be thrownBy ourDecode(ourEncode(largeTextBytes).dropRight(10))
     }
