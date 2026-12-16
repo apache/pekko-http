@@ -79,7 +79,8 @@ trait CodingDirectives {
   /**
    * Encodes the response with the 'dcz' encoding of RFC 9842 if the client accepts it and `lookup` finds the
    * dictionary with the hash in the request's `Available-Dictionary` header. Otherwise the response is encoded like
-   * in [[encodeResponse]].
+   * in [[encodeResponse]]. 'dcz' is ranked with the other encoders by the quality values of `Accept-Encoding`; on
+   * equal quality the dictionary wins.
    *
    * All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, as caches must not reuse them for other
    * dictionaries. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
@@ -258,8 +259,9 @@ object CodingDirectives extends CodingDirectives {
     BasicDirectives.extractRequest.flatMap { request =>
       def addVary(response: HttpResponse): HttpResponse = response.addHeader(DictionaryVaryHeader)
 
+      val dczQuality = explicitDczQuality(request)
       val dictionaryCoder =
-        if (acceptsDcz(request))
+        if (dczQuality > 0f)
           request.header[headers.`Available-Dictionary`].flatMap { available =>
             lookup(available.hash).filter(_.dictionaryHash == available.hash)
           }
@@ -276,6 +278,10 @@ object CodingDirectives extends CodingDirectives {
               def allowedFor(response: HttpResponse) = (use eq DictionaryUse.Allowed) || corsAllows(request, response)
 
               negotiate(request, encoders) match {
+                // the client prefers an ordinary coding to 'dcz' (on equal quality 'dcz' wins)
+                case Right(Some(fallback))
+                    if EncodingNegotiator(request.headers).qValueFor(fallback.encoding) > dczQuality =>
+                  withoutDictionary
                 case Right(fallback) =>
                   mapResponse { response =>
                     val encoded = if (allowedFor(response)) coder.encodeMessage(response) else response
@@ -291,7 +297,16 @@ object CodingDirectives extends CodingDirectives {
                         response.discardEntityBytes()
                         RouteResult.Rejected(rejection :: Nil)
                       case RouteResult.Complete(response) =>
-                        RouteResult.Complete(addVary(coder.encodeMessage(response)))
+                        val encoded = coder.encodeMessage(response)
+                        // The message filter of the coder may decline the response. Without a Content-Encoding it
+                        // would be sent as identity, which the client does not accept, unless it has no content.
+                        if (encoded.headers.exists(_.is(headers.`Content-Encoding`.lowercaseName)) ||
+                          encoded.entity.isKnownEmpty || !encoded.status.allowsEntity)
+                          RouteResult.Complete(addVary(encoded))
+                        else {
+                          response.discardEntityBytes()
+                          RouteResult.Rejected(rejection :: Nil)
+                        }
                       case rejected => rejected
                     }
                   }
@@ -302,15 +317,14 @@ object CodingDirectives extends CodingDirectives {
     }
 
   // Only an explicit 'dcz' counts: a client sends it only if it has the dictionary, which a wildcard says nothing about
-  private def acceptsDcz(request: HttpRequest): Boolean =
-    request.headers.exists {
+  private def explicitDczQuality(request: HttpRequest): Float =
+    request.headers.iterator.flatMap {
       case headers.`Accept-Encoding`(encodings) =>
-        encodings.exists {
-          case headers.HttpEncodingRange.One(encoding, qValue) => encoding == HttpEncodings.dcz && qValue > 0f
-          case _                                               => false
+        encodings.iterator.collect {
+          case headers.HttpEncodingRange.One(encoding, qValue) if encoding == HttpEncodings.dcz => qValue
         }
-      case _ => false
-    }
+      case _ => Iterator.empty
+    }.foldLeft(0f)(math.max)
 
   private sealed trait DictionaryUse
   private object DictionaryUse {

@@ -11,9 +11,10 @@
 ## Description
 
 Encodes the response with the `dcz` encoding of [RFC 9842](https://www.rfc-editor.org/rfc/rfc9842) if the `Accept-Encoding` header lists `dcz` and the given lookup finds the dictionary with the hash in the `Available-Dictionary` header.
+`dcz` is ranked with the other encoders by the quality values of `Accept-Encoding`: an encoder that the client gives a higher quality is used instead, and on equal quality the dictionary wins.
 The application decides how dictionaries are stored, see @ref[Compression dictionaries](../../../common/encoding.md#compression-dictionaries).
 
-Otherwise the response is encoded like in @ref[encodeResponse](encodeResponse.md), or like in @ref[encodeResponseWith](encodeResponseWith.md) if encoders are given. If the dictionary cannot be used and the client accepts none of the encoders, the request is rejected with an `UnacceptedResponseEncodingRejection`, as it is by those directives. Whether a dictionary can be used for a cross-origin request in the `cors` mode is only known once there is a response, so in that case the response is dropped and the request is rejected after the inner route has run.
+Otherwise the response is encoded like in @ref[encodeResponse](encodeResponse.md), or like in @ref[encodeResponseWith](encodeResponseWith.md) if encoders are given. If the dictionary cannot be used and the client accepts none of the encoders, the request is rejected with an `UnacceptedResponseEncodingRejection`, as it is by those directives. This includes a response with content that the message filter of the dictionary coder excludes, which could otherwise only be sent unencoded. Whether a dictionary can be used for a cross-origin request in the `cors` mode is only known once there is a response, so in that case the response is dropped and the request is rejected after the inner route has run.
 
 All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, so that caches do not reuse a response for another dictionary.
 

@@ -79,7 +79,10 @@ response that mixes secrets with content that an attacker controls, and only use
 
 On the client side, there is no dictionary store. To use a dictionary, keep it yourself, send its hash in an
 `Available-Dictionary` header with `dcz` in the `Accept-Encoding` header, and decode the response with the coder as shown above.
-A response compressed with a different dictionary fails to decode.
+If the `Use-As-Dictionary` header of the response that the dictionary came from has a non-empty `id`, also send that
+`id` in a `Dictionary-ID` header, as RFC 9842 sections 2.1.3 and 2.3 require. A response compressed with a different
+dictionary fails to decode. To decode a request on the server side, use
+@scala[`decodeRequestWith(coder)`]@java[`decodeRequestWithDictionary(coder, ...)`].
 
 As RFC 9842 requires, the dictionary is always used as raw content, also if it starts with the magic number of the zstd
 dictionary format. This needs `zstd-jni` 1.5.7-26 or later.

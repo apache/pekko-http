@@ -336,6 +336,26 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
   }
 
   @Test
+  public void testDecodeRequestWithDictionary() throws Exception {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    TestRoute route =
+        testRoute(
+            decodeRequestWithDictionary(coder, () -> extractEntity(entity -> complete(entity))));
+
+    HttpRequest encoded = coder.encodeMessage(HttpRequest.POST("/").withEntity("tester"));
+    route.run(encoded).assertStatusCode(200).assertEntity("tester");
+
+    // another coding is rejected, also when it is stacked on top of 'dcz'
+    HttpRequest gzipped = Coder.Gzip.encodeMessage(HttpRequest.POST("/").withEntity("tester"));
+    route.run(gzipped).assertStatusCode(415);
+    route
+        .run(
+            encoded.withHeaders(
+                List.of(ContentEncoding.create(HttpEncodings.GZIP, HttpEncodings.DCZ))))
+        .assertStatusCode(415);
+  }
+
+  @Test
   public void testEncodeResponseWithDictionary() {
     DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
     TestRoute route =

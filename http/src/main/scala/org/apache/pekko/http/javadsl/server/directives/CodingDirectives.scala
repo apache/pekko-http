@@ -80,7 +80,8 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   /**
    * Encodes the response with the 'dcz' encoding of RFC 9842 if the client accepts it and `lookup` finds the
    * dictionary with the hash in the request's `Available-Dictionary` header. Otherwise the response is encoded like
-   * in [[encodeResponse]].
+   * in [[encodeResponse]]. 'dcz' is ranked with the other encoders by the quality values of `Accept-Encoding`; on
+   * equal quality the dictionary wins.
    *
    * All responses get a `Vary: Accept-Encoding, Available-Dictionary` header, as caches must not reuse them for other
    * dictionaries. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
@@ -155,6 +156,21 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   @CorrespondsTo("decodeRequestWith")
   def decodeRequestWithFlowCoder(coder: FlowCoder, inner: Supplier[Route]): Route = RouteAdapter {
     D.decodeRequestWith(coder.delegate) {
+      inner.get.delegate
+    }
+  }
+
+  /**
+   * Decodes the incoming request with the 'dcz' encoding of RFC 9842 and the dictionary of the given coder, like
+   * [[decodeRequestWith]] does for a built-in coder: a request with another coding is rejected with an
+   * `UnsupportedRequestEncodingRejection`, and a non-empty request with more than one modeled content coding with an
+   * `UnsupportedRequestEncodingRejection` as well. A request compressed with a different dictionary fails to decode.
+   *
+   * @since 2.1.0
+   */
+  @CorrespondsTo("decodeRequestWith")
+  def decodeRequestWithDictionary(coder: DictionaryCoder, inner: Supplier[Route]): Route = RouteAdapter {
+    D.decodeRequestWith(coder._underlyingScalaCoder) {
       inner.get.delegate
     }
   }

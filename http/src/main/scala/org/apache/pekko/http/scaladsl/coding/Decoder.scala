@@ -58,8 +58,8 @@ object Decoder {
   @InternalApi
   private[scaladsl] def decodeMatchedRequest(decoder: Decoder, request: HttpRequest): HttpRequest =
     decoder match {
-      case _: ConfiguredBuiltInDecoder | _: Zstd => decodeLegacyMessage(decoder, request)
-      case _                                     => decoder.decodeMessage(request)
+      case _: ConfiguredBuiltInDecoder | _: Zstd | _: Dcz => decodeLegacyMessage(decoder, request)
+      case _                                              => decoder.decodeMessage(request)
     }
 
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =

@@ -1018,6 +1018,36 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         response should haveNoContentEncoding
       }
     }
+    "reject a response that the message filter excludes if the client accepts no other coding" in {
+      val onlyDcz = `Accept-Encoding`(dcz, identity.withQValue(0f))
+      val binary = encodeResponseWithDictionary(_ => Some(coder)) {
+        complete(HttpEntity(ContentType(`image/png`), ByteString("png")))
+      }
+      Get() ~> onlyDcz ~> available ~> binary ~> check {
+        rejection shouldEqual UnacceptedResponseEncodingRejection(Set[HttpEncoding](identity, gzip, deflate))
+      }
+      // a response without content needs no coding
+      val noContent = encodeResponseWithDictionary(_ => Some(coder)) { complete(NoContent) }
+      Get() ~> onlyDcz ~> available ~> noContent ~> check {
+        status shouldEqual NoContent
+        response should haveNoContentEncoding
+      }
+    }
+    "rank dcz with the other codings by the quality the client gives them" in {
+      Get() ~> `Accept-Encoding`(gzip, dcz.withQValue(0.1f)) ~> available ~> route ~> check {
+        response should haveContentEncoding(gzip)
+        varyHeader shouldEqual vary
+      }
+      Get() ~> `Accept-Encoding`(identity, dcz.withQValue(0.1f)) ~> available ~> route ~> check {
+        response should haveNoContentEncoding
+        varyHeader shouldEqual vary
+      }
+      // on equal quality the dictionary wins
+      Get() ~> `Accept-Encoding`(gzip.withQValue(0.5f), dcz.withQValue(0.5f)) ~> available ~> route ~> check {
+        shouldBeDcz()
+      }
+      Get() ~> `Accept-Encoding`(gzip.withQValue(0.5f), dcz) ~> available ~> route ~> check { shouldBeDcz() }
+    }
     "follow the cross-origin rules of RFC 9842" in {
       def withMode(mode: String) = Get() ~> `Accept-Encoding`(dcz, gzip) ~> available ~> site ~>
         RawHeader("Sec-Fetch-Mode", mode)
@@ -1060,6 +1090,22 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
           decodeRequestWith(coder) { echoRequestContent }
         }
       } ~> check { status shouldEqual BadRequest }
+    }
+    "reject a request with more than one content coding in decodeRequestWith" in {
+      val coder = Dcz(ByteString("the content of the dictionary"))
+      Post("/", compress("Hello", coder)) ~> `Content-Encoding`(gzip, dcz) ~> {
+        decodeRequestWith(coder) { echoRequestContent }
+      } ~> check { rejection shouldEqual UnsupportedRequestEncodingRejection(dcz) }
+    }
+    "remove only a matching outermost coding in decodeMessage" in {
+      val coder = Dcz(ByteString("the content of the dictionary"))
+      val layered = Post("/", compress("Hello", coder)).withHeaders(`Content-Encoding`(gzip, dcz))
+      val decoded = coder.decodeMessage(layered)
+      decoded.header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(gzip))
+      decoded.entity.toStrict(1.second.dilated).awaitResult(1.second.dilated).data should readAs("Hello")
+
+      val other = Post("/", "Hello").withHeaders(`Content-Encoding`(gzip))
+      coder.decodeMessage(other) shouldEqual other
     }
   }
 

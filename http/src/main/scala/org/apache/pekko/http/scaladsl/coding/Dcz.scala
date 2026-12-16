@@ -59,7 +59,7 @@ private[http] final class Dcz private[coding] (
     dictionary: DczDictionary,
     compressionLevel: Int,
     val messageFilter: HttpMessage => Boolean,
-    override val maxBytesPerChunk: Int) extends DictionaryCoder {
+    override val maxBytesPerChunk: Int) extends DictionaryCoder with BuiltInResponseDecoder {
   require(
     compressionLevel >= Compression.ZstdMinCompressionLevel && compressionLevel <= Compression.ZstdMaxCompressionLevel,
     s"Compression level needs to be between ${Compression.ZstdMinCompressionLevel} and " +
