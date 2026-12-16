@@ -23,6 +23,7 @@ import pekko.http.scaladsl.model.HttpCharsets._
 import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.server.CharsetNegotiator
 import pekko.http.scaladsl.server.ContentNegotiator.Alternative
+import pekko.http.scaladsl.server.EncodingNegotiator
 import pekko.http.scaladsl.server.MediaTypeNegotiator
 import pekko.http.scaladsl.server.util.VarArgsFunction1
 import pekko.http.scaladsl.util.FastFuture._
@@ -265,6 +266,41 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
         exact.qValueFor(`text/plain`) shouldBe 0.8f
         wildcard.qValueFor(`text/plain`) shouldBe 0.5f
       }
+    }
+  }
+
+  "Picking from offered content codings" - {
+    import pekko.http.scaladsl.model.headers.{ `Accept-Encoding`, HttpEncoding }
+    import pekko.http.scaladsl.model.headers.HttpEncodings.{ deflate, gzip, identity }
+
+    "falls back to an offered identity without changing positive preferences" in {
+      val negotiator = EncodingNegotiator(parseHeaders("Accept-Encoding: gzip;q=0.2"))
+      negotiator.isAccepted(identity) shouldBe true
+      negotiator.qValueFor(identity) shouldBe 0f
+      negotiator.pickEncoding(List(identity, gzip)) shouldBe Some(gzip)
+      negotiator.pickEncoding(List(deflate, identity)) shouldBe Some(identity)
+      negotiator.pickEncoding(List(deflate)) shouldBe None
+
+      val offered = HttpEncoding.custom("IDENTITY")
+      (negotiator.pickEncoding(List(offered)).get should be).theSameInstanceAs(offered)
+    }
+
+    "respects explicit exclusions and a more specific identity preference" in {
+      def pick(header: String) =
+        EncodingNegotiator(parseHeaders(s"Accept-Encoding: $header")).pickEncoding(List(gzip, identity))
+
+      pick("gzip;q=0") shouldBe Some(identity)
+      pick("gzip;q=0, identity;q=0") shouldBe None
+      pick("*;q=0") shouldBe None
+      pick("*;q=0, identity;q=0.4") shouldBe Some(identity)
+      pick("gzip;q=0.4, identity;q=0.5") shouldBe Some(identity)
+      pick("gzip;q=0.4, identity;q=0.4") shouldBe Some(gzip)
+    }
+
+    "distinguishes absent and empty fields" in {
+      val offered = List(gzip, identity)
+      EncodingNegotiator(Nil).pickEncoding(offered) shouldBe Some(gzip)
+      EncodingNegotiator(List(`Accept-Encoding`())).pickEncoding(offered) shouldBe Some(identity)
     }
   }
 

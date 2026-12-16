@@ -128,10 +128,9 @@ Java
 ## Writing Asserting against the HttpResponse
 
 The testkit supports a fluent DSL to write compact assertions on the response by chaining assertions
-using "dot-syntax". To simplify working with streamed responses the entity of the response is first "strictified", i.e.
-entity data is collected into a single @apidoc[org.apache.pekko.util.ByteString] and provided the entity is supplied as an `HttpEntityStrict`. This
-allows to write several assertions against the same entity data which wouldn't (necessarily) be possible for the
-streamed version.
+using "dot-syntax". On first access to the response entity, the testkit collects its data into a single
+@apidoc[org.apache.pekko.util.ByteString] and returns an `HttpEntity.Strict`,
+so you can make several assertions without consuming the stream again.
 
 All of the defined assertions provide HTTP specific error messages aiding in diagnosing problems.
 
@@ -221,8 +220,9 @@ for further information.
 
 ## Increase Timeout
 
-The default timeout when testing your routes using the testkit is @scala[1 second]@java[3 seconds]. Sometimes, though, this might not be enough.
-@scala[The default can be changed with the `pekko.http.testkit.routes.timeout` setting. ]In order to extend the timeout, to say 5 seconds, just add the following implicit in scope:
+The default timeout for awaiting route results is @scala[1 second]@java[3 seconds before scaling by `pekko.test.timefactor`].
+@scala[Change the default with `pekko.http.testkit.routes.timeout` or put an implicit `RouteTestTimeout` in scope:]
+@java[Since 2.1.0, you can override `awaitTimeout()` with a `java.time.Duration` to set a fixed timeout:]
 
 Scala
 :   @@snip [TestKitFragmentSpec.scala](/docs/src/test/scala/docs/http/scaladsl/server/TestKitFragmentSpec.scala) { #timeout-setting }
@@ -230,7 +230,8 @@ Scala
 Java
 :   @@snip [WithTimeoutTest.java](/docs/src/test/java/docs/http/javadsl/server/testkit/WithTimeoutTest.java) { #timeout-setting }
 
-Remember to configure the timeout using `dilated` if you want to account for slow test systems.
+@scala[Use `dilated` to scale the timeout by `pekko.test.timefactor`.]
+@java[To apply `pekko.test.timefactor`, override `defaultAwaitTimeout()` instead. With a factor of 2, a 5-second default becomes 10 seconds. The fixed timeout above stays at 5 seconds.]
 
 ## Testing Actor integration
 

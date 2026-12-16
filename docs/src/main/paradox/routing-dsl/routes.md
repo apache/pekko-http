@@ -48,11 +48,34 @@ instances to convert rejections and exceptions into appropriate HTTP responses f
 @ref[Sealing a Route](#sealing-a-route) is described more in detail later. 
 
 
-Using `Route.toFlow` or `Route.toFunction` a @scala[@scaladoc[Route](org.apache.pekko.http.scaladsl.server.index#Route=org.apache.pekko.http.scaladsl.server.RequestContext=%3Escala.concurrent.Future[org.apache.pekko.http.scaladsl.server.RouteResult])]@java[@javadoc[Route](org.apache.pekko.http.javadsl.server.Route)] can be lifted into a handler @apidoc[Flow] or async handler
-function to be used with a `bindAndHandleXXX` call from the @ref[Core Server API](../server-side/low-level-api.md).
+@@@ div { .group-scala }
 
-Note: There is also an implicit conversion from @scala[@scaladoc[Route](org.apache.pekko.http.scaladsl.server.index#Route=org.apache.pekko.http.scaladsl.server.RequestContext=%3Escala.concurrent.Future[org.apache.pekko.http.scaladsl.server.RouteResult])]@java[@javadoc[Route](org.apache.pekko.http.javadsl.server.Route)] to @apidoc[Flow[HttpRequest, HttpResponse, Unit]] defined in the
-@apidoc[RouteResult] companion, which relies on `Route.toFlow`.
+Use `Route.toFunction` or `Route.toFlow` to adapt a route for `ServerBuilder.bind` or `bindFlow`,
+respectively. The equivalent implicit conversions in @apidoc[RouteResult] start the route with the
+actor system's materializer. `ServerBuilder.withMaterializer` selects the binding's materializer
+but does not change the route conversion.
+
+To also supply a materializer to the route and its default rejection and exception handlers,
+seal the complete route once and wrap it in the @ref[`withMaterializer` directive](directives/basic-directives/withMaterializer.md):
+
+@@snip [RouteMaterializerExampleSpec.scala]($root$/src/test/scala/docs/http/scaladsl/RouteMaterializerExampleSpec.scala) { #bind-with-materializer }
+
+Sealing outside the directive instead leaves the handlers outside the materializer scope. Seal the
+whole route after composing any alternatives so that a rejection can still fall through. The
+directive changes the materializer in the scoped route, not its execution context.
+
+@@@
+
+@@@ div { .group-java }
+
+Pass a @javadoc[Route](org.apache.pekko.http.javadsl.server.Route) directly to `ServerBuilder.bind`.
+`builder.withMaterializer(materializer).bind(route)` then uses the configured materializer for both
+the binding and the route's initial request context. If you pass `route.handler(system)` instead,
+the route conversion has already selected the system materializer. The builder's override then
+applies only to the binding. For a flow, `route.flow(system, materializer)` selects the route's
+materializer explicitly and expects a classic `ActorSystem` as its first argument.
+
+@@@
 
 <a id="requestcontext"></a>
 ## RequestContext

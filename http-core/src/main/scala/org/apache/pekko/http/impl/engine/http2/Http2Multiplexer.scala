@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import scala.collection.immutable
 import scala.collection.mutable
 
 import org.apache.pekko
@@ -66,6 +67,10 @@ private[http2] sealed abstract class PullFrameResult
 private[http2] object PullFrameResult {
   final case class SendFrame(frame: DataFrame, hasMore: Boolean) extends PullFrameResult
   final case class SendFrameAndTrailer(frame: DataFrame, trailer: FrameEvent) extends PullFrameResult
+
+  /** The last DATA frame of a stream and the control frames that have to follow it, in this order. */
+  final case class SendFrameAndControlFrames(frame: DataFrame, controlFrames: immutable.Seq[FrameEvent])
+      extends PullFrameResult
 }
 
 /**
@@ -229,6 +234,10 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
             case PullFrameResult.SendFrameAndTrailer(frame, trailer) =>
               send(frame)
               controlFrameBuffer += trailer
+              WaitingForNetworkToSendControlFrames
+            case PullFrameResult.SendFrameAndControlFrames(frame, controlFrames) =>
+              send(frame)
+              controlFrameBuffer ++= controlFrames
               WaitingForNetworkToSendControlFrames
           }
         }

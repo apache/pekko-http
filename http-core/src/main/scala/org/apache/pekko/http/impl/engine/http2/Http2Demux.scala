@@ -38,13 +38,15 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
-import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod }
+import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
+import pekko.stream.ActorAttributes
 import pekko.stream.Attributes
 import pekko.stream.BidiShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
+import pekko.stream.StreamSubscriptionTimeoutTerminationMode
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{
@@ -62,7 +64,10 @@ import pekko.util.OptionVal
  * INTERNAL API
  */
 @InternalApi
-private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+private[http2] class Http2ClientDemux(
+    http2Settings: Http2ClientSettings,
+    masterHttpHeaderParser: HttpHeaderParser,
+    customStatusCodes: Int => Option[StatusCode])
     extends Http2Demux(http2Settings, initialRemoteSettings = Nil, upgraded = false, isServer = false) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
@@ -73,6 +78,9 @@ private[http2] class Http2ClientDemux(http2Settings: Http2ClientSettings, master
         case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
       }.toList))
   }
+
+  override def isContentFreeFinalStatus(status: String): Boolean =
+    Http2ResponseStatus.isContentFreeFinal(status, customStatusCodes)
 
   override def completionTimeout: FiniteDuration = http2Settings.completionTimeout
 
@@ -283,6 +291,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
   def maxConnectionAgeGrace: Duration
   def maxConnectionAgeJitter: Double
 
+  // Only clients interpret response status codes.
+  def isContentFreeFinalStatus(status: String): Boolean = false
+
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
@@ -290,12 +301,35 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
       logic =>
 
-      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout }
+      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout, RequestEntitySubscriptionTimeout }
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] =
         stage.wrapTrailingHeaders(headers)
 
+      override def isContentFreeFinalStatus(status: String): Boolean = stage.isContentFreeFinalStatus(status)
+
       override def isServer: Boolean = stage.isServer
+
+      // The time an application has to start reading a request entity after the response has been sent is the one
+      // that applies to substreams in general. It is only acted upon in the mode that cancels such substreams.
+      private val requestEntitySubscriptionTimeout: Option[FiniteDuration] =
+        inheritedAttributes.get[ActorAttributes.StreamSubscriptionTimeout] match {
+          case Some(ActorAttributes.StreamSubscriptionTimeout(timeout,
+                StreamSubscriptionTimeoutTerminationMode.CancelTermination)) =>
+            Some(timeout)
+          case _ => None
+        }
+
+      override protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Boolean =
+        requestEntitySubscriptionTimeout match {
+          case Some(timeout) =>
+            scheduleOnce(RequestEntitySubscriptionTimeout(streamId), timeout)
+            true
+          case None => false
+        }
+
+      override protected def cancelRequestEntitySubscriptionTimeout(streamId: Int): Unit =
+        cancelTimer(RequestEntitySubscriptionTimeout(streamId))
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
@@ -382,11 +416,17 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         Setting(SettingIdentifier.SETTINGS_MAX_HEADER_LIST_SIZE, http2Settings.maxHeaderListSize)) ++
         Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)).filter(_ => !isServer) // only on client
 
+      // whether this is a client that has not received the first SETTINGS of the server yet
+      private var awaitingServerSettings = !isServer
+
       override def preStart(): Unit = {
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
+          closeOnConnectionError()
         }
+
+        if (awaitingServerSettings) setMaxConcurrentStreams(Http2Protocol.MaxConcurrentStreamsBeforeSettings)
 
         pullFrameIn()
         tryPullSubStreams()
@@ -409,11 +449,28 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         }
       }
 
-      override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit = {
-        val frame = GoAwayFrame(lastStreamId(), errorCode, ByteString(debug))
-        multiplexer.pushControlFrame(frame)
-        // FIXME: handle the connection closing according to the specification
-      }
+      // The first connection error seen while handling the current event, see `closeOnConnectionError`.
+      private var connectionError: OptionVal[Http2Compliance.Http2ConnectionErrorException] = OptionVal.None
+
+      override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit =
+        if (errorCode == ErrorCode.NO_ERROR)
+          multiplexer.pushControlFrame(GoAwayFrame(lastStreamId(), errorCode, ByteString(debug)))
+        else if (connectionError.isEmpty)
+          // A connection error also closes the connection (RFC 9113, section 5.4.1). It is often detected in the
+          // middle of the stream state machine, so only record it here and let the handler that is running close the
+          // connection once it is done.
+          connectionError =
+            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+
+      /**
+       * Closes the connection if handling the current event raised a connection error. Failing the stage shuts down
+       * all active streams, and `Http2Blueprint.errorHandling` sends the GOAWAY before it closes the transport.
+       */
+      private def closeOnConnectionError(): Unit =
+        connectionError match {
+          case OptionVal.Some(error) => failStage(error)
+          case _                     =>
+        }
       private var allowReadingIncomingFrames: Boolean = true
       override def allowReadingIncomingFrames(allow: Boolean): Unit =
         if (allow != allowReadingIncomingFrames) {
@@ -483,9 +540,23 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                   handleStreamEvent(s)
                 else if (s.streamId <= lastIdBeforeTermination)
                   handleStreamEvent(s)
-                else
+                else {
                   // make clear that we are not accepting any more data on other streams
-                  multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
+                  val exceedsWindow = s match {
+                    case data: DataFrameEvent => exceedsConnectionWindow(data)
+                    case _                    => false
+                  }
+                  // DATA beyond the connection window is a connection error, which drops the frames that are still
+                  // queued. Do not queue the RST_STREAM then: it would be sent or not depending on the demand.
+                  if (!exceedsWindow)
+                    multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
+                  // The refused stream never enters the state machine, but its DATA was still charged to the
+                  // connection window by the peer. Without this, uploads on the streams still being served stall.
+                  s match {
+                    case data: DataFrameEvent => handleDiscardedData(data)
+                    case _                    =>
+                  }
+                }
 
               case SettingsFrame(settings) =>
                 if (settings.nonEmpty) debug(s"Got ${settings.length} settings!")
@@ -502,8 +573,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
               case PingFrame(true, data) =>
                 if (data != ConfigurablePing.Ping.data) {
-                  // We only ever push static data, responding with anything else is wrong
-                  pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Ping ack contained unexpected data")
+                  // We only ever push static data, so this does not acknowledge one of our pings. RFC 9113,
+                  // section 6.7 does not make that a connection error, which would close the connection: ignore it.
+                  debug("Ignoring PING ack with unexpected data")
                 } else {
                   pingState.onPingAck()
                 }
@@ -514,6 +586,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                 debug(s"Got unhandled event $e")
               // ignore unknown frames
             }
+            closeOnConnectionError()
             pullFrameIn()
           }
 
@@ -536,6 +609,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               case NonFatal(e) =>
                 super.onUpstreamFailure(e)
             }
+            closeOnConnectionError()
           }
         })
 
@@ -600,6 +674,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       }
 
       private def completeIfDone(): Unit = {
+        // Closing the last stream gets here before the running handler reaches `closeOnConnectionError`. The
+        // connection error has to fail the stage, a normal completion would close the connection without the GOAWAY.
+        if (connectionError.isDefined) return
         if (clientReadClosed) {
           if (!closingClientStreams) {
             if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {
@@ -669,6 +746,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       private def applyRemoteSettings(settings: Seq[Setting]): Boolean = {
         var settingsAppliedOk = true
 
+        if (awaitingServerSettings) {
+          // a server that does not set a limit has none
+          awaitingServerSettings = false
+          setMaxConcurrentStreams(Http2Protocol.InitialMaxConcurrentStreams)
+        }
+
         settings.foreach {
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, value) =>
             if (value >= 0) {
@@ -707,6 +790,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               pingState.sendingPing()
               multiplexer.pushControlFrame(ConfigurablePing.Ping)
             }
+            closeOnConnectionError()
           } else {
             pingState.clear()
           }
@@ -720,6 +804,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             debug("Connection reached the configured max-connection-age, closing it gracefully")
             triggerTermination(maxConnectionAgeGrace)
           }
+        case RequestEntitySubscriptionTimeout(streamId) =>
+          requestEntitySubscriptionTimeout.foreach(requestEntitySubscriptionTimedOut(streamId, _))
         case ReadCompletionTimeout =>
           abortClientReadDrain()
         case CompletionTimeout if clientReadClosed =>
@@ -771,6 +857,7 @@ private[pekko] object Http2Demux {
       extends RuntimeException("HTTP/2 peer completed its input") with scala.util.control.NoStackTrace
 
   case object CompletionTimeout
+  final case class RequestEntitySubscriptionTimeout(streamId: Int)
   case object ReadCompletionTimeout
   case object MaxConnectionAge
 }

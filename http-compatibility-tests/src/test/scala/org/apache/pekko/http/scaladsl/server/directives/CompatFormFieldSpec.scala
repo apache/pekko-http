@@ -19,23 +19,17 @@ import pekko.http.scaladsl.model.FormData
 import pekko.http.scaladsl.server.RoutingSpec
 
 class CompatFormFieldSpec extends RoutingSpec {
-  def test(): Unit =
-    if (!scala.util.Properties.versionNumberString.startsWith("2.13")) {
-      "for one parameter" in {
-        val req = Post("/", FormData("num" -> "12"))
-        req ~> CompatFormField.oneParameter(echoComplete) ~> check {
-          responseAs[String] shouldEqual "12"
-        }
-        req ~> CompatFormField.oneParameterRoute ~> check {
-          responseAs[String] shouldEqual "12"
-        }
-      }
-    } else
-      "ignore incompatibility in 2.13" in succeed
-
   "FormFieldDirectives" should {
-    "be compatible" should {
-      test()
+    "extract a value with a directive compiled against the compatibility baseline" in {
+      Post("/", FormData("num" -> "12")) ~> CompatFormField.oneParameter(echoComplete) ~> check {
+        responseAs[String] shouldEqual "12"
+      }
+    }
+
+    "run a complete route compiled against the compatibility baseline" in {
+      Post("/", FormData("num" -> "12")) ~> CompatFormField.oneParameterRoute ~> check {
+        responseAs[String] shouldEqual "12"
+      }
     }
   }
 }

@@ -45,6 +45,13 @@ private[http] object Http2Protocol {
   final val InitialMaxConcurrentStreams = Int.MaxValue
 
   /**
+   * The number of concurrent streams a client opens before it has received the SETTINGS of the server, and with them
+   * the limit the server really has. A client may send requests before that (RFC 9113, section 3.4), but streams beyond
+   * the limit of the server are refused. This is the smallest limit that section 6.5.2 recommends.
+   */
+  final val MaxConcurrentStreamsBeforeSettings = 100
+
+  /**
    * The initial flow-control window for both new streams and the overall connection.
    *
    * @see https://www.rfc-editor.org/rfc/rfc9113.html#section-5.2.1
@@ -140,7 +147,7 @@ private[http] object Http2Protocol {
     All.foreach(f => require(OptionVal.Some(f) == byId(f.id), s"FrameType $f with id ${f.id} must be found"))
 
     def byId(id: Int): OptionVal[FrameType] =
-      if (id < All.size) OptionVal.Some(All(id)) else OptionVal.None
+      if (id >= 0 && id < All.size) OptionVal.Some(All(id)) else OptionVal.None
   }
 
   sealed abstract class SettingIdentifier(val id: Int) extends Product
@@ -334,7 +341,10 @@ private[http] object Http2Protocol {
      */
     case object HTTP_1_1_REQUIRED extends ErrorCode(0xD)
 
-    case class Unknown private[ErrorCode] (override val id: Int) extends ErrorCode(id)
+    case class Unknown private[ErrorCode] (override val id: Int) extends ErrorCode(id) {
+      // the code is an unsigned 32-bit value, show it as such in logs and exception messages
+      override def toString: String = s"Unknown(${Integer.toUnsignedString(id)})"
+    }
 
     val All =
       Array( // must start with id = 0 and don't have holes between ids
@@ -356,8 +366,11 @@ private[http] object Http2Protocol {
     // make sure that lookup works and `All` ordering isn't broken
     All.foreach(f => require(f == byId(f.id), s"ErrorCode $f with id ${f.id} must be found"))
 
+    // An error code is an unsigned 32-bit value on the wire, so one with the high bit set arrives here as a negative
+    // `Int`. RFC 9113, section 7: unknown error codes must not trigger any special behavior, so it is kept as an
+    // `Unknown` code like any other value that has no name.
     def byId(id: Int): ErrorCode =
-      if (id < All.size) All(id) else Unknown(id)
+      if (id >= 0 && id < All.size) All(id) else Unknown(id)
   }
 
   /**

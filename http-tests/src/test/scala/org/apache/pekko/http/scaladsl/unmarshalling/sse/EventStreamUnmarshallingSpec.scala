@@ -103,5 +103,30 @@ final class EventStreamUnmarshallingSpec extends AsyncWordSpec with Matchers wit
         .flatMap(_.runWith(Sink.seq))
         .map(_ shouldBe allEvents)
     }
+    "preserve blank data lines during unmarshalling" in {
+      val payload = ByteString(
+        ": comment\n\n" +
+        "data\n\n" +
+        "data:\n\n" +
+        "data\ndata: first\ndata:\ndata: second\ndata\n\n" +
+        "data:\ndata\n\n")
+      val nonEmpty = Vector(ServerSentEvent("\nfirst\n\nsecond\n"), ServerSentEvent("\n"))
+
+      for {
+        filtered <- Unmarshal(HttpEntity(`text/event-stream`, payload))
+          .to[Source[ServerSentEvent, NotUsed]]
+          .flatMap(_.runWith(Sink.seq))
+        all <- {
+          implicit val fromEventsStream =
+            EventStreamUnmarshalling.fromEventsStream(ServerSentEventSettings(system).withEmitEmptyEvents(true))
+          Unmarshal(HttpEntity(`text/event-stream`, payload))
+            .to[Source[ServerSentEvent, NotUsed]]
+            .flatMap(_.runWith(Sink.seq))
+        }
+      } yield {
+        filtered shouldBe nonEmpty
+        all shouldBe (Vector(ServerSentEvent.heartbeat, ServerSentEvent.heartbeat) ++ nonEmpty)
+      }
+    }
   }
 }

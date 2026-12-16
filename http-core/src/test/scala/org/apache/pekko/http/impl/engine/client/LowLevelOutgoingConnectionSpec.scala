@@ -314,6 +314,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "publish ordered Connection options on an ordinary HTTP/1.1 response" in Utils.assertAllStagesStopped(
+        new TestSetup {
+          try {
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |X-Between: ordinary
+                           |Connection: example-option
+                           |Content-Length: 5
+                           |
+                           |hello""")
+
+            val response = expectResponse()
+            response.status shouldBe StatusCodes.OK
+            response.headers.collect { case connection: Connection => connection.tokens } shouldBe
+            Seq(Seq("keep-alive", "example-option"))
+            response.headers.map(_.lowercaseName) shouldBe Seq("connection", "x-between")
+            response.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data shouldBe ByteString("hello")
+
+            sendStandardRequest()
+            sendWireData("""HTTP/1.1 200 OK
+                           |Connection: keep-alive
+                           |Content-Length: 0
+                           |
+                           |""")
+            val next = expectResponse()
+            next.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+            next.entity.isKnownEmpty shouldBe true
+          } finally {
+            netOutSub.cancel()
+            responsesSub.cancel()
+          }
+        })
+
       "has a response with a chunked entity and Connection: close" in new TestSetup {
         sendStandardRequest()
 

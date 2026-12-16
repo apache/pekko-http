@@ -188,6 +188,15 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       settings: ServerSettings,
       log: LoggingAdapter): HttpRequest => Future[HttpResponse] = { req =>
     req.header[Upgrade] match {
+      // The upgrade request becomes stream 1, and HTTP/2 takes over the connection right after the 101 response. The
+      // content of a request with a body is still arriving as HTTP/1.1 at that point: it would not reach the handler
+      // of stream 1, and the HTTP/2 layer would read it as the connection preface and frames - content that an
+      // intermediary forwarded as the body of one request would then be taken for further requests. Such a request
+      // is not upgraded and is handled as a regular HTTP/1.1 request instead.
+      case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) && !req.entity.isKnownEmpty =>
+        log.debug("Ignoring h2c upgrade of a request with a body, continuing with HTTP/1.1")
+        handler(req)
+
       case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) =>
         log.debug("Got h2c upgrade request from HTTP/1.1 to HTTP2")
 

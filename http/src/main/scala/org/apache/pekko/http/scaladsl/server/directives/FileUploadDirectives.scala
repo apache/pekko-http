@@ -23,7 +23,6 @@ import org.apache.pekko
 import pekko.Done
 import pekko.actor.{ CoordinatedShutdown, ExtendedActorSystem, Extension, ExtensionId }
 import pekko.annotation.InternalApi
-import pekko.http.impl.util.StreamUtils
 import pekko.http.javadsl
 import pekko.http.scaladsl.model.{ ContentType, Multipart }
 import pekko.http.scaladsl.server.{ Directive, Directive1, MissingFormFieldRejection }
@@ -60,7 +59,6 @@ trait FileUploadDirectives {
           val uploadedF: Future[(FileInfo, File)] =
             bytes
               .runWith(FileIO.toPath(dest.toPath))
-              .flatMap(StreamUtils.handleIOResult)
               .map(_ => (fileInfo, dest))
               .recoverWith {
                 case ex =>
@@ -98,7 +96,6 @@ trait FileUploadDirectives {
             val dest = destFn(fileInfo)
 
             part.entity.dataBytes.runWith(FileIO.toPath(dest.toPath))
-              .flatMap(StreamUtils.handleIOResult)
               .map(_ => (fileInfo, dest))
           }
 

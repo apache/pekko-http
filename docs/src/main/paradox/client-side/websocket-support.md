@@ -35,6 +35,10 @@ Read them back with Scala `clientCompressionMaxAllocation` / `clientCompressionL
 to the existing `ClientConnectionSettings.withWebsocketSettings` method to apply them to a client. This does
 not turn on managed compression or change any server setting.
 
+The client compression level applies to outgoing messages on a connection; it does not select which ones to compress.
+Only the server API offers a @ref[per-message compression filter](../server-side/websocket-support.md#websocket-compression)
+for its outgoing messages.
+
 If `WebSocketRequest.extraHeaders` already offers `permessage-deflate`, Pekko HTTP leaves that offer
 unchanged and does not manage compression for that request. This preserves the existing behavior of
 caller-supplied extension headers. Omit the manual offer to use built-in compression. The client
@@ -56,6 +60,10 @@ If the client receives an HTTP response that does not establish a valid WebSocke
 This includes both a `404 Not Found` response and a `101 Switching Protocols` response that fails handshake validation.
 Use @scala[`WebSocketUpgradeResponse.response`]@java[`WebSocketUpgradeResponse.response()`] to inspect the status and
 parsed headers. The response entity is empty even if the server sent a body.
+
+If the connection closes or fails before a complete upgrade response arrives, the upgrade result fails with
+@scala[@scaladoc[WebSocketUpgradeConnectionException](org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgradeConnectionException)]@java[@javadoc[WebSocketUpgradeConnectionException](org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgradeConnectionException)].
+A transport failure is available as the exception's cause.
 
 @@@ note
 Make sure to read and understand the section about [Half-Closed WebSockets](#half-closed-client-websockets) as the behavior

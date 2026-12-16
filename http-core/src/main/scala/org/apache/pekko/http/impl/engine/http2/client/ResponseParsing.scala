@@ -106,7 +106,9 @@ private[http2] object ResponseParsing {
         case (":status", statusCodeValue: String) =>
           checkUniquePseudoHeader(":status", status)
           checkNoRegularHeadersBeforePseudoHeader(":status", seenRegularHeader)
-          rec(remainingHeaders.tail, statusCodeValue.toInt, contentType, contentLength, seenRegularHeader, headers)
+          val resolved = Http2ResponseStatus.resolve(statusCodeValue, settings.customStatusCodes)
+            .getOrElse(malformedResponse("The :status pseudo-header must contain three ASCII digits and be in 100–599"))
+          rec(remainingHeaders.tail, resolved, contentType, contentLength, seenRegularHeader, headers)
 
         case ("content-type", contentTypeValue: ContentType) =>
           if (contentType.isEmpty)
@@ -125,9 +127,9 @@ private[http2] object ResponseParsing {
 
         case ("content-length", length: String) =>
           if (contentLength == -1) {
-            val contentLengthValue = length.toLong
+            val contentLengthValue = RequestParsing.parseContentLength(length)
             if (contentLengthValue < 0)
-              malformedResponse("HTTP message must not contain a negative content-length header")
+              malformedResponse(s"content-length must be a non-negative number of at most ${Long.MaxValue}")
             rec(remainingHeaders.tail, status, contentType, contentLengthValue, seenRegularHeader, headers)
           } else malformedResponse("HTTP message must not contain more than one content-length header")
 

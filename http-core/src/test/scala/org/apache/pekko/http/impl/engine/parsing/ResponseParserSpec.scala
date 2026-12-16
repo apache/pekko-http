@@ -110,6 +110,50 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
 
       // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+      "a 2xx response to a CONNECT request, without the content its header fields declare" in new Test {
+        """HTTP/1.1 200 OK
+          |Content-Length: 4
+          |
+          |""" should parseTo(CONNECT, HttpResponse())
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
+      "a non-2xx response to a CONNECT request with its Content-Length content" in new Test {
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(CONNECT, None))
+        val start = parser.parseBytes(ByteString(
+          prep("HTTP/1.1 403 Forbidden\nContent-Length: 4\n\n") + "body")).asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual Forbidden
+        start.createEntity shouldEqual
+        StrictEntityCreator(HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("body")))
+        parser.onPull() shouldEqual MessageEnd
+        // the content is not left on the connection to be taken for the next response
+        parser.onPull() shouldEqual NeedNextRequestMethod
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        parser.onPull() shouldEqual NeedMoreData
+        parser.parseBytes(ByteString(prep("HTTP/1.1 404 Not Found\nContent-Length: 0\n\n")))
+          .asInstanceOf[ResponseStart].statusCode shouldEqual NotFound
+      }
+
+      "a non-2xx response to a CONNECT request with its chunked content" in new Test {
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(CONNECT, None))
+        val start = parser.parseBytes(ByteString(
+          prep("HTTP/1.1 403 Forbidden\nTransfer-Encoding: chunked\n\n") +
+          "4\r\nbody\r\n0\r\n\r\n")).asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual Forbidden
+        parser.onPull() shouldEqual EntityChunk(HttpEntity.Chunk(ByteString("body")))
+        parser.onPull() shouldEqual EntityChunk(HttpEntity.LastChunk)
+        parser.onPull() shouldEqual MessageEnd
+        parser.onPull() shouldEqual NeedNextRequestMethod
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        parser.onPull() shouldEqual NeedMoreData
+        parser.parseBytes(ByteString(prep("HTTP/1.1 404 Not Found\nContent-Length: 0\n\n")))
+          .asInstanceOf[ResponseStart].statusCode shouldEqual NotFound
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       "a 204 response" in new Test {
         """HTTP/1.1 204 OK
           |
@@ -123,11 +167,22 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         parser.parseBytes(ByteString(prep("HTTP/1.1 205 Reset Content\nTransfer-Encoding: chunked\n\n"))) shouldEqual
         NeedMoreData
         parser.parseBytes(ByteString("0")) shouldEqual NeedMoreData
-        // the last-chunk line ends with CRLF whatever the line ends of the header section
+        // the lines of the chunked coding end with CRLF whatever the line ends of the header section
         parser.parseBytes(ByteString("\r\n")) shouldEqual NeedMoreData
-        val start = parser.parseBytes(ByteString(newLine)).asInstanceOf[ResponseStart]
+        val start = parser.parseBytes(ByteString("\r\n")).asInstanceOf[ResponseStart]
         start.statusCode shouldEqual ResetContent
         start.createEntity shouldEqual StrictEntityCreator(HttpEntity.Empty)
+        parser.onPull() shouldEqual MessageEnd
+      }
+
+      "a final response after a buffer of many interim responses without overflowing the stack" in new Test {
+        // every interim response used to add the stack frames of its own parse to those of the ones before it
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+        val interim = "HTTP/1.1 100 Continue\r\n\r\n" * 50000
+        val start = parser.parseBytes(ByteString(interim + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"))
+          .asInstanceOf[ResponseStart]
+        start.statusCode shouldEqual OK
         parser.onPull() shouldEqual MessageEnd
       }
 
@@ -282,6 +337,19 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD,
           HttpResponse(NotFound))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      if (mode == "CRLF") {
+        "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
+          """HTTP/1.0 200 OK
+            |Content-Length: 0
+            |Connection: example-a
+            |Connection: keep-alive
+            |
+            |""" should parseTo(
+            HttpResponse(headers = List(Connection("example-a")), protocol = `HTTP/1.0`))
+          closeAfterResponseCompletion shouldEqual Seq(false)
+        }
       }
 
       "a response with one header, a body, but no Content-Length header" in new Test {
@@ -449,11 +517,11 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           |Trailer: ${field.name}
           |
           |""")
-        // Chunk sizes use CRLF; header and trailer fields use the suite's line ending.
-        val beforeEmptyLine = responseStart + crlf("0\n") + prep(s"${field.name}: ${field.value}\n")
+        // The chunked coding, trailer fields included, uses CRLF; header fields use the suite's line ending.
+        val beforeEmptyLine = responseStart + crlf(s"0\n${field.name}: ${field.value}\n")
 
         val parsed = collectBlocking(
-          Source(List(beforeEmptyLine, newLine))
+          Source(List(beforeEmptyLine, "\r\n"))
             .map(input => SessionBytes(TLSPlacebo.dummySession, ByteString(input)))
             .via(newParserStage())
             .filterNot(_ == NeedNextRequestMethod))
@@ -485,7 +553,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           |Trailer: X-Menu-Order, X-Menu-Note
           |
           |""")
-        val input = head + crlf("4\nmenu\n0\n") + prep("""X-Menu-Order: starter
+        val input = head + crlf("""4
+          |menu
+          |0
+          |X-Menu-Order: starter
           |X-Menu-Note: seasonal
           |X-Menu-Order: dessert
           |
@@ -509,7 +580,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         Seq(
           prep(start),
           crlf("""000;nice=true
-            |""") + prep("""Foo: pip
+            |Foo: pip
             | apo
             |Bar: xyz
             |
@@ -539,6 +610,24 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           Left(EntityStreamError(ErrorInfo("Illegal character '\\r' in chunk extension"))))
       }
 
+      "reject a chunked body that ends in a bare LF" in new Test {
+        Seq(prep(start), "0\r\n\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+      }
+
+      "reject a trailer field line ending in a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n\r\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+      }
+
+      "reject a chunk extension that does not follow the chunk-ext grammar" in new Test {
+        Seq(prep(start), "3;a=b/c\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseResponse.withEntity(Chunked(`application/pdf`, source()))),
+          Left(EntityStreamError(ErrorInfo("Illegal character '/' in chunk extension"))))
+      }
+
       "a response configured to override a built-in media type" in new Test {
         // Override the application/json media type and give it an open instead of fixed charset.
         // This allows us to support various third-party agents which use an explicit charset.
@@ -558,6 +647,22 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
     }
 
+    "accept CRLF line ends when `strict-line-parsing = on`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n") should rawMultiParseTo(HttpResponse())
+    }
+
+    "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("HTTP/1.1 200 OK\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+      Seq("HTTP/1.1 200\r", "\nContent-Length: 0\r", "\n\r", "\n") should rawMultiParseTo(HttpResponse())
+    }
+
+    "accept bare LF line ends in the status line and header section when `strict-line-parsing = off`" in new Test {
+      override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+      Seq("HTTP/1.1 200 OK\nContent-Length: 0\n\n") should rawMultiParseTo(HttpResponse())
+    }
+
     "reject a response with" should {
       "HTTP version 1.2" in new Test {
         Seq("HTTP/1.2 200 OK") should generalMultiParseTo(Left(MessageStartError(
@@ -575,6 +680,27 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         Seq("HTTP/1.1 204 12345678", s"90123456789012${newLine}") should generalMultiParseTo(Left(
           MessageStartError(400: StatusCode,
             ErrorInfo("Response reason phrase exceeds the configured limit of 21 characters"))))
+      }
+
+      // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
+      // line ends in both line-ending variants.
+      "a bare LF line end in the status line when `strict-line-parsing = on`" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        for (response <- Seq("HTTP/1.1 200 OK\nContent-Length: 0\r\n\r\n", "HTTP/1.1 200\nContent-Length: 0\r\n\r\n"))
+          Seq(response) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
+            ErrorInfo("Illegal line end in status line, CRLF is required"))))
+      }
+
+      "a bare LF line end in the header section when `strict-line-parsing = on`" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        for {
+          response <- Seq(
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Test: a\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nX-Test: a\n b\r\nContent-Length: 0\r\n\r\n", // line break of a folded value
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\n")
+        } Seq(response) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
+          ErrorInfo("Illegal line end in header section, CRLF is required"))))
       }
 
       "a response one byte over the default reason phrase limit" in new DefaultReasonLimitTest {
@@ -653,7 +779,8 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
   }
 
   private class DefaultReasonLimitTest extends Test {
-    override protected val parserSettings: ParserSettings = ClientConnectionSettings("").parserSettings
+    override protected val parserSettings: ParserSettings =
+      ClientConnectionSettings("").parserSettings.withStrictLineParsing(newLine == "\r\n")
   }
 
   private class Test {
@@ -724,7 +851,10 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
     def collectBlocking[T](source: Source[T, Any]): Seq[T] =
       Await.result(source.limit(100000).runWith(Sink.seq), 2000.millis.dilated)
 
-    protected def parserSettings: ParserSettings = ParserSettings(system)
+    // the LF variant of this spec ends the start-line and header lines with a bare LF, which is only accepted with
+    // `strict-line-parsing = off`
+    protected def parserSettings: ParserSettings =
+      ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
 
     def newParserStage(requestMethod: HttpMethod = GET) = {
       val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))

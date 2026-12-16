@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -25,6 +26,7 @@ import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
+import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.stage.{ GraphStageLogic, InHandler, OutHandler }
 import pekko.util.ByteString
@@ -42,6 +44,8 @@ import pekko.util.OptionVal
 @InternalApi
 private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper { self =>
   // required API from demux
+  def isContentFreeFinalStatus(status: String): Boolean =
+    Http2ResponseStatus.isContentFreeFinal(status, _ => None)
   def isServer: Boolean
   def multiplexer: Http2Multiplexer
   def settings: Http2CommonSettings
@@ -69,21 +73,27 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def tryPullSubStreams(): Unit
 
   private val streamStates = new mutable.LongMap[StreamState](settings.maxConcurrentStreams)
-  // Stream ids of incoming HEAD requests. The response to a HEAD request must not carry content
-  // (RFC 9110 section 9.3.2), but the response path only ever sees an HttpResponse and so cannot know the request
-  // method. Entries are removed when the response is created or when the stream is closed.
+  // Stream ids of HEAD requests. The response to a HEAD request must not carry content (RFC 9110 section 9.3.2).
+  // On the server the response path only ever sees an HttpResponse and so cannot know the request method. On the
+  // client the `content-length` of the response must not be compared with the DATA received. Entries are removed when
+  // the response is created (server) or when the stream is closed.
   private val headRequestStreamIds = mutable.Set.empty[Int]
+  // Server side: stream ids whose response is the 400 generated for a malformed request and is still being sent.
+  // Entries are removed when that response has been sent or when the stream is closed.
+  private val malformedRequestStreamIds = mutable.Set.empty[Int]
+  // Server streams with a pending `scheduleRequestEntitySubscriptionTimeout`, so that it can be cancelled.
+  private val requestEntitySubscriptionTimeoutStreamIds = mutable.Set.empty[Int]
 
   /**
-   * Server side: for a request stream that declared a `content-length` and is still receiving DATA, the number of
-   * bytes it may still send. RFC 9113 section 8.1.1 makes a request whose DATA payload lengths do not add up to its
-   * `content-length` malformed, and that is a stream error of type PROTOCOL_ERROR.
+   * For a stream on which the peer declared a `content-length` and which is still receiving DATA, the number of bytes
+   * the peer may still send. RFC 9113 section 8.1.1 makes a request or response whose DATA payload lengths do not add
+   * up to its `content-length` malformed, and that is a stream error of type PROTOCOL_ERROR.
    */
   private val remainingContentLength = mutable.Map.empty[Int, Long]
 
   /**
-   * The `content-length` of a request, or -1 if it has none or one that `RequestParsing` rejects with a 400. Both use
-   * the same parser, so every length the request parser accepts is accounted for here.
+   * The `content-length` of a request or response, or -1 if it has none or one that `RequestParsing` or
+   * `ResponseParsing` rejects. All use the same parser, so every length those accept is accounted for here.
    */
   private def declaredContentLength(frame: ParsedHeadersFrame): Long =
     frame.keyValuePairs.collectFirst { case ("content-length", value: String) => value } match {
@@ -122,6 +132,19 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData))
 
   /**
+   * Same accounting as [[reconcileConnectionReceiveCredit]], for a caller that runs while the multiplexer is emitting
+   * a frame and so cannot push a control frame: the credit is recorded as granted here and the caller has to get the
+   * returned frame sent.
+   */
+  private def takeConnectionReceiveCredit(): Option[WindowUpdateFrame] = {
+    val increment = flowController.onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData)
+    if (increment > 0) {
+      outstandingConnectionLevelWindow += increment
+      Some(WindowUpdateFrame(Http2Protocol.NoStreamId, increment))
+    } else None
+  }
+
+  /**
    * The "last peer-initiated stream that was or might be processed on the sending endpoint in this connection"
    *
    * @see https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8
@@ -139,8 +162,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *         and any variant of HalfClosedXxx) doesn't exceed MaxConcurrentStreams
    */
   def hasCapacityToCreateStreams: Boolean = {
-    // StreamStates only contains streams in active states (active states are any variation
-    // of Open, HalfClosed) so using the `size` works fine to compute the capacity
+    // Include responses that still need to be drained. A closed wire stream can hold an entity outlet and trailers
+    // even without pending DATA bytes, so connection-level flow control alone would not bound that retention.
     activeStreamCount() < maxConcurrentStreams
   }
 
@@ -174,6 +197,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def handleStreamEvent(e: StreamFrameEvent): Unit =
     updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
 
+  /** Whether `data` is more than the peer may send, which `handleDiscardedData` turns into a connection error. */
+  def exceedsConnectionWindow(data: DataFrameEvent): Boolean = data.sizeInWindow > outstandingConnectionLevelWindow
+
+  /**
+   * Accounts for DATA that is discarded without reaching a stream: the stream is closed, or it was refused and never
+   * entered the state machine. RFC 9113 sections 5.1 and 6.9: such DATA still consumes connection credit.
+   */
+  def handleDiscardedData(data: DataFrameEvent): Unit = {
+    val receipt = IncomingFlowController.onDiscardedData(
+      data, outstandingConnectionLevelWindow, totalBufferedData, flowController)
+    if (receipt.remainingConnectionWindow < 0)
+      // Same connection error as for a live stream in ReceivingData.
+      pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR, "Received more data than connection-level window would allow")
+    else {
+      outstandingConnectionLevelWindow = receipt.remainingConnectionWindow
+      advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)
+    }
+  }
+
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
@@ -190,12 +232,18 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
     if (streamFor(stream.streamId) != Closed) {
+      if (!isServer && stream.initialHeaders.keyValuePairs.contains(":method" -> HttpMethods.HEAD.value))
+        headRequestStreamIds += stream.streamId
       multiplexer.pushControlFrame(stream.initialHeaders)
+      val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
       if (stream.initialHeaders.endStream) {
         updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes),
           "handleOutgoingCreatedAndFinished")
+        if (malformedRequest) retireRequestStream(stream.streamId, ErrorCode.PROTOCOL_ERROR)
+        else retireAbandonedRequestStream(stream.streamId)
       } else {
+        if (malformedRequest) malformedRequestStreamIds += stream.streamId
         val outStream = OutStream(stream)
         updateState(stream.streamId, _.handleOutgoingCreated(outStream, stream.correlationAttributes),
           "handleOutgoingCreated")
@@ -221,8 +269,90 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
-  def handleOutgoingEnded(streamId: Int): Unit =
+  def handleOutgoingEnded(streamId: Int): Unit = {
     updateState(streamId, _.handleOutgoingEnded(), "handleOutgoingEnded")
+    if (malformedRequestStreamIds.remove(streamId)) retireRequestStream(streamId, ErrorCode.PROTOCOL_ERROR)
+    else retireAbandonedRequestStream(streamId)
+  }
+
+  /**
+   * Called on a server when the response of a request has ended while its entity is still open for the application.
+   * To be answered with a call to `requestEntitySubscriptionTimedOut` for that stream once the time in which the
+   * application has to start reading the entity is over. Returns whether a timeout was scheduled: not scheduling
+   * anything keeps the entity open for good.
+   */
+  protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Boolean = false
+
+  /** Cancels a timeout that `scheduleRequestEntitySubscriptionTimeout` scheduled for the stream. */
+  protected def cancelRequestEntitySubscriptionTimeout(streamId: Int): Unit = ()
+
+  private def requestEntitySubscriptionTimeoutNoLongerDue(streamId: Int): Unit =
+    if (requestEntitySubscriptionTimeoutStreamIds.remove(streamId)) cancelRequestEntitySubscriptionTimeout(streamId)
+
+  /**
+   * The response of the request has been sent for `timeout`, and the stream is still open for the request entity. If
+   * the application has not started to read the entity by now it is taken not to be interested in it - an early
+   * response, which RFC 9113, section 8.1 lets a server follow up with a NO_ERROR reset. The entity is failed for a
+   * late reader, and the stream is closed like one whose entity was cancelled. Without this the stream of a request
+   * that is answered without its entity being read or discarded would stay open, and count against
+   * `max-concurrent-streams`, for as long as the connection lives.
+   *
+   * An entity that the application is reading is left alone, however slowly it is read.
+   */
+  def requestEntitySubscriptionTimedOut(streamId: Int, timeout: FiniteDuration): Unit = {
+    requestEntitySubscriptionTimeoutStreamIds -= streamId
+    streamStates.getOrNull(streamId) match {
+      case HalfClosedLocal(buffer) if isServer && buffer.failIfUnsubscribed(timeout) =>
+        debug(s"Request entity of stream [$streamId] was not subscribed to within $timeout after its response ended")
+        retireRequestStream(streamId, ErrorCode.NO_ERROR)
+      case _ => // closed in the meantime, or the entity is being read
+    }
+  }
+
+  /**
+   * Whether `state` is that of a request whose response has been sent completely while the application has given up
+   * on the rest of the request entity (see `IncomingStreamBuffer.onDownstreamFinish`).
+   */
+  private def isAbandonedRequest(state: StreamState): Boolean = state match {
+    case HalfClosedLocal(buffer) => isServer && buffer.abandonedByApplication
+    case _                       => false
+  }
+
+  /**
+   * RFC 9113, section 8.1: once the complete response has been sent, a request that nobody is going to read any
+   * further is ended with NO_ERROR, which asks the client to stop sending it and tells it that the response stands.
+   */
+  private def retireAbandonedRequestStream(streamId: Int): Unit =
+    if (isAbandonedRequest(streamStates.getOrNull(streamId))) retireRequestStream(streamId, ErrorCode.NO_ERROR)
+
+  /**
+   * Called once the response to a request that nobody is going to read any further has been handed to the
+   * multiplexer: the 400 response to a malformed request, or the response to a request whose entity the application
+   * has cancelled. Two things are decided here, independently of each other:
+   *
+   *  - On the wire: if the peer has not finished its request the stream is still open for it, so it is reset with
+   *    `errorCode`: `PROTOCOL_ERROR` for a malformed request (RFC 9113 section 8.1.1), `NO_ERROR` otherwise (section
+   *    8.1). Nothing is sent if the peer has already ended its request (see `StreamState.peerEndedStream`).
+   *  - Locally: nobody will ever read what is left of the request entity.
+   *    Whatever is left of the stream is released here in either case, including request data that is still buffered,
+   *    instead of being kept until that data is read. Released data no longer counts against the connection-level
+   *    receive window, so that window is reconciled once, as on the other paths that drop buffered data. The window
+   *    of the stream itself is not replenished: the stream is closed.
+   */
+  private def retireRequestStream(streamId: Int, errorCode: ErrorCode): Unit = {
+    val state = streamFor(streamId)
+    if (state != Closed) {
+      if (!state.peerEndedStream) multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+      updateState(streamId,
+        { state =>
+          val bufferedBeforeRelease = totalBufferedData
+          state.shutdown()
+          // Reconcile before the stream is removed, and only if something was released.
+          if (totalBufferedData < bufferedBeforeRelease) reconcileConnectionReceiveCredit()
+          Closed
+        }, "retireRequestStream")
+    }
+  }
 
   def handleOutgoingFailed(streamId: Int, cause: Throwable): Unit =
     updateState(streamId, _.handleOutgoingFailed(cause), "handleOutgoingFailed")
@@ -288,6 +418,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   private def streamClosed(streamId: Int): Unit = {
     streamStates.remove(streamId)
     headRequestStreamIds -= streamId
+    malformedRequestStreamIds -= streamId
+    requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
     tryPullSubStreams()
@@ -299,28 +431,30 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     require(!stateMachineRunning, "State machine already running")
     stateMachineRunning = true
 
-    val oldState = streamFor(streamId)
+    val result = try {
+      val oldState = streamFor(streamId)
 
-    val (newState, ret) = handle(oldState)
-    newState match {
-      case Closed   => streamClosed(streamId)
-      case newState => streamStates.put(streamId, newState)
-    }
+      val (newState, ret) = handle(oldState)
+      newState match {
+        case Closed   => streamClosed(streamId)
+        case newState => streamStates.put(streamId, newState)
+      }
 
-    debug(
-      s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
-          null)
-          s"($eventArg)"
-        else ""}]")
+      debug(
+        s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
+            null)
+            s"($eventArg)"
+          else ""}]")
+      ret
+    } finally stateMachineRunning = false
 
-    stateMachineRunning = false
     if (deferredStreamToEnqueue != -1) {
       val streamId = deferredStreamToEnqueue
       deferredStreamToEnqueue = -1
       if (streamStates.contains(streamId))
         multiplexer.enqueueOutStream(streamId)
     }
-    ret
+    result
   }
 
   /** Retain only complete incoming client entities and report whether a request had no final response. */
@@ -329,7 +463,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.keys.toVector.foreach { id =>
       updateState(id.toInt,
         {
-          case receiving: ReceivingDataWithBuffer if receiving.canDrainAfterClientReadClosed =>
+          case draining: DrainingCompletedClientResponse                                   => draining
+          case receiving: ReceivingDataWithBuffer if receiving.hasCompletedResponseToDrain =>
             receiving.finishSendingForClientReadClosed()
           case state =>
             state match {
@@ -345,7 +480,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   /** Release a retained stream whose response was still queued when the client response outlet was cancelled. */
   def discardUndeliveredClientEntity(streamId: Int): Unit = streamStates.getOrNull(streamId) match {
-    case retained: HalfClosedLocal =>
+    case retained @ (_: HalfClosedLocal | _: DrainingCompletedClientResponse) =>
       retained.shutdown()
       streamClosed(streamId)
     case _ =>
@@ -411,6 +546,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     def stateName: String = productPrefix
 
+    /**
+     * Whether the peer has ended its side of the stream on the wire (END_STREAM received, or the stream is closed).
+     * This is about the wire only: a state can still hold buffered data of the peer that has not been read yet.
+     */
+    def peerEndedStream: Boolean = false
+
     /** Called when we receive a user-created stream (that is open for more data) */
     def handleOutgoingCreated(outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState = {
       warning(
@@ -443,15 +584,38 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * A final response whose built-in status forbids content (`allowsEntity == false`), e.g. 204, 205 or 304. Such a response can
+     * A final response whose status forbids content (`allowsEntity == false`), e.g. 204, 205 or 304. Such a response can
      * end in a later empty DATA frame. Informational (1xx) responses are not final and are excluded.
      */
     protected def isContentFreeFinalResponse(frame: ParsedHeadersFrame): Boolean =
       frame.keyValuePairs.exists {
         case (":status", status: String) =>
-          Http2ResponseStatus.isContentFreeFinal(status)
+          isContentFreeFinalStatus(status)
         case _ => false
       }
+
+    /**
+     * The number of DATA bytes the `content-length` of a response announces, or -1 if it announces none. The
+     * `content-length` of a response to HEAD and of a 304 describes the content a GET would have received (RFC 9110
+     * section 8.6), and the other statuses without content are handled by `ReceivingNoContent`. An informational (1xx)
+     * response announces nothing either: one that ends the stream is malformed, which `ResponseParsing` reports as a
+     * connection error once it sees the END_STREAM flag.
+     */
+    private def announcedResponseLength(frame: ParsedHeadersFrame): Long =
+      if (headRequestStreamIds.contains(frame.streamId) || isContentFreeFinalResponse(frame) ||
+        isInformationalResponse(frame)) -1L
+      else declaredContentLength(frame)
+
+    private def isInformationalResponse(frame: ParsedHeadersFrame): Boolean =
+      frame.keyValuePairs.exists {
+        case (":status", status: String) => Http2ResponseStatus.isInformational(status)
+        case _                           => false
+      }
+
+    protected def contentLengthMismatch(streamId: Int): EntityStreamException =
+      EntityStreamException(ErrorInfo(
+        s"HTTP/2 ${if (isServer) "request" else "response"} content does not match its content-length",
+        s"The DATA frames received on stream $streamId do not add up to the declared content-length."))
 
     protected def expectIncomingStream(
         event: StreamFrameEvent,
@@ -473,14 +637,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
-          val contentLength = if (isServer) declaredContentLength(frame) else -1L
+          val contentLength = if (isServer) declaredContentLength(frame) else announcedResponseLength(frame)
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
           // informational field block, not the start of the final response substream.
           if (isServer && !endStream && shouldSendContinue(frame))
             multiplexer.pushControlFrame(
               ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "100"), None, None))
-          if (endStream && contentLength > 0) {
+          if (endStream && contentLength > 0 && !isServer) {
+            // The response ends without the content its `content-length` announces. The request is still waiting for
+            // a response, so hand it over with an entity that fails, as if the stream had ended a moment later.
+            dispatchSubstream(frame.copy(endStream = false), Right(Source.failed(contentLengthMismatch(streamId))),
+              correlationAttributes)
+            if (nextStateEmpty != Closed) {
+              // the request is still being sent: stop it
+              nextStateEmpty.shutdown()
+              multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+            }
+            Closed
+          } else if (endStream && contentLength > 0) {
             // the request ends without the content its `content-length` announces, so it is malformed
             multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
             Closed
@@ -565,11 +740,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         rejectStreamWindow(dataFrame.streamId)
       } else {
         val newData = collectedData ++ dataFrame.payload
-        if (dataFrame.endStream) {
-          totalBufferedData -= newData.length
-          dispatchSubstream(headers, Left(newData), correlationAttributes)
-          HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
-        } else {
+        if (dataFrame.endStream)
+          finishCollectedData(newData)
+        else {
           val nextWindow = replenishDiscardedPadding(dataFrame, remainingWindow, newData.length)
           if (newData.length >= settings.minCollectStrictEntitySize)
             dispatchCollectedStream(dataFrame.streamId, headers, newData, nextWindow, correlationAttributes,
@@ -580,12 +753,47 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = this // trailing headers not supported for requests right now
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (!parsedHeadersFrame.endStream) {
+        totalBufferedData -= collectedData.length
+        pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
+        Closed
+      } else if (isMalformedTrailer(parsedHeadersFrame)) {
+        // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR.
+        totalBufferedData -= collectedData.length
+        multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        Closed
+      } else {
+        // RFC 9113 section 8.1: trailing HEADERS end the stream without adding to its strict entity.
+        val hadCollectedData = collectedData.nonEmpty
+        val nextState = finishCollectedData(collectedData)
+        // Unlike the final DATA path, the caller does not reconcile connection credit.
+        if (hadCollectedData) reconcileConnectionReceiveCredit()
+        nextState
+      }
+
+    private def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
+      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
+      parsedHeadersFrame.keyValuePairs.exists {
+        // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
+        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+        case (name, _)                                                                               => name.startsWith(":")
+      }
+
+    private def finishCollectedData(data: ByteString): StreamState = {
+      totalBufferedData -= data.length
+      dispatchSubstream(headers, Left(data), correlationAttributes)
+      HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)
+    }
+
     override protected def incrementWindow(delta: Int): StreamState =
       copy(extraInitialWindow = extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit =
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState = {
       totalBufferedData -= collectedData.length
+      Closed
+    }
     // nothing has been dispatched yet, only the collected data has to be released
     override protected def failIncoming(cause: Throwable): Unit =
       totalBufferedData -= collectedData.length
@@ -602,7 +810,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
-      HalfClosedLocal(buffer)
+      buffer.responseEnded(correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey))
     override def handleOutgoingEnded(): StreamState = Closed
 
     override def incrementWindow(delta: Int): StreamState = copy(extraInitialWindow = extraInitialWindow + delta)
@@ -627,7 +835,38 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         if (outStream.isDone) this.handleOutgoingEnded()
         else this
 
-      (nextState, res)
+      // The code to end the request with if the response ends with this frame and nobody is going to read the rest of
+      // the request, see `retireRequestStream`.
+      val retireWith: Option[ErrorCode] =
+        if (!outStream.isDone || nextState == Closed) None
+        else if (malformedRequestStreamIds.remove(outStream.streamId)) Some(ErrorCode.PROTOCOL_ERROR)
+        else if (isAbandonedRequest(nextState)) Some(ErrorCode.NO_ERROR)
+        else None
+
+      retireWith match {
+        case Some(errorCode) =>
+          // This runs while the multiplexer is pulling the frame, so nothing can be pushed from here: the RST_STREAM
+          // and the connection-level WINDOW_UPDATE for the released data are returned with the frame, and are sent
+          // after it - and after the trailer of the response, if it has one - in this order.
+          val (lastFrame, trailer) = res match {
+            case PullFrameResult.SendFrameAndTrailer(frame, trailer) => (frame, trailer :: Nil)
+            case PullFrameResult.SendFrame(frame, _)                 => (frame, Nil)
+            case PullFrameResult.SendFrameAndControlFrames(frame, _) => (frame, Nil) // not produced above
+          }
+          val bufferedBeforeRelease = totalBufferedData
+          nextState.shutdown()
+          val reset =
+            if (nextState.peerEndedStream) Nil
+            else RstStreamFrame(outStream.streamId, errorCode) :: Nil
+          val credit =
+            if (totalBufferedData < bufferedBeforeRelease) takeConnectionReceiveCredit().toList
+            else Nil
+          trailer ::: reset ::: credit match {
+            case Nil           => (Closed, res)
+            case controlFrames => (Closed, PullFrameResult.SendFrameAndControlFrames(lastFrame, controlFrames))
+          }
+        case None => (nextState, res)
+      }
     }
 
     def handleWindowUpdate(windowUpdate: WindowUpdateFrame): StreamState =
@@ -707,7 +946,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override protected def onTrailer(frame: ParsedHeadersFrame): StreamState = rejectContent()
-    override protected def onRstStreamFrame(frame: RstStreamFrame): Unit = shutdown()
+    override protected def onRstStreamFrame(frame: RstStreamFrame): StreamState = {
+      shutdown()
+      Closed
+    }
   }
 
   case class HalfClosedLocalReceivingNoContent(
@@ -744,7 +986,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             if (violatesContentLength(d.streamId, d.payload.length, d.endStream)) {
               // ReceivingData accounted for these bytes, but they are dropped with the stream
               totalBufferedData -= d.payload.length
-              rejectContentLength(d.streamId)
+              rejectContentLength(d.streamId, d.endStream)
             } else onDataFrame(d)
 
           reconcileConnectionReceiveCredit()
@@ -752,13 +994,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         }
       case r: RstStreamFrame =>
         val bufferedBeforeReset = totalBufferedData
-        onRstStreamFrame(r)
+        val nextState = onRstStreamFrame(r)
         // Both a collecting request and a dispatched entity may release buffered bytes here.
         if (totalBufferedData < bufferedBeforeReset && !isClientReadClosed) reconcileConnectionReceiveCredit()
-        Closed
+        nextState
 
       case h: ParsedHeadersFrame if h.endStream && violatesContentLength(h.streamId, 0, endStream = true) =>
-        val nextState = rejectContentLength(h.streamId)
+        val nextState = rejectContentLength(h.streamId, endStream = true)
         // Reconcile shared credit after local cleanup, before the stream is removed.
         reconcileConnectionReceiveCredit()
         nextState
@@ -773,15 +1015,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * The request's DATA does not add up to its `content-length` (RFC 9113 section 8.1.1): fail the entity, stop any
-     * response and reset the stream with PROTOCOL_ERROR. The connection and its other streams carry on.
+     * The DATA received does not add up to the declared `content-length` (RFC 9113 section 8.1.1): fail the entity,
+     * stop sending on the stream and reset it with PROTOCOL_ERROR. The connection and its other streams carry on.
+     *
+     * A client that has sent its whole request does not reset a response that has ended as well: the stream is closed
+     * on the wire then, and nothing but PRIORITY may be sent on it (section 5.1).
      */
-    private def rejectContentLength(streamId: Int): StreamState = {
-      failIncoming(EntityStreamException(ErrorInfo(
-        "HTTP/2 request content does not match its content-length",
-        s"The DATA frames received on stream $streamId do not add up to the declared content-length.")))
+    private def rejectContentLength(streamId: Int, endStream: Boolean): StreamState = {
+      val closedByBothSides = !isServer && endStream && this.isInstanceOf[HalfClosedLocal]
+      failIncoming(contentLengthMismatch(streamId))
       shutdown()
-      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      if (!closedByBothSides) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
       multiplexer.dequeueOutStream(streamId)
       Closed
     }
@@ -810,14 +1054,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     protected def onDataFrame(dataFrame: DataFrameEvent): StreamState
     protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState
     protected def incrementWindow(delta: Int): StreamState
-    protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit
+    protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState
   }
   sealed abstract class ReceivingDataWithBuffer(afterEndStreamReceived: StreamState) extends ReceivingData {
     self: Product =>
     protected def buffer: IncomingStreamBuffer
 
     // A reset or downstream cancellation can also mark the buffer closed, but closes its outlet as well.
-    final def canDrainAfterClientReadClosed: Boolean = buffer.receivedEndStream && !buffer.isDone
+    final def hasCompletedResponseToDrain: Boolean = buffer.receivedEndStream && !buffer.isDone
+
+    // the state is kept until the buffered data has been read, which can be after the peer's END_STREAM
+    override def peerEndedStream: Boolean = buffer.receivedEndStream
 
     final def finishSendingForClientReadClosed(): StreamState = {
       this match {
@@ -827,17 +1074,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       HalfClosedLocal(buffer)
     }
 
-    override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState = {
-      buffer.onDataFrame(dataFrame)
-      afterBufferEvent
-    }
+    override protected def onDataFrame(dataFrame: DataFrameEvent): StreamState =
+      if (buffer.onDataFrame(dataFrame)) afterBufferEvent
+      else {
+        // The frame did not fit the stream-level window. That is an error of this stream only (RFC 9113, section
+        // 6.9.1), and resetting the stream closes it in both directions (section 5.1): whatever this state still
+        // holds is shut down - the entity, and a response that is being sent or still expected from the application
+        // - so that nothing else goes out on the stream after its RST_STREAM. Going on to the state that follows the
+        // end of the peer's data would instead keep the stream open for the response.
+        // ReceivingData accounted for these bytes, but they are dropped with the stream
+        totalBufferedData -= dataFrame.payload.length
+        rejectStreamWindow(dataFrame.streamId)
+      }
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       buffer.onTrailingHeaders(parsedHeadersFrame)
       afterBufferEvent
     }
 
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit =
-      buffer.onRstStreamFrame(rstStreamFrame)
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState =
+      if (!isServer && rstStreamFrame.errorCode == ErrorCode.NO_ERROR && hasCompletedResponseToDrain) {
+        // RFC 9113 section 8.1: the peer can stop the request upload after sending a complete response.
+        DrainingCompletedClientResponse(buffer)
+      } else {
+        buffer.onRstStreamFrame(rstStreamFrame)
+        Closed
+      }
 
     override protected def failIncoming(cause: Throwable): Unit = buffer.fail(cause)
 
@@ -859,11 +1120,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
   case class Open(buffer: IncomingStreamBuffer, outStream: OutStream)
       extends ReceivingDataWithBuffer(HalfClosedRemoteSendingData(outStream)) with Sending {
-    override def handleOutgoingEnded(): StreamState = HalfClosedLocal(buffer)
+    override def handleOutgoingEnded(): StreamState =
+      buffer.responseEnded(malformedRequestStreamIds.contains(buffer.streamId))
 
-    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): Unit = {
-      super.onRstStreamFrame(rstStreamFrame)
+    override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState = {
+      val nextState = super.onRstStreamFrame(rstStreamFrame)
       outStream.cancelStream()
+      nextState
     }
     override def incrementWindow(delta: Int): StreamState = {
       if (outStream.increaseWindow(delta)) this
@@ -882,7 +1145,19 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def incrementWindow(delta: Int): StreamState = this // no op, already finished sending
   }
 
+  // Wire-closed but still owns a completed response. Keep the usual closed-stream handling for peer frames.
+  case class DrainingCompletedClientResponse(buffer: IncomingStreamBuffer)
+      extends ReceivingDataWithBuffer(Closed) {
+    override def handle(event: StreamFrameEvent): StreamState = {
+      val _ = Closed.handle(event)
+      this
+    }
+
+    override def incrementWindow(delta: Int): StreamState = this
+  }
+
   case class HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow: Int) extends StreamState {
+    override def peerEndedStream: Boolean = true
     // FIXME: DRY with below
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case r: RstStreamFrame    => Closed
@@ -906,6 +1181,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    * They have closed the incoming stream, but the outgoing stream is still going.
    */
   case class HalfClosedRemoteSendingData(outStream: OutStream) extends StreamState with Sending {
+    override def peerEndedStream: Boolean = true
     def handle(event: StreamFrameEvent): StreamState = event match {
       case r: RstStreamFrame =>
         outStream.cancelStream()
@@ -917,37 +1193,122 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def handleOutgoingEnded(): StreamState = Closed
   }
   case object Closed extends StreamState {
+    override def peerEndedStream: Boolean = true
     override def handleOutgoingEnded(): StreamState = this
     override def handleOutgoingFailed(cause: Throwable): StreamState = this
 
     def handle(event: StreamFrameEvent): StreamState = event match {
-      // https://http2.github.io/http2-spec/#StreamStates
-      // Endpoints MUST ignore WINDOW_UPDATE or RST_STREAM frames received in this state,
-      case _: RstStreamFrame | _: WindowUpdateFrame | _: DataFrameEvent =>
-        // FIXME: do we need to adjust connection level window here as described in https://httpwg.org/specs/rfc7540.html#StreamStates:
-        // > Flow-controlled frames (i.e., DATA) received after sending RST_STREAM are counted toward the connection
-        // > flow-control window. Even though these frames might be ignored, because they are sent before the sender
-        // > receives the RST_STREAM, the sender will consider the frames to count against the flow-control window.
-        //
-        // or should connection window adjustments be done in Http2ServerDemux directly?
+      case data: DataFrameEvent =>
+        handleDiscardedData(data)
+        this
+      // Ignore these frames in the closed state (RFC 9113 section 5.1).
+      case _: RstStreamFrame | _: WindowUpdateFrame =>
         this
       case _ =>
         receivedUnexpectedFrame(event)
     }
   }
 
-  class IncomingStreamBuffer(streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
+  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
     private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
+    // set when a server application cancels the entity of a request it has not completely responded to yet
+    private var abandoned: Boolean = false
+    // set once the application has pulled the entity, which means that it has subscribed to it
+    private var pulled: Boolean = false
     outlet.setHandler(this)
 
-    def onPull(): Unit = incomingStreamPulled(streamId)
+    /** Whether the application cancelled the request entity while the stream was kept for the response. */
+    def abandonedByApplication: Boolean = abandoned
+
+    /**
+     * The state after our side of the stream has ended while the peer's side is still open or unread. A malformed
+     * request is retired right after this, so it does not need the timeout, nor does an entity that is being read or
+     * that the application has cancelled.
+     */
+    def responseEnded(malformedRequest: Boolean): StreamState = {
+      if (isServer && !malformedRequest && !abandoned && !pulled && !outlet.isClosed &&
+        scheduleRequestEntitySubscriptionTimeout(streamId))
+        requestEntitySubscriptionTimeoutStreamIds += streamId
+      HalfClosedLocal(this)
+    }
+
+    /**
+     * Fails the entity for whoever subscribes to it later if nobody has subscribed to it so far, and reports whether
+     * it did. `timeout` is only used for the message of that failure.
+     */
+    def failIfUnsubscribed(timeout: FiniteDuration): Boolean =
+      !pulled && !outlet.isClosed && {
+        outlet.timeout(timeout)
+        if (outlet.isClosed) {
+          // `SubSourceOutlet.timeout` marks the outlet closed without deregistering it from this stage, which would
+          // keep it, and this buffer, referenced for as long as the connection lives. `fail` deregisters it; the
+          // failure itself does not replace the subscription timeout a late subscriber gets.
+          outlet.fail(new SubscriptionTimeoutException(s"Request entity of stream [$streamId] was not subscribed to"))
+          true
+        } else false
+      }
+
+    def onPull(): Unit = {
+      if (!pulled) {
+        pulled = true
+        requestEntitySubscriptionTimeoutNoLongerDue(streamId)
+      }
+      incomingStreamPulled(streamId)
+    }
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-      // For a client that is draining after read EOF, the writer has already been retired.
-      if (!isClientReadClosed) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+      streamStates.getOrNull(streamId) match {
+        case _: OpenReceivingDataFirst | _: Open if isServer => abandonRequestEntity()
+        case state                                           => resetCancelledStream(state)
+      }
+    }
+
+    /**
+     * The application of a server does not want the rest of the request entity, and has not completely responded yet.
+     * Resetting the stream now would close it for the response as well (RFC 9113, section 5.1), so that a response
+     * the application comes up with next - like the 413 for an entity that turned out to be too large - could not be
+     * sent. The stream is kept instead: what is buffered and what still arrives of the request is dropped, and the
+     * stream is ended once the response has been sent (see `retireRequestStream`).
+     *
+     * The stream-level window is not replenished for dropped data, so the peer can send no more than what is left of
+     * that window until then. Dropped data is given back to the connection-level window as usual.
+     */
+    private def abandonRequestEntity(): Unit = {
+      abandoned = true
+      val hadBufferedData = buffer.nonEmpty
+      discardBuffer()
+      trailingHeaders = None
+      if (hadBufferedData) reconcileConnectionReceiveCredit()
+      // the peer may have ended its request already, with data still waiting to be read: then this side is done
+      updateState(streamId,
+        {
+          case receiving: ReceivingDataWithBuffer => receiving.afterBufferEvent
+          case other                              => other
+        }, "requestEntityCancelled")
+    }
+
+    private def resetCancelledStream(state: StreamState): Unit = {
+      // Do not send another reset for an already wire-closed response or after a client read EOF.
+      // RFC 9113, section 5.1: the stream is closed once both sides have ended it, and nothing but PRIORITY may be
+      // sent on a closed stream. `state eq null` means the stream was already closed and removed from `streamStates`
+      // (for example via `resetStream` or an outgoing failure/window overflow). `HalfClosedLocal` means that this side
+      // has ended it, and `wasClosed` that the peer has as well - the stream is only still here because data of it is
+      // buffered and unread. In the other states with `wasClosed` set this side has not ended the stream, so the reset
+      // is still due there.
+      val closedByBothSides = wasClosed && state.isInstanceOf[HalfClosedLocal]
+      if ((state ne null) && !isClientReadClosed && !state.isInstanceOf[DrainingCompletedClientResponse] &&
+        !closedByBothSides) {
+        // RFC 9113, section 8.1: a server that has sent a complete response asks the client to stop sending the rest
+        // of the request with NO_ERROR. The client then knows that the response it got stands, which another code
+        // does not tell it. A server is in `HalfClosedLocal` exactly when its response has ended.
+        val errorCode =
+          if (isServer && state.isInstanceOf[HalfClosedLocal]) ErrorCode.NO_ERROR
+          else ErrorCode.CANCEL
+        multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+      }
       wasClosed = true
       val hadBufferedData = buffer.nonEmpty
       discardBuffer()
@@ -968,7 +1329,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       buffer = ByteString.empty
     }
 
-    def isDone: Boolean = outlet.isClosed
+    // an abandoned entity has no outlet any more, but the peer may still be sending the request
+    def isDone: Boolean = outlet.isClosed && (!abandoned || wasClosed)
     def receivedEndStream: Boolean = wasClosed
 
     /** Transfer collected entity bytes and their already-accounted receive window without a second debit. */
@@ -977,38 +1339,42 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       outstandingStreamWindow = window
     }
 
-    def onDataFrame(data: DataFrameEvent): Unit =
+    /**
+     * Returns `false` if the frame exceeds the stream-level window. The frame is not buffered then, and it is up to
+     * the caller to reset and close the stream.
+     */
+    def onDataFrame(data: DataFrameEvent): Boolean =
       if (wasClosed) {
         shutdown()
         pushGOAWAY(ErrorCode.PROTOCOL_ERROR, s"Received unexpected DATA frame after stream was already (half-)closed")
+        true
       } else {
         wasClosed = data.endStream
 
         outstandingStreamWindow -= data.sizeInWindow
-        if (outstandingStreamWindow < 0) {
-          // the frame is never buffered, so stop reserving connection-level window for it as well
+        if (outstandingStreamWindow < 0) false
+        else if (abandoned) {
+          // nobody reads the entity any more: the data is dropped right away and no longer counts as buffered
           totalBufferedData -= data.payload.length
-          shutdown()
-          multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
-          // also stop sending the response if that has already started
-          multiplexer.dequeueOutStream(streamId)
+          true
         } else {
           buffer ++= data.payload
           debug(
             s"Received DATA ${data.sizeInWindow} for stream [$streamId], remaining window space now $outstandingStreamWindow, buffered: ${buffer.length}")
           dispatchNextChunk(replenishPadding = data.paddingSize != 0)
+          true
         }
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
-      trailingHeaders = wrapTrailingHeaders(headers)
+      if (!abandoned) trailingHeaders = wrapTrailingHeaders(headers)
       if (headers.endStream)
-        // simulate end stream by empty dataframe
-        onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty))
+        // simulate end stream by empty dataframe, which takes nothing from the stream-level window
+        onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty)): Unit
       else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
     def onRstStreamFrame(rst: RstStreamFrame): Unit = {
-      outlet.fail(new PeerClosedStreamException(rst.streamId, rst.errorCode))
+      if (!outlet.isClosed) outlet.fail(new PeerClosedStreamException(rst.streamId, rst.errorCode))
       discardBuffer()
       trailingHeaders = None
       wasClosed = true

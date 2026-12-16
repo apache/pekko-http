@@ -20,6 +20,7 @@ import scala.concurrent.Await
 import scala.concurrent.duration.DurationInt
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.http.scaladsl.model.MediaTypes.`text/event-stream`
 import pekko.http.scaladsl.model.sse.ServerSentEvent
 import pekko.http.scaladsl.server.Directives
@@ -42,6 +43,25 @@ final class EventStreamMarshallingSpec extends AnyWordSpec with Matchers with Ro
       Get() ~> route ~> check {
         mediaType shouldBe `text/event-stream`
         Await.result(responseEntity.dataBytes.runWith(Sink.seq), 3.seconds) shouldBe events.map(_.encode)
+      }
+    }
+
+    "keep the line ends of the data when read back" in {
+      import pekko.http.scaladsl.unmarshalling.sse.EventStreamUnmarshalling._
+
+      val events = List(
+        ServerSentEvent("a\rb"),
+        ServerSentEvent("a\r\nb", "type", "id"),
+        ServerSentEvent("a\revent:other\rid:other\rretry:1", "type", "id"),
+        ServerSentEvent("a\r\rdata:b"))
+      val route = complete(Source(events))
+      Get() ~> route ~> check {
+        val received = Await.result(responseAs[Source[ServerSentEvent, NotUsed]].runWith(Sink.seq), 3.seconds)
+        received shouldBe List(
+          ServerSentEvent("a\nb"),
+          ServerSentEvent("a\nb", "type", "id"),
+          ServerSentEvent("a\nevent:other\nid:other\nretry:1", "type", "id"),
+          ServerSentEvent("a\n\ndata:b"))
       }
     }
   }

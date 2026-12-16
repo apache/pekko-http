@@ -69,6 +69,14 @@ abstract class ParserSettings private[pekko] () extends BodyPartParser.Settings 
   def getCustomMediaTypes: pekko.japi.function.Function2[String, String, Optional[MediaType]]
   def getModeledHeaderParsing: Boolean
 
+  /**
+   * Whether the lines of the HTTP/1 start-line and header section must end with CRLF. When `false`, a bare LF is
+   * accepted as a line end as well.
+   *
+   * @since 2.1.0
+   */
+  def getStrictLineParsing: Boolean = self.strictLineParsing
+
   // ---
 
   def withMaxUriLength(newValue: Int): ParserSettings = self.copy(maxUriLength = newValue)
@@ -101,6 +109,11 @@ abstract class ParserSettings private[pekko] () extends BodyPartParser.Settings 
   def withIncludeSslSessionAttribute(newValue: Boolean): ParserSettings =
     self.copy(includeSslSessionAttribute = newValue)
   def withModeledHeaderParsing(newValue: Boolean): ParserSettings = self.copy(modeledHeaderParsing = newValue)
+
+  /**
+   * @since 2.1.0
+   */
+  def withStrictLineParsing(newValue: Boolean): ParserSettings = self.copy(strictLineParsing = newValue)
   def withIgnoreIllegalHeaderFor(newValue: List[String]): ParserSettings =
     self.copy(ignoreIllegalHeaderFor = newValue.map(toRootLowerCase).toSet)
 

@@ -104,13 +104,13 @@ Pekko HTTP's resistance to malformed and abusive input is a function of `pekko.h
 
 | Setting | Default | What it bounds |
 | --- | --- | --- |
-| `max-uri-length` | `2k` | Request-line URI |
+| `max-uri-length` | `2k` | Request-line URI; the `:path` of an HTTP/2 request |
 | `max-method-length` | `16` | Method token |
 | `max-header-name-length` | `64` | Single header name |
 | `max-header-value-length` | `8k` | Single header value |
 | `max-header-count` | `64` | Headers per message |
 | `max-content-length` | `8m` (server) | Entity size |
-| `max-chunk-size` | `1m` | Single chunk |
+| `max-chunk-size` | `1m` | Single chunk, **and** the memory one connection can hold for a chunk that is still arriving: a chunk is buffered whole before `max-content-length` sees it |
 | `max-chunk-count` | `100000` | Chunks per message |
 | `max-chunk-ext-length` | `256` | Chunk extension |
 | `max-part-count` | `10000` | Parts in one multipart entity — the amplification `max-content-length` does not bound |
@@ -129,6 +129,7 @@ Pekko HTTP's resistance to malformed and abusive input is a function of `pekko.h
 | `request-timeout` | `20 s` | Per-request handling |
 | `uri-parsing-mode` | `strict` | URI leniency |
 | `cookie-parsing-mode` | `rfc6265` | Cookie leniency |
+| `strict-line-parsing` | `on` | HTTP/1 start-line and header-section CRLF line endings — **secure default** |
 | `verbose-error-messages` | `off` | Whether parse errors leak detail to the client — **secure default** |
 | `error-logging-verbosity` | `full` | How much of a rejected request reaches the *server log* — with `full`, the raw request target (§9) |
 | `illegal-response-header-name-processing-mode` | `error` | Blocks response-splitting via header names — **secure default** |
@@ -216,7 +217,7 @@ Pekko HTTP therefore takes the following position *(maintainer)*:
 | P1 | **Inbound messages are bounded** by the §5a limits: reaching a limit stops the parse, every header a message carries counts towards the count limits, and buffered bytes are released from the accounting when the buffer is discarded | OOM or unbounded buffering from input *within* documented limits; a limit reached without the parse stopping | **Critical** | *(documented — `reference.conf`, `HttpMessageParser.scala`, `Http2FrameParsing.scala`, `Http2StreamHandling.scala`)* |
 | P2 | **Response splitting is blocked**: illegal response header names and values are `error` by default, and the renderers drop any header whose rendered bytes contain CR, LF or NUL — on the HTTP/1.1 header block, chunked-response trailers and the HTTP/2 HPACK path alike — and any chunk extension containing CR or LF | CR or LF in an application-supplied header, trailer or chunk extension, or NUL in a header or trailer, reaching the wire | **Critical** | *(documented — `reference.conf`, `Rendering.isIllegalHeaderChar`, `RenderSupport.renderChunk`)* |
 | P3 | **Parse errors do not leak detail to the client** — `verbose-error-messages = off` | Internal parse state or stack detail in a 400 response under defaults | High | *(documented — `reference.conf`)* |
-| P4 | **Strict URI and RFC6265 cookie parsing by default**, rather than lenient normalization that invites smuggling | Two components disagreeing on a URI or cookie under `strict` | High | *(documented — `reference.conf`)* |
+| P4 | **Strict URI, RFC6265 cookie, and CRLF line parsing by default**, rather than lenient normalization that invites smuggling | Two components disagreeing on a URI, cookie, or HTTP/1 line boundary under defaults | High | *(documented — `reference.conf`)* |
 | P5 | **Connection and request lifetimes are bounded** — `idle-timeout 60s` closes a connection with no traffic in *either* direction for that long; `request-timeout 20s` bounds handling once a request's entity has been fully received (a body still arriving is not covered; §9); `max-connections 1024`; `pipelining-limit 1`. `idle-timeout` is an inactivity timeout, not a receive deadline (§9) | A connection with no traffic outliving `idle-timeout`; a fully received request outliving `request-timeout` with no response; resources held past either bound after the connection is gone | High | *(documented — `reference.conf`, `timeouts.md`)* |
 | P6 | **HTTP/2 concurrency and stream churn are bounded** — `max-concurrent-streams = 256` caps open streams, and `frame-type-throttle` rate-limits `RST_STREAM` (100/s, burst 100) so a peer cannot cycle through that cap for free (Rapid Reset, CVE-2023-44487); the same budget covers empty `DATA` frames that do not end their stream, which no flow-control window bounds (Empty Frames Flood, CVE-2019-9518) | Unbounded stream/state growth on one connection, or unbounded churn through a bounded concurrency limit | High | *(documented — `reference.conf`)* |
 | P7 | **HTTP/2 header blocks are bounded** — `max-header-list-size = 64 KiB` caps the decompressed header list *and* the accumulated HEADERS + CONTINUATION fragments; over-limit blocks get `GOAWAY(ENHANCE_YOUR_CALM)` rather than being buffered | Unbounded buffering from a CONTINUATION flood or an oversized header list | **Critical** | *(documented — `reference.conf`)* |
@@ -250,7 +251,7 @@ Pekko HTTP therefore takes the following position *(maintainer)*:
 
 ### Well-known attack classes left to the caller
 
-- **Request smuggling / desync** between a fronting proxy and Pekko HTTP is inherently two-party; strict parsing (P4) helps but cannot settle it alone. What Pekko HTTP does own is its own framing decision: framing a message by a different rule than a conformant upstream would is a defect here, not a stalemate. An unparseable `Transfer-Encoding` framed by `Content-Length` ([#1267](https://github.com/apache/pekko-http/pull/1267)) and whitespace tolerated *inside* a chunk size ([#1257](https://github.com/apache/pekko-http/pull/1257)) were both such cases; both are now rejected.
+- **Request smuggling / desync** between a fronting proxy and Pekko HTTP is inherently two-party; strict parsing (P4) helps but cannot settle it alone. What Pekko HTTP does own is its own framing decision: framing a message by a different rule than a conformant upstream would is a defect here, not a stalemate. An unparseable `Transfer-Encoding` framed by `Content-Length` ([#1267](https://github.com/apache/pekko-http/pull/1267)) and whitespace tolerated *inside* a chunk size ([#1257](https://github.com/apache/pekko-http/pull/1257)) were both such cases; both are now rejected. A bare LF taken as a line end in the start-line or header section is another reading an upstream may not share; `strict-line-parsing` (default `on`) rejects it ([#2371](https://github.com/apache/pekko-http/pull/2371)).
 - **Slow-loris and connection exhaustion.** `idle-timeout` bounds *inactivity* in either direction: a client sending a byte inside every window keeps the connection alive by design, and a hard receive deadline needs a reverse proxy or an application-level entity timeout *(documented — `reference.conf`, `timeouts.md`)*. A trickling client is `BY-DESIGN: property-disclaimed`; exhausting the bounds by volume is disclaimed (§14 Q1). In scope: a connection holding resources with **no** traffic that outlives the timeout, or a bound whose own cleanup leaks — as the request-timeout path did, keeping one scheduled task per open request alive after the connection was gone ([#1284](https://github.com/apache/pekko-http/pull/1284)).
 - **Decompression bombs** are bounded where decoding goes through `decodeRequest` / `decodeRequestWith`: per-chunk output by `decode-max-bytes-per-chunk`, decoded size by `decode-max-size` (§5a, `CodingDirectives.scala`). Left to the caller: decoding outside those directives — `Coders.Gzip.decodeMessage`, or client-side response decoding — and raising `decode-max-size`, which may be set to `infinite`.
 - **SSRF** via the client API, where the application takes a URL from a request.
@@ -390,7 +391,7 @@ Each links to the others rather than restating them. `security.md`'s "Security m
 | `IllegalRequestContext.rawRequestTarget` is unvalidated, attacker-controlled input | `ParsingErrorHandler.scala` | §6, §11 |
 | `verbose-error-messages = off` | `http-core/reference.conf` | §5a, §8 P3 |
 | Illegal response header name/value processing = `error` | `http-core/reference.conf` | §5a, §8 P2 |
-| `uri-parsing-mode = strict`, `cookie-parsing-mode = rfc6265` | `http-core/reference.conf` | §5a, §8 P4 |
+| `uri-parsing-mode = strict`, `cookie-parsing-mode = rfc6265`, `strict-line-parsing = on` | `http-core/reference.conf` | §5a, §8 P4, §9 |
 | Timeouts and connection caps | `http-core/reference.conf` | §5a, §8 P5 |
 | `max-concurrent-streams = 256` | `http-core/reference.conf` | §5a, §8 P6 |
 | `max-header-list-size = 64 KiB`, bounding HEADERS + CONTINUATION accumulation | `http-core/reference.conf` | §5a, §8 P7 |

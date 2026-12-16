@@ -188,6 +188,34 @@ class HttpServerSpec extends PekkoSpec(
         shutdownBlueprint()
       })
 
+    "publish ordered Connection options on an ordinary HTTP/1.1 request" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        // Let the parser consume both Connection fields before finishing the empty line in a separate chunk.
+        send(ByteString("GET /hello HTTP/1.1\r\nHost: example.com\r\n" +
+          "Connection: keep-alive\r\nUpgrade: example-protocol\r\nConnection: Upgrade\r\n\r"))
+        send(ByteString("\n"))
+        val request = expectRequest()
+        request.headers.collect { case connection: Connection => connection.tokens } shouldBe
+        Seq(Seq("keep-alive", "Upgrade"))
+        request.headers.map(_.lowercaseName).filter(name => name == "connection" || name == "upgrade") shouldBe
+        Seq("connection", "upgrade")
+        request.attribute(AttributeKeys.webSocketUpgrade) shouldBe None
+        simpleResponse()
+
+        // The next request on the same connection has one field line.
+        send("""GET /next HTTP/1.1
+               |Host: example.com
+               |Connection: keep-alive
+               |
+               |""")
+        val next = expectRequest()
+        next.uri.path shouldBe Uri.Path("/next")
+        next.headers.collect { case connection: Connection => connection.tokens } shouldBe Seq(Seq("keep-alive"))
+        simpleResponse()
+      } finally shutdownBlueprint()
+    })
+
     "write the entire chunked response before closing when the application asks to close" in
     assertAllStagesStopped(new TestSetup {
       send("""GET /stream HTTP/1.1
@@ -728,6 +756,76 @@ class HttpServerSpec extends PekkoSpec(
         }
       } finally shutdownBlueprint()
     })
+
+    "keep known-empty 204 and 304 responses distinct from an empty chunked 200" in
+    assertAllStagesStopped(new TestSetup {
+      try {
+        val entity = Chunked(ContentTypes.NoContentType, Source.empty)
+        send("GET /empty HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe GET
+        responses.sendNext(HttpResponse(StatusCodes.NoContent, entity = entity))
+        expectResponseWithWipedDate("HTTP/1.1 204 No Content\nServer: pekko-http/test\nDate: XXXX\n\n")
+
+        send("GET /cached HTTP/1.1\nHost: example.com\nIf-None-Match: *\n\n")
+        expectRequest().method shouldBe GET
+        responses.sendNext(HttpResponse(StatusCodes.NotModified, entity = entity))
+        expectResponseWithWipedDate("HTTP/1.1 304 Not Modified\nServer: pekko-http/test\nDate: XXXX\n\n")
+
+        send("GET /next HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().uri.path shouldBe Uri.Path("/next")
+        responses.sendNext(HttpResponse(StatusCodes.OK, entity = entity))
+        expectResponseWithWipedDate(
+          "HTTP/1.1 200 OK\nServer: pekko-http/test\nDate: XXXX\nTransfer-Encoding: chunked\n\n0\n\n")
+      } finally shutdownBlueprint()
+    })
+
+    "delimit a known-empty chunked 205 in response to an HTTP/1.0 request" in
+    assertAllStagesStopped(new TestSetup {
+      send("GET /reset HTTP/1.0\nHost: example.com\n\n")
+      expectRequest().protocol shouldBe HttpProtocols.`HTTP/1.0`
+      responses.sendNext(HttpResponse(StatusCodes.ResetContent,
+        entity = Chunked(ContentTypes.`application/octet-stream`, Source.empty)))
+      expectResponseWithWipedDate(
+        """HTTP/1.1 205 Reset Content
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: close
+          |Content-Type: application/octet-stream
+          |Content-Length: 0
+          |
+          |""")
+      expectNetworkClose()
+      closeNetworkInput()
+    })
+
+    "respect the custom method's length policy for a known-empty chunked 205" in {
+      val sized = HttpMethod.custom("RESET", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = true)
+      val unsized = HttpMethod.custom("CLEAR", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = false)
+      assertAllStagesStopped(new TestSetup {
+        override def settings = {
+          val s = super.settings
+          s.withParserSettings(s.parserSettings.withCustomMethods(sized, unsized))
+        }
+
+        val response =
+          HttpResponse(StatusCodes.ResetContent, entity = Chunked(ContentTypes.NoContentType, Source.empty))
+        send("RESET / HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe sized
+        responses.sendNext(response)
+        expectResponseWithWipedDate(
+          "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nContent-Length: 0\n\n")
+
+        send("CLEAR / HTTP/1.1\nHost: example.com\n\n")
+        expectRequest().method shouldBe unsized
+        responses.sendNext(response)
+        expectResponseWithWipedDate(
+          "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n\n")
+        expectNetworkClose()
+        closeNetworkInput()
+      })
+    }
 
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
     assertAllStagesStopped(
@@ -1946,6 +2044,61 @@ class HttpServerSpec extends PekkoSpec(
            |Content-Length: 9
            |
            |GET /%% -""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "pass the original authority-form target to the parsing error handler" in
+    assertAllStagesStopped(new TestSetup {
+      override def settings: ServerSettings =
+        super.settings.withParsingErrorHandler(
+          "org.apache.pekko.http.impl.engine.server.ContextReportingParsingErrorHandler$")
+          .withRawRequestUriHeader(false)
+
+      send("""GET user@[::1]:80 HTTP/1.0
+             |
+             |""")
+
+      requests.request(1)
+
+      expectResponseWithWipedDate(
+        """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 26
+           |
+           |GET user@[::1]:80 HTTP/1.0""")
+
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "pass the original CONNECT target to the parsing error handler" in
+    assertAllStagesStopped(new TestSetup {
+      override def settings: ServerSettings =
+        super.settings.withParsingErrorHandler(
+          "org.apache.pekko.http.impl.engine.server.ContextReportingParsingErrorHandler$")
+          .withRawRequestUriHeader(false)
+
+      send("""CONNECT [::1]:80 HTTP/1.1
+             |Host: [::1]:80
+             |
+             |""")
+
+      requests.request(1)
+
+      expectResponseWithWipedDate(
+        """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 25
+           |
+           |CONNECT [::1]:80 HTTP/1.1""")
 
       netIn.sendComplete()
       netOut.expectComplete()

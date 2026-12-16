@@ -161,6 +161,22 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
   }
 
   "The 'complete' directive" should {
+    "respect an exact Accept range even when it or the wildcard has zero weight over HTTP/1.1" in {
+      val route = complete(StatusCodes.OK, "plain text")(PredefinedToEntityMarshallers.StringMarshaller)
+
+      // RFC 9110 sections 12.4.2 and 12.5.1: the most specific match sets the weight, including zero.
+      Get().addHeader(RawHeader("Accept", "*/*;q=1, text/plain;q=0")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.NotAcceptable
+      }
+      Get().addHeader(RawHeader("Accept", "text/plain;q=1, */*;q=0")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual StatusCodes.OK
+        contentType shouldEqual ContentTypes.`text/plain(UTF-8)`
+        responseAs[String] shouldEqual "plain text"
+      }
+    }
+
     "respect media-range precedence for split and combined Accept fields over HTTP/1.1" in {
       val plainText = ContentTypes.`text/plain(UTF-8)`
       val json = ContentTypes.`application/json`
@@ -184,6 +200,34 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           header("X-Test-Accept-Fields").map(_.value) shouldEqual Some(count)
           contentType shouldEqual json
           responseAs[String] shouldEqual """{"value":42}"""
+        }
+      }
+    }
+
+    "apply a more specific Accept weight to each text format over HTTP/1.1" in {
+      val flowed = `text/plain`.withParams(Map("format" -> "flowed", "delsp" -> "no")).withCharset(`UTF-8`)
+      val fixed = `text/plain`.withParams(Map("format" -> "fixed")).withCharset(`UTF-8`)
+      val representations = Marshaller.oneOf(
+        // RFC 3676 section 4.2: the space before CRLF makes the first line flow into the next.
+        Marshaller.withFixedContentType(flowed)((prefix: String) => HttpEntity(flowed, s"$prefix \r\nis ready.\r\n")),
+        Marshaller.withFixedContentType(fixed)((prefix: String) => HttpEntity(fixed, s"$prefix is ready.\r\n")))
+      val route = complete(StatusCodes.OK, "Your statement")(representations)
+
+      // RFC 9110 section 12.5.1: the more specific range sets the weight only for the format it matches.
+      val cases = List(
+        ("flowed", Map("format" -> "fixed"), "Your statement is ready.\r\n"),
+        ("fixed", Map("format" -> "flowed", "delsp" -> "no"), "Your statement \r\nis ready.\r\n"))
+      for ((lowerPriorityFormat, expectedParams, expectedBody) <- cases) {
+        val accept = RawHeader("Accept",
+          s"text/*;q=0.9, text/plain;q=0.8, text/plain;format=$lowerPriorityFormat;q=0.2")
+        Get().addHeader(accept) ~!> route ~> check {
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType.mediaType.mainType shouldEqual "text"
+          contentType.mediaType.subType shouldEqual "plain"
+          contentType.mediaType.params shouldEqual expectedParams
+          contentType.charsetOption shouldEqual Some(`UTF-8`)
+          responseAs[pekko.util.ByteString] shouldEqual pekko.util.ByteString(expectedBody)
         }
       }
     }
@@ -321,6 +365,36 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
         responseEntity shouldEqual HttpEntity(ContentType(`text/plain`, `ISO-8859-1`), foo)
       }
     }
+
+    "honor the same Accept-Charset weights in split and combined HTTP/1.1 fields" in {
+      val utf8 = ContentTypes.`text/plain(UTF-8)`
+      val latin1 = `text/plain`.withCharset(`ISO-8859-1`)
+      val representations: ToEntityMarshaller[String] = Marshaller.oneOf(
+        Marshaller.withFixedContentType(utf8)((value: String) => HttpEntity(utf8, value)),
+        Marshaller.withFixedContentType(latin1)((value: String) => HttpEntity(latin1, value)))
+      val route = complete(StatusCodes.OK, "café")(representations)
+      val latin1Preferred = List("UTF-8;q=0.4", "ISO-8859-1;q=0.9")
+      val utf8Preferred = List("UTF-8;q=0.9", "ISO-8859-1;q=0.4")
+      val latin1Bytes = List[Byte](0x63, 0x61, 0x66, 0xE9.toByte)
+      val utf8Bytes = List[Byte](0x63, 0x61, 0x66, 0xC3.toByte, 0xA9.toByte)
+
+      // RFC 9110 sections 5.2, 5.3 and 12.5.2: the list has the same meaning across field lines.
+      val cases = List(
+        (latin1Preferred, latin1, latin1Bytes),
+        (List(latin1Preferred.mkString(", ")), latin1, latin1Bytes),
+        (utf8Preferred, utf8, utf8Bytes))
+      for ((fields, expectedType, expectedBytes) <- cases) {
+        val headers = RawHeader("Accept", "text/plain") :: fields.map(RawHeader("Accept-Charset", _))
+        Get().withHeaders(headers) ~!> route ~> check {
+          val body = responseEntity.dataBytes.runFold(pekko.util.ByteString.empty)(_ ++ _).futureValue
+          response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          status shouldEqual StatusCodes.OK
+          contentType shouldEqual expectedType
+          body.toList shouldEqual expectedBytes
+        }
+      }
+    }
+
     "render text with UTF-8 encoding if an `Accept-Charset` request header requests an unknown encoding" in {
       Get() ~> `Accept-Charset`(HttpCharset("unknown")(Nil)) ~> complete(foo) ~> check {
         responseEntity shouldEqual HttpEntity(ContentType(`text/plain`, `UTF-8`), foo)

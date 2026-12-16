@@ -174,24 +174,24 @@ An @apidoc[HttpEntity] carries the data bytes of a message together with its Con
 In Apache Pekko HTTP, there are five different kinds of entities which model the various ways that message content can be
 received or sent:
 
-@scala[HttpEntity.Strict]@java[HttpEntityStrict]
+HttpEntity.Strict
 : The simplest entity, which is used when all the entity are already available in memory.
 It wraps a plain @apidoc[org.apache.pekko.util.ByteString] and represents a standard, unchunked entity with a known `Content-Length`.
 
-@scala[HttpEntity.Default]@java[HttpEntityDefault]
+HttpEntity.Default
 : The general, unchunked HTTP/1.1 message entity.
 It has a known length and presents its data as a @apidoc[Source[ByteString, \_]] which can be only materialized once.
 It is an error if the provided source doesn't produce exactly as many bytes as specified.
-The distinction of @scala[`Strict`]@java[`HttpEntityStrict`] and @scala[`Default`]@java[`HttpEntityDefault`] is an API-only one. On the wire,
+The distinction of @scala[`Strict`]@java[`HttpEntity.Strict`] and @scala[`Default`]@java[`HttpEntity.Default`] is an API-only one. On the wire,
 both kinds of entities look the same.
 
-@scala[HttpEntity.Chunked]@java[HttpEntityChunked]
+HttpEntity.Chunked
 : The model for HTTP/1.1 [chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1) (i.e. sent with `Transfer-Encoding: chunked`).
-The content length is unknown and the individual chunks are presented as a @scala[`Source[HttpEntity.ChunkStreamPart]`]@java[@apidoc[Source[ChunkStreamPart, ?]]].
-A `ChunkStreamPart` is either a non-empty @scala[`Chunk`]@java[chunk] or @scala[a `LastChunk`]@java[the empty last chunk] containing optional trailer headers.
-The stream consists of zero or more @scala[`Chunked`]@java[non-empty chunks] parts and can be terminated by an optional @scala[`LastChunk` part]@java[last chunk].
+The content length is unknown. @scala[`chunks` has type `Source[HttpEntity.ChunkStreamPart, Any]`.]@java[`getChunks()` returns a @apidoc[Source[HttpEntity.ChunkStreamPart, Object]].]
+The stream contains zero or more @scala[non-empty `HttpEntity.Chunk` values]@java[non-empty chunks].
+It may end with @scala[an `HttpEntity.LastChunk`]@java[an empty last chunk] carrying optional trailer headers.
 
-@scala[HttpEntity.CloseDelimited]@java[HttpEntityCloseDelimited]
+HttpEntity.CloseDelimited
 : An unchunked entity of unknown length that is implicitly delimited by closing the connection (`Connection: close`).
 The content data are presented as a @apidoc[Source[ByteString, \_]].
 Since the connection must be closed after sending an entity of this type it can only be used on the server-side for
@@ -200,16 +200,16 @@ Also, the main purpose of `CloseDelimited` entities is compatibility with HTTP/1
 chunked transfer encoding. If you are building a new application and are not constrained by legacy requirements you
 shouldn't rely on `CloseDelimited` entities, since implicit terminate-by-connection-close is not a robust way of
 signaling response end, especially in the presence of proxies. Additionally this type of entity prevents connection
-reuse which can seriously degrade performance. Use @scala[`HttpEntity.Chunked`]@java[`HttpEntityChunked`] instead!
+reuse which can seriously degrade performance. Use `HttpEntity.Chunked` instead!
 
-@scala[HttpEntity.IndefiniteLength]@java[HttpEntityIndefiniteLength]
+HttpEntity.IndefiniteLength
 : A streaming entity of unspecified length for use in a `Multipart.BodyPart`.
 
 
-Entity types @scala[`Strict`]@java[`HttpEntityStrict`], @scala[`Default`]@java[`HttpEntityDefault`], and @scala[`Chunked`]@java[`HttpEntityChunked`] are a subtype of @scala[`HttpEntity.Regular`]@java[@apidoc[RequestEntity]]
-which allows to use them for requests and responses. In contrast, @scala[`HttpEntity.CloseDelimited`]@java[`HttpEntityCloseDelimited`] can only be used for responses.
+`HttpEntity.Strict`, `HttpEntity.Default` and `HttpEntity.Chunked` are subtypes of @apidoc[RequestEntity],
+so you can use them for both requests and responses. In contrast, `HttpEntity.CloseDelimited` can only be used for responses.
 
-Streaming entity types (i.e. all but @scala[`Strict`]@java[`HttpEntityStrict`]) cannot be shared or serialized. To create a strict, shareable copy of an
+Streaming entity types (i.e. all but @scala[`Strict`]@java[`HttpEntity.Strict`]) cannot be shared or serialized. To create a strict, shareable copy of an
 entity or message use `HttpEntity.toStrict` or `HttpMessage.toStrict` which returns a @scala[`Future`]@java[`CompletionStage`] of the object with
 the body data collected into a @apidoc[org.apache.pekko.util.ByteString].
 
@@ -223,12 +223,12 @@ entity regardless of its concrete subtype.
 
 @@@ note { title='When to use which subtype?' }
 
- * Use @scala[`Strict`]@java[`HttpEntityStrict`] if the amount of data is "small" and already available in memory (e.g. as a `String` or @apidoc[org.apache.pekko.util.ByteString])
- * Use @scala[`Default`]@java[`HttpEntityDefault`] if the data is generated by a streaming data source and the size of the data is known
- * Use @scala[`Chunked`]@java[`HttpEntityChunked`] for an entity of unknown length
- * Use @scala[`CloseDelimited`]@java[`HttpEntityCloseDelimited`] for a response as a legacy alternative to @scala[`Chunked`]@java[`HttpEntityChunked`] if the client
-doesn't support chunked transfer encoding. Otherwise use @scala[`Chunked`]@java[`HttpEntityChunked`]!
- * In a `Multipart.BodyPart` use @scala[`IndefiniteLength`]@java[`HttpEntityIndefiniteLength`] for content of unknown length.
+ * Use @scala[`Strict`]@java[`HttpEntity.Strict`] if the amount of data is "small" and already available in memory (e.g. as a `String` or @apidoc[org.apache.pekko.util.ByteString])
+ * Use @scala[`Default`]@java[`HttpEntity.Default`] if the data is generated by a streaming data source and the size of the data is known
+ * Use @scala[`Chunked`]@java[`HttpEntity.Chunked`] for an entity of unknown length
+ * Use @scala[`CloseDelimited`]@java[`HttpEntity.CloseDelimited`] for a response as a legacy alternative to @scala[`Chunked`]@java[`HttpEntity.Chunked`] if the client
+doesn't support chunked transfer encoding. Otherwise use @scala[`Chunked`]@java[`HttpEntity.Chunked`]!
+ * In a `Multipart.BodyPart` use @scala[`IndefiniteLength`]@java[`HttpEntity.IndefiniteLength`] for content of unknown length.
 
 @@@
 
@@ -286,23 +286,67 @@ trailers.
 
 A HEAD response can still carry [`Content-Length`](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6) or
 [`Transfer-Encoding`](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1) metadata about the corresponding GET
-response. In Pekko HTTP, @scala[*HttpEntity.Default*]@java[*HttpEntityDefault*] and
-@scala[*HttpEntity.Chunked*]@java[*HttpEntityChunked*] can represent these headers without sending a body.
+response. In Pekko HTTP, *HttpEntity.Default* and
+*HttpEntity.Chunked* can represent these headers without sending a body.
+
+When an HTTP/1.1 handler returns `205 Reset Content` with a chunked entity backed by `Source.empty`,
+a GET response uses `Content-Length: 0`; a HEAD response omits that header. Neither sends a body.
 
 For an incoming HTTP/1.1 `200 OK` response to HEAD, a positive `Content-Length` is available through
 @scala[`entity.contentLengthOption`]@java[`entity.getContentLengthOption()`] without any body bytes.
 If that header is absent or explicitly zero, both cases produce an empty entity with length zero.
 An entity length of zero does not distinguish these two cases.
 
-An @scala[*HttpEntity.CloseDelimited*]@java[*HttpEntityCloseDelimited*] entity does not, by itself, cause the connection
+An *HttpEntity.CloseDelimited* entity does not, by itself, cause the connection
 to close after a HEAD response. This allows a HEAD response without `Content-Length` on a persistent HTTP/1.1 connection.
+
+### Choosing a multipart boundary
+
+When creating a multipart entity, prefer @scala[`toEntity`]@java[`toEntity()`] without an explicit boundary
+so Pekko HTTP generates one for you.
+
+If you supply a boundary yourself or override the multipart marshaller's boundary generator, choose
+a value of 1 to 70 ASCII characters from the grammar in
+[RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), with no trailing space.
+Pass just the boundary value, without any header quotes or the delimiter's two extra hyphens.
+Choose a value that does not occur as a delimiter within any of the parts.
 
 ### Multipart form-data field names
 
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`
 case-insensitively. The parameter value is the form field name and retains its original case.
 
+### Link extension attributes
+
+A modeled `Link` preserves extension attributes such as `as=style` on a preload link. Standard attributes
+such as `rel` still use their dedicated types. Extension names are normalized to lowercase, and values retain
+their original case. An attribute with no value is distinct from one with an explicitly empty value.
+
+Quote the media type in a `type` attribute, as required by [RFC 8288, section 3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
+With `type="text/css"; as=style`, `as` is a separate link attribute. Pekko HTTP also accepts the legacy unquoted form:
+with `type=text/css; as=style`, it parses `as` as a media-type parameter instead.
+
+@scala[Use `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` with `LinkValue`.
+Read an extension's value as an `Option[String]` with `valueOption`.]
+@java[Pass `LinkParams.extension("as", "style")` or `LinkParams.extension("x-enabled")` to `LinkValue.create`.
+Call `getExtensionValueOption()` directly on either a created or parsed parameter. Standard attributes also return
+an empty optional; use `param instanceof LinkParam.Extension` to identify an extension.]
+
+The untyped @scala[`value`]@java[`value()`] accessor returns an empty string for a bare extension.
+Use the typed optional accessor to distinguish a bare extension from an explicit empty string.
+
+Ordinary extension values must be representable in an HTTP quoted string, including opaque octets
+`0x80` through `0xFF`. The factory rejects values outside that repertoire. An incoming field accepted by
+the generic header scanner, but with a value the `Link` model cannot represent, can fall back to `RawHeader`.
+The generic model keeps a `name*` extension opaque: it does not encode or decode RFC 8187 values or
+choose between the plain and extended forms.
+
 ### Multipart form-data filenames
+
+To send a file named `café.txt` to a recipient that decodes percent-encoded filenames, call
+`formData.toEntity(boundary, Multipart.FormData.FilenameEncoding.PercentEncoded)` in Scala or Java.
+This writes `filename="caf%C3%A9.txt"` without `filename*`. For the same file, `formData.toEntity(boundary)`
+uses the `Extended` default and writes an ASCII fallback plus `filename*`.
 
 The @scala[`filename`]@java[`getFilename`] accessor of a form-data body part returns the `filename` parameter as received.
 [RFC 7578](https://www.rfc-editor.org/rfc/rfc7578#section-4.2) allows senders to percent-encode non-ASCII filenames,
@@ -356,7 +400,10 @@ When parsing an obsolete RFC 850 HTTP date, Pekko HTTP interprets its two-digit 
 time: if the resolved time would be more than 50 years ahead, it uses the preceding century, as specified in
 [RFC 9110, Section 5.6.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). This does not change
 the two-digit year rule for `Set-Cookie` expiry dates. In its supported `Set-Cookie` expiry date formats, Apache Pekko
-HTTP accepts full English month names and abbreviations case-insensitively. This does not change other HTTP date parsing.
+HTTP recognizes the month by the first three letters of its date token, case-insensitively, as specified in
+[RFC 6265, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1). For example,
+`Sep`, `Sept`, and `September` all mean September. Other HTTP dates are unchanged. Disabling modeled header parsing
+(`modeled-header-parsing = off`) skips cookie modeling and exposes a raw header.
 
 Pekko HTTP matches modeled `Cache-Control` directive names case-insensitively, as specified in
 [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).
@@ -381,7 +428,7 @@ Also, a `Content-Type` header instance that is explicitly added to the `headers`
 not be rendered onto the wire and trigger a warning being logged instead!
 
 Transfer-Encoding
-: Messages with `Transfer-Encoding: chunked` are represented @scala[via the `HttpEntity.Chunked`]@java[as a `HttpEntityChunked`] entity.
+: Messages with `Transfer-Encoding: chunked` are represented @scala[via the `HttpEntity.Chunked`]@java[as a `HttpEntity.Chunked`] entity.
 As such chunked messages that do not have another deeper nested transfer encoding will not have a `Transfer-Encoding`
 header in their `headers` @scala[sequence]@java[list].
 Similarly, a `Transfer-Encoding` header instance that is explicitly added to the `headers` of a request or
@@ -396,9 +443,11 @@ For an empty HTTP/1.x `204 No Content` response, the renderer does not generate 
 request uses a custom method that normally permits it ([RFC 9110, Section 8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
 
 Server
-: A `Server` header is usually added automatically to any response and its value can be configured via the
-`pekko.http.server.server-header` setting. Additionally an application can override the configured header with a
-custom one by adding it to the response's `header` sequence.
+: The `pekko.http.server.server-header` setting supplies the default `Server` response header.
+A modeled `Server` header supplied by the application takes precedence. To disable only the default, set
+`pekko.http.server.server-header = ""` or use the `ServerSettings` returned by
+@scala[`settings.withServerHeader(None)`]@java[`settings.withServerHeader(Optional.empty())`].
+This leaves an explicit `Server` header and automatic `Date` generation unchanged.
 
 User-Agent
 : A `User-Agent` header is usually added automatically to any request and its value can be configured via the
@@ -555,10 +604,17 @@ well-known status codes, however sometimes you may need to use a custom one (or 
 Custom status reasons may be empty and may contain horizontal tabs, printable ASCII and ISO-8859-1
 characters above DEL, as specified by RFC 9112 section 4. Other control characters, DEL and characters
 outside the ISO-8859-1 range are rejected with `IllegalArgumentException` at construction, including
-when copying a status code. When parsing a response with an unregistered status code, invalid characters are
-dropped from the received reason; for registered status codes the parser uses the registered reason instead.
+when copying a status code. For an unregistered status code, HTTP/1.1 drops invalid characters from the
+received reason; HTTP/2 has no reason phrase and uses an empty string. Both clients preserve an unknown
+three-digit code in the 100–599 range and interpret it according to its class (RFC 9110 section 15).
+If a code is not predefined, both use the configured reason and entity semantics when a custom status is registered.
+HTTP/2 applies custom registrations only within 100–599; a registration outside that range does not make it a valid HTTP/2 status.
+For compatibility, the HTTP/1.1 parser still honors explicitly registered three-digit status values outside that range.
 
-Similarly to the media types registration, you can register custom status codes by configuring @apidoc[ParserSettings] like this:
+The Scala and Java examples below use `777` and therefore demonstrate HTTP/1.1 compatibility only.
+To register a custom final status for HTTP/2, use a non-predefined code in the 200–599 range.
+
+You can register custom status codes by configuring @apidoc[ParserSettings] like this:
 
 Scala
 :   @@snip [CustomStatusCodesSpec.scala](/http-tests/src/test/scala/org/apache/pekko/http/scaladsl/CustomStatusCodesSpec.scala) { #application-custom }

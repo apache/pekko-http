@@ -16,11 +16,15 @@
 
 package org.apache.pekko.http.javadsl.unmarshalling.sse;
 
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.http.javadsl.model.HttpEntities;
 import org.apache.pekko.http.javadsl.model.HttpEntity;
+import org.apache.pekko.http.javadsl.model.MediaTypes;
 import org.apache.pekko.http.javadsl.model.sse.ServerSentEvent;
+import org.apache.pekko.http.scaladsl.settings.ServerSentEventSettings;
 import org.apache.pekko.http.scaladsl.unmarshalling.sse.EventStreamUnmarshallingSpec;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.junit.jupiter.api.Assertions;
@@ -45,6 +49,53 @@ public class EventStreamUnmarshallingTest {
       // #event-stream-unmarshalling-example
 
       Assertions.assertEquals(events, unmarshalledEvents);
+    } finally {
+      system.terminate();
+      system.getWhenTerminated().toCompletableFuture().get(42, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  public void testPreserveBlankDataLines() throws Exception {
+    ActorSystem system = ActorSystem.create();
+    try {
+      String payload =
+          ": comment\r\n\r\n"
+              + "data\r\n\r\n"
+              + "data:\r\n\r\n"
+              + "data\r\ndata: first\r\ndata:\r\ndata: second\r\ndata\r\n\r\n"
+              + "data:\r\ndata\r\n\r\n";
+      HttpEntity entity =
+          HttpEntities.create(MediaTypes.TEXT_EVENT_STREAM.toContentType(), payload);
+
+      List<ServerSentEvent> filtered =
+          EventStreamUnmarshalling.fromEventsStream(system)
+              .unmarshal(entity, system)
+              .thenCompose(source -> source.runWith(Sink.seq(), system))
+              .toCompletableFuture()
+              .get(30, TimeUnit.SECONDS);
+
+      List<ServerSentEvent> expectedNonEmpty =
+          Arrays.asList(
+              ServerSentEvent.create("\nfirst\n\nsecond\n"), ServerSentEvent.create("\n"));
+      Assertions.assertEquals(expectedNonEmpty, filtered);
+
+      ServerSentEventSettings emitEmptySettings =
+          ServerSentEventSettings.apply(system.settings().config()).withEmitEmptyEvents(true);
+      List<ServerSentEvent> all =
+          EventStreamUnmarshalling.fromEventsStream(emitEmptySettings)
+              .unmarshal(entity, system)
+              .thenCompose(source -> source.runWith(Sink.seq(), system))
+              .toCompletableFuture()
+              .get(30, TimeUnit.SECONDS);
+
+      List<ServerSentEvent> expectedAll =
+          Arrays.asList(
+              ServerSentEvent.heartbeat(),
+              ServerSentEvent.heartbeat(),
+              ServerSentEvent.create("\nfirst\n\nsecond\n"),
+              ServerSentEvent.create("\n"));
+      Assertions.assertEquals(expectedAll, all);
     } finally {
       system.terminate();
       system.getWhenTerminated().toCompletableFuture().get(42, TimeUnit.SECONDS);

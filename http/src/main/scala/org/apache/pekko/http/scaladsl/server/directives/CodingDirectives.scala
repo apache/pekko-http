@@ -19,7 +19,7 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.http.scaladsl.coding._
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings }
+import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
 import pekko.stream.scaladsl.Flow
 import pekko.util.ByteString
 
@@ -79,8 +79,10 @@ trait CodingDirectives {
   // decoding
 
   /**
-   * Decodes the incoming request using the given Decoder.
-   * If the request encoding doesn't match the request is rejected with an `UnsupportedRequestEncodingRejection`.
+   * Decodes the incoming request using the given decoder. The built-in gzip decoder also accepts
+   * a single modeled `x-gzip` coding.
+   * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
+   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
    *
    * @group coding
    */
@@ -91,7 +93,7 @@ trait CodingDirectives {
         extractSettings.flatMap { settings =>
           val effectiveDecoder = decoder.withMaxBytesPerChunk(settings.decodeMaxBytesPerChunk)
           mapRequest { msg =>
-            effectiveDecoder.decodeMessage(msg)
+            Decoder.decodeMatchedRequest(effectiveDecoder, msg)
               .transformEntityDataBytes(Flow[ByteString].mapError {
                 case NonFatal(e) =>
                   IllegalRequestException(
@@ -107,6 +109,20 @@ trait CodingDirectives {
           if (flow.matchesSingleContentEncoding(request)) pass
           else reject(UnsupportedRequestEncodingRejection(flow.encoding))
         }
+      case _ if Decoder.isBuiltIn(decoder) =>
+        val encoding = decoder.encoding
+        val singleModeledContentCoding: Directive0 = extractRequest.flatMap { request =>
+          // Built-in request decoding removes the metadata after one transform. Reject a stack before it can be
+          // decoded only in part. Explicit decoder calls can handle one layer at a time.
+          if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
+          else pass
+        }
+        val exact = requestEncodedWith(encoding) & singleModeledContentCoding
+        if (encoding == HttpEncodings.gzip)
+          exact | extractRequest.flatMap { request =>
+            if (Decoder.hasSingleModeledGzipAlias(request)) pass else reject
+          }
+        else exact
       case _ => requestEncodedWith(decoder.encoding)
     }
 
@@ -131,7 +147,7 @@ trait CodingDirectives {
    * Decodes the incoming request if it is encoded with one of the given
    * encoders. If the request encoding doesn't match one of the given encoders
    * the request is rejected with an `UnsupportedRequestEncodingRejection`.
-   * If no decoders are given the default encoders (`Gzip`, `Deflate`, `NoCoding`) are used.
+   * If no decoders are given the default decoders (`Gzip`, `Deflate`, `NoCoding`) are used.
    *
    * @group coding
    */
@@ -139,7 +155,8 @@ trait CodingDirectives {
     theseOrDefault(decoders).map(decodeRequestWith).reduce(_ | _)
 
   /**
-   * Decompresses the incoming request if it is `gzip` or `deflate` compressed.
+   * Decompresses the incoming request if it is `gzip` or `deflate` compressed. Also accepts `x-gzip`
+   * as the only modeled content coding in a single field.
    * Uncompressed requests are passed through untouched.
    * If the request encoded with another encoding the request is rejected with an `UnsupportedRequestEncodingRejection`.
    *
@@ -172,11 +189,22 @@ object CodingDirectives extends CodingDirectives {
   import BasicDirectives._
   import RouteDirectives._
 
+  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader]): Boolean = {
+    val iterator = headers.iterator
+    var codings = 0
+    while (codings < 2 && iterator.hasNext)
+      iterator.next() match {
+        case header: `Content-Encoding` => codings += header.encodings.size
+        case _                          =>
+      }
+    codings > 1
+  }
+
   private def _encodeResponse(encoders: Seq[Encoder]): Directive0 =
     BasicDirectives.extractRequest.flatMap { request =>
       val negotiator = EncodingNegotiator(request.headers)
       val encodings: List[HttpEncoding] = encoders.map(_.encoding).toList
-      val bestEncoder = negotiator.pickEncoding(encodings).flatMap(be => encoders.find(_.encoding == be))
+      val bestEncoder = negotiator.pickRankedEncoding(encodings).flatMap(be => encoders.find(_.encoding == be))
       bestEncoder match {
         case Some(encoder) => mapResponse(encoder.encodeMessage(_))
         case _             =>

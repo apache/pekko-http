@@ -45,8 +45,11 @@ import pekko.util.ByteString
  */
 @InternalApi
 private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderParser, parserSettings: ParserSettings,
-    maxHeaderListSize: Int)
+    maxHeaderListSize: Int, acceptUnregisteredRequestMethods: Boolean)
     extends GraphStage[FlowShape[FrameEvent, FrameEvent]] {
+  def this(masterHeaderParser: HttpHeaderParser, parserSettings: ParserSettings, maxHeaderListSize: Int) =
+    this(masterHeaderParser, parserSettings, maxHeaderListSize, acceptUnregisteredRequestMethods = false)
+
   val UTF8 = StandardCharsets.UTF_8
   val US_ASCII = StandardCharsets.US_ASCII
 
@@ -99,7 +102,19 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                 "header field name must not contain control, whitespace, uppercase or non-ASCII characters"))
             if (HeaderCompression.hasSurroundingWhitespace(value))
               throw new ParsingException(ErrorInfo("header field value must not start or end with whitespace"))
-            if (parsed ne null) {
+            // `max-uri-length` bounds the request target as it does for HTTP/1.1. A longer value is not handed to
+            // the URI parser: the limit is there to bound the work and the size of the model that a single request
+            // target can cause.
+            //
+            // This comes before the use of `parsed`, and leaves the cached value as it is: the decoder keeps what
+            // is returned here with the table entry, and the entries of the HPACK static table (`:path: /index.html`
+            // is one) are shared by all connections and servers of the JVM. The marker must not get into an entry,
+            // where a server with a higher limit would find it, and an entry that a server with a higher limit
+            // parsed must not let the value past this server's limit.
+            if (value.length > parserSettings.maxUriLength && name == ":path") {
+              headers += name -> Http2HeaderParsing.PathAndQuery.TooLong
+              parsed
+            } else if (parsed ne null) {
               headers += name -> parsed
               parsed
             } else {
@@ -116,6 +131,10 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
                   if (value.isEmpty)
                     throw new Http2ProtocolException("Malformed request: ':path' must not be empty")
                   handle(PathAndQuery.parse(name, value, parserSettings))
+                case ":method" if acceptUnregisteredRequestMethods =>
+                  val method = handle(Method.parseRequestMethod(value, parserSettings))
+                  // A miss in the server's custom lookup was never cached; recheck the next indexed use.
+                  if (method eq UnregisteredMethod) null else method
                 case ":method"        => handle(Method.parse(name, value, parserSettings))
                 case ":scheme"        => handle(Scheme.parse(name, value, parserSettings))
                 case "content-length" => handle(ContentLength.parse(name, value, parserSettings))

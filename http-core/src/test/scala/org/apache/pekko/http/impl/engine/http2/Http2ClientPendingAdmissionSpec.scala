@@ -110,7 +110,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       val parser = HttpHeaderParser(settings.parserSettings, system.log)
       val parseResponse = ResponseParsing.parseResponse(parser.createShallowCopy(), settings.parserSettings,
         Attributes.none)
-      val demux = Http2Blueprint.clientDemux(settings.http2Settings, parser)
+      val demux = Http2Blueprint.clientDemux(settings, parser)
       val renderResponse = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering())
       val peerTransport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
       val ((app, (wire, peer)), responses) = Source.fromGraph(new DemandObservedRequests(settings, system.log))
@@ -197,7 +197,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       try {
         system.eventStream.subscribe(diagnostics.ref, classOf[Logging.Debug]) shouldBe true
         val parser = HttpHeaderParser(settings.parserSettings, system.log)
-        val demux = Http2Blueprint.clientDemux(settings.http2Settings, parser)
+        val demux = Http2Blueprint.clientDemux(settings, parser)
         val peerTransport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
         val ((app, (terminator, (wire, peer))), responses) =
           Source.fromGraph(new DemandObservedRequests(settings, system.log))
