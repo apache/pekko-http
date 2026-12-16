@@ -273,9 +273,10 @@ content-length. If the entity is transformed in a way that changes the content-l
 then the previous limit will be applied against the previous content-length.
 Generally this behavior should be in line with your expectations.
 
-Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. For a request the
-declared length is checked against the limit when the entity data is first read, as for HTTP/1.1. For a response the
-data is counted while it is read. Either way the entity stream is terminated with an `EntityStreamSizeException`.
+Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. The declared length
+is checked against the limit when the entity data is first read, as for HTTP/1.1, and the entity stream is then
+terminated with an `EntityStreamSizeException`. The `content-length` of a response to a `HEAD` request is not checked
+against the limit, because it describes content that is not sent.
 A server can still answer a request whose entity failed like this, with the `413` of the routing DSL for example,
 even if the client has not finished sending the request: the response is sent, and the HTTP/2 stream is then reset
 with `NO_ERROR` to stop the client from sending the rest. The entity of an HTTP/2 message without a `content-length`

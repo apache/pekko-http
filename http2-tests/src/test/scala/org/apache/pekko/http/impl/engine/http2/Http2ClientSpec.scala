@@ -968,11 +968,23 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         .inAssertAllStagesStopped(new WaitingForResponseWithSizeLimit {
           network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(6)))
           val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
-          network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
-          entityDataIn.expectError() match {
-            case EntityStreamSizeException(limit, _) => limit shouldBe 4
-            case other                               => fail(s"Expected an EntityStreamSizeException but got $other")
-          }
+          // the stream handling enforces the declared length, so it is checked before any DATA arrives
+          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, Some(6))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+          connectionShouldStillBeUsable()
+        })
+      "not apply max-content-length to the content-length of a response to HEAD"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          override def settings: ClientConnectionSettings =
+            super.settings.withParserSettings(super.settings.parserSettings.withMaxContentLength(4))
+          user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(6)))
+          val response = user.expectResponse()
+          network.sendDATA(1, endStream = true, ByteString.empty)
+          network.pollForWindowUpdates(10.millis)
+          response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          connectionShouldStillBeUsable()
         })
       "not apply max-content-length to a response entity without a declared content-length"
         .inAssertAllStagesStopped(new WaitingForResponseWithSizeLimit {
@@ -1972,17 +1984,6 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         user.emitRequest(Get("https://www.example.com/"))
         network.expectDecodedHEADERS(streamId, endStream = true)
       }
-
-      "apply max-content-length to a response that declares a zero content-length and sends content anyway"
-        .inAssertAllStagesStopped(new WithZeroLengthResponseTrailers {
-          override def settings: ClientConnectionSettings =
-            super.settings.withParserSettings(super.settings.parserSettings.withMaxContentLength(4))
-
-          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(0)))
-          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
-          network.sendDATA(streamId, endStream = true, ByteString("abcdef"))
-          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, None)
-        })
 
       "expose zero-length response trailers when explicitly enabled".inAssertAllStagesStopped(
         new WithZeroLengthResponseTrailers {

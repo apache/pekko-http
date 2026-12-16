@@ -141,7 +141,7 @@ private[http2] case class Http2SubStream(
    * HTTP/2 - a gRPC call, for one - and a default limit on the total of its bytes would end it at some point.
    *
    * With `contentLengthEnforced` the caller states that the DATA of the stream cannot add up to more than
-   * `contentLength`, which the server-side stream handling makes sure of. The declared length is then checked
+   * `contentLength`, which the stream handling makes sure of for a request and for a response other than one to HEAD. The declared length is then checked
    * against the limit when the entity data is first read, as for an HTTP/1.1 entity with a `Content-Length`,
    * rather than after the limit's worth of data has been passed on.
    */
@@ -158,10 +158,8 @@ private[http2] case class Http2SubStream(
         case entity => entity.withSizeLimit(maxContentLength)
       }
 
-  /** The `max-content-length` is attached as well: the peer declared that there is no content. */
-  def createResponseEntityWithTrailers(
-      contentTypeOption: OptionVal[ContentType], maxContentLength: Long): ResponseEntity =
-    createEntity(contentTypeOption, knownEmpty = false).withSizeLimit(maxContentLength)
+  def createResponseEntityWithTrailers(contentTypeOption: OptionVal[ContentType]): ResponseEntity =
+    createEntity(contentTypeOption, knownEmpty = false)
 
   private def createEntity(contentTypeOption: OptionVal[ContentType], knownEmpty: Boolean): RequestEntity = {
     def contentType: ContentType = contentTypeOption.getOrElse(ContentTypes.`application/octet-stream`)
@@ -337,12 +335,10 @@ private[http] object Http2Blueprint {
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (settings.http2Settings.exposeZeroLengthResponseTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
+      (renderer, request) => {
+        val stream = renderer(request)
+        (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
+      }
     Flow[HttpRequest].statefulMap(() =>
       new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
   }

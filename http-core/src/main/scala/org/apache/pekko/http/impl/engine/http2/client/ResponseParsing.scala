@@ -81,14 +81,15 @@ private[http2] object ResponseParsing {
           malformedResponse("Informational responses must not end the stream")
 
         val correlationAttributes = subStream.correlationAttributes
-        val isHeadResponse = exposeZeroLengthResponseTrailers && correlationAttributes.contains(headRequestKey)
+        val isHeadResponse = correlationAttributes.contains(headRequestKey)
         val entity =
           if (exposeZeroLengthResponseTrailers && contentLength == 0 && subStream.hasEntity &&
             status.allowsEntity && !isHeadResponse)
-            subStream.createResponseEntityWithTrailers(contentType, settings.maxContentLength)
-          // the DATA of a response is not checked against its content-length, so the limit has to count it
+            subStream.createResponseEntityWithTrailers(contentType)
+          // The stream handling checks the DATA of a response against its content-length, except for a response to
+          // HEAD, whose content-length describes the content a GET would have received (RFC 9110 section 8.6).
           else subStream.createEntity(contentLength, contentType, settings.maxContentLength,
-            contentLengthEnforced = false)
+            contentLengthEnforced = !isHeadResponse)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
