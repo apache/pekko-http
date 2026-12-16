@@ -42,6 +42,10 @@ If the selected coding for a cacheable response depends on `Accept-Encoding`, in
 
 Responses are not decoded automatically on the client-side.
 
+Built-in and flow-based decoders leave responses unchanged when the status code forbids a body.
+For example, a `304 Not Modified` response can carry a `Content-Encoding` header describing the cached
+representation, so the decoder preserves that header.
+
 @scala[`Coders.decodeMessage`]@java[`Coder.decodeResponse`] decodes a response with the coder that matches its `Content-Encoding`
 header. Coding names are matched case-insensitively. For a single `x-gzip` response coding, a supplied decoder named
 `x-gzip` takes precedence over the fallback to a supplied `gzip` decoder. Both `gzip` and `x-gzip` can also be selected
