@@ -17,9 +17,15 @@
 
 package org.apache.pekko.http.javadsl.model.headers;
 
+import java.util.ArrayList;
+import java.util.Objects;
+import java.util.Optional;
 import org.apache.pekko.annotation.DoNotInherit;
 import org.apache.pekko.http.impl.util.Util;
+import org.apache.pekko.http.javadsl.model.HttpHeader;
+import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.scaladsl.model.headers.Vary$;
+import org.apache.pekko.util.OptionalUtil;
 
 /**
  * Request fields used to select a representation (RFC 9110 section 12.5.5).
@@ -39,9 +45,28 @@ public abstract class Vary extends org.apache.pekko.http.scaladsl.model.HttpHead
     return Vary$.MODULE$.apply(Util.<String, String>convertArray(fieldNames));
   }
 
-  /** Combines all Vary lines in response order. */
-  public static Vary combine(Iterable<Vary> lines) {
-    return Vary$.MODULE$.combine(
-        Util.<Vary, org.apache.pekko.http.scaladsl.model.headers.Vary>convertIterable(lines));
+  /**
+   * Combines all Vary lines in response order, parsing raw values on demand. A malformed line
+   * returns an empty Optional, so the stored response cannot be matched. An absent field yields a
+   * present Vary with no field names.
+   */
+  public static Optional<Vary> combined(HttpResponse response) {
+    return combined(Objects.requireNonNull(response, "response must not be null").getHeaders());
+  }
+
+  /** Like {@link #combined(HttpResponse)}, using the complete headers, including raw lines. */
+  public static Optional<Vary> combined(Iterable<? extends HttpHeader> headers) {
+    Objects.requireNonNull(headers, "headers must not be null");
+    return OptionalUtil.convertOption(Vary$.MODULE$.combinedJava(headers));
+  }
+
+  /** Combines modeled lines only. Use {@link #combined(HttpResponse)} for cache selection. */
+  public static Vary combine(Iterable<? extends Vary> lines) {
+    Objects.requireNonNull(lines, "lines must not be null");
+    final ArrayList<String> names = new ArrayList<>();
+    for (Vary line : lines) {
+      line.getFieldNames().forEach(names::add);
+    }
+    return Vary$.MODULE$.apply(Util.<String, String>convertIterable(names));
   }
 }

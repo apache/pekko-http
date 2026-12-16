@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
@@ -55,6 +56,30 @@ public class HttpMessageTest {
     assertIterableEquals(
         List.of("Origin", "Accept-Encoding", "Accept", "*"), combined.getFieldNames());
     assertTrue(combined.isWildcard());
+  }
+
+  @Test
+  public void testVaryCombined() {
+    final HttpResponse response =
+        HttpResponse.create()
+            .withHeaders(List.of(Vary.create("Origin"), RawHeader.create("vary", "*")));
+    assertEquals(Vary.create("Origin", "*"), Vary.combined(response).orElseThrow());
+    assertEquals(Vary.combined(response), Vary.combined(response.getHeaders()));
+    final HttpResponse malformed = response.addHeader(RawHeader.create("Vary", "bad name"));
+    assertFalse(Vary.combined(malformed).isPresent());
+    assertFalse(Vary.combined(malformed.getHeaders()).isPresent());
+    assertEquals(Vary.create(), Vary.combined(HttpResponse.create()).orElseThrow());
+    final List<? extends HttpHeader> raw = List.of(RawHeader.create("Vary", ""));
+    assertEquals(Vary.create(), Vary.combined(raw).orElseThrow());
+  }
+
+  @Test
+  public void testVaryCombineAcceptsBoundedCollections() {
+    final List<? extends Vary> lines = List.of(Vary.create("Origin"), Vary.create("Accept"));
+    assertEquals(Vary.create("Origin", "Accept"), Vary.combine(lines));
+    assertEquals(
+        "lines must not be null",
+        assertThrows(NullPointerException.class, () -> Vary.combine(null)).getMessage());
   }
 
   @Test
