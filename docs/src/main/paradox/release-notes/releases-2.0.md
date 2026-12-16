@@ -100,6 +100,22 @@ the Behavior Changes below.
   `max-header-count`, in a message and, for `Content-Type`, in a multipart body part. The repeated header is
   still dropped. A message that was only under the limit because such repeats were not counted is now rejected
   ([PR2293](https://github.com/apache/pekko-http/pull/2293))
+* HTTP/1.1: a chunk extension must follow the `chunk-ext` grammar of
+  [RFC 9112 section 7.1.1](https://www.rfc-editor.org/rfc/rfc9112#section-7.1.1): any number of `;name`,
+  `;name=token` or `;name="quoted string"`, with optional whitespace around `;` and `=`. Anything else, such as
+  `;a=`, `;a b` or an unquoted value containing `/` or `=`, now fails the entity stream. Previously everything
+  after the `;` up to the line end was accepted. This applies to requests and to responses
+  ([PR2299](https://github.com/apache/pekko-http/pull/2299))
+* HTTP/1 client: the content of a non-2xx response to a `CONNECT` request is now read as its `Content-Length` or
+  `Transfer-Encoding` says, and delivered as the entity of that response. Before, every response to `CONNECT` was
+  taken to end after its header section, so such content was parsed as the start of the next response. A 2xx
+  response still ends after its header section
+  ([PR2389](https://github.com/apache/pekko-http/pull/2389))
+* HTTP/2 server: a request is rejected with `400 Bad Request` if it has both a non-empty `:authority` and a `Host`
+  header that names a different host or port, as recommended by
+  [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.1). This includes requests from the
+  Pekko HTTP client with an absolute URI and a different explicit `Host` header
+  ([PR1535](https://github.com/apache/pekko-http/pull/1535))
 
 ### Bug Fixes
 * Read a folded header line the same way whether or not its first line is cached. A folded header whose first
@@ -143,6 +159,12 @@ the Behavior Changes below.
   frame is complete. `compression.max-allocation` is now applied while the frame is being received, and the
   compressed data of a frame is no longer buffered without a limit
   ([PR2294](https://github.com/apache/pekko-http/pull/2294))
+* HTTP/1: the stack depth of the message parser no longer grows with the number of messages in one buffer.
+  Enough small pipelined requests on the server, or interim `100 Continue` responses on the client, in a single
+  read could make the parse run out of stack ([PR2303](https://github.com/apache/pekko-http/pull/2303))
+* HTTP/1.1: the `Content-Type` of an entity is rendered with the same check as other headers, so it is left out
+  if it contains a CR, LF or NUL. This covers requests, responses and multipart body parts
+  ([PR2381](https://github.com/apache/pekko-http/pull/2381))
 
 ### Other Changes
 * spray-json: do not copy a `ByteString` that is backed by a single array before parsing it
