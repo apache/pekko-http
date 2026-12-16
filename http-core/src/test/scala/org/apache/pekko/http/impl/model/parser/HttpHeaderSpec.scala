@@ -929,6 +929,20 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       an[IllegalArgumentException] should be thrownBy Vary("bad name")
     }
 
+    "Vary.combined handles modeled and raw lines identically for responses and header sequences" in {
+      def check(headers: Seq[HttpHeader], expected: Option[Vary]): Unit = {
+        Vary.combined(headers) shouldBe expected
+        Vary.combined(HttpResponse(headers = headers)) shouldBe expected
+      }
+
+      check(Seq(Vary("Origin"), RawHeader("X-Other", "*"), RawHeader("vArY", "Accept, origin")),
+        Some(Vary("Origin", "Accept", "origin")))
+      check(Seq(RawHeader("vary", "*")), Some(Vary("*")))
+      check(Seq(Vary("Origin"), RawHeader("Vary", "bad name, *")), None)
+      check(Seq(RawHeader("Vary", "")), Some(Vary(Seq.empty)))
+      check(Seq.empty, Some(Vary(Seq.empty)))
+    }
+
     "Content-Language parses ordered language tags and renders their original spelling" in {
       val expected = `Content-Language`(
         Language("zh-Hant-TW"),

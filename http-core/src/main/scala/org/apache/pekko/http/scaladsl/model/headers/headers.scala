@@ -1253,7 +1253,40 @@ final case class `User-Agent`(products: Seq[ProductVersion]) extends jm.headers.
 object Vary extends ModeledCompanion[Vary] {
   def apply(first: String, more: String*): Vary = apply(first +: more)
 
-  /** Combines all Vary lines in response order (RFC 9111 section 4.1). */
+  /**
+   * Combines all Vary lines in response order, parsing raw values on demand.
+   * A malformed line returns None, so the stored response cannot be matched.
+   * An absent field yields Some(Vary(Seq.empty)).
+   */
+  def combined(response: HttpResponse): Option[Vary] = combined(response.headers)
+
+  /** As for combined(response), using the complete header sequence, including raw lines. */
+  def combined(headers: Seq[HttpHeader]): Option[Vary] = combinedIterator(headers.iterator)
+
+  /** INTERNAL API */
+  @InternalApi
+  private[http] def combinedJava(headers: Iterable[? <: jm.HttpHeader]): Option[Vary] = {
+    import scala.jdk.CollectionConverters._
+    combinedIterator(headers.iterator().asScala)
+  }
+
+  private def combinedIterator(headers: Iterator[jm.HttpHeader]): Option[Vary] = {
+    val names = Vector.newBuilder[String]
+    while (headers.hasNext) {
+      headers.next() match {
+        case vary: Vary                  => names ++= vary.fieldNames
+        case header if header.is("vary") =>
+          parseFromValueString(header.value()) match {
+            case Right(vary) => names ++= vary.fieldNames
+            case Left(_)     => return None
+          }
+        case _ =>
+      }
+    }
+    Some(Vary(names.result()))
+  }
+
+  /** Combines modeled lines only. Use combined for cache selection (RFC 9111 section 4.1). */
   def combine(lines: Seq[Vary]): Vary = Vary(lines.flatMap(_.fieldNames))
 
   private val fieldNamesRenderer = Renderer.defaultSeqRenderer[String]

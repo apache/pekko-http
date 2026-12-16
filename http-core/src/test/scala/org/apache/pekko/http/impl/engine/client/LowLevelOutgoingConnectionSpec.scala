@@ -266,9 +266,9 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
             |
             |""")
 
-        val lines = expectResponse().headers[Vary]
-        lines shouldBe Seq(Vary("Origin", "Accept-Encoding"), Vary("*"))
-        Vary.combine(lines).isWildcard shouldBe true
+        val response = expectResponse()
+        response.headers[Vary] shouldBe Seq(Vary("Origin", "Accept-Encoding"), Vary("*"))
+        Vary.combined(response).map(_.isWildcard) shouldBe Some(true)
 
         requestsSub.sendComplete()
         netOut.expectComplete()
