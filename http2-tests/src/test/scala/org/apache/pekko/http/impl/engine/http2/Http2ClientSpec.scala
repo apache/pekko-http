@@ -1159,6 +1159,35 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           entityDataIn.expectError().getMessage should include("response content does not match its content-length")
           connectionShouldStillBeUsable()
         })
+      for (status <- Seq("100", "103"))
+        s"fail the connection if an informational $status response with a content-length ends the stream"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = true,
+              Seq(RawHeader(":status", status), RawHeader("content-length", "6")))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
+      "reset the stream if DATA follows a response with content-length 0"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = false,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "0")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          // the empty entity is complete as announced, so only the stream is reset
+          response.entity shouldBe HttpEntity.Empty
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+      "give an empty entity to a 304 response whose HEADERS end the stream with a content-length"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = true,
+            Seq(RawHeader(":status", "304"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.NotModified
+          response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          connectionShouldStillBeUsable()
+        })
       for (endInHeaders <- Seq(true, false))
         s"stop the upload if a response ended by ${if (endInHeaders) "HEADERS" else "DATA"} misses its content-length"
           .inAssertAllStagesStopped(new TestSetup with NetProbes {

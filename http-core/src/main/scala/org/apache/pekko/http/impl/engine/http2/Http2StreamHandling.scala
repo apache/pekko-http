@@ -558,11 +558,20 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     /**
      * The number of DATA bytes the `content-length` of a response announces, or -1 if it announces none. The
      * `content-length` of a response to HEAD and of a 304 describes the content a GET would have received (RFC 9110
-     * section 8.6), and the other statuses without content are handled by `ReceivingNoContent`.
+     * section 8.6), and the other statuses without content are handled by `ReceivingNoContent`. An informational (1xx)
+     * response announces nothing either: one that ends the stream is malformed, which `ResponseParsing` reports as a
+     * connection error once it sees the END_STREAM flag.
      */
     private def announcedResponseLength(frame: ParsedHeadersFrame): Long =
-      if (headRequestStreamIds.contains(frame.streamId) || isContentFreeFinalResponse(frame)) -1L
+      if (headRequestStreamIds.contains(frame.streamId) || isContentFreeFinalResponse(frame) ||
+        isInformationalResponse(frame)) -1L
       else declaredContentLength(frame)
+
+    private def isInformationalResponse(frame: ParsedHeadersFrame): Boolean =
+      frame.keyValuePairs.exists {
+        case (":status", status: String) => Http2ResponseStatus.isInformational(status)
+        case _                           => false
+      }
 
     protected def contentLengthMismatch(streamId: Int): EntityStreamException =
       EntityStreamException(ErrorInfo(
