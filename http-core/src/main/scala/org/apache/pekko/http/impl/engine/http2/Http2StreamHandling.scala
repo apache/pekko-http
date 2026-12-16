@@ -71,24 +71,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def tryPullSubStreams(): Unit
 
   private val streamStates = new mutable.LongMap[StreamState](settings.maxConcurrentStreams)
-  // Stream ids of incoming HEAD requests. The response to a HEAD request must not carry content
-  // (RFC 9110 section 9.3.2), but the response path only ever sees an HttpResponse and so cannot know the request
-  // method. Entries are removed when the response is created or when the stream is closed.
+  // Stream ids of HEAD requests. The response to a HEAD request must not carry content (RFC 9110 section 9.3.2).
+  // On the server the response path only ever sees an HttpResponse and so cannot know the request method. On the
+  // client the `content-length` of the response must not be compared with the DATA received. Entries are removed when
+  // the response is created (server) or when the stream is closed.
   private val headRequestStreamIds = mutable.Set.empty[Int]
   // Server side: stream ids whose response is the 400 generated for a malformed request and is still being sent.
   // Entries are removed when that response has been sent or when the stream is closed.
   private val malformedRequestStreamIds = mutable.Set.empty[Int]
 
   /**
-   * Server side: for a request stream that declared a `content-length` and is still receiving DATA, the number of
-   * bytes it may still send. RFC 9113 section 8.1.1 makes a request whose DATA payload lengths do not add up to its
-   * `content-length` malformed, and that is a stream error of type PROTOCOL_ERROR.
+   * For a stream on which the peer declared a `content-length` and which is still receiving DATA, the number of bytes
+   * the peer may still send. RFC 9113 section 8.1.1 makes a request or response whose DATA payload lengths do not add
+   * up to its `content-length` malformed, and that is a stream error of type PROTOCOL_ERROR.
    */
   private val remainingContentLength = mutable.Map.empty[Int, Long]
 
   /**
-   * The `content-length` of a request, or -1 if it has none or one that `RequestParsing` rejects with a 400. Both use
-   * the same parser, so every length the request parser accepts is accounted for here.
+   * The `content-length` of a request or response, or -1 if it has none or one that `RequestParsing` or
+   * `ResponseParsing` rejects. All use the same parser, so every length those accept is accounted for here.
    */
   private def declaredContentLength(frame: ParsedHeadersFrame): Long =
     frame.keyValuePairs.collectFirst { case ("content-length", value: String) => value } match {
@@ -227,6 +228,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
     if (streamFor(stream.streamId) != Closed) {
+      if (!isServer && stream.initialHeaders.keyValuePairs.contains(":method" -> HttpMethods.HEAD.value))
+        headRequestStreamIds += stream.streamId
       multiplexer.pushControlFrame(stream.initialHeaders)
       val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
@@ -552,6 +555,29 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case _ => false
       }
 
+    /**
+     * The number of DATA bytes the `content-length` of a response announces, or -1 if it announces none. The
+     * `content-length` of a response to HEAD and of a 304 describes the content a GET would have received (RFC 9110
+     * section 8.6), and the other statuses without content are handled by `ReceivingNoContent`. An informational (1xx)
+     * response announces nothing either: one that ends the stream is malformed, which `ResponseParsing` reports as a
+     * connection error once it sees the END_STREAM flag.
+     */
+    private def announcedResponseLength(frame: ParsedHeadersFrame): Long =
+      if (headRequestStreamIds.contains(frame.streamId) || isContentFreeFinalResponse(frame) ||
+        isInformationalResponse(frame)) -1L
+      else declaredContentLength(frame)
+
+    private def isInformationalResponse(frame: ParsedHeadersFrame): Boolean =
+      frame.keyValuePairs.exists {
+        case (":status", status: String) => Http2ResponseStatus.isInformational(status)
+        case _                           => false
+      }
+
+    protected def contentLengthMismatch(streamId: Int): EntityStreamException =
+      EntityStreamException(ErrorInfo(
+        s"HTTP/2 ${if (isServer) "request" else "response"} content does not match its content-length",
+        s"The DATA frames received on stream $streamId do not add up to the declared content-length."))
+
     protected def expectIncomingStream(
         event: StreamFrameEvent,
         nextStateEmpty: StreamState,
@@ -572,14 +598,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
-          val contentLength = if (isServer) declaredContentLength(frame) else -1L
+          val contentLength = if (isServer) declaredContentLength(frame) else announcedResponseLength(frame)
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
           // informational field block, not the start of the final response substream.
           if (isServer && !endStream && shouldSendContinue(frame))
             multiplexer.pushControlFrame(
               ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "100"), None, None))
-          if (endStream && contentLength > 0) {
+          if (endStream && contentLength > 0 && !isServer) {
+            // The response ends without the content its `content-length` announces. The request is still waiting for
+            // a response, so hand it over with an entity that fails, as if the stream had ended a moment later.
+            dispatchSubstream(frame.copy(endStream = false), Right(Source.failed(contentLengthMismatch(streamId))),
+              correlationAttributes)
+            if (nextStateEmpty != Closed) {
+              // the request is still being sent: stop it
+              nextStateEmpty.shutdown()
+              multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+            }
+            Closed
+          } else if (endStream && contentLength > 0) {
             // the request ends without the content its `content-length` announces, so it is malformed
             multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
             Closed
@@ -910,7 +947,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             if (violatesContentLength(d.streamId, d.payload.length, d.endStream)) {
               // ReceivingData accounted for these bytes, but they are dropped with the stream
               totalBufferedData -= d.payload.length
-              rejectContentLength(d.streamId)
+              rejectContentLength(d.streamId, d.endStream)
             } else onDataFrame(d)
 
           reconcileConnectionReceiveCredit()
@@ -924,7 +961,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         nextState
 
       case h: ParsedHeadersFrame if h.endStream && violatesContentLength(h.streamId, 0, endStream = true) =>
-        val nextState = rejectContentLength(h.streamId)
+        val nextState = rejectContentLength(h.streamId, endStream = true)
         // Reconcile shared credit after local cleanup, before the stream is removed.
         reconcileConnectionReceiveCredit()
         nextState
@@ -939,15 +976,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * The request's DATA does not add up to its `content-length` (RFC 9113 section 8.1.1): fail the entity, stop any
-     * response and reset the stream with PROTOCOL_ERROR. The connection and its other streams carry on.
+     * The DATA received does not add up to the declared `content-length` (RFC 9113 section 8.1.1): fail the entity,
+     * stop sending on the stream and reset it with PROTOCOL_ERROR. The connection and its other streams carry on.
+     *
+     * A client that has sent its whole request does not reset a response that has ended as well: the stream is closed
+     * on the wire then, and nothing but PRIORITY may be sent on it (section 5.1).
      */
-    private def rejectContentLength(streamId: Int): StreamState = {
-      failIncoming(EntityStreamException(ErrorInfo(
-        "HTTP/2 request content does not match its content-length",
-        s"The DATA frames received on stream $streamId do not add up to the declared content-length.")))
+    private def rejectContentLength(streamId: Int, endStream: Boolean): StreamState = {
+      val closedByBothSides = !isServer && endStream && this.isInstanceOf[HalfClosedLocal]
+      failIncoming(contentLengthMismatch(streamId))
       shutdown()
-      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      if (!closedByBothSides) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
       multiplexer.dequeueOutStream(streamId)
       Closed
     }

@@ -1117,7 +1117,115 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         chunksIn.expectComplete()
       })
-      "fail entity stream if advertised content-length doesn't match" in pending
+      abstract class WaitingForResponseDataWithContentLength extends WaitingForResponse {
+        network.sendHEADERS(TheStreamId, endStream = false,
+          Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+        entityDataIn.expectBytes(ByteString("abc"))
+        network.pollForWindowUpdates(10.millis)
+
+        def expectMismatch(): Unit =
+          entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+      }
+      "fail entity stream and reset the stream if more DATA arrives than the content-length announces"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("defg"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          expectMismatch()
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if DATA ends before the content-length is reached"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendDATA(TheStreamId, endStream = true, ByteString("de"))
+          expectMismatch()
+          // the stream is closed on both sides, so the next frame is the next request and not an RST_STREAM
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if trailing headers end it before the content-length is reached"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          expectMismatch()
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if HEADERS end the response although its content-length announces content"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = true,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+          connectionShouldStillBeUsable()
+        })
+      for (status <- Seq("100", "103"))
+        s"fail the connection if an informational $status response with a content-length ends the stream"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = true,
+              Seq(RawHeader(":status", status), RawHeader("content-length", "6")))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
+      "reset the stream if DATA follows a response with content-length 0"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = false,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "0")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          // the empty entity is complete as announced, so only the stream is reset
+          response.entity shouldBe HttpEntity.Empty
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+      "give an empty entity to a 304 response whose HEADERS end the stream with a content-length"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = true,
+            Seq(RawHeader(":status", "304"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.NotModified
+          response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          connectionShouldStillBeUsable()
+        })
+      for (endInHeaders <- Seq(true, false))
+        s"stop the upload if a response ended by ${if (endInHeaders) "HEADERS" else "DATA"} misses its content-length"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            val upload = TestPublisher.probe[ByteString]()
+            user.emitRequest(Post("https://www.example.com/",
+              HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = endInHeaders,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+            if (!endInHeaders) network.sendDATA(1, endStream = true, ByteString.empty)
+            network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+            upload.expectCancellation()
+            entityDataIn.ensureSubscription()
+            entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+          })
+      for (endStream <- Seq(true, false))
+        s"not expect the content a response to HEAD describes (END_STREAM in HEADERS = $endStream)"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = endStream,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            if (!endStream) {
+              network.sendDATA(1, endStream = true, ByteString.empty)
+              network.pollForWindowUpdates(10.millis)
+            }
+            response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+            connectionShouldStillBeUsable()
+          })
+      for (length <- Seq("+6", "-6", "six", "9223372036854775808"))
+        s"reject a response with the invalid content-length '$length'"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", length)))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
     }
 
     "support streaming for sending request entity data" should {
