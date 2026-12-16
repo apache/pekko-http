@@ -143,19 +143,20 @@ private[http] final class BodyPartParser(
           case NotEnoughDataException => continue(input, 0)((newInput, _) => tryParseInitialBoundary(newInput))
         }
 
-      def parsePreamble(input: ByteString): StateResult = parsePreamble(ByteString.empty, input)
-
       /**
-       * Looks for the first boundary line. `input` is the part of the preamble that is still to be searched, `skipped`
-       * is what has been searched before it.
+       * Looks for the first boundary line. The preamble is dropped, so only its last bytes, which may be the start of a
+       * boundary line, are searched again with the next read. They are enough whichever line end is in use: a
+       * boundary line with CRLF is as long as `maxBoundaryLineLength`, one with LF is shorter, and `defineOnce` sees the
+       * line that settles the line end before it is searched for.
        *
-       * The preamble is dropped, so only its last bytes, which may be the start of a boundary line, are searched again
-       * with the next read. `skipped` is only needed as long as no boundary line has told which line end is in use:
-       * the search was for the wrong one then, and is repeated once.
+       * Until the line end is known the search is for CRLF. With LF line ends that misses a closing delimiter before
+       * the first boundary line, as `defineOnce` does not go by a closing delimiter, so the dropped bytes are checked
+       * for one, see `lfClosingDelimiterInPreamble`.
        */
-      @tailrec def parsePreamble(skipped: ByteString, input: ByteString): StateResult = {
+      def parsePreamble(input: ByteString): StateResult = {
         eolConfiguration = eolConfiguration.defineOnce(input)
-        if (eolConfiguration.isDefined && skipped.nonEmpty) parsePreamble(ByteString.empty, (skipped ++ input).compact)
+        if (lfClosingDelimiterInPreamble && eolConfiguration.isDefined && eolConfiguration.eol == "\n")
+          setShouldTerminate()
         else
           try {
             @tailrec def rec(index: Int): StateResult = {
@@ -168,14 +169,30 @@ private[http] final class BodyPartParser(
             rec(0)
           } catch {
             case NotEnoughDataException =>
+              if (!eolConfiguration.isDefined && !lfClosingDelimiterInPreamble)
+                lfClosingDelimiterInPreamble = hasLfClosingDelimiter(input)
               val searched = math.max(0, input.length - maxBoundaryLineLength)
-              val nowSkipped = if (eolConfiguration.isDefined) ByteString.empty else skipped ++ input.take(searched)
-              continue(input.drop(searched).compact, 0)((newInput, _) => parsePreambleAux(nowSkipped, newInput))
+              continue(input.drop(searched).compact, 0)((newInput, _) => parsePreambleAux(newInput))
           }
       }
 
+      // Set while the line end is not known yet, once the preamble searched so far contains a closing delimiter with
+      // an LF line end. It comes before the first boundary line, so it ends the entity if LF turns out to be in use.
+      private var lfClosingDelimiterInPreamble = false
+      private lazy val lfConfiguration = DefinedEndOfLineConfiguration("\n", boundary)
+
+      private def hasLfClosingDelimiter(input: ByteString): Boolean = {
+        @tailrec def rec(index: Int): Boolean = {
+          val needleEnd = lfConfiguration.boyerMoore.nextIndex(input, index) + lfConfiguration.needle.length
+          doubleDash(input, needleEnd) || rec(needleEnd)
+        }
+        // a delimiter that is cut off at the end of `input` is kept for the next read, which checks it again
+        try rec(0)
+        catch { case NotEnoughDataException => false }
+      }
+
       // work-around for compiler complaining about non-tail-recursion if we inline this method
-      def parsePreambleAux(skipped: ByteString, input: ByteString): StateResult = parsePreamble(skipped, input)
+      def parsePreambleAux(input: ByteString): StateResult = parsePreamble(input)
 
       /**
        * Registers the start of a new body part, bounding how many of them one entity may contain. Each part costs a
