@@ -393,11 +393,16 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         Setting(SettingIdentifier.SETTINGS_MAX_HEADER_LIST_SIZE, http2Settings.maxHeaderListSize)) ++
         Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)).filter(_ => !isServer) // only on client
 
+      // whether this is a client that has not received the first SETTINGS of the server yet
+      private var awaitingServerSettings = !isServer
+
       override def preStart(): Unit = {
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
         }
+
+        if (awaitingServerSettings) setMaxConcurrentStreams(Http2Protocol.MaxConcurrentStreamsBeforeSettings)
 
         pullFrameIn()
         tryPullSubStreams()
@@ -686,6 +691,12 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
        */
       private def applyRemoteSettings(settings: Seq[Setting]): Boolean = {
         var settingsAppliedOk = true
+
+        if (awaitingServerSettings) {
+          // a server that does not set a limit has none
+          awaitingServerSettings = false
+          setMaxConcurrentStreams(Http2Protocol.InitialMaxConcurrentStreams)
+        }
 
         settings.foreach {
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, value) =>
