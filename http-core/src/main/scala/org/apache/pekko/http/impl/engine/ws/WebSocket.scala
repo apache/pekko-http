@@ -513,7 +513,7 @@ private[http] object WebSocket {
             override def onPush(): Unit = {
               val event = grab(bypassIn)
               event match {
-                case _: PeerClosed if !messageInCancelled && !isClosed(messageIn) =>
+                case _: PeerClosed | _: ActivelyCloseWithCode if !messageInCancelled && !isClosed(messageIn) =>
                   // The session owns the closing handshake even if the application source remains open.
                   messageInCancelled = true
                   cancel(messageIn)

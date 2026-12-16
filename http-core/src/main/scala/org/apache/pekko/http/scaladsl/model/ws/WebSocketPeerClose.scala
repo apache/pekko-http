@@ -38,4 +38,13 @@ final class WebSocketPeerClose private[http] (val code: Option[Int], val reason:
   override def getReason: String = reason
 
   override def asScala: WebSocketPeerClose = this
+
+  override def equals(other: Any): Boolean = other match {
+    case that: WebSocketPeerClose => code == that.code && reason == that.reason
+    case _                        => false
+  }
+
+  override def hashCode(): Int = 31 * code.hashCode() + reason.hashCode()
+
+  override def toString: String = s"WebSocketPeerClose($code, $reason)"
 }

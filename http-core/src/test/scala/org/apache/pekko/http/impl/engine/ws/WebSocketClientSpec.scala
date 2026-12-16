@@ -665,10 +665,10 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
 
         client.commandsOut.sendNext(WebSocketCommand.close(1001, "bye"))
         client.expectMaskedFrameOnNetwork(Protocol.Opcode.Close, ByteString(0x03, 0xE9, 0x62, 0x79, 0x65), fin = true)
-        client.sendWSCloseFrame(Protocol.CloseCodes.Regular)
-        session.peerClose.awaitResult(remainingOrDefault).flatMap(_.code) shouldBe Some(1000)
+        client.sendWSCloseFrame(Protocol.CloseCodes.Regular, closeConnection = true)
+        session.peerClose.awaitResult(remainingOrDefault) shouldBe Some(new WebSocketPeerClose(Some(1000), ""))
         client.messagesIn.expectComplete()
-        client.finishTransport()
+        client.expectNetworkClose()
       }
     }
 
