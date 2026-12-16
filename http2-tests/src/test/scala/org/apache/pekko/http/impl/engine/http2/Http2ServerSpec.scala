@@ -127,7 +127,37 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       "for a request found malformed while parsing it".inAssertAllStagesStopped(new OpenMalformedRequestSetup {
         badRequestThenResetThenStillUsable(request("content-length" -> "4", "content-length" -> "4"))
       })
+      // RFC 9113 section 8.3.1: a request whose host header differs from :authority is treated as malformed
+      "for a request whose host header differs from :authority".inAssertAllStagesStopped(
+        new OpenMalformedRequestSetup {
+          badRequestThenResetThenStillUsable(request("host" -> "other.example.com"))
+        })
     }
+
+    "dispatch a request whose host header has an empty port and otherwise matches :authority".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        // the modeled `Host` parser does not accept the empty port and logs that it keeps the header as a raw one
+        EventFilter.warning(pattern = "Illegal header: Illegal 'host' header:.*", occurrences = 1).intercept {
+          network.sendHEADERS(1, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":path" -> "/empty-port",
+              ":authority" -> "www.example.com",
+              "user-agent" -> "test",
+              "host" -> "www.example.com:",
+              "accept" -> "*/*")))
+
+          val request = user.expectRequest()
+          request.uri shouldBe Uri("https://www.example.com/empty-port")
+          // the header is passed on as it was received, at its position
+          request.headers.map(_.lowercaseName) shouldBe Seq("user-agent", "host", "accept")
+          request.headers should contain(RawHeader("host", "www.example.com:"))
+        }
+
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")
+      })
 
     "not reset a request stream with PROTOCOL_ERROR after a 400" should {
       // a PING is answered ahead of other frames, so its ACK directly after the response shows that no RST_STREAM
