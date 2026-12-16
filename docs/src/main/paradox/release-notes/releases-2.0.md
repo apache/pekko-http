@@ -103,8 +103,9 @@ the Behavior Changes below.
 * HTTP/1.1: a chunk extension must follow the `chunk-ext` grammar of
   [RFC 9112 section 7.1.1](https://www.rfc-editor.org/rfc/rfc9112#section-7.1.1): any number of `;name`,
   `;name=token` or `;name="quoted string"`, with optional whitespace around `;` and `=`. Anything else, such as
-  `;a=`, `;a b` or an unquoted value containing `/` or `=`, now fails the entity stream. Previously everything
-  after the `;` up to the line end was accepted. This applies to requests and to responses
+  `;a=`, `;a b`, an unterminated quoted value, an unquoted value containing `/` or `=`, or a trailing `;`, now
+  fails the entity stream. In 2.0.1 everything after the `;` up to the line end was accepted. This applies to
+  requests and to responses
   ([PR2299](https://github.com/apache/pekko-http/pull/2299))
 * HTTP/1 client: the content of a non-2xx response to a `CONNECT` request is now read as its `Content-Length` or
   `Transfer-Encoding` says, and delivered as the entity of that response. Before, every response to `CONNECT` was
@@ -138,8 +139,8 @@ the Behavior Changes below.
 * HTTP/2 client: read the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` as an unsigned 32-bit value. A value of
   2<sup>31</sup> or more was treated as negative and stopped the client from starting new streams
   ([PR1687](https://github.com/apache/pekko-http/pull/1687))
-* Release every `Inflater` the Deflate decoder creates, including when decoding stops early or moves on to a
-  further concatenated member ([PR1915](https://github.com/apache/pekko-http/pull/1915))
+* Release every `Inflater` the `deflate` and `gzip` decoders create, including when decoding stops early or moves
+  on to a further concatenated member ([PR1915](https://github.com/apache/pekko-http/pull/1915))
 * Range requests: resolve the end of a byte range against the entity length before converting it to an
   exclusive offset, so that a range ending at `Long.MaxValue` no longer overflows
   ([PR1979](https://github.com/apache/pekko-http/pull/1979))
