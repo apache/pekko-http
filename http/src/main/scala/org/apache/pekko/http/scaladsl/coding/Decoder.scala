@@ -19,10 +19,10 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
-import pekko.stream.{ FlowShape, Materializer }
+import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings, `Content-Encoding`, `Content-Length` }
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.stage.GraphStage
+import pekko.stream.{ FlowShape, Materializer }
 import pekko.util.ByteString
 
 trait Decoder {
@@ -31,6 +31,7 @@ trait Decoder {
   /**
    * Decodes a message explicitly with this decoder. Built-in decoders remove only a matching
    * outermost content coding from a request or response. If it does not match, the message is unchanged.
+   * Decoding removes any explicit Content-Length header because it describes the encoded entity.
    */
   def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeLegacyMessage(this, message)
@@ -62,11 +63,13 @@ object Decoder {
       case _                                     => decoder.decodeMessage(request)
     }
 
+  private val isContentLengthHeader: HttpHeader => Boolean = _.is(`Content-Length`.lowercaseName)
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader))
       message
         .transformEntityDataBytes(decoder.decoderFlow)
-        .withHeaders(message.headers.filterNot(Encoder.isContentEncodingHeader))
+        .withHeaders(message.headers.filterNot(h => Encoder.isContentEncodingHeader(h) || isContentLengthHeader(h)))
     else message.self
 
   // RFC 9110 §8.4.1.3: the legacy name identifies the same coding as gzip.
@@ -99,7 +102,7 @@ object Decoder {
         val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
         message
           .transformEntityDataBytes(decoder.decoderFlow)
-          .withHeaders(headers.patch(index, replacement, 1))
+          .withHeaders(headers.patch(index, replacement, 1).filterNot(isContentLengthHeader))
       } else message.self
     }
   }
