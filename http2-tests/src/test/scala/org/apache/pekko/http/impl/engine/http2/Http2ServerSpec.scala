@@ -1818,6 +1818,32 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedResponseHEADERSPairs(5).toMap should contain(":status" -> "200")
       })
 
+    // RFC 9113 section 8.2.2: TE is the one connection-specific field a request may contain, if its value is "trailers".
+    for (minCollectStrictEntityBytes <- Seq(0, 64))
+      s"accept `te: trailers` in the trailer section of a request (min-collect-strict-entity-bytes = $minCollectStrictEntityBytes)"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(minCollectStrictEntityBytes)
+              // no WINDOW_UPDATE is due for the few bytes sent here
+              .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize)
+              .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
+
+          network.sendHEADERS(1, endStream = false, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "POST",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/upload")))
+          network.sendDATA(1, endStream = false, ByteString("abc"))
+          network.sendHEADERS(1, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq("te" -> "trailers", "x-upload-result" -> "complete")))
+
+          val request = user.expectRequest()
+          request.entity.toStrict(3.seconds.dilated).futureValue.data shouldBe ByteString("abc")
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(1, endStream = true) should contain(":status" -> "200")
+        })
+
     "reject mid-stream HEADERS without END_STREAM with GOAWAY while collecting a strict request"
       .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
