@@ -341,6 +341,11 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           status shouldEqual StatusCodes.NotAcceptable
         }
       }
+      for (fallback <- List("text/csv;q=0", "text/*;q=0", "*/*;q=0")) {
+        Get().addHeader(RawHeader("Accept", s"text/csv;charset=utf-8, $fallback")) ~!> route ~> check {
+          status shouldEqual StatusCodes.NotAcceptable
+        }
+      }
       // A more specific range without a charset still wins over a wildcard exclusion.
       Get().addHeader(RawHeader("Accept", "text/csv;q=0.9, text/*;charset=iso-8859-1;q=0")) ~!> route ~> check {
         status shouldEqual StatusCodes.OK

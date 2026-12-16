@@ -21,7 +21,6 @@ import pekko.http.scaladsl.model.HttpCharsets.`UTF-8`
 import pekko.http.scaladsl.model.headers._
 
 final class MediaTypeNegotiator(requestHeaders: Seq[HttpHeader]) {
-  // pure gh + Git Data API test
 
   /**
    * The media-ranges accepted by the client according to the given request headers, sorted by
@@ -208,27 +207,6 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
     }
   }
 
-  // Keep the public score unchanged. Only selection of an already declared charset uses media-range charset.
-  private def selectionQuality(alternative: Alternative): Float = alternative match {
-    case Alternative.ContentType(ct: ContentType.WithCharset) =>
-      charsetMediaRanges match {
-        case Some(ranges) =>
-          val mediaQuality = matchingCharsetRange(ct.mediaType, ct.charset, ranges).fold(0f)(_.quality)
-          math.min(mediaQuality, csn.qValueFor(ct.charset))
-        case None => qValueFor(alternative)
-      }
-    case alt => qValueFor(alt)
-  }
-
-  // True if the most specific Accept range that names the alternative's declared charset has `q=0`.
-  private def isCharsetExcluded(alternative: Alternative): Boolean = alternative match {
-    case Alternative.ContentType(ct: ContentType.WithCharset) =>
-      charsetMediaRanges.exists { ranges =>
-        matchingCharsetRange(ct.mediaType, ct.charset, ranges).exists(r => r.charsets.nonEmpty && r.quality == 0f)
-      }
-    case _ => false
-  }
-
   /**
    * Picks the best of the given content alternatives given the preferences
    * the client indicated in the request's `Accept` and `Accept-Charset` headers.
@@ -241,24 +219,47 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
    */
   def pickContentType(alternatives: List[Alternative]): Option[ContentType] = {
     lazy val openCharset = csn.pickBest
-    // Rank by Accept charset-parameter quality first, while preserving compatibility with qValueFor
-    // so an otherwise-acceptable fixed-charset alternative is not turned into a 406 when no alternative
-    // matches the Accept charset parameter.
-    alternatives
-      .flatMap { alt =>
-        val charsetQuality = selectionQuality(alt)
-        val baseQuality = qValueFor(alt)
-        if ((charsetQuality > 0f || baseQuality > 0f) && !isCharsetExcluded(alt))
-          Some((alt, charsetQuality, baseQuality))
-        else None
-      }
-      .sortBy { case (_, charsetQuality, baseQuality) => (-charsetQuality, -baseQuality) }
-      .iterator
-      .flatMap {
-        case (Alternative.ContentType(ct), _, _) => Some(ct)
-        case (Alternative.MediaType(mt), _, _)   => openCharset.map(mt.withCharset)
-      }
-      .nextOption()
+    charsetMediaRanges match {
+      case None =>
+        alternatives
+          .map(alt => alt -> qValueFor(alt))
+          .sortBy(-_._2)
+          .iterator
+          .collect { case (alt, q) if q > 0f => alt }
+          .flatMap {
+            case Alternative.ContentType(ct) => Some(ct)
+            case Alternative.MediaType(mt)   => openCharset.map(mt.withCharset)
+          }
+          .nextOption()
+      case Some(ranges) =>
+        // Rank by Accept charset-parameter quality first, while preserving compatibility with qValueFor
+        // so an otherwise-acceptable fixed-charset alternative is not turned into a 406 unless an
+        // applicable Accept range explicitly excludes it with q=0.
+        alternatives
+          .flatMap { alt =>
+            val baseQuality = qValueFor(alt)
+            alt match {
+              case Alternative.ContentType(ct: ContentType.WithCharset) =>
+                matchingCharsetRange(ct.mediaType, ct.charset, ranges) match {
+                  case Some(matched) if matched.quality == 0f => None
+                  case matchedOpt                             =>
+                    val mediaQuality = matchedOpt.fold(0f)(_.quality)
+                    val charsetQuality = math.min(mediaQuality, csn.qValueFor(ct.charset))
+                    if (charsetQuality > 0f || baseQuality > 0f) Some((alt, charsetQuality, baseQuality))
+                    else None
+                }
+              case _ =>
+                if (baseQuality > 0f) Some((alt, baseQuality, baseQuality)) else None
+            }
+          }
+          .sortBy { case (_, charsetQuality, baseQuality) => (-charsetQuality, -baseQuality) }
+          .iterator
+          .flatMap {
+            case (Alternative.ContentType(ct), _, _) => Some(ct)
+            case (Alternative.MediaType(mt), _, _)   => openCharset.map(mt.withCharset)
+          }
+          .nextOption()
+    }
   }
 }
 
