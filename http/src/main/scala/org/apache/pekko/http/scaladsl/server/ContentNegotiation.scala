@@ -21,6 +21,7 @@ import pekko.http.scaladsl.model.HttpCharsets.`UTF-8`
 import pekko.http.scaladsl.model.headers._
 
 final class MediaTypeNegotiator(requestHeaders: Seq[HttpHeader]) {
+  // pure gh + Git Data API test
 
   /**
    * The media-ranges accepted by the client according to the given request headers, sorted by
