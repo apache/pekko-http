@@ -179,6 +179,12 @@ requests carry on. The data the client still sends for the request is dropped, a
 as usual. If the client has not finished its request by the time the response has been sent, the server then resets the
 stream with `NO_ERROR`, which asks the client to stop sending the request.
 
+The same happens on an HTTP/2 connection when a request is answered without its entity being read at all: if nothing has
+subscribed to the entity stream within `pekko.stream.materializer.subscription-timeout.timeout` after the response has
+been sent, the entity is failed and the stream of the request is ended with `NO_ERROR`. An entity that is going to be
+read after the response has been sent therefore has to be subscribed to within that time. This applies when the
+subscription timeout `mode` is `cancel`, which is the default.
+
 See also the @ref[Closing a connection](server-side/low-level-api.md#http-closing-connection-low-level) section for an 
 in-depth explanation on closing connection.
 

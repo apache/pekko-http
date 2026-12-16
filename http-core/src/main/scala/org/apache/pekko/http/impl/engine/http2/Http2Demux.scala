@@ -41,10 +41,12 @@ import pekko.http.scaladsl.model.headers.Expect
 import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
+import pekko.stream.ActorAttributes
 import pekko.stream.Attributes
 import pekko.stream.BidiShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
+import pekko.stream.StreamSubscriptionTimeoutTerminationMode
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{
@@ -299,7 +301,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
       logic =>
 
-      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout }
+      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout, RequestEntitySubscriptionTimeout }
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] =
         stage.wrapTrailingHeaders(headers)
@@ -307,6 +309,27 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       override def isContentFreeFinalStatus(status: String): Boolean = stage.isContentFreeFinalStatus(status)
 
       override def isServer: Boolean = stage.isServer
+
+      // The time an application has to start reading a request entity after the response has been sent is the one
+      // that applies to substreams in general. It is only acted upon in the mode that cancels such substreams.
+      private val requestEntitySubscriptionTimeout: Option[FiniteDuration] =
+        inheritedAttributes.get[ActorAttributes.StreamSubscriptionTimeout] match {
+          case Some(ActorAttributes.StreamSubscriptionTimeout(timeout,
+                StreamSubscriptionTimeoutTerminationMode.CancelTermination)) =>
+            Some(timeout)
+          case _ => None
+        }
+
+      override protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Boolean =
+        requestEntitySubscriptionTimeout match {
+          case Some(timeout) =>
+            scheduleOnce(RequestEntitySubscriptionTimeout(streamId), timeout)
+            true
+          case None => false
+        }
+
+      override protected def cancelRequestEntitySubscriptionTimeout(streamId: Int): Unit =
+        cancelTimer(RequestEntitySubscriptionTimeout(streamId))
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
@@ -781,6 +804,8 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
             debug("Connection reached the configured max-connection-age, closing it gracefully")
             triggerTermination(maxConnectionAgeGrace)
           }
+        case RequestEntitySubscriptionTimeout(streamId) =>
+          requestEntitySubscriptionTimeout.foreach(requestEntitySubscriptionTimedOut(streamId, _))
         case ReadCompletionTimeout =>
           abortClientReadDrain()
         case CompletionTimeout if clientReadClosed =>
@@ -832,6 +857,7 @@ private[pekko] object Http2Demux {
       extends RuntimeException("HTTP/2 peer completed its input") with scala.util.control.NoStackTrace
 
   case object CompletionTimeout
+  final case class RequestEntitySubscriptionTimeout(streamId: Int)
   case object ReadCompletionTimeout
   case object MaxConnectionAge
 }

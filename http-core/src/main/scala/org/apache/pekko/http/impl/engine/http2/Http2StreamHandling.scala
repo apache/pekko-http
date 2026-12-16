@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import scala.collection.mutable
+import scala.concurrent.duration.FiniteDuration
 import scala.util.control.NoStackTrace
 
 import org.apache.pekko
@@ -25,6 +26,7 @@ import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
+import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.stage.{ GraphStageLogic, InHandler, OutHandler }
 import pekko.util.ByteString
@@ -79,6 +81,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // Server side: stream ids whose response is the 400 generated for a malformed request and is still being sent.
   // Entries are removed when that response has been sent or when the stream is closed.
   private val malformedRequestStreamIds = mutable.Set.empty[Int]
+  // Server streams with a pending `scheduleRequestEntitySubscriptionTimeout`, so that it can be cancelled.
+  private val requestEntitySubscriptionTimeoutStreamIds = mutable.Set.empty[Int]
 
   /**
    * For a stream on which the peer declared a `content-length` and which is still receiving DATA, the number of bytes
@@ -272,6 +276,40 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   /**
+   * Called on a server when the response of a request has ended while its entity is still open for the application.
+   * To be answered with a call to `requestEntitySubscriptionTimedOut` for that stream once the time in which the
+   * application has to start reading the entity is over. Returns whether a timeout was scheduled: not scheduling
+   * anything keeps the entity open for good.
+   */
+  protected def scheduleRequestEntitySubscriptionTimeout(streamId: Int): Boolean = false
+
+  /** Cancels a timeout that `scheduleRequestEntitySubscriptionTimeout` scheduled for the stream. */
+  protected def cancelRequestEntitySubscriptionTimeout(streamId: Int): Unit = ()
+
+  private def requestEntitySubscriptionTimeoutNoLongerDue(streamId: Int): Unit =
+    if (requestEntitySubscriptionTimeoutStreamIds.remove(streamId)) cancelRequestEntitySubscriptionTimeout(streamId)
+
+  /**
+   * The response of the request has been sent for `timeout`, and the stream is still open for the request entity. If
+   * the application has not started to read the entity by now it is taken not to be interested in it - an early
+   * response, which RFC 9113, section 8.1 lets a server follow up with a NO_ERROR reset. The entity is failed for a
+   * late reader, and the stream is closed like one whose entity was cancelled. Without this the stream of a request
+   * that is answered without its entity being read or discarded would stay open, and count against
+   * `max-concurrent-streams`, for as long as the connection lives.
+   *
+   * An entity that the application is reading is left alone, however slowly it is read.
+   */
+  def requestEntitySubscriptionTimedOut(streamId: Int, timeout: FiniteDuration): Unit = {
+    requestEntitySubscriptionTimeoutStreamIds -= streamId
+    streamStates.getOrNull(streamId) match {
+      case HalfClosedLocal(buffer) if isServer && buffer.failIfUnsubscribed(timeout) =>
+        debug(s"Request entity of stream [$streamId] was not subscribed to within $timeout after its response ended")
+        retireRequestStream(streamId, ErrorCode.NO_ERROR)
+      case _ => // closed in the meantime, or the entity is being read
+    }
+  }
+
+  /**
    * Whether `state` is that of a request whose response has been sent completely while the application has given up
    * on the rest of the request entity (see `IncomingStreamBuffer.onDownstreamFinish`).
    */
@@ -381,6 +419,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.remove(streamId)
     headRequestStreamIds -= streamId
     malformedRequestStreamIds -= streamId
+    requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
     tryPullSubStreams()
@@ -771,7 +810,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
-      HalfClosedLocal(buffer)
+      buffer.responseEnded(correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey))
     override def handleOutgoingEnded(): StreamState = Closed
 
     override def incrementWindow(delta: Int): StreamState = copy(extraInitialWindow = extraInitialWindow + delta)
@@ -1081,7 +1120,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // on the incoming side there's (almost) no difference between Open and HalfClosedLocal
   case class Open(buffer: IncomingStreamBuffer, outStream: OutStream)
       extends ReceivingDataWithBuffer(HalfClosedRemoteSendingData(outStream)) with Sending {
-    override def handleOutgoingEnded(): StreamState = HalfClosedLocal(buffer)
+    override def handleOutgoingEnded(): StreamState =
+      buffer.responseEnded(malformedRequestStreamIds.contains(buffer.streamId))
 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState = {
       val nextState = super.onRstStreamFrame(rstStreamFrame)
@@ -1169,19 +1209,55 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
+  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any]) extends OutHandler {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
     private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
     // set when a server application cancels the entity of a request it has not completely responded to yet
     private var abandoned: Boolean = false
+    // set once the application has pulled the entity, which means that it has subscribed to it
+    private var pulled: Boolean = false
     outlet.setHandler(this)
 
     /** Whether the application cancelled the request entity while the stream was kept for the response. */
     def abandonedByApplication: Boolean = abandoned
 
-    def onPull(): Unit = incomingStreamPulled(streamId)
+    /**
+     * The state after our side of the stream has ended while the peer's side is still open or unread. A malformed
+     * request is retired right after this, so it does not need the timeout, nor does an entity that is being read or
+     * that the application has cancelled.
+     */
+    def responseEnded(malformedRequest: Boolean): StreamState = {
+      if (isServer && !malformedRequest && !abandoned && !pulled && !outlet.isClosed &&
+        scheduleRequestEntitySubscriptionTimeout(streamId))
+        requestEntitySubscriptionTimeoutStreamIds += streamId
+      HalfClosedLocal(this)
+    }
+
+    /**
+     * Fails the entity for whoever subscribes to it later if nobody has subscribed to it so far, and reports whether
+     * it did. `timeout` is only used for the message of that failure.
+     */
+    def failIfUnsubscribed(timeout: FiniteDuration): Boolean =
+      !pulled && !outlet.isClosed && {
+        outlet.timeout(timeout)
+        if (outlet.isClosed) {
+          // `SubSourceOutlet.timeout` marks the outlet closed without deregistering it from this stage, which would
+          // keep it, and this buffer, referenced for as long as the connection lives. `fail` deregisters it; the
+          // failure itself does not replace the subscription timeout a late subscriber gets.
+          outlet.fail(new SubscriptionTimeoutException(s"Request entity of stream [$streamId] was not subscribed to"))
+          true
+        } else false
+      }
+
+    def onPull(): Unit = {
+      if (!pulled) {
+        pulled = true
+        requestEntitySubscriptionTimeoutNoLongerDue(streamId)
+      }
+      incomingStreamPulled(streamId)
+    }
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
       streamStates.getOrNull(streamId) match {
