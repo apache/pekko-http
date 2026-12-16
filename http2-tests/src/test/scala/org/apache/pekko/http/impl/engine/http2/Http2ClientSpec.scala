@@ -611,6 +611,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         val (_, error) = network.expectGOAWAY(1)
         error should ===(ErrorCode.COMPRESSION_ERROR)
+        network.toNet.expectComplete()
 
         // TODO we'd expect an error response here I think? We don't get any reply though...
       })
@@ -634,6 +635,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY(3)
           errorCode should ===(ErrorCode.COMPRESSION_ERROR)
+          network.toNet.expectComplete()
         })
 
       "GOAWAY when the response has headers mid stream".inAssertAllStagesStopped(new TestSetup with NetProbes {
@@ -657,7 +659,35 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         val goAwayFrame = network.expect[GoAwayFrame]()
         goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
         goAwayFrame.debug.utf8String should ===("Got unexpected mid-stream HEADERS frame")
+        network.toNet.expectComplete()
       })
+
+      "GOAWAY when a connection error closes the last stream after the request source has completed"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          val streamId = 0x1
+          user.emitRequest(Get("/"))
+          network.expectDecodedHEADERS(streamId, endStream = true)
+          user.requestOut.sendComplete()
+
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(
+              RawHeader(":status", "200"),
+              RawHeader("content-type", "application/octet-stream")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+
+          // The error closes the only stream, with no more requests to come. That must not complete the connection
+          // normally: the peer still has to get the GOAWAY, and the response entity has to fail.
+          // No connection credit has been granted beyond the initial window yet.
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(FrameType.DATA, ByteFlag.Zero, streamId,
+            ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+
+          val goAwayFrame = network.expect[GoAwayFrame]()
+          goAwayFrame.errorCode should ===(ErrorCode.FLOW_CONTROL_ERROR)
+          goAwayFrame.debug.utf8String should ===("Received more data than connection-level window would allow")
+          network.toNet.expectComplete()
+          entityDataIn.expectError()
+        })
 
       "Three consecutive GET requests".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         import headers.`Cache-Control`
@@ -1172,19 +1202,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendDATA(TheStreamId, endStream = false, ByteString("surprise!"))
 
         entityDataOut.expectCancellation()
-        network.expectGOAWAY(otherRequestStreamId)
+        val (_, errorCode) = network.expectGOAWAY(otherRequestStreamId)
+        errorCode should ===(ErrorCode.PROTOCOL_ERROR)
 
-        // make sure the demuxer also moved back from WaitingForConnectionWindow to Idle
-        network.sendWINDOW_UPDATE(0, 10000)
-        network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
-
-        // TODO the client stack should not accept new connections anymore
-        // TODO what to do with requests that are already in the queue at this point?
-        // user.requestOut.expectCancellation()
-
-        // Check finishing old requests is still allowed
-        network.sendHEADERS(otherRequestStreamId, true, Seq(RawHeader(":status", "200")))
-        user.expectResponse()
+        // a connection error closes the connection (RFC 9113, section 5.4.1), so the other request fails as well
+        network.toNet.expectComplete()
+        user.responseIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
       })
 
       abstract class StreamingRequestSent extends TestSetup {
@@ -2555,6 +2578,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.expectNoBytes(200.millis) // timeout is 400ms second from server emitting ping, (so not really 400ms here)
         val (_, errorCode) = network.expectGOAWAY(streamId)
         errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+        network.toNet.expectComplete()
       })
     }
 

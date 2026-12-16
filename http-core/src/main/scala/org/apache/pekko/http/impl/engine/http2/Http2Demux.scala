@@ -400,6 +400,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
+          closeOnConnectionError()
         }
 
         if (awaitingServerSettings) setMaxConcurrentStreams(Http2Protocol.MaxConcurrentStreamsBeforeSettings)
@@ -425,11 +426,28 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
         }
       }
 
-      override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit = {
-        val frame = GoAwayFrame(lastStreamId(), errorCode, ByteString(debug))
-        multiplexer.pushControlFrame(frame)
-        // FIXME: handle the connection closing according to the specification
-      }
+      // The first connection error seen while handling the current event, see `closeOnConnectionError`.
+      private var connectionError: OptionVal[Http2Compliance.Http2ConnectionErrorException] = OptionVal.None
+
+      override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit =
+        if (errorCode == ErrorCode.NO_ERROR)
+          multiplexer.pushControlFrame(GoAwayFrame(lastStreamId(), errorCode, ByteString(debug)))
+        else if (connectionError.isEmpty)
+          // A connection error also closes the connection (RFC 9113, section 5.4.1). It is often detected in the
+          // middle of the stream state machine, so only record it here and let the handler that is running close the
+          // connection once it is done.
+          connectionError =
+            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+
+      /**
+       * Closes the connection if handling the current event raised a connection error. Failing the stage shuts down
+       * all active streams, and `Http2Blueprint.errorHandling` sends the GOAWAY before it closes the transport.
+       */
+      private def closeOnConnectionError(): Unit =
+        connectionError match {
+          case OptionVal.Some(error) => failStage(error)
+          case _                     =>
+        }
       private var allowReadingIncomingFrames: Boolean = true
       override def allowReadingIncomingFrames(allow: Boolean): Unit =
         if (allow != allowReadingIncomingFrames) {
@@ -501,7 +519,14 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                   handleStreamEvent(s)
                 else {
                   // make clear that we are not accepting any more data on other streams
-                  multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
+                  val exceedsWindow = s match {
+                    case data: DataFrameEvent => exceedsConnectionWindow(data)
+                    case _                    => false
+                  }
+                  // DATA beyond the connection window is a connection error, which drops the frames that are still
+                  // queued. Do not queue the RST_STREAM then: it would be sent or not depending on the demand.
+                  if (!exceedsWindow)
+                    multiplexer.pushControlFrame(RstStreamFrame(s.streamId, ErrorCode.REFUSED_STREAM))
                   // The refused stream never enters the state machine, but its DATA was still charged to the
                   // connection window by the peer. Without this, uploads on the streams still being served stall.
                   s match {
@@ -525,8 +550,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
 
               case PingFrame(true, data) =>
                 if (data != ConfigurablePing.Ping.data) {
-                  // We only ever push static data, responding with anything else is wrong
-                  pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Ping ack contained unexpected data")
+                  // We only ever push static data, so this does not acknowledge one of our pings. RFC 9113,
+                  // section 6.7 does not make that a connection error, which would close the connection: ignore it.
+                  debug("Ignoring PING ack with unexpected data")
                 } else {
                   pingState.onPingAck()
                 }
@@ -537,6 +563,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
                 debug(s"Got unhandled event $e")
               // ignore unknown frames
             }
+            closeOnConnectionError()
             pullFrameIn()
           }
 
@@ -559,6 +586,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               case NonFatal(e) =>
                 super.onUpstreamFailure(e)
             }
+            closeOnConnectionError()
           }
         })
 
@@ -623,6 +651,9 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
       }
 
       private def completeIfDone(): Unit = {
+        // Closing the last stream gets here before the running handler reaches `closeOnConnectionError`. The
+        // connection error has to fail the stage, a normal completion would close the connection without the GOAWAY.
+        if (connectionError.isDefined) return
         if (clientReadClosed) {
           if (!closingClientStreams) {
             if (bufferedSubStreamOutput.buffer.isEmpty && !isClosed(substreamOut)) {
@@ -736,6 +767,7 @@ private[http2] abstract class Http2Demux(http2Settings: Http2CommonSettings,
               pingState.sendingPing()
               multiplexer.pushControlFrame(ConfigurablePing.Ping)
             }
+            closeOnConnectionError()
           } else {
             pingState.clear()
           }
