@@ -403,12 +403,36 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
         encodeResponseWith(Deflate) { nope }
       } ~> check { strictify(responseEntity) shouldEqual HttpEntity(ContentType(`text/plain`, `UTF-8`), nopeDeflated) }
     }
-    "not encode the response content with GZIP if the response is of status not allowing entity" in {
-      Post() ~> {
-        encodeResponseWith(Gzip) { complete { StatusCodes.NoContent } }
-      } ~> check {
-        response should haveNoContentEncoding
-        response shouldEqual HttpResponse(StatusCodes.NoContent, entity = HttpEntity.Empty)
+    "leave a 204 with a compressible media type unencoded over HTTP/1.1" in {
+      // Keep the 204 bodyless while giving its entity a compressible media type.
+      val textType = ContentTypes.`text/plain(UTF-8)`
+      val payload = ByteString("gzip control")
+      val validator = ETag(EntityTag("document-v1", weak = true))
+      val request = Get().addHeader(`Accept-Encoding`(gzip))
+
+      def routeFor(code: StatusCode, entity: ResponseEntity): Route =
+        encodeResponseWith(Gzip) {
+          complete(HttpResponse(code, headers = List(validator), entity = entity))
+        }
+
+      request ~!> routeFor(NoContent, HttpEntity.empty(textType)) ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NoContent
+        header[ETag] shouldBe Some(validator)
+        header("Content-Encoding") shouldBe None
+        strictify(responseEntity).data shouldBe ByteString.empty
+      }
+
+      request ~!> routeFor(OK, HttpEntity(textType, payload)) ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        contentType shouldBe textType
+        header[ETag] shouldBe Some(validator)
+        response should haveContentEncoding(gzip)
+        val compressed = strictify(responseEntity).data
+        val in = new GZIPInputStream(new ByteArrayInputStream(compressed.toArray))
+        try ByteString(in.readAllBytes()) shouldBe payload
+        finally in.close()
       }
     }
     "not encode the response content with Deflate if the response is of status not allowing entity" in {

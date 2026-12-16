@@ -108,6 +108,38 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "HEADERS and PUSH_PROMISE frames with padding" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, sections 6.2 and 6.6: padding that exceeds the size remaining for the field block fragment is a
+      // PROTOCOL_ERROR. The payloads start with the Pad Length, followed by the fixed fields of the frame.
+      val priority = ByteString(0, 0, 0, 0, 16)
+      val promisedStreamId = ByteString(0, 0, 0, 2)
+      Seq(
+        ("HEADERS, padding longer than the rest of the frame", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS,
+          ByteString(3, 'a', 0)),
+        ("HEADERS, Pad Length only", FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS, ByteString(1)),
+        ("HEADERS with PRIORITY, padding reaching into the priority field", FrameType.HEADERS,
+          Flags.PADDED | Flags.PRIORITY | Flags.END_HEADERS, ByteString(3) ++ priority ++ ByteString('a', 0)),
+        ("PUSH_PROMISE, padding reaching into the promised stream id", FrameType.PUSH_PROMISE,
+          Flags.PADDED | Flags.END_HEADERS, ByteString(3) ++ promisedStreamId ++ ByteString('a', 0))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, 1, payload))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
+
+      "be accepted when the padding fills the rest of the frame" in {
+        FrameRenderer.renderFrame(FrameType.HEADERS, Flags.PADDED | Flags.END_HEADERS, 1,
+          ByteString(2, 0, 0)) should parseTo(
+          HeadersFrame(1, endStream = false, endHeaders = true, ByteString.empty, None), checkRendering = false)
+        FrameRenderer.renderFrame(FrameType.PUSH_PROMISE, Flags.PADDED | Flags.END_HEADERS, 1,
+          ByteString(2) ++ promisedStreamId ++ ByteString(0, 0)) should parseTo(
+          PushPromiseFrame(1, endHeaders = true, 2, ByteString.empty), checkRendering = false)
+      }
+    }
     "frames too short for their mandatory fields" should {
       import Http2Protocol.{ Flags, FrameType }
 
@@ -130,6 +162,32 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
             ErrorCode.FRAME_SIZE_ERROR
           }
+      }
+    }
+    "WINDOW_UPDATE frames" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, section 6.9: a length other than 4 octets is a connection error of type FRAME_SIZE_ERROR
+      Seq(
+        ("no payload", ByteString.empty),
+        ("a truncated increment", ByteString(0, 0, 1)),
+        ("one octet after the increment", ByteString(0, 0, 0, 1, 0)),
+        ("a second increment", ByteString(0, 0, 0, 1, 0, 0, 0, 1))).foreach {
+        case (name, payload) =>
+          s"be rejected with $name" in {
+            for (streamId <- Seq(0, 1)) {
+              val failure = parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+                payload))
+              failure shouldBe a[Http2Compliance.Http2ProtocolException]
+              failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+              ErrorCode.FRAME_SIZE_ERROR
+            }
+          }
+      }
+
+      "be accepted with a payload of exactly 4 octets" in {
+        FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, ByteString(0, 0, 0, 1)) should
+        parseTo(WindowUpdateFrame(1, 1))
       }
     }
     "HEADER frames" should {
@@ -455,6 +513,38 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
           xxxxxxxx=2   # error code = 0x2 = INTERNAL_ERROR
          """ should parseTo(RstStreamFrame(0x23, ErrorCode.INTERNAL_ERROR))
     }
+    "RST_STREAM and GOAWAY frames with an error code that has no name" should {
+      // RFC 9113, section 7: unknown or unsupported error codes must not trigger any special behavior. The code is
+      // 32 bits wide, the last two values have the high bit set.
+      Seq(0xE, 0x1234, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF).foreach { code =>
+        val codeBytes = ByteString((code >>> 24).toByte, (code >>> 16).toByte, (code >>> 8).toByte, code.toByte)
+
+        f"be parsed with their error code kept: 0x$code%08x" in {
+          val rst = FrameRenderer.renderFrame(Http2Protocol.FrameType.RST_STREAM, Http2Protocol.Flags.NO_FLAGS, 1,
+            codeBytes)
+          val goAway = FrameRenderer.renderFrame(Http2Protocol.FrameType.GOAWAY, Http2Protocol.Flags.NO_FLAGS, 0,
+            ByteString(0, 0, 0, 1) ++ codeBytes)
+
+          val events = parseToEvents(Seq(rst ++ goAway))
+          events.collect {
+            case RstStreamFrame(1, errorCode) => errorCode.id
+            case GoAwayFrame(1, errorCode, _) => errorCode.id
+          } shouldEqual Seq(code, code)
+          // the code is written back unchanged
+          renderToByteString(events) shouldEqual rst ++ goAway
+        }
+      }
+    }
+    "show an error code that has no name as an unsigned value" in {
+      ErrorCode.byId(0xE).toString shouldEqual "Unknown(14)"
+      ErrorCode.byId(0x80000000).toString shouldEqual "Unknown(2147483648)"
+      ErrorCode.byId(0xFFFFFFFF).toString shouldEqual "Unknown(4294967295)"
+    }
+    "not find a frame type for an id outside of the known range" in {
+      Http2Protocol.FrameType.byId(-1).isEmpty shouldBe true
+      Http2Protocol.FrameType.byId(0xA).isEmpty shouldBe true
+      Http2Protocol.FrameType.byId(0xFF).isEmpty shouldBe true
+    }
     "PRIORITY_FRAME" in {
       b"""xxxxxxxx
           xxxxxxxx
@@ -548,6 +638,17 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             xxxxxxxx=1   # error code = 0x1 = PROTOCOL_ERROR
             xxxxxxxx=1
          """ should parseTo(GoAwayFrame(0x21, ErrorCode.PROTOCOL_ERROR, hex"1"))
+      }
+      "ignore the reserved bit before the last stream ID" in {
+        val frame = ByteString(
+          0, 0, 8, // length
+          7, // type = GOAWAY
+          0, // no flags
+          0, 0, 0, 0, // stream ID = 0
+          0x80, 0, 0, 0x21, // reserved bit set, last stream ID = 0x21
+          0, 0, 0, 0) // error code = NO_ERROR
+        // The renderer never sets the reserved bit, so the frame does not render back to the same bytes.
+        frame should parseTo(GoAwayFrame(0x21, ErrorCode.NO_ERROR), checkRendering = false)
       }
     }
   }

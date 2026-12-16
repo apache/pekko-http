@@ -661,7 +661,9 @@ private[http] object HttpHeaderParser {
           scanHeaderValue(hhp, input, start, limit, log, mode)(if (sb != null) sb.append(c) else null, ix + 1)
         case c =>
           val nsb =
-            if (' ' <= c && c <= '\u007F') if (sb != null) sb.append(c) else null // legal 7-Bit ASCII
+            // SP and VCHAR (RFC 9110, section 5.5). DEL (0x7F) is a control character like the ones below SP and is
+            // not part of a field value.
+            if (' ' <= c && c < '\u007F') if (sb != null) sb.append(c) else null // legal 7-Bit ASCII
             else {
               mode match {
                 case IllegalResponseHeaderValueProcessingMode.Error =>

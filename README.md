@@ -35,10 +35,14 @@ The documentation is available at
 
 ### h2spec
 
-Some tests for HTTP/2 compliance use [h2spec](https://github.com/summerwind/h2spec). The sbt build downloads
-pre-built binaries from the GitHub releases page for the h2spec project. These binaries are not available for all
-operating systems. Apple Mac Silicon users may need to install [Rosetta](https://support.apple.com/en-us/HT211861) if
-they do not have it installed already.
+Some tests for HTTP/2 compliance use [h2spec](https://github.com/summerwind/h2spec). Ordinary tests and benchmarks
+compile the suite's Scala source without resolving or running its native binary. Run the conformance suite explicitly
+with `sbt "http2-h2spec / Test / test"` (PR validation also runs it when HTTP/2 tests are affected, and push/nightly CI
+runs it separately).
+
+The `http2-h2spec` project downloads pre-built binaries from the GitHub releases page for the h2spec project through
+sbt/Coursier. These binaries are not available for all operating systems. Apple Mac Silicon users may need to install
+[Rosetta](https://support.apple.com/en-us/HT211861) if they do not have it installed already.
 
 ### Running the Build
 - Open a command window and change directory to your preferred base directory
@@ -47,7 +51,9 @@ they do not have it installed already.
 - `sbt compile` compiles the main source for project default version of Scala (2.13)
     - `sbt +compile` will compile for all supported versions of Scala
 - `sbt test` will compile the code and run the unit tests
-- `sbt testQuick` similar to `test` but when repeated in shell mode will only run failing tests
+- `sbt testQuick` selects tests that failed last time, have not run yet, or depend on code that was recompiled.
+- To rerun a single suite even if nothing changed, use `testOnly` in its module. For example:
+    `sbt "http-core / Test / testOnly org.apache.pekko.http.scaladsl.model.MediaTypesSpec"`
 - `sbt package` will build the jars
     - the jars will built into target dirs of the various modules
     - for the the 'http-core' module, the jar will be built to `http-core/target/scala-2.13/`

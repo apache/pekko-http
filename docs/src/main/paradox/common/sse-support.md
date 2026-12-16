@@ -36,7 +36,7 @@ after a reconnect.
 Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_]] where @apidoc[ServerSentEvent] is a
 @scala[case] class with the following read-only properties:
 
-- @scala[`data: String`]@java[`String data`] – the actual payload, may span multiple lines
+- @scala[`data: String`]@java[`String data`] – the actual payload, may span multiple lines (a line ends at CR LF, LF or CR; each is sent as LF)
 - @scala[`eventType: Option[String]`]@java[`Optional<String> type`] – optional qualifier, e.g. "added", "removed", etc.
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
 - @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds

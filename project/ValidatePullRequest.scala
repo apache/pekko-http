@@ -213,6 +213,9 @@ object ValidatePullRequest extends AutoPlugin {
     })
 
   override lazy val projectSettings = inConfig(ValidatePR)(Defaults.testTasks) ++ Seq(
+    // Defaults.testTasks resets definedTests to Defaults.detectTests, which misses JUnit Jupiter tests
+    // appended to Test / definedTests by sbt-jupiter-interface.
+    ValidatePR / definedTests := (Test / definedTests).value,
     ValidatePR / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-l", "performance"),
     ValidatePR / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-l", "long-running"),
     ValidatePR / testOptions += Tests.Argument(TestFrameworks.ScalaTest, "-l", "timing"),

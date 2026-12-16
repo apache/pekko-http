@@ -28,6 +28,12 @@ for peer-initiated streams. For streams the client initiates, it honors the peer
 [`SETTINGS_MAX_CONCURRENT_STREAMS`](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2) value. A zero peer
 limit prevents the client from starting new streams on that connection.
 
+The client may send requests before the first `SETTINGS` frame of the peer has arrived, when the peer's limit is not
+known yet. Until then it starts at most 100 concurrent streams: RFC 9113 recommends that a limit be no smaller than 100,
+so streams beyond that are the ones a server following the recommendation could refuse. Once that frame has arrived, the
+client follows the limit in it, and if the frame does not set one, the client starts any number of streams, as the RFC
+specifies.
+
 ## Create the client 
 
 The HTTP/2 builders below return connection-level flows. To reuse an HTTP/2 connection for multiple requests to the

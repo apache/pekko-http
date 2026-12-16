@@ -267,8 +267,31 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
             // The independent application sink proves that clean network EOF has propagated.
             // Keep the application publisher open until after observing the upgrade result.
             messagesIn.expectComplete()
-            response.failed.awaitResult(1.second.dilated).getMessage shouldEqual
-            "Connection closed before WebSocket upgrade completed."
+            val failure = response.failed.awaitResult(1.second.dilated)
+            failure shouldBe a[WebSocketUpgradeConnectionException]
+            failure.getMessage shouldBe "Connection closed before WebSocket upgrade completed."
+            failure.getCause shouldBe null
+          } finally {
+            messagesOut.sendComplete()
+            messagesIn.cancel()
+            netOut.cancel()
+          }
+        }
+      }
+    }
+
+    "retain the transport failure as the cause when the connection fails before the upgrade" in {
+      Utils.assertAllStagesStopped {
+        new TestSetup with ClientProbes {
+          try {
+            expectWireData(UpgradeRequestBytes)
+            messagesIn.request(1)
+            val cause = new RuntimeException("transport failure")
+            netIn.sendError(cause)
+            val failure = response.failed.awaitResult(1.second.dilated)
+            failure shouldBe a[WebSocketUpgradeConnectionException]
+            failure.getMessage shouldBe "Connection failed."
+            (failure.getCause should be).theSameInstanceAs(cause)
           } finally {
             messagesOut.sendComplete()
             messagesIn.cancel()
@@ -559,24 +582,7 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               peer.setSoTimeout(timeout.toMillis.toInt)
               val input = new BufferedInputStream(peer.getInputStream)
               val output = peer.getOutputStream
-              val headers = new StringBuilder
-              val endOfHeaders = "\r\n\r\n"
-              while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
-                val next = input.read()
-                withClue("reading the client opening handshake: ") { next should be >= 0 }
-                headers.append(next.toChar)
-              }
-              headers.endsWith(endOfHeaders) shouldBe true
-              val keyHeader = "Sec-WebSocket-Key:"
-              val key = headers.result().linesIterator
-                .find(_.regionMatches(true, 0, keyHeader, 0, keyHeader.length))
-                .map(_.drop(keyHeader.length).trim)
-                .getOrElse(fail("The client opening handshake did not contain a WebSocket key"))
-              // Construct the fixture's RFC 6455 handshake independently of the production client's validator.
-              val accept = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1")
-                .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(US_ASCII)))
-              output.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
-              s"Sec-WebSocket-Accept: $accept\r\n\r\n").getBytes(US_ASCII))
+              output.write(tcpUpgradeResponse(input).toArray)
               isValidUpgrade() shouldBe true
 
               // RFC 6455 §5.5.1: an unmasked Text("x") followed by a Close with no status; TCP may split the bytes.
@@ -1018,14 +1024,22 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
           ByteString(0xC1.toByte, payload.length.toByte) ++ payload
         }
 
+        def readMaskedPayload(lengthByte: Byte): ByteString = {
+          (lengthByte & 0x80) shouldBe 0x80
+          val length = (lengthByte & 0x7F) match {
+            case 126 => expectBytes(2).asByteBuffer.getShort() & 0xFFFF
+            case 127 => Math.toIntExact(expectBytes(8).asByteBuffer.getLong())
+            case n   => n
+          }
+          val key = expectBytes(4)
+          val payload = expectBytes(length)
+          ByteString.fromArray(payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray)
+        }
+
         def expectCompressedClientText(text: String, inflater: Inflater): Unit = {
           val header = expectBytes(2)
           header(0) shouldBe 0xC1.toByte // FIN, RSV1, text
-          (header(1) & 0x80) shouldBe 0x80
-          val key = expectBytes(4)
-          val payload = expectBytes(header(1) & 0x7F)
-          val unmasked = payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray
-          inflater.setInput(unmasked ++ Array[Byte](0, 0, -1, -1))
+          inflater.setInput((readMaskedPayload(header(1)) ++ ByteString(0, 0, -1, -1)).toArray)
           val decoded = new Array[Byte](1024)
           val count = inflater.inflate(decoded)
           ByteString.fromArray(decoded, 0, count).utf8String shouldBe text
@@ -1104,6 +1118,57 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               closeNetworkInput()
               expectNetworkClose()
             } finally cleanup()
+          }
+        }
+      }
+
+      "compress a streamed binary message before the next text message" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            val tail = Promise[ByteString]()
+            val inflater = new Inflater(true)
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+              def readMessage(first: ByteString): ByteString = {
+                val compressed = ByteString.newBuilder
+                compressed ++= readMaskedPayload(first(1))
+                var finished = (first(0) & 0x80) != 0
+                while (!finished) {
+                  val header = expectBytes(2)
+                  (header(0) & 0x7F) shouldBe 0 // Continuation, no RSV bits
+                  compressed ++= readMaskedPayload(header(1))
+                  finished = (header(0) & 0x80) != 0
+                }
+
+                // RFC 7692 §7.2.2: restore the tail once for the complete message.
+                inflater.setInput((compressed.result() ++ ByteString(0, 0, -1, -1)).toArray)
+                val decoded = new Array[Byte](16)
+                val count = inflater.inflate(decoded)
+                inflater.needsInput() shouldBe true
+                ByteString.fromArray(decoded, 0, count)
+              }
+
+              // Wait for the first frame header before making the rest of the message available.
+              val chunks = Source.single(ByteString(0, 0xFF)).concat(Source.future(tail.future))
+              messagesOut.sendNext(BinaryMessage(chunks))
+              val binary = expectBytes(2)
+              binary(0) shouldBe 0x42.toByte // Binary, RSV1, not FIN
+              tail.success(ByteString(0x80, 0x7F, 1))
+              readMessage(binary) shouldBe ByteString(0, 0xFF, 0x80, 0x7F, 1)
+
+              messagesOut.sendNext(TextMessage("next"))
+              val text = expectBytes(2)
+              (text(0) & 0x7F) shouldBe 0x41 // Text, RSV1
+              readMessage(text) shouldBe ByteString("next")
+            } finally {
+              tail.trySuccess(ByteString.empty)
+              inflater.end()
+              cleanup()
+            }
           }
         }
       }
@@ -1512,6 +1577,60 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         }
     }
 
+    val earlyHints = "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+    val processing = "HTTP/1.1 102 Processing\r\nX-Opening-Result: processing\r\n\r\n"
+    Seq(
+      "without interim responses" -> "",
+      "after Early Hints" -> earlyHints,
+      "after Processing and Early Hints" -> (processing + earlyHints)).foreach {
+      case (scenario, interim) =>
+        s"receive an ordinary WebSocket message over TCP $scenario" in Utils.assertAllStagesStopped {
+          val timeout = 3.seconds.dilated
+          val host = "127.0.0.1"
+          Using.resource(new ServerSocket) { listener =>
+            listener.bind(new InetSocketAddress(host, 0))
+            listener.setSoTimeout(timeout.toMillis.toInt)
+            val incoming = TestSubscriber.probe[Message]()
+            val handler = Flow.fromSinkAndSourceMat(Sink.fromSubscriber(incoming), Source.maybe[Message])(Keep.right)
+            val (upgrade, finish) = Http(system).singleWebSocketRequest(
+              WebSocketRequest(s"ws://$host:${listener.getLocalPort}/ws"), handler)
+            try Using.resource(listener.accept()) { peer =>
+                peer.setSoTimeout(timeout.toMillis.toInt)
+                val input = new BufferedInputStream(peer.getInputStream)
+                val output = peer.getOutputStream
+                val switchingProtocols = tcpUpgradeResponse(input, "X-Opening-Result: complete\r\n")
+                val message = WSTestUtils.frame(Protocol.Opcode.Text, ByteString("hello"), fin = true, mask = false)
+                if (interim.nonEmpty) output.write(interim.getBytes(US_ASCII))
+                output.write((switchingProtocols ++ message).toArray)
+
+                val response = upgrade.awaitResult(timeout)
+                response shouldBe a[ValidUpgrade]
+                response.response.status.intValue shouldBe 101
+                response.response.headers.filter(_.is("x-opening-result")).map(_.value) shouldBe List("complete")
+                response.response.headers.exists(_.is("link")) shouldBe false
+                incoming.requestNext().asTextMessage.asScala.toStrict(timeout).awaitResult(timeout).text shouldBe
+                "hello"
+
+                output.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = false).toArray)
+                incoming.request(1).expectComplete()
+                val _ = finish.trySuccess(None)
+                val closeHeader = input.readNBytes(2)
+                closeHeader.length shouldBe 2
+                (closeHeader(0) & 0xFF) shouldBe 0x88
+                (closeHeader(1) & 0x80) shouldBe 0x80
+                val closePayloadLength = closeHeader(1) & 0x7F
+                closePayloadLength should be <= 125
+                input.readNBytes(4 + closePayloadLength).length shouldBe 4 + closePayloadLength
+                peer.shutdownOutput()
+                input.read() shouldBe -1
+              }
+            finally {
+              val _ = finish.trySuccess(None)
+            }
+          }
+        }
+    }
+
     "manual scenario client sends first" in new EstablishedConnectionSetup with ClientProbes {
       messagesOut.sendNext(TextMessage("Message 1"))
 
@@ -1789,6 +1908,27 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       |Connection: upgrade
       |
       |""".stripMarginWithNewline("\r\n")
+  }
+
+  private def tcpUpgradeResponse(input: BufferedInputStream, finalHeaders: String = ""): ByteString = {
+    val headers = new StringBuilder
+    val endOfHeaders = "\r\n\r\n"
+    while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+      val next = input.read()
+      withClue("reading the client opening handshake: ") { next should be >= 0 }
+      headers.append(next.toChar)
+    }
+    headers.endsWith(endOfHeaders) shouldBe true
+    val keyHeader = "Sec-WebSocket-Key:"
+    val key = headers.result().linesIterator
+      .find(_.regionMatches(true, 0, keyHeader, 0, keyHeader.length))
+      .map(_.drop(keyHeader.length).trim)
+      .getOrElse(fail("The client opening handshake did not contain a WebSocket key"))
+    // Construct the fixture's RFC 6455 handshake independently of the production client's validator.
+    val accept = Base64.getEncoder.encodeToString(MessageDigest.getInstance("SHA-1")
+      .digest((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(US_ASCII)))
+    ByteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+      s"Sec-WebSocket-Accept: $accept\r\n$finalHeaders\r\n", US_ASCII)
   }
 
   private def withCompletionCloseConnection(run: CompletionCloseConnection => Unit): Unit =

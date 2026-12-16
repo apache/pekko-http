@@ -111,13 +111,31 @@ private[http] final class HttpRequestParser(
           if (byteAt(input, cursor) == CR_BYTE && byteAt(input, cursor + 1) == LF_BYTE)
             parseHeaderLines(input, cursor + 2)
           else if (byteAt(input, cursor) == LF_BYTE)
-            parseHeaderLines(input, cursor + 1)
+            if (settings.strictLineParsing) failMessageStart("Illegal line end in request line, CRLF is required")
+            else parseHeaderLines(input, cursor + 1)
           else onBadProtocol(input.drop(cursor))
         } else
           // Without HTTP pipelining it's likely that buffer is exhausted after reading one message,
           // so we check above explicitly if we are done and stop work here without running into NotEnoughDataException
           // when continuing to parse.
           continue(startNewMessage)
+
+      /**
+       * The request target is the one part of the request line that can be long. While it is incomplete, all that the
+       * next read can change is that the target ends or becomes too long, so it is not read again before that.
+       */
+      override protected def continueStartLine(input: ByteString, offset: Int): StateResult = {
+        val methodEnd = input.indexOf(SPACE_BYTE, offset)
+        if (methodEnd > offset && !endsRequestTarget(input, methodEnd + 1))
+          continueUnless(input, offset)((length, _, more) =>
+            length + more.length <= maxUriLength && !endsRequestTarget(more, 0))(startNewMessage)
+        else super.continueStartLine(input, offset)
+      }
+
+      /** Whether a character that ends the request target is in `input`, at `from` or after it */
+      @tailrec private def endsRequestTarget(input: ByteString, from: Int): Boolean =
+        from < input.length &&
+        (CharacterClasses.WSPCRLF(byteChar(input, from)) || endsRequestTarget(input, from + 1))
 
       def parseMethod(input: ByteString, cursor: Int): Int = {
         @tailrec def parseCustomMethod(ix: Int = 0, sb: JStringBuilder = new JStringBuilder(16)): Int =
@@ -211,7 +229,11 @@ private[http] final class HttpRequestParser(
           clh: Option[`Content-Length`], cth: Option[`Content-Type`], isChunked: Boolean,
           expect100continue: Boolean, hostHeaderPresent: Boolean, closeAfterResponseCompletion: Boolean,
           sslSession: SSLSession): StateResult =
-        if (hostHeaderPresent || protocol == HttpProtocols.`HTTP/1.0`) {
+        if (!hostHeaderPresent && protocol != HttpProtocols.`HTTP/1.0`)
+          failMessageStart("Request is missing required `Host` header")
+        else if (method == HttpMethods.QUERY && cth.forall(_.contentType == ContentTypes.NoContentType))
+          failMessageStart("QUERY request requires a valid Content-Type header")
+        else {
           // RFC 9110 section 10.1.1: ignore the expectation on HTTP/1.0, without dropping the parsed header.
           val continueExpectationActive = expect100continue && protocol == HttpProtocols.`HTTP/1.1`
 
@@ -252,6 +274,7 @@ private[http] final class HttpRequestParser(
                   continueExpectationActive, closeAfterResponseCompletion)
               }
 
+            requestStart.rawRequestTarget = Some(uriBytes)
             emit(requestStart)
           }
 
@@ -263,14 +286,14 @@ private[http] final class HttpRequestParser(
             if (contentLength == 0) {
               emitRequestStart(emptyEntity(cth))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNewMessage(input, bodyStart)
+              startNextMessage(input, bodyStart)
             } else if (!method.isEntityAccepted) {
               failMessageStart(UnprocessableContent, s"${method.name} requests must not have an entity")
             } else if (contentLength <= input.size - bodyStart) {
               val cl = contentLength.toInt
               emitRequestStart(strictEntity(cth, input, bodyStart, cl))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNewMessage(input, bodyStart + cl)
+              startNextMessage(input, bodyStart + cl)
             } else {
               emitRequestStart(defaultEntity(cth, contentLength))
               parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)
@@ -285,7 +308,7 @@ private[http] final class HttpRequestParser(
               } else failMessageStart("A chunked request must not contain a Content-Length header")
             }
           }
-        } else failMessageStart("Request is missing required `Host` header")
+        }
 
       override protected def illegalRequestContext: IllegalRequestContext =
         IllegalRequestContext(

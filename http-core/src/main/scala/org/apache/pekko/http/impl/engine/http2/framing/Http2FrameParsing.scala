@@ -26,7 +26,7 @@ import pekko.stream.Attributes
 import pekko.stream.impl.io.ByteStringParser
 import pekko.stream.impl.io.ByteStringParser.ByteReader
 import pekko.stream.stage.GraphStageLogic
-import pekko.util.OptionVal
+import pekko.util.{ ByteString, OptionVal }
 
 /** INTERNAL API */
 @InternalApi
@@ -50,13 +50,31 @@ private[http] object Http2FrameParsing {
     readSettings(Nil)
   }
 
+  /**
+   * What is left of a HEADERS or PUSH_PROMISE payload once its fixed fields were read: the field block fragment,
+   * followed by `paddingLength` octets of padding.
+   *
+   * RFC 9113, sections 6.2 and 6.6: padding that exceeds the size remaining for the field block fragment is a
+   * connection error of type PROTOCOL_ERROR. Without the check the fragment length would be negative, which reads as
+   * an empty fragment and silently drops the frame's content.
+   */
+  private def fieldBlockFragment(payload: ByteReader, paddingLength: Int, frameName: String): ByteString = {
+    val fragmentLength = payload.remainingSize - paddingLength
+    if (fragmentLength < 0)
+      throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR,
+        s"HTTP/2 $frameName padding exceeds the frame payload")
+    payload.take(fragmentLength)
+  }
+
   def parseFrame(
       tpe: FrameType, flags: ByteFlag, streamId: Int, payload: ByteReader, log: LoggingAdapter): FrameEvent = {
     // TODO: add @switch? seems non-trivial for now
     tpe match {
       case FrameType.GOAWAY =>
         Http2Compliance.requireZeroStreamId(streamId)
-        GoAwayFrame(payload.readIntBE(), ErrorCode.byId(payload.readIntBE()), payload.takeAll())
+        // RFC 9113 section 6.8: Last-Stream-ID is 31 bits, preceded by a reserved bit that is ignored on receipt.
+        val lastStreamId = payload.readIntBE() & 0x7FFFFFFF
+        GoAwayFrame(lastStreamId, ErrorCode.byId(payload.readIntBE()), payload.takeAll())
 
       case FrameType.HEADERS =>
         val pad = Flags.PADDED.isSet(flags)
@@ -80,7 +98,8 @@ private[http] object Http2FrameParsing {
           } else
             None
 
-        HeadersFrame(streamId, endStream, endHeaders, payload.take(payload.remainingSize - paddingLength), priorityInfo)
+        HeadersFrame(streamId, endStream, endHeaders, fieldBlockFragment(payload, paddingLength, "HEADERS"),
+          priorityInfo)
 
       case FrameType.DATA =>
         val endStream = Flags.END_STREAM.isSet(flags)
@@ -112,7 +131,10 @@ private[http] object Http2FrameParsing {
         }
 
       case FrameType.WINDOW_UPDATE =>
-        // TODO: check frame size
+        // RFC 9113, section 6.9: a WINDOW_UPDATE frame with a length other than 4 octets is a connection error of
+        // type FRAME_SIZE_ERROR. Checked before the increment is looked at, so that what follows the first 4 octets
+        // of an overlong frame is not silently dropped.
+        Http2Compliance.requireFrameSize(payload.remainingSize, 4)
         // TODO: check flags
         val increment = payload.readIntBE()
         Http2Compliance.requirePositiveWindowUpdateIncrement(streamId, increment)
@@ -155,7 +177,8 @@ private[http] object Http2FrameParsing {
 
         val promisedStreamId = payload.readIntBE()
 
-        PushPromiseFrame(streamId, endHeaders, promisedStreamId, payload.take(payload.remainingSize - paddingLength))
+        PushPromiseFrame(streamId, endHeaders, promisedStreamId,
+          fieldBlockFragment(payload, paddingLength, "PUSH_PROMISE"))
 
       case tpe => // TODO: remove once all stream types are defined
         UnknownFrameEvent(tpe, flags, streamId, payload.remainingData)

@@ -101,8 +101,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
   // ******************************************************************************************
 
+  // Do not extend freshness when DateTime cannot represent the leap second (RFC 9111 §4.2).
   def `expires-date`: Rule1[DateTime] = rule {
-    (`HTTP-date` | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
+    (parseHttpDate(PreviousSecond) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
   // ******************************************************************************************
@@ -361,7 +362,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `cookie-expires-date`: Rule1[DateTime] = rule {
     (`cookie-IMF-fixdate` | `cookie-asctime-date` |
     `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) |
-    zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
+    cookieImfDate(true) | cookieAsctimeDate(true) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
   def `cookie-time-of-day` = rule { (digit2 | digit) ~ ':' ~ (digit2 | digit) ~ ':' ~ (digit2 | digit) }
@@ -383,28 +384,47 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     ignoreCase("dec") ~ optional(ignoreCase("ember")) ~ push(12)
   }
 
+  // RFC 6265 §5.1.1 identifies the month by the first three letters. Try an additional
+  // non-delimiter suffix only after existing date forms fail so their error handling stays intact.
+  private def cookieMonthSuffix(extended: Boolean): Rule0 =
+    if (extended) rule { oneOrMore(ALPHANUM | ':' | `obs-text`) } else rule { MATCH }
+
+  // Check the suffix form is complete before running calendar and weekday validation.
+  // Once recognized, it reports validation errors just like the ordinary spelling.
+  private def cookieExpiryBoundary(extended: Boolean): Rule0 =
+    if (extended) rule { &(OWS ~ (anyOf(";") | EOI)) } else rule { MATCH }
+
   // Keep cookie-date1/2/3 in sync with date1/2/3 above, including the two-digit year mapping.
   // Only the month rule differs.
-  private def `cookie-date1` = rule { day ~ `date-sep` ~ `cookie-month` ~ `date-sep` ~ year }
-
-  private def `cookie-date2` = rule {
-    day ~ '-' ~ `cookie-month` ~ '-' ~ (digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900))
+  private def `cookie-date1`(extended: Boolean) = rule {
+    day ~ `date-sep` ~ `cookie-month` ~ cookieMonthSuffix(extended) ~ `date-sep` ~ year
   }
 
-  private def `cookie-date3` = rule { `cookie-month` ~ ' ' ~ (digit2 | ' ' ~ digit) }
+  private def `cookie-date2`(extended: Boolean) = rule {
+    day ~ '-' ~ `cookie-month` ~ cookieMonthSuffix(extended) ~ '-' ~
+    (digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900))
+  }
+
+  private def `cookie-date3`(extended: Boolean) =
+    rule { `cookie-month` ~ cookieMonthSuffix(extended) ~ ' ' ~ (digit2 | ' ' ~ digit) }
 
   // Copy of `IMF-fixdate` with cookie-specific month names, time width and the `-0000` zone.
-  def `cookie-IMF-fixdate` = rule {
+  def `cookie-IMF-fixdate`: Rule1[DateTime] = cookieImfDate(false)
+
+  private def cookieImfDate(extended: Boolean) = rule {
     (`day-name-l` | `day-name`) ~ ", " ~
-    (`cookie-date1` | `cookie-date2`) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
-    ("GMT" | "UTC" | "-0000") ~> {
+    (`cookie-date1`(extended) | `cookie-date2`(extended)) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
+    ("GMT" | "UTC" | "-0000") ~ cookieExpiryBoundary(extended) ~> {
       (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
 
   // Like `parseAsctimeDate`, but with cookie-specific month names, time width and an optional ` -0000` zone.
-  def `cookie-asctime-date` = rule {
-    `day-name` ~ ' ' ~ `cookie-date3` ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~ optional(" -0000") ~> {
+  def `cookie-asctime-date`: Rule1[DateTime] = cookieAsctimeDate(false)
+
+  private def cookieAsctimeDate(extended: Boolean) = rule {
+    `day-name` ~ ' ' ~ `cookie-date3`(extended) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~
+    optional(" -0000") ~ cookieExpiryBoundary(extended) ~> {
       (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
@@ -592,8 +612,10 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def ws(c: Char) = rule { c ~ OWS }
   def ws(s: String) = rule { s ~ OWS }
 
-  // parses a potentially long series of digits and extracts its Long value capping at Int.MaxValue in case of overflows
+  // RFC 9111 §1.2.2: leading zeros do not count toward the magnitude of a delta-seconds value.
+  // Skip them without copying, but leave one digit for the bounded capture when the value is zero.
   def longNumberCappedAtIntMaxValue = rule {
+    zeroOrMore('0' ~ &(DIGIT)) ~
     capture((1 to 11).times(DIGIT)) ~> (s => math.min(s.toLong, Int.MaxValue)) ~ zeroOrMore(DIGIT) ~ OWS
   }
 

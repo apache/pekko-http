@@ -15,11 +15,11 @@ package org.apache.pekko.http.impl.engine.http2.hpack
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.http.impl.engine.http2.RequestParsing
 import pekko.http.impl.engine.http2.RequestParsing.parseError
+import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model.HttpHeader.ParsingResult
-import model.{ HttpHeader, HttpMethod, HttpMethods, IllegalUriException, ParsingException, StatusCode, Uri }
+import model.{ HttpHeader, HttpMethod, HttpMethods, IllegalUriException, ParsingException, Uri }
 import pekko.http.scaladsl.settings.ParserSettings
 
 @InternalApi
@@ -33,23 +33,44 @@ private[pekko] object Http2HeaderParsing {
   }
 
   object Scheme extends HeaderParser[String](":scheme") {
-    // validated here, like ':path' and ':authority', so that a malformed value fails only its own stream: left to
-    // `Uri.apply` in RequestParsing, the IllegalUriException escapes the request parsing stage and with it the
-    // whole connection fails. An empty value is let through, since Pekko HTTP clients before #1342 sent one for a
-    // request with a relative URI.
+    // Validate scheme syntax during decompression, as with ':path' and ':authority'.
+    // RequestParsing separately validates the assembled request URI against the HttpRequest model.
+    // Allow an empty scheme for compatibility with Pekko HTTP clients before #1342, which sent one
+    // for a request with a relative URI.
     override def parse(name: String, value: String, parserSettings: ParserSettings): String =
       try Uri.normalizeScheme(value)
       catch {
         case IllegalUriException(info) => throw new ParsingException(info)
       }
   }
+  private[http2] case object UnregisteredMethod
+
   object Method extends HeaderParser[HttpMethod](":method") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): HttpMethod =
+      lookup(value, parserSettings).getOrElse(unknownMethod(value))
+
+    private[http2] def parseRequestMethod(value: String, parserSettings: ParserSettings): AnyRef =
+      lookup(value, parserSettings) match {
+        case Some(method)                                                       => method
+        case None if value.nonEmpty && CharacterClasses.tchar.matchesAll(value) => UnregisteredMethod
+        case None                                                               => unknownMethod(value)
+      }
+
+    private def lookup(value: String, parserSettings: ParserSettings): Option[HttpMethod] =
       HttpMethods.getForKey(value)
         .orElse(parserSettings.customMethods(value))
-        .getOrElse(RequestParsing.parseError(s"Unknown HTTP method: '$value'", ":method"))
+
+    private def unknownMethod(value: String): Nothing =
+      parseError(s"Unknown HTTP method: '$value'", ":method")
   }
   object PathAndQuery extends HeaderParser[(Uri.Path, Option[String])](":path") {
+
+    /**
+     * Takes the place of the parsed value of a `:path` that is longer than `max-uri-length`. Such a value is not
+     * parsed at all, `RequestParsing` refuses the request when it finds this instance (compared by reference).
+     */
+    val TooLong: (Uri.Path, Option[String]) = (Uri.Path.Empty, None)
+
     override def parse(name: String, value: String, parserSettings: ParserSettings): (Uri.Path, Option[String]) =
       try {
         Uri.parseHttp2PathPseudoHeader(value, mode = parserSettings.uriParsingMode)
@@ -65,10 +86,8 @@ private[pekko] object Http2HeaderParsing {
         case IllegalUriException(info) => throw new ParsingException(info)
       }
   }
-  object Status extends HeaderParser[StatusCode](":status") {
-    override def parse(name: String, value: String, parserSettings: ParserSettings): StatusCode =
-      value.toInt
-  }
+  // Keep the original digits for shared stream classification and response resolution.
+  object Status extends Verbatim(":status")
   object ContentType extends HeaderParser[model.ContentType]("content-type") {
     override def parse(name: String, value: String, parserSettings: ParserSettings): model.ContentType =
       model.ContentType.parse(value) match {

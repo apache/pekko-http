@@ -21,6 +21,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
+import pekko.http.impl.engine.http2.hpack.HeaderCompression
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Host, `Raw-Request-URI` }
@@ -273,6 +274,15 @@ private[http2] object HttpMessageRendering {
             case x: `User-Agent` if !isServer =>
               addHeader(x)
               peerIdSeen = true
+
+            case raw: RawHeader if !isServer && !isTrailer && raw.is("user-agent") =>
+              // Match HTTP/1.1 raw User-Agent overrides while enforcing RFC 9113 §8.2.1 field-value validity.
+              val value = raw.value
+              if (!HeaderCompression.hasIllegalChar(value) &&
+                !HeaderCompression.hasSurroundingWhitespace(value)) {
+                addHeader(raw)
+                peerIdSeen = true
+              } else suppressionWarning(raw, "illegal RawHeader")
 
             case x: Date if isServer =>
               addHeader(x)

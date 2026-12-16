@@ -216,7 +216,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
 
         val entity = request.data.toOption.getOrElse(fail("Expected a streamed request entity"))
         entity.runWith(TestSink[Any]()).cancel()
-        outgoingFrames.expectNext() shouldBe RstStreamFrame(streamId, ErrorCode.CANCEL)
+        // the stream is kept for the response, so it is not reset here
         outgoingFrames.expectNext() shouldBe WindowUpdateFrame(Http2Protocol.NoStreamId, body.size)
 
         val afterCancel = ByteString("after!!!")

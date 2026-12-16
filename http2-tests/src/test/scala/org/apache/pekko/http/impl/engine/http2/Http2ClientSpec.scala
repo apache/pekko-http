@@ -76,6 +76,7 @@ import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit.EventFilter
 import pekko.testkit.TestDuration
+import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
 import org.scalatest.concurrent.Eventually
@@ -138,7 +139,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
     }
 
     for {
-      interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103))
+      interimStatuses <- Seq(Seq.empty[Int], Seq(103), Seq(102, 103), Seq(103, 103), Seq(103, 199))
       finalBody <- Seq(ByteString.empty, ByteString("final response"))
     } {
       s"retain the final response after ordinary interim statuses ${interimStatuses.mkString(",")} with ${finalBody.length} bytes" in
@@ -318,6 +319,52 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "200")))
             user.expectResponse().status shouldBe StatusCodes.OK
           })
+      }
+
+      "reset the stream when padding-only DATA after 204 exceeds the stream window".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          private def initialWindow = Http2Protocol.InitialWindowSize
+          // A small stream target keeps discarded padding from refilling the stream window before it runs out.
+          // The connection target is refilled once, on the first frame, and then stays above its threshold.
+          override def settings: ClientConnectionSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(2 * initialWindow + 2)
+              .withIncomingStreamLevelBufferSize(64)
+              // padding-only DATA frames count as empty DATA for the throttle
+              .withFrameTypeThrottleFrameTypes(Set.empty))
+
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "204")))
+          user.expectResponse().status shouldBe StatusCodes.NoContent
+
+          // Each frame is a Pad Length field of 255 plus 255 octets of padding: 256 octets of flow-controlled data.
+          val paddingOnly = ByteString(255) ++ ByteString(new Array[Byte](255))
+          val framesInStreamWindow = initialWindow / 256
+          (1 to framesInStreamWindow).foreach { _ =>
+            network.sendFrame(FrameType.DATA, Flags.PADDED, 1, paddingOnly)
+          }
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(0, initialWindow + 2 + 256)
+
+          // Only initialWindow % 256 octets of stream window are left.
+          network.sendFrame(FrameType.DATA, Flags.PADDED, 1, paddingOnly)
+          network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
+        })
+
+      "use the registered status and its content-free semantics before stream end".inAssertAllStagesStopped {
+        val custom = StatusCodes.custom(299, "Custom final status", "", isSuccess = false, allowsEntity = false)
+        new TestSetup with NetProbes {
+          override def settings: ClientConnectionSettings = {
+            val base = super.settings
+            base.withParserSettings(base.parserSettings.withCustomStatusCodes(custom))
+          }
+          user.emitRequest(Get("https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "299")))
+          val response = user.expectResponse()
+          response.status shouldBe theSameInstanceAs(custom)
+          response.entity shouldBe HttpEntity.Empty
+          network.sendDATA(1, endStream = true, ByteString.empty)
+        }
       }
 
       for (status <- Seq(StatusCodes.NoContent, StatusCodes.ResetContent, StatusCodes.NotModified);
@@ -564,6 +611,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         val (_, error) = network.expectGOAWAY(1)
         error should ===(ErrorCode.COMPRESSION_ERROR)
+        network.toNet.expectComplete()
 
         // TODO we'd expect an error response here I think? We don't get any reply though...
       })
@@ -587,6 +635,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
           val (_, errorCode) = network.expectGOAWAY(3)
           errorCode should ===(ErrorCode.COMPRESSION_ERROR)
+          network.toNet.expectComplete()
         })
 
       "GOAWAY when the response has headers mid stream".inAssertAllStagesStopped(new TestSetup with NetProbes {
@@ -610,7 +659,35 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         val goAwayFrame = network.expect[GoAwayFrame]()
         goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
         goAwayFrame.debug.utf8String should ===("Got unexpected mid-stream HEADERS frame")
+        network.toNet.expectComplete()
       })
+
+      "GOAWAY when a connection error closes the last stream after the request source has completed"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          val streamId = 0x1
+          user.emitRequest(Get("/"))
+          network.expectDecodedHEADERS(streamId, endStream = true)
+          user.requestOut.sendComplete()
+
+          network.sendHEADERS(streamId, endStream = false,
+            Seq(
+              RawHeader(":status", "200"),
+              RawHeader("content-type", "application/octet-stream")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+
+          // The error closes the only stream, with no more requests to come. That must not complete the connection
+          // normally: the peer still has to get the GOAWAY, and the response entity has to fail.
+          // No connection credit has been granted beyond the initial window yet.
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(FrameType.DATA, ByteFlag.Zero, streamId,
+            ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 1)))
+
+          val goAwayFrame = network.expect[GoAwayFrame]()
+          goAwayFrame.errorCode should ===(ErrorCode.FLOW_CONTROL_ERROR)
+          goAwayFrame.debug.utf8String should ===("Received more data than connection-level window would allow")
+          network.toNet.expectComplete()
+          entityDataIn.expectError()
+        })
 
       "Three consecutive GET requests".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         import headers.`Cache-Control`
@@ -648,7 +725,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
         val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
-        val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+        // Unbinding the listener does not wait for either half of the accepted peer.
+        val peerInputDone = Promise[pekko.Done]()
+        val peerOutputDone = Promise[pekko.Done]()
+        val peer = Flow.fromSinkAndSource(
+          Flow[ByteString].watchTermination((_, done) => peerInputDone.completeWith(done)).to(network.sink),
+          Source.fromPublisher(network.fromNet).watchTermination((_, done) => peerOutputDone.completeWith(done)))
         val requestOut = TestPublisher.probe[HttpRequest]()
         val responseIn = TestSubscriber.probe[HttpResponse]()
         val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).futureValue
@@ -711,6 +793,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             finally binding.unbind().futureValue
           }
         }
+        peerInputDone.future.futureValue shouldBe pekko.Done
+        peerOutputDone.future.futureValue shouldBe pekko.Done
       }
 
       "accept response with one HEADERS and one CONTINUATION frame".inAssertAllStagesStopped(
@@ -954,7 +1038,13 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           entityDataIn.cancel()
           network.expectRST_STREAM(TheStreamId)
 
-          network.sendDATA(TheStreamId, endStream = false, ByteString("test"))
+          val data = ByteString("test")
+          network.sendDATA(TheStreamId, endStream = false, data)
+
+          // DATA already in flight does not reopen the stream, but still consumes connection credit.
+          val returnedCredit =
+            settings.http2Settings.incomingConnectionLevelBufferSize - Http2Protocol.InitialWindowSize + data.length
+          network.expect[WindowUpdateFrame]() shouldBe WindowUpdateFrame(Http2Protocol.NoStreamId, returnedCredit)
 
           connectionShouldStillBeUsable()
         })
@@ -1027,7 +1117,115 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         chunksIn.expectComplete()
       })
-      "fail entity stream if advertised content-length doesn't match" in pending
+      abstract class WaitingForResponseDataWithContentLength extends WaitingForResponse {
+        network.sendHEADERS(TheStreamId, endStream = false,
+          Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+        val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+        network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+        entityDataIn.expectBytes(ByteString("abc"))
+        network.pollForWindowUpdates(10.millis)
+
+        def expectMismatch(): Unit =
+          entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+      }
+      "fail entity stream and reset the stream if more DATA arrives than the content-length announces"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("defg"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          expectMismatch()
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if DATA ends before the content-length is reached"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendDATA(TheStreamId, endStream = true, ByteString("de"))
+          expectMismatch()
+          // the stream is closed on both sides, so the next frame is the next request and not an RST_STREAM
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if trailing headers end it before the content-length is reached"
+        .inAssertAllStagesStopped(new WaitingForResponseDataWithContentLength {
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
+          expectMismatch()
+          connectionShouldStillBeUsable()
+        })
+      "fail entity stream if HEADERS end the response although its content-length announces content"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = true,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          val entityDataIn = ByteStringSinkProbe(response.entity.dataBytes)
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+          connectionShouldStillBeUsable()
+        })
+      for (status <- Seq("100", "103"))
+        s"fail the connection if an informational $status response with a content-length ends the stream"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = true,
+              Seq(RawHeader(":status", status), RawHeader("content-length", "6")))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
+      "reset the stream if DATA follows a response with content-length 0"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = false,
+            Seq(RawHeader(":status", "200"), RawHeader("content-length", "0")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.OK
+          // the empty entity is complete as announced, so only the stream is reset
+          response.entity shouldBe HttpEntity.Empty
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+      "give an empty entity to a 304 response whose HEADERS end the stream with a content-length"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          network.sendHEADERS(TheStreamId, endStream = true,
+            Seq(RawHeader(":status", "304"), RawHeader("content-length", "6")))
+          val response = user.expectResponse()
+          response.status shouldBe StatusCodes.NotModified
+          response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          connectionShouldStillBeUsable()
+        })
+      for (endInHeaders <- Seq(true, false))
+        s"stop the upload if a response ended by ${if (endInHeaders) "HEADERS" else "DATA"} misses its content-length"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            val upload = TestPublisher.probe[ByteString]()
+            user.emitRequest(Post("https://www.example.com/",
+              HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = endInHeaders,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+            if (!endInHeaders) network.sendDATA(1, endStream = true, ByteString.empty)
+            network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+            upload.expectCancellation()
+            entityDataIn.ensureSubscription()
+            entityDataIn.expectError().getMessage should include("response content does not match its content-length")
+          })
+      for (endStream <- Seq(true, false))
+        s"not expect the content a response to HEAD describes (END_STREAM in HEADERS = $endStream)"
+          .inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendHEADERS(1, endStream = endStream,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", "6")))
+            val response = user.expectResponse()
+            if (!endStream) {
+              network.sendDATA(1, endStream = true, ByteString.empty)
+              network.pollForWindowUpdates(10.millis)
+            }
+            response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+            connectionShouldStillBeUsable()
+          })
+      for (length <- Seq("+6", "-6", "six", "9223372036854775808"))
+        s"reject a response with the invalid content-length '$length'"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = false,
+              Seq(RawHeader(":status", "200"), RawHeader("content-length", length)))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
     }
 
     "support streaming for sending request entity data" should {
@@ -1112,19 +1310,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendDATA(TheStreamId, endStream = false, ByteString("surprise!"))
 
         entityDataOut.expectCancellation()
-        network.expectGOAWAY(otherRequestStreamId)
+        val (_, errorCode) = network.expectGOAWAY(otherRequestStreamId)
+        errorCode should ===(ErrorCode.PROTOCOL_ERROR)
 
-        // make sure the demuxer also moved back from WaitingForConnectionWindow to Idle
-        network.sendWINDOW_UPDATE(0, 10000)
-        network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
-
-        // TODO the client stack should not accept new connections anymore
-        // TODO what to do with requests that are already in the queue at this point?
-        // user.requestOut.expectCancellation()
-
-        // Check finishing old requests is still allowed
-        network.sendHEADERS(otherRequestStreamId, true, Seq(RawHeader(":status", "200")))
-        user.expectResponse()
+        // a connection error closes the connection (RFC 9113, section 5.4.1), so the other request fails as well
+        network.toNet.expectComplete()
+        user.responseIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
       })
 
       abstract class StreamingRequestSent extends TestSetup {
@@ -1375,6 +1566,50 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 11
           network.expect[HeadersFrame]().streamId shouldBe 13
         })
+      abstract class RequestsBeforeServerSettings extends TestSetupWithoutHandshake with NetProbes {
+        network.toNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+
+        // one more than the client may send, this emit succeeds but is buffered
+        (1 to 101).foreach(_ => user.emitRequest(HttpRequest(uri = "https://www.example.com/")))
+        (1 to 100).foreach(n => network.expect[HeadersFrame]().streamId shouldBe 2 * n - 1)
+        network.expectNoBytes(100.millis)
+
+        def respondTo(streamId: Int): Unit = {
+          network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          user.expectResponse().status shouldBe StatusCodes.OK
+        }
+      }
+      "open at most 100 streams before the SETTINGS of the server, and any number after SETTINGS without a limit"
+        .inAssertAllStagesStopped(new RequestsBeforeServerSettings {
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSettingsAck()
+          network.expect[HeadersFrame]().streamId shouldBe 201
+          (102 to 150).foreach { n =>
+            user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+            network.expect[HeadersFrame]().streamId shouldBe 2 * n - 1
+          }
+
+          // later SETTINGS that do not mention the limit do not change it
+          network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 151)
+          network.expectSettingsAck()
+          network.sendFrame(SettingsFrame(Nil))
+          network.expectSettingsAck()
+          user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 301
+          user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
+          network.expectNoBytes(100.millis)
+        })
+      "apply the limit in the SETTINGS of the server to the streams opened before they arrived"
+        .inAssertAllStagesStopped(new RequestsBeforeServerSettings {
+          network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 99)
+          network.expectSettingsAck()
+          respondTo(1)
+          // 99 streams are open
+          network.expectNoBytes(100.millis)
+          respondTo(3)
+          network.expect[HeadersFrame]().streamId shouldBe 201
+        })
       def withPendingRequestAtZero(request: HttpRequest)(
           verify: (NetworkSide, TestSubscriber.Probe[HttpResponse]) => Unit): Unit = {
         val frames = Http2FrameProbe()
@@ -1551,6 +1786,91 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             throw cause
         }
       }
+      "admit one queued request per successive increase of the peer stream limit over TCP" in
+      StreamTestKit.assertAllStagesStopped {
+        val caller = AttributeKey[SimpleRequestResponseAttribute[String]]("peer-stream-limit-caller")
+        val requests = List((1, 1, "/request-1"), (2, 3, "/request-2"), (3, 5, "/request-3")).map {
+          case (limit, streamId, path) =>
+            (limit, streamId, Get(path).addAttribute(caller, SimpleRequestResponseAttribute(path)))
+        }
+        val allOffered = Promise[Unit]()
+        val admitted = requests.map { case (_, _, request) => request -> Promise[Unit]() }.toMap
+        val requestOut = TestPublisher.probe[HttpRequest]()
+        val responseIn = TestSubscriber.probe[HttpResponse]()
+        val frames = Http2FrameProbe()
+        val peer = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+        val peerFlow = Flow.fromSinkAndSource(peer.sink, Source.fromPublisher(peer.fromNet))
+        val binding = Tcp(system).bindAndHandle(peerFlow, "127.0.0.1", 0).futureValue
+
+        val maxConcurrentStreams = SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS
+
+        try {
+          val address = binding.localAddress
+          val client = Http().connectionTo(address.getHostString).toPort(address.getPort).http2WithPriorKnowledge()
+          val connection = Source.fromPublisher(requestOut)
+            .map { request =>
+              if (request == requests.last._3) allOffered.success(())
+              request
+            }
+            .buffer(requests.size, OverflowStrategy.backpressure)
+            .map { request =>
+              admitted(request).success(())
+              request
+            }
+            .viaMat(client)(Keep.right)
+            .toMat(Sink.fromSubscriber(responseIn))(Keep.left)
+            .run()
+          val remote = connection.futureValue.remoteAddress
+          remote.getHostString shouldBe address.getHostString
+          remote.getPort shouldBe address.getPort
+
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.sendSETTING(maxConcurrentStreams, 1)
+          peer.sendFrame(SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          requests.foreach { case (_, _, request) => requestOut.sendNext(request) }
+          allOffered.future.futureValue(Timeout(remainingOrDefault), Interval(10.millis))
+
+          for ((limit, streamId, request) <- requests) {
+            if (limit > 1) {
+              peer.sendSETTING(maxConcurrentStreams, limit)
+              // Pekko puts the ACK on the wire before the HEADERS newly enabled by this update.
+              peer.expectSettingsAck()
+            }
+            val fields = peer.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+            (fields should contain).allOf(":method" -> "GET", ":path" -> request.uri.path.toString)
+
+            // This update changes nothing. Its ACK is a checkpoint for the local request-admission probes.
+            peer.sendFrame(SettingsFrame(Nil))
+            peer.expectSettingsAck()
+            requests.foreach { case (requiredLimit, _, candidate) =>
+              admitted(candidate).isCompleted shouldBe (requiredLimit <= limit)
+            }
+          }
+
+          // All three request halves have ended, but no response has closed an occupied slot yet.
+          for ((_, streamId, request) <- requests.reverse) {
+            peer.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+            val response = responseIn.requestNext()
+            response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            response.status shouldBe StatusCodes.OK
+            response.attribute(caller) shouldBe Some(SimpleRequestResponseAttribute(request.uri.path.toString))
+            response.entity.isKnownEmpty shouldBe true
+          }
+          requestOut.sendComplete()
+          responseIn.expectComplete()
+          peer.fromNet.sendComplete()
+          peer.plainDataProbe.expectComplete()
+        } finally {
+          try responseIn.cancel()
+          finally {
+            try peer.plainDataProbe.cancel()
+            finally binding.unbind().futureValue
+          }
+        }
+      }
       "decreasing SETTINGS_MAX_CONCURRENT_STREAMS should keep backpressure outgoing streams until limit is respected".inAssertAllStagesStopped(
         new TestSetup(
           Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 3)) with NetProbes {
@@ -1722,6 +2042,193 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         chunks(0) should be(Chunk("asdf"))
         chunks(1) should be(LastChunk(extension = "", List(RawHeader("grpc-status", "0"))))
       })
+
+      case class UploadStopCase(
+          action: String,
+          cancelUnread: Boolean = false,
+          closePeerFirst: Boolean = false,
+          trailer: Option[RawHeader] = None,
+          finishUploadFirst: Boolean = false)
+      Seq(
+        UploadStopCase("read the complete response"),
+        UploadStopCase("cancel the unread response", cancelUnread = true),
+        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response with trailing fields",
+          trailer = Some(RawHeader("x-upload-result", "complete"))),
+        UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
+        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
+          s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
+            val frames = Http2FrameProbe()
+            val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
+            val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+            val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0, halfClose = true).futureValue
+            val requests = TestPublisher.probe[HttpRequest]()
+            val responses = TestSubscriber.probe[HttpResponse]()
+            val upload = TestPublisher.probe[ByteString]()
+            val window = Http2Protocol.InitialWindowSize
+            // Keep more than one chunk in the demux even if the cancelling subscription prefetches a chunk.
+            val chunkSize = if (cancelUnread) 1024 else window
+            val defaults = ClientConnectionSettings(system)
+            val settings = defaults.withHttp2Settings(defaults.http2Settings
+              .withIncomingConnectionLevelBufferSize(window)
+              .withIncomingStreamLevelBufferSize(window)
+              .withRequestEntityChunkSize(chunkSize)
+              .withCompletionTimeout(5.seconds))
+            val address = binding.localAddress
+            val authority = s"${address.getHostString}:${address.getPort}"
+            val client = Http().connectionTo(address.getHostString)
+              .toPort(address.getPort)
+              .withClientConnectionSettings(settings)
+              .http2WithPriorKnowledge()
+            val connection = Source.fromPublisher(requests)
+              .viaMat(client)(Keep.right)
+              .toMat(Sink.fromSubscriber(responses))(Keep.left)
+              .run()
+
+            var peerStarted = false
+            var peerWriteFinished = false
+            def finishPeerWrite(): Unit = {
+              network.fromNet.sendComplete()
+              peerWriteFinished = true
+            }
+
+            try {
+              val remote = connection.futureValue.remoteAddress
+              remote.getHostString shouldBe address.getHostString
+              remote.getPort shouldBe address.getPort
+              network.expectBytes(Http2Protocol.ClientConnectionPreface)
+              network.expectSETTINGS()
+              peerStarted = true
+              network.sendSETTING(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)
+              network.sendFrame(SettingsAckFrame(Nil))
+              network.expectSettingsAck()
+
+              val uploadId = 1
+              val requestEntity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+              requests.sendNext(Post("/upload", requestEntity))
+              val uploadFields = network.decodeHeaders(network.expectHeaderBlock(uploadId, endStream = false)).toMap
+              (uploadFields should contain).allOf(
+                ":method" -> "POST", ":scheme" -> "http", ":authority" -> authority, ":path" -> "/upload")
+              upload.expectRequest()
+              val uploadPrefix = ByteString("upload started")
+              upload.sendNext(uploadPrefix)
+              var sent = ByteString.empty
+              network.within(5.seconds) {
+                while (sent.size < uploadPrefix.size) {
+                  val (end, bytes) = network.expectDATAFrame(uploadId)
+                  end shouldBe false
+                  sent ++= bytes
+                }
+              }
+              sent shouldBe uploadPrefix
+
+              // This response does not depend on the remainder of the upload. Keep its entity unmaterialized
+              // until we see the peer's RFC 9113 section 8.1 upload stop take effect.
+              val initialHeaders = Seq(RawHeader(":status", "200")) ++
+                trailer.map(field => RawHeader("trailer", field.name))
+              network.sendHEADERS(uploadId, endStream = false, initialHeaders)
+              val response = responses.requestNext()
+              response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+              response.status shouldBe StatusCodes.OK
+              val parts = Vector('a', 'b', 'c').map(c => ByteString(Array.fill(12 * 1024)(c.toByte)))
+              val expected = parts.foldLeft(ByteString.empty)(_ ++ _)
+              parts.init.foreach(part => network.sendDATA(uploadId, endStream = false, part))
+              network.sendDATA(uploadId, endStream = trailer.isEmpty, parts.last)
+              // RFC 9113 section 8.1: a trailing HEADERS with END_STREAM can complete the response before NO_ERROR.
+              trailer.foreach(field => network.sendHEADERS(uploadId, endStream = true, Seq(field)))
+              network.remainingWindowForIncomingDataOnConnection shouldBe window - expected.size
+              val uploadStop = RstStreamFrame(uploadId, ErrorCode.NO_ERROR)
+              if (finishUploadFirst) {
+                // The server chose to stop an open upload. Let its stop cross the client's final DATA in transit.
+                // Observing END_STREAM on the wire, not just completing the publisher, fixes the ordering.
+                upload.sendComplete()
+                network.expectDATA(uploadId, endStream = true, ByteString.empty)
+              }
+              network.sendFrame(uploadStop)
+              if (!finishUploadFirst) upload.expectCancellation()
+
+              // Check progress while the body is still unread. Record any premature connection credit, but defer its
+              // assertion so that stock code can fail the independently observed body result first.
+              val ping = ByteString("drain-ok")
+              network.sendFrame(PingFrame(ack = false, ping))
+              val earlyCredit = network.expect[FrameEvent]() match {
+                case WindowUpdateFrame(0, increment) =>
+                  network.expect[FrameEvent]() shouldBe PingFrame(ack = true, ping)
+                  increment
+                case ack: PingFrame =>
+                  ack shouldBe PingFrame(ack = true, ping)
+                  0
+                case other => fail(s"Expected a PING acknowledgement, got $other")
+              }
+              def readResponse(): Unit = trailer match {
+                case None =>
+                  response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe expected
+                case Some(field) =>
+                  response.headers.exists(_.is(field.lowercaseName)) shouldBe false
+                  val chunks = response.entity match {
+                    case Chunked(_, parts) => parts.runWith(Sink.seq).futureValue
+                    case other             => fail(s"Expected a chunked entity, got ${other.getClass.getSimpleName}")
+                  }
+                  val last = LastChunk(extension = "", List(field))
+                  chunks.collect { case chunk: LastChunk => chunk } shouldBe Seq(last)
+                  chunks.last shouldBe last
+                  chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
+              }
+
+              if (closePeerFirst) {
+                // Complete the peer's TCP write side, then observe the production client close its
+                // request/response flow and TCP write side before the entity is materialized.
+                network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+                finishPeerWrite()
+                requests.expectCancellation()
+                responses.expectComplete()
+                network.plainDataProbe.expectComplete()
+                readResponse()
+                earlyCredit shouldBe 0
+              } else {
+                if (cancelUnread) {
+                  earlyCredit shouldBe 0
+                  val body = response.entity.dataBytes.withAttributes(Attributes.inputBuffer(1, 1))
+                    .runWith(TestSink[ByteString]()(system.classicSystem))
+                  body.ensureSubscription()
+                  val unread = ByteString("unread!!")
+                  network.sendFrame(PingFrame(ack = false, unread))
+                  network.expect[FrameEvent]() shouldBe PingFrame(ack = true, unread)
+                  // No application demand was sent. Cancel with the rest of the body still buffered.
+                  body.cancel()
+                } else {
+                  readResponse()
+                  earlyCredit shouldBe 0
+                }
+                // The first frame after the application releases the body must restore only the connection credit.
+                network.expect[FrameEvent]() shouldBe WindowUpdateFrame(0, expected.size)
+
+                // After either reading or cancelling the response, this socket is still reusable.
+                val nextId = 3
+                requests.sendNext(Get("/next"))
+                val nextFields = network.decodeHeaders(network.expectHeaderBlock(nextId)).toMap
+                (nextFields should contain).allOf(
+                  ":method" -> "GET", ":scheme" -> "http", ":authority" -> authority, ":path" -> "/next")
+                network.sendHEADERS(nextId, endStream = true, Seq(RawHeader(":status", "204")))
+                responses.requestNext().status shouldBe StatusCodes.NoContent
+                requests.sendComplete()
+                responses.expectComplete()
+                finishPeerWrite()
+                network.plainDataProbe.expectComplete()
+              }
+            } finally {
+              try {
+                if (peerStarted && !peerWriteFinished) finishPeerWrite()
+              } finally {
+                try responses.cancel()
+                finally {
+                  try network.plainDataProbe.cancel()
+                  finally binding.unbind().futureValue
+                }
+              }
+            }
+          }
+        }
 
       "assemble split response trailers before completing the entity over TCP" in StreamTestKit.assertAllStagesStopped {
         val frames = Http2FrameProbe()
@@ -2044,15 +2551,48 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
       val configured = `User-Agent`("configured-client/1.0")
       val explicit = `User-Agent`("explicit-client/2.0")
-      val cases: Seq[(String, Option[`User-Agent`], Option[`User-Agent`], List[String])] = Seq(
+      val raw = RawHeader("User-Agent", "reports-client/3.1  (report viewer)")
+      val cases: Seq[(String, Option[`User-Agent`], Option[HttpHeader], List[String])] = Seq(
         ("omit an explicitly disabled default", None, None, List.empty[String]),
         ("use the configured value without a request header", Some(configured), None, List("configured-client/1.0")),
         ("keep an explicit request value with no default", None, Some(explicit), List("explicit-client/2.0")),
         ("send exactly one explicit value instead of a configured default", Some(configured), Some(explicit),
-          List("explicit-client/2.0")))
+          List("explicit-client/2.0")),
+        ("preserve an explicit raw value with no default", None, Some(raw),
+          List("reports-client/3.1  (report viewer)")),
+        ("send exactly one explicit raw value instead of a configured default", Some(configured), Some(raw),
+          List("reports-client/3.1  (report viewer)")),
+        ("send a non-grammar raw value verbatim instead of a configured default", Some(configured),
+          Some(RawHeader("User-Agent", "Reports Client, Edition 3")),
+          List("Reports Client, Edition 3")))
 
-      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
-        name in StreamTestKit.assertAllStagesStopped {
+      "apply a raw User-Agent only to its own request on one HTTP/2 TCP connection" in
+      StreamTestKit.assertAllStagesStopped {
+        val received = TestProbe()
+        val binding = Http().newServerAt("127.0.0.1", 0).bind { request =>
+          val agents = request.headers.collect { case header if header.is("user-agent") => header.value }.toList
+          received.ref ! ((request.uri.path.toString, request.protocol, agents))
+          Future.successful(HttpResponse(StatusCodes.NoContent))
+        }.futureValue
+        try {
+          val client = Http().connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+            .withClientConnectionSettings(ClientConnectionSettings(system).withUserAgentHeader(Some(configured)))
+            .http2WithPriorKnowledge()
+          val requests = List(
+            HttpRequest(uri = "/explicit").addHeader(RawHeader("uSeR-aGeNt", "FieldNotes/2.0 (viewer)")),
+            HttpRequest(uri = "/default"))
+          Source(requests).via(client).runWith(Sink.seq).futureValue.map(_.status) shouldBe
+          Seq(StatusCodes.NoContent, StatusCodes.NoContent)
+          received.receiveN(2).toSet shouldBe Set(
+            ("/explicit", HttpProtocols.`HTTP/2.0`, List("FieldNotes/2.0 (viewer)")),
+            ("/default", HttpProtocols.`HTTP/2.0`, List("configured-client/1.0")))
+        } finally {
+          val _ = binding.unbind().futureValue
+        }
+      }
+
+      def checkRendered(defaultAgent: Option[`User-Agent`], requestAgent: Option[HttpHeader], expected: List[String]) =
+        StreamTestKit.assertAllStagesStopped {
           val setup = new TestSetup with NetProbes {
             override def settings = super.settings.withUserAgentHeader(defaultAgent)
           }
@@ -2068,6 +2608,29 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           } finally {
             setup.network.fromNet.sendComplete()
             setup.network.toNet.cancel()
+          }
+        }
+
+      cases.foreach { case (name, defaultAgent, requestAgent, expected) =>
+        name in checkRendered(defaultAgent, requestAgent, expected)
+      }
+
+      "keep the configured default when the raw value contains illegal HTTP/2 characters" in {
+        for (value <- Seq("bad\rvalue", "bad\nvalue", "bad\u0000value")) {
+          val rejected = RawHeader("User-Agent", value)
+          EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+            occurrences = 1).intercept {
+            checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
+          }
+        }
+      }
+
+      "keep the configured default when the raw value has surrounding whitespace" in {
+        for (value <- Seq(" leading", "trailing ", "\tleading", "trailing\t")) {
+          val rejected = RawHeader("User-Agent", value)
+          EventFilter.warning(message = s"Explicitly set HTTP header '$rejected' is ignored, illegal RawHeader",
+            occurrences = 1).intercept {
+            checkRendered(Some(configured), Some(rejected), List("configured-client/1.0"))
           }
         }
       }
@@ -2123,6 +2686,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.expectNoBytes(200.millis) // timeout is 400ms second from server emitting ping, (so not really 400ms here)
         val (_, errorCode) = network.expectGOAWAY(streamId)
         errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+        network.toNet.expectComplete()
       })
     }
 
@@ -2415,7 +2979,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
   }
 
   implicit class InWithStoppedStages(name: String) {
-    def inAssertAllStagesStopped(runTest: => TestSetup) =
+    def inAssertAllStagesStopped(runTest: => TestSetupWithoutHandshake with NetProbes) =
       name in StreamTestKit.assertAllStagesStopped {
         val setup = runTest
 

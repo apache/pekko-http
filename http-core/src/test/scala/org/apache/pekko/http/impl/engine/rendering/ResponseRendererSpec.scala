@@ -494,6 +494,45 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "leave out a Content-Type with characters that are illegal in a header (parsed parameter)" in new TestSetup() {
+        val Right(contentType) = ContentType.parse("text/x-foo; a=\"b\u010d\u010aSet-Cookie: injected=1\"")
+        HttpResponse(entity = HttpEntity(contentType, ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
+      "leave out a Content-Type with characters that are illegal in a header (custom media type)" in new TestSetup() {
+        val mediaType =
+          MediaType.customBinary("application", "x-foo", MediaType.NotCompressible,
+            params = Map("a" -> "b\r\nSet-Cookie: injected=1"))
+        HttpResponse(entity = HttpEntity(ContentType(mediaType), ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
+      "keep a Content-Type with an ordinary quoted parameter" in new TestSetup() {
+        val Right(contentType) = ContentType.parse("text/x-foo; a=\"b c\"")
+        HttpResponse(entity = HttpEntity(contentType, ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Type: text/x-foo; a="b c"
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
       "status 200 and a custom Transfer-Encoding header" in new TestSetup() {
         HttpResponse(
           headers = List(`Transfer-Encoding`(TransferEncodings.Extension("fancy"))),
@@ -750,6 +789,29 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             |0
             |
             |"""
+        }
+      }
+
+      "dropping a chunk extension with a control character, DEL, or a character whose low byte is illegal" in
+      new TestSetup() {
+        Seq("ok\u0001bad", "ok\u007fbad", "ok\u010d\u010aSet-Cookie: injected=1").foreach { extension =>
+          HttpResponse(entity = Chunked(
+            ContentTypes.`text/plain(UTF-8)`,
+            source(
+              Chunk(ByteString("body123"), extension),
+              LastChunk))) should renderTo {
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Transfer-Encoding: chunked
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |7
+              |body123
+              |0
+              |
+              |"""
+          }
         }
       }
 

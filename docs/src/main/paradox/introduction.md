@@ -254,3 +254,8 @@ pekko-http-jackson
 pekko-http-jackson3
 : Predefined glue-code for (de)serializing custom types from/to JSON with [jackson v3.x](https://github.com/FasterXML/jackson)
 @@@
+
+In a non-modular application, keep `pekko-http` and `pekko-http-core` on the class path.
+The two JARs have distinct automatic module names (`pekko.http` and `pekko.http.core`), but they share
+packages, including `org.apache.pekko.http.javadsl.settings` and `org.apache.pekko.http.scaladsl.settings`.
+On the module path, the Java Platform Module System (JPMS) cannot resolve them together as separate automatic modules.

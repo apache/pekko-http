@@ -71,7 +71,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         attributes)
 
       Source.single(frame)
-        .via(new HeaderDecompression(headerParser, parserSettings, serverSettings.http2Settings.maxHeaderListSize))
+        .via(new HeaderDecompression(
+          headerParser, parserSettings, serverSettings.http2Settings.maxHeaderListSize,
+          acceptUnregisteredRequestMethods = true))
         .map { // emulate demux
           case headers: ParsedHeadersFrame =>
             Http2SubStream(
@@ -93,8 +95,10 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         settings: ServerSettings = ServerSettings(system),
         onIllegalHeader: Option[ErrorInfo => Unit] = None): HttpRequest =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings, onIllegalHeader) match {
-        case RequestParsing.OkRequest(req)      => req
-        case RequestParsing.BadRequest(info, _) => fail(s"Failed parsing request: $info")
+        case RequestParsing.OkRequest(req)                => req
+        case RequestParsing.BadRequest(info, _)           => fail(s"Failed parsing request: $info")
+        case RequestParsing.MethodNotImplemented(_, _)    => fail("Request method is not implemented")
+        case RequestParsing.RefusedRequest(_, info, _, _) => fail(s"Request was refused: $info")
       }
 
     def parseExpectError(
@@ -104,8 +108,10 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         uriParsingMode: Uri.ParsingMode = Uri.ParsingMode.Relaxed,
         settings: ServerSettings = ServerSettings(system)): ErrorInfo =
       parse(keyValuePairs, data, attributes, uriParsingMode, settings) match {
-        case RequestParsing.OkRequest(req)      => fail("Unexpectedly succeeded parsing request")
-        case RequestParsing.BadRequest(info, _) => info
+        case RequestParsing.OkRequest(req)                => fail("Unexpectedly succeeded parsing request")
+        case RequestParsing.BadRequest(info, _)           => info
+        case RequestParsing.MethodNotImplemented(_, _)    => fail("Expected a parse error, not an unregistered method")
+        case RequestParsing.RefusedRequest(_, info, _, _) => fail(s"Request was refused instead of rejected: $info")
       }
 
     def parseExpectProtocolError(
@@ -121,6 +127,97 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         case futureValueEx: TestFailedException if futureValueEx.getCause.isInstanceOf[Http2ProtocolException] =>
           futureValueEx.getCause.asInstanceOf[Http2ProtocolException]
       }
+
+    "apply max-uri-length to the ':path' pseudo-header" should {
+      val settings = ServerSettings(system).mapParserSettings(_.withMaxUriLength(16))
+      def parseWithPath(path: String): RequestParsing.ParseRequestResult =
+        parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> path),
+          Source.empty, Attributes(), Uri.ParsingMode.Relaxed, settings)
+      def expectUriTooLong(result: RequestParsing.ParseRequestResult) =
+        result match {
+          case RequestParsing.RefusedRequest(status, info, _, _) =>
+            status shouldBe StatusCodes.UriTooLong
+            info.summary shouldBe "URI length exceeds the configured limit of 16 characters"
+          case other => fail(s"Expected the request to be refused but got $other")
+        }
+
+      "accept a ':path' as long as the limit" in {
+        parseWithPath("/" + "a" * 15) match {
+          case RequestParsing.OkRequest(request) => request.uri.path.toString shouldBe "/" + "a" * 15
+          case other                             => fail(s"Expected the request to be accepted but got $other")
+        }
+      }
+      "refuse a ':path' longer than the limit" in {
+        expectUriTooLong(parseWithPath("/" + "a" * 16))
+      }
+      "count the query of a ':path' against the limit" in {
+        expectUriTooLong(parseWithPath("/a?" + "b" * 14))
+      }
+      "refuse a ':path' longer than the limit that could not be parsed as a path" in {
+        // the value is not handed to the URI parser, so what is reported is its length
+        expectUriTooLong(parseWithPath("/" + "%" * 16))
+      }
+
+      // ':path: /index.html' is an entry of the HPACK static table, which is shared by all connections and servers
+      // of the JVM, and the decoder keeps the parsed value of an entry with it. Neither may what one server made of
+      // the entry decide what a server with another limit makes of it.
+      "apply the limit of each server to a ':path' from the HPACK static table" in {
+        val lowLimit = ServerSettings(system).mapParserSettings(_.withMaxUriLength(5))
+        def parseIndexHtml(settings: ServerSettings): RequestParsing.ParseRequestResult =
+          parse(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com",
+            ":path" -> "/index.html"),
+            Source.empty, Attributes(), Uri.ParsingMode.Relaxed, settings)
+        def expectRefused(result: RequestParsing.ParseRequestResult) =
+          result match {
+            case RequestParsing.RefusedRequest(status, info, _, _) =>
+              status shouldBe StatusCodes.UriTooLong
+              info.summary shouldBe "URI length exceeds the configured limit of 5 characters"
+            case other => fail(s"Expected the request to be refused but got $other")
+          }
+        def expectAccepted(result: RequestParsing.ParseRequestResult) =
+          result match {
+            case RequestParsing.OkRequest(request) => request.uri.path.toString shouldBe "/index.html"
+            case other                             => fail(s"Expected the request to be accepted but got $other")
+          }
+
+        expectRefused(parseIndexHtml(lowLimit))
+        // not refused because the server with the low limit saw the entry first
+        expectAccepted(parseIndexHtml(ServerSettings(system)))
+        // not accepted because the server with the default limit parsed the entry before
+        expectRefused(parseIndexHtml(lowLimit))
+        expectAccepted(parseIndexHtml(ServerSettings(system)))
+      }
+
+      // RFC 9113 section 8.3 and 8.3.1: these stay connection errors, the over-long ':path' does not turn them
+      // into a 414 on the stream
+      val tooLong = ":path" -> ("/" + "a" * 16)
+      def expectProtocolError(headers: (String, String)*): String =
+        parseExpectProtocolError(headers.toVector, settings = settings).getMessage
+      "still fail the connection for a second ':path'" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, tooLong) shouldBe
+        "Malformed request: Pseudo-header ':path' must not occur more than once"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", ":path" -> "/", tooLong) shouldBe
+        "Malformed request: Pseudo-header ':path' must not occur more than once"
+      }
+      "still fail the connection for a ':path' after a regular header" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", "x-a" -> "b", tooLong) shouldBe
+        "Malformed request: Pseudo-header field ':path' must not appear after a regular header"
+      }
+      "still fail the connection for a pseudo-header that follows the ':path' and is not allowed" in {
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":method" -> "GET") shouldBe
+        "Malformed request: Pseudo-header ':method' must not occur more than once"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":status" -> "200") shouldBe
+        "Malformed request: Pseudo-header ':status' is for responses only; it cannot appear in a request"
+        expectProtocolError(":method" -> "GET", ":scheme" -> "https", tooLong, ":foo" -> "bar") shouldBe
+        "Malformed request: Unexpected pseudo-header ':foo' in request"
+      }
+      "still fail the connection for a missing mandatory pseudo-header" in {
+        expectProtocolError(":scheme" -> "https", tooLong) shouldBe
+        "Malformed request: Mandatory pseudo-header ':method' missing"
+        expectProtocolError(":method" -> "GET", tooLong) shouldBe
+        "Malformed request: Mandatory pseudo-header ':scheme' missing"
+      }
+    }
 
     "count each field name once against the local decompressed header budget" in {
       val fields = Vector("x-request-correlation" -> "abc-123", "x-request-label" -> "primary")
@@ -260,6 +357,13 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           info.summary should include("Illegal character")
         }
       }
+      "a header value containing DEL" in {
+        // RFC 9110, section 5.5: DEL (0x7F) is a control character too, it is neither VCHAR nor obs-text
+        for (value <- Seq("foo\u007fbar", "\u007f")) {
+          val info = parseExpectError(request("x-a" -> value))
+          info.summary should include("Illegal character '\\u007f' in header value")
+        }
+      }
       "a header name containing ':'" in {
         // the HTTP/1.1 line parser this is handed to splits at the colon, so without the check the request was
         // accepted with a field named `x` carrying `a: v`
@@ -386,6 +490,69 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         }
       }
 
+      "distinguish an unregistered extension method from the same method registered by the server" in {
+        val fields = Vector(
+          ":method" -> "SYNC",
+          ":scheme" -> "https",
+          ":authority" -> "example.com:8443",
+          ":path" -> "/catalog?view=compact")
+        val settings = ServerSettings(system)
+        val unregistered = parse(fields, Source.empty, Attributes.none, Uri.ParsingMode.Relaxed, settings)
+        unregistered shouldBe RequestParsing.MethodNotImplemented(1, HttpEntity.Empty)
+
+        val sync = HttpMethod.custom("SYNC")
+        val registered = settings.withParserSettings(settings.parserSettings.withCustomMethods(sync))
+        val request = parseExpectOk(fields, settings = registered)
+        request.method shouldBe sync
+        request.uri.toString shouldBe "https://example.com:8443/catalog?view=compact"
+      }
+
+      "reject an empty or non-token ':method' as a bad request rather than 501" in {
+        forAll(Seq("", "FO O", "FO/O")) { method =>
+          val info = parseExpectError(
+            keyValuePairs = Vector(
+              ":method" -> method,
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/"))
+          info.summary should ===(s"Malformed request: Unknown HTTP method: '$method'")
+        }
+      }
+
+      "reject a registered method whose URI fails HttpRequest.verifyUri as a bad request" in {
+        val info = parseExpectError(
+          keyValuePairs = Vector(
+            ":method" -> "GET",
+            ":scheme" -> "ftp",
+            ":authority" -> "example.com",
+            ":path" -> "/"))
+        info.summary should ===("""`uri` must have scheme "http", "https", "ws", "wss" or no scheme""")
+      }
+
+      "reject an unregistered method whose URI fails HttpRequest.verifyUri as a bad request rather than 501" in {
+        val info = parseExpectError(
+          keyValuePairs = Vector(
+            ":method" -> "SYNC",
+            ":scheme" -> "ftp",
+            ":authority" -> "example.com",
+            ":path" -> "/"))
+        info.summary should ===("""`uri` must have scheme "http", "https", "ws", "wss" or no scheme""")
+      }
+
+      "reject an unregistered method with an asterisk ':path' as a bad request rather than 501" in {
+        val asteriskEnabled = ServerSettings(system).mapHttp2Settings(_.withAcceptAsteriskOptions(true))
+        forAll(Seq(ServerSettings(system), asteriskEnabled)) { settings =>
+          val info = parseExpectError(
+            keyValuePairs = Vector(
+              ":method" -> "SYNC",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "*"),
+            settings = settings)
+          info.summary should ===("Malformed request: An asterisk request target is only supported for OPTIONS")
+        }
+      }
+
       "parse the standard QUERY method without custom registration" in {
         val request = parseExpectOk(
           keyValuePairs = Vector(
@@ -396,6 +563,17 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
             "content-type" -> "application/x-www-form-urlencoded"),
           data = Source.single(ByteString("q=cats")))
         request.method shouldBe HttpMethods.QUERY
+        request.entity.contentType.mediaType.value shouldBe "application/x-www-form-urlencoded"
+      }
+
+      "reject QUERY without a declared content type" in {
+        val info = parseExpectError(Vector(
+          ":method" -> "QUERY",
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> "/search"))
+
+        info.summary shouldBe "Malformed request: QUERY request requires a valid Content-Type header"
       }
 
       // The ":scheme" pseudo-header field includes the scheme portion of
@@ -903,6 +1081,180 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       request.headers shouldBe empty
       request.entity should ===(HttpEntity.Empty)
       request.protocol should ===(HttpProtocols.`HTTP/2.0`)
+    }
+
+    // RFC 9113 section 8.3.1: a Host header that identifies a different entity than :authority makes the request
+    // malformed, otherwise request.uri and the Host header would name different authorities
+    "accept a 'host' header that matches ':authority'" in {
+      val request: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "Example.org:443",
+          ":path" -> "/",
+          "host" -> "example.org"))
+
+      request.uri.authority.host.address should ===("example.org")
+      request.headers should contain(Host(Uri.Host("example.org")))
+    }
+
+    "accept a 'host' header that spells the IPv6 address of ':authority' differently" in {
+      val request: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "[2001:db8::1]:8443",
+          ":path" -> "/",
+          "host" -> "[2001:0DB8:0:0:0:0:0:1]:8443"))
+
+      request.uri.authority.host should ===(Uri.Host("[2001:db8::1]"))
+      request.uri.authority.port should ===(8443)
+    }
+
+    "reject a 'host' header that names another IPv6 address than ':authority'" in {
+      val info = parseExpectError(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "[2001:db8::1]",
+          ":path" -> "/",
+          "host" -> "[2001:db8::2]"))
+      info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+    }
+
+    "reject a 'host' header that names another host than ':authority'" in {
+      val info = parseExpectError(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "host" -> "other.example"))
+      info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+    }
+
+    "reject a 'host' header that names another port than ':authority'" in {
+      val info = parseExpectError(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "localhost:8000",
+          ":path" -> "/",
+          "host" -> "localhost:9000"))
+      info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+    }
+
+    "accept a 'host' header with the default port of the scheme when ':authority' has no port" in {
+      val request: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "http",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "host" -> "example.org:80"))
+
+      request.uri.authority should ===(Uri.Authority(Uri.Host("example.org")))
+    }
+
+    "reject a 'host' header whose value cannot be parsed" in {
+      val info = parseExpectError(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "host" -> "exa mple.org"))
+      info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+    }
+
+    // RFC 9110 section 7.2 with the port of RFC 3986 section 3.2.3: an empty port is valid and means no port. The
+    // modeled `Host` parser does not accept it, so the header stays a raw one.
+    "accept a 'host' header with an empty port that matches ':authority'" in {
+      val named: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "user-agent" -> "test",
+          "host" -> "example.org:",
+          "accept" -> "*/*"))
+      named.uri.authority should ===(Uri.Authority(Uri.Host("example.org")))
+      named.headers.map(_.lowercaseName) should ===(Seq("user-agent", "host", "accept"))
+      named.headers should contain(RawHeader("host", "example.org:"))
+
+      val defaultPort: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "http",
+          ":authority" -> "example.org:80",
+          ":path" -> "/",
+          "host" -> "Example.ORG:"))
+      defaultPort.uri.authority should ===(Uri.Authority(Uri.Host("example.org"), 80))
+      defaultPort.headers should contain(RawHeader("host", "Example.ORG:"))
+
+      val ipv6: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "[::1]",
+          ":path" -> "/",
+          "host" -> "[0:0:0:0:0:0:0:1]:"))
+      ipv6.uri.authority should ===(Uri.Authority(Uri.Host("[::1]")))
+      ipv6.headers should contain(RawHeader("host", "[0:0:0:0:0:0:0:1]:"))
+    }
+
+    "reject a 'host' header with an empty port that does not match ':authority', or with a malformed port" in {
+      Seq(
+        ("http", "example.org:8080", "example.org:"),
+        ("https", "[::1]:8443", "[::1]:"),
+        ("https", "example.org", "other.example:"),
+        ("https", "example.org", ":"),
+        ("https", "example.org", "exa mple.org:"),
+        ("https", "example.org", "example.org::"),
+        ("https", "example.org", "example.org:80:"),
+        ("https", "example.org", "example.org:0:"),
+        ("https", "example.org", "example.org:abc"),
+        ("https", "[::1]", "[::1]:0:"),
+        ("https", "[::1]", "::1:")).foreach { case (scheme, authority, host) =>
+        withClue(s"host: $host") {
+          val info = parseExpectError(
+            keyValuePairs = Vector(
+              ":method" -> "GET",
+              ":scheme" -> scheme,
+              ":authority" -> authority,
+              ":path" -> "/",
+              "host" -> host))
+          info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+        }
+      }
+    }
+
+    "reject a second 'host' header that does not match ':authority'" in {
+      val info = parseExpectError(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "host" -> "example.org",
+          "accept" -> "*/*",
+          "host" -> "other.example"))
+      info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
+    }
+
+    "keep a 'host' header among the other headers, in the order received" in {
+      val request: HttpRequest = parseExpectOk(
+        keyValuePairs = Vector(
+          ":method" -> "GET",
+          ":scheme" -> "https",
+          ":authority" -> "example.org",
+          ":path" -> "/",
+          "user-agent" -> "test",
+          "host" -> "example.org",
+          "accept" -> "*/*"))
+
+      request.headers.map(_.lowercaseName) should ===(Seq("user-agent", "host", "accept"))
     }
 
     "reject requests with multiple content length headers" in {

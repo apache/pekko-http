@@ -288,6 +288,82 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           Multipart.General] should haveParts(
           Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)))
       }
+      "parts without header separation in a streamed entity" in {
+        // the stream of each of these parts has to be cancelled for the next part to arrive
+        val bytes = ByteString("""--XYZABC
+                                 |Age: 12
+                                 |--XYZABC
+                                 |--XYZABC
+                                 |Age: 13
+                                 |--XYZABC--""".stripMarginWithNewline(lineFeed))
+        Unmarshal(HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), bytes.length, Source.single(bytes)))
+          .to[Multipart.General] should haveParts(
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`), List(Age(12))),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`), List(Age(13))))
+      }
+      "content that is split at any position" in {
+        val bytes = ByteString(
+          """preamble with --XYZABC and
+            |--XYZABCD in it
+            |--XYZABC
+            |Age: 12
+            |X-Foo: a: b
+            | c
+            |
+            |first
+            |--XYZABC
+            |Age: 13
+            |--XYZABC
+            |--XYZABC
+            |
+            |--XYZ
+            |--XYZABC--""".stripMarginWithNewline(lineFeed))
+        val expected = haveParts[Multipart.General](
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"),
+            List(Age(12), RawHeader("X-Foo", "a: b c"))),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`), List(Age(13))),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)),
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "--XYZ")))
+        def unmarshal(parts: List[ByteString]) =
+          Unmarshal(HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), bytes.length, Source(parts)))
+            .to[Multipart.General]
+
+        for (ix <- 1 until bytes.length)
+          withClue(s"split at $ix: ")(unmarshal(List(bytes.take(ix), bytes.drop(ix))) should expected)
+        withClue("split everywhere: ")(unmarshal(bytes.grouped(1).toList) should expected)
+      }
+      "a preamble in which the closing boundary comes before the first part" in {
+        // which line end is in use is only known from the first boundary line, the closing boundary is found after that
+        val bytes = ByteString(
+          """preamble
+            |--XYZABC--
+            |--XYZABC
+            |
+            |not a part
+            |--XYZABC--""".stripMarginWithNewline(lineFeed))
+        for (parts <- Seq(List(bytes), bytes.grouped(1).toList))
+          Unmarshal(HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), bytes.length, Source(parts)))
+            .to[Multipart.General] should haveParts()
+      }
+      // The time to parse these used to grow with the square of their length, because every read started again at the
+      // beginning of the preamble or the header line.
+      for ((name, preamble, value) <- Seq(
+          ("a long preamble", "a" * 200000, "a"),
+          ("a long preamble with boundaries that do not count", "\n--XYZABC-" * 20000, "a"),
+          ("a long header value", "", "a" * 200000),
+          ("a header value of many folded lines", "", "a\r\n " * 50000 + "a")))
+        s"$name that arrives in single bytes" in {
+          implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxHeaderValueLength(400000)
+          val content = preamble +
+            s"$lineFeed--XYZABC${lineFeed}X-Foo: $value$lineFeed${lineFeed}abc$lineFeed--XYZABC--"
+          val entity = HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), content.length,
+            Source(content.map(c => ByteString(c.toByte))))
+          val parts = Unmarshal(entity).to[Multipart.General].flatMap(_.toStrict(10.seconds.dilated))
+            .awaitResult(10.seconds.dilated).strictParts
+          parts shouldEqual Seq(Multipart.General.BodyPart.Strict(
+            HttpEntity(ContentTypes.`text/plain(UTF-8)`, "abc"), List(RawHeader("X-Foo", value.replace("\r\n ", " ")))))
+        }
       "many small parts received in one go" in {
         val num = 5000
         val singlePart =
@@ -370,6 +446,37 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
                        |-----""".stripMarginWithNewline(lineFeed))))
             .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
         "multipart part must not contain more than one Content-Type header"
+      }
+      "more repeated identical Content-Type headers than the configured limit" in {
+        // a repeated identical Content-Type header is dropped, but each still counts towards maxHeaderCount
+        implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxHeaderCount(2)
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/form-data`.withBoundary("-"),
+            ByteString("""---
+                       |Content-type: text/plain; charset=UTF8
+                       |Content-type: text/plain; charset=UTF8
+                       |Content-type: text/plain; charset=UTF8
+                       |
+                       |test@there.com
+                       |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
+        "multipart part contains more than the configured limit of 2 headers"
+      }
+      "a first Content-Type header after reaching the configured header limit" in {
+        implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxHeaderCount(2)
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/form-data`.withBoundary("-"),
+            ByteString("""---
+                       |X-First: 1
+                       |X-Second: 2
+                       |Content-type: text/plain; charset=UTF8
+                       |
+                       |test@there.com
+                       |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
+        "multipart part contains more than the configured limit of 2 headers"
       }
       "a missing header-separating CRLF (in Strict entity)" in {
         Await.result(

@@ -18,7 +18,7 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.RequestParsing.ParseRequestResult
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
-import pekko.stream.scaladsl.BidiFlow
+import pekko.stream.scaladsl.{ BidiFlow, Sink }
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 
@@ -60,17 +60,33 @@ private[http2] final class RequestErrorFlow
     BidiShape(responseIn, responseOut, requestIn, requestOut)
 
   override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+    private def respondWithoutDispatch(response: HttpResponse, streamId: Int): Unit = {
+      emit(responseOut, response.addAttribute(Http2.streamId, streamId))
+      pull(requestIn)
+    }
+
     setHandlers(requestIn, requestOut,
       new InHandler with OutHandler {
         override def onPush(): Unit = {
           grab(requestIn) match {
-            case RequestParsing.OkRequest(request) => push(requestOut, request)
-            case notOk: RequestParsing.BadRequest  =>
-              emit(responseOut,
-                HttpResponse(StatusCodes.BadRequest, entity = notOk.info.summary)
-                  .addAttribute(Http2.streamId, notOk.streamId)
-                  .addAttribute(RequestErrorFlow.MalformedRequestKey, RequestErrorFlow.MalformedRequest))
-              pull(requestIn)
+            case RequestParsing.OkRequest(request)         => push(requestOut, request)
+            case RequestParsing.BadRequest(info, streamId) =>
+              respondWithoutDispatch(
+                HttpResponse(StatusCodes.BadRequest, entity = info.summary)
+                  .addAttribute(RequestErrorFlow.MalformedRequestKey, RequestErrorFlow.MalformedRequest),
+                streamId)
+            case RequestParsing.MethodNotImplemented(streamId, entity) =>
+              // No application will consume this entity. Drain it independently of the response (RFC 9113, 8.1).
+              val _ = entity.discardBytes(subFusingMaterializer)
+              respondWithoutDispatch(HttpResponse(StatusCodes.NotImplemented, entity = "Unsupported HTTP method"),
+                streamId)
+            case RequestParsing.RefusedRequest(status, info, streamId, entity) =>
+              // The request is well-formed, so its response is not marked as the one for a malformed request and
+              // the stream is not reset with PROTOCOL_ERROR. Nobody wants the entity either: once it is cancelled, the
+              // stream handling ends the request with NO_ERROR after the response if the peer is still sending it
+              // (RFC 9113, 8.1).
+              entity.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer)
+              respondWithoutDispatch(HttpResponse(status, entity = info.summary), streamId)
           }
         }
 

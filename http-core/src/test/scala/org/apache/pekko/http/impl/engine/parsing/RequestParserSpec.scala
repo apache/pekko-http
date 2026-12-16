@@ -372,6 +372,77 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       }
     }
 
+    "properly parse a request that arrives in small pieces" - {
+      "when it is split at any position" in new Test {
+        val input = prep("""GET /abc?d=e%20f HTTP/1.1
+          |Host: x
+          |Foo: a: b
+          |\tc
+          | d
+          |Empty:
+          |User-Agent: pip\u00e4\u00f6
+          |Foo: a: b
+          |
+          |GET /next HTTP/1.1
+          |Host: x
+          |
+          |""".replace("\\t", "\t"))
+        val outputs = parseAll(Seq(input))
+        outputs.collect { case start: RequestStart => start.uri.path.toString } shouldEqual Seq("/abc", "/next")
+        outputs.collect { case start: RequestStart => start.headers }.head should contain(RawHeader("Foo", "a: b c d"))
+
+        for (ix <- 1 until input.length)
+          withClue(s"split at $ix: ")(
+            withoutEntityCreators(parseAll(Seq(input.take(ix), input.drop(ix)))) shouldEqual
+            withoutEntityCreators(outputs))
+        withClue("split everywhere: ")(
+          withoutEntityCreators(parseAll(input.map(_.toString))) shouldEqual withoutEntityCreators(outputs))
+      }
+
+      // The time to parse these used to grow with the square of their length, because every read started again at the
+      // beginning of the line. They are long enough for that to exceed the time allowed here, while looking at every
+      // byte a fixed number of times takes a fraction of it.
+      "with a long request target" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxUriLength(400000)
+
+        val target = "/" + "a" * 200000
+        val outputs = parseInSingleBytes("G", prep(s"ET $target HTTP/1.1\nHost: x\n\n"))
+        outputs.collect { case start: RequestStart => start.uri.path.toString } shouldEqual Seq(target)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      for ((name, filler) <- Seq("a long header value" -> "a", "a header value of many folded lines" -> "a\r\n "))
+        s"with $name" in new Test {
+          override val awaitAtMost = 10000.millis.dilated
+          override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderValueLength(400000)
+
+          val value = filler * (200000 / filler.length) + "a"
+          val outputs = parseInSingleBytes(prep("GET / HTTP/1.1\nHost: x\n"), prep(s"Foo: $value\n\n"))
+          outputs.collect { case start: RequestStart => start.headers } shouldEqual Seq(
+            List(Host("x"), RawHeader("Foo", value.replace("\r\n ", " "))))
+          outputs.collect { case error: ErrorOutput => error } shouldBe empty
+        }
+
+      "and stop at the limits" in new Test {
+        // the limit is reported as soon as it is exceeded, the line does not have to end for that
+        for ((head, rest, error) <- Seq(
+            ("GET /", "a" * 40, "URI length exceeds the configured limit of 40 characters"),
+            ("GET / HTTP/1.1\r\nFoo: ", "a" * 34, "HTTP header value exceeds the configured limit of 32 characters"),
+            ("GET / HTTP/1.1\r\n", "a" * 65, "HTTP header name exceeds the configured limit of 64 characters")))
+          withClue(s"$error: ") {
+            val errors = parseInSingleBytes(head, rest).collect { case error: MessageStartError => error.info }
+            errors.map(_.summary) shouldEqual Seq(error)
+          }
+      }
+
+      "and reject an illegal character in a header value" in new Test {
+        val errors = parseInSingleBytes(prep("GET / HTTP/1.1\nHost: x\n"), prep("Foo: a\u0000b\n\n"))
+          .collect { case error: MessageStartError => error.info }
+        errors.map(_.summary) shouldEqual Seq("Illegal character '\\u0000' in header value")
+      }
+    }
+
     "properly parse a chunked request" - {
       val start =
         """PATCH /data HTTP/1.1
@@ -416,6 +487,38 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "message chunk with a size as long as the limit" in new Test {
+        Seq(prep(start) + ("0" * 135) + "3" + (" " * 136) + "\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`, source(Chunk(ByteString("abc")), LastChunk)))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "message chunk when max-chunk-ext-length is Int.MaxValue" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(Int.MaxValue)
+        Seq(prep(start) + "3\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`, source(Chunk(ByteString("abc")), LastChunk)))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "message chunk with every form of chunk extension" in new Test {
+        // a name only, a token value, a quoted value holding `;`, `=` and an escaped quote, and whitespace around `;`
+        // and `=`; the extensions are handed on as they were received
+        val extensions = Seq(
+          "a",
+          "a=b",
+          "a;b=c;d",
+          """a="b; c=d \"e\" f"""",
+          """a="b\\c"""",
+          """a="";b""",
+          " a\t=\tb ; c = \"d\" ")
+        for (extension <- extensions)
+          withClue(s"extension '$extension': ") {
+            Seq(prep(start) + s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+              Right(baseRequest.withEntity(Chunked(`application/pdf`,
+                source(Chunk(ByteString("abc"), extension), LastChunk)))))
+          }
+      }
+
       "message end" in new Test {
         Seq(
           prep(start),
@@ -440,7 +543,7 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq(
           prep(start),
           crlf("""000;nice=true
-            |""") + prep("""Foo: pip
+            |Foo: pip
             | apo
             |Bar: xyz
             |
@@ -449,6 +552,71 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
             `application/pdf`,
             source(LastChunk("nice=true", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "message end with trailer CRLF split across chunks" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\r", "\n\r", "\n") should generalRawMultiParseTo(
+          Right(baseRequest.withEntity(Chunked(
+            `application/pdf`,
+            source(LastChunk("", List(RawHeader("Foo", "pip"))))))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a chunked body that is split at any position" in new Test {
+        val body = "3\r\nabc\r\n" +
+          "004 \t;a ; b=c;d = \"e;\\\"f\\\\\" \r\n\r\n\r\n\r\n" +
+          "0;last\r\nFoo: pip\r\n apo\r\nBar: xyz\r\n\r\n"
+        val expected = Seq(
+          Right(baseRequest.withEntity(Chunked(`application/pdf`,
+            source(
+              Chunk(ByteString("abc")),
+              Chunk(ByteString("\r\n\r\n"), "a ; b=c;d = \"e;\\\"f\\\\\" "),
+              LastChunk("last", List(RawHeader("Foo", "pip apo"), RawHeader("Bar", "xyz"))))))),
+          Right(HttpRequest(uri = "/next", headers = List(Host("x")))))
+        val input = body + "GET /next HTTP/1.1\r\nHost: x\r\n\r\n"
+
+        for (ix <- 0 to body.length)
+          withClue(s"split at $ix: ") {
+            Seq(prep(start) + input.take(ix), input.drop(ix)) should generalRawMultiParseTo(expected: _*)
+          }
+        withClue("split everywhere: ") {
+          (prep(start) +: input.map(_.toString)) should generalRawMultiParseTo(expected: _*)
+        }
+      }
+
+      // The time to parse the two bodies below used to grow with (at least) the square of their length, because every
+      // read started again at the chunk size. They are long enough for that to exceed the time allowed here by far,
+      // while going on from where the last read ended takes a fraction of it.
+      "a long chunk line and chunk data that arrive in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkExtLength(10000)
+
+        val extension = "a=" + "b" * 9998
+        val data = "z" * 10000
+        val input = "0" * 10000 + s"2710;$extension\r\n$data\r\n0\r\n\r\n"
+        val outputs = parseInSingleBytes(prep(start), input)
+        outputs.collect { case EntityChunk(chunk) => chunk } shouldEqual Seq(
+          Chunk(ByteString(data), extension), LastChunk)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "a long trailer line that arrives in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderValueLength(200000)
+
+        val outputs = parseInSingleBytes(prep(start), "0\r\nFoo: " + "a" * 100000 + "\r\n\r\n")
+        outputs.collect { case EntityChunk(chunk: LastChunk) => chunk.trailer } shouldEqual Seq(
+          List(RawHeader("Foo", "a" * 100000)))
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "a long trailer section that arrives in single bytes" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(5000)
+
+        val outputs = parseInSingleBytes(prep(start), "0\r\n" + "Foo: a\r\n" * 5000 + "\r\n")
+        outputs.collect { case EntityChunk(chunk: LastChunk) => chunk.trailer.size } shouldEqual Seq(5000)
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
       }
 
       "stop parsing a request that has more chunks than the configured limit" in new Test {
@@ -472,6 +640,31 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         outputs.collect { case EntityChunk(chunk) => chunk.data.utf8String } shouldEqual Seq("a", "b")
         outputs.last shouldEqual EntityStreamError(
           ErrorInfo("HTTP chunk count exceeds the configured limit of 2 chunks"))
+      }
+
+      "don't overflow the stack for a buffer of many pipelined requests" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+
+        // every request used to add the stack frames of its own parse to those of the requests before it
+        val numRequests = 50000
+        val input = ByteString("GET / HTTP/1.1\r\nHost: x\r\n\r\n" * numRequests)
+
+        val outputs = Source.single(SessionBytes(TLSPlacebo.dummySession, input))
+          .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+        outputs.count(_.isInstanceOf[RequestStart]) shouldEqual numRequests
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
+      "don't overflow the stack for a buffer of many pipelined requests with a body" in new Test {
+        override val awaitAtMost = 10000.millis.dilated
+
+        val numRequests = 50000
+        val input = ByteString("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nz" * numRequests)
+
+        val outputs = Source.single(SessionBytes(TLSPlacebo.dummySession, input))
+          .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+        outputs.count(_.isInstanceOf[RequestStart]) shouldEqual numRequests
+        outputs.collect { case error: ErrorOutput => error } shouldBe empty
       }
 
       "don't overflow the stack for large buffers of chunks" in new Test {
@@ -637,6 +830,27 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           HttpEntity(ContentType(openJson, HttpCharsets.`US-ASCII`), "abcdefgh")))
     }
 
+    "accept CRLF line ends, including a folded header value, when `strict-line-parsing = on`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\r\n b\r\n\r\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a b"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
+    }
+
+    "accept CRLF line ends that are split across input chunks when `strict-line-parsing = on`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+      Seq("GET / HTTP/1.1\r", "\nHost: x\r", "\nX-Test: a\r", "\n b\r", "\n\r", "\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a b"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
+    }
+
+    "accept bare LF line ends in the request line and header section when `strict-line-parsing = off`" in new Test {
+      override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+      Seq("GET / HTTP/1.1\nHost: x\nX-Test: a\n\n") should rawMultiParseTo(
+        HttpRequest(uri = "/", headers = List(Host("x"), RawHeader("X-Test", "a"))))
+      closeAfterResponseCompletion shouldEqual Seq(false)
+    }
+
     "reject a message chunk with" - {
       val start =
         """PATCH /data HTTP/1.1
@@ -670,6 +884,17 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a tab between chunk size digits" in new Test {
+        // `5<TAB>a` must not be read as 0x5a = 90 bytes; a tab is whitespace just like a space, so the hex digit after
+        // it is rejected
+        Seq(
+          start,
+          "5\ta\n") should generalMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal character 'a' in chunk start"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "leading whitespace before the chunk size" in new Test {
         Seq(
           start,
@@ -694,6 +919,30 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "more leading zeros in the chunk size than the limit" in new Test {
+        Seq(prep(start), ("0" * 272) + "3\r\nabc\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "more whitespace after the chunk size than the limit" in new Test {
+        Seq(prep(start), "3" + (" " * 272) + "\r\nabc\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a chunk size that passes the limit before its line ends" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the line end
+        for (filler <- Seq("0", " "))
+          withClue(s"filler '$filler': ") {
+            Seq(prep(start), "0" + filler * 136, filler * 136) should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo("HTTP chunk size length exceeds the limit of 272 characters"))))
+          }
+      }
+
       "too-large chunk size (> Int.MaxValue)" in new Test {
         Seq(
           start,
@@ -713,6 +962,34 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           Left(
             EntityStreamError(ErrorInfo("HTTP chunk of 20971520 bytes exceeds the configured limit of 1048576 bytes"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a chunk size that passes Int.MaxValue once the line end after the data is added" in new Test {
+        // only reachable when max-chunk-size is raised this far: the end index of the chunk data must not overflow
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
+
+        Seq("7fffffff\r\n", "7ffffffe;a=b\r\n").foreach { chunkLine =>
+          Seq(prep(start), chunkLine + "abc") should generalRawMultiParseTo(
+            Right(baseRequest),
+            Left(EntityStreamError(ErrorInfo(
+              s"HTTP chunk of ${java.lang.Integer.parseInt(chunkLine.takeWhile(_.isLetterOrDigit), 16)} bytes " +
+              "is too large to be buffered"))))
+        }
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
+      }
+
+      "a chunk size that only passes Int.MaxValue with the bytes before the chunk" in new Test {
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxChunkSize(Int.MaxValue)
+
+        // In one buffer with the request head or the chunk line the end index of the chunk would be past Int.MaxValue,
+        // but neither is kept while the parser waits for the chunk data: the chunk is not rejected for its size.
+        for (chunkLine <- Seq("7ffffff0\r\n", "7ffffffd;a=b\r\n"))
+          Seq(prep(start) + chunkLine + "abc") should generalRawMultiParseTo(
+            Right(baseRequest),
+            Left(EntityStreamError(ErrorInfo(
+              "Entity stream truncation. The HTTP parser was receiving an entity when the underlying connection was " +
+              "closed unexpectedly."))))
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
       }
 
       "too many chunks" in new Test {
@@ -776,6 +1053,84 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         Seq(prep(start), "3;a=\u0000\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
           Right(baseRequest),
           Left(EntityStreamError(ErrorInfo("Illegal character '\\u0000' in chunk extension"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // The trailer section and the empty line that ends the chunked body belong to the chunked coding as well. A peer
+      // that only knows CRLF reads on past a bare LF there, and so takes what follows it - here a second request - to
+      // be part of the first message.
+      "a chunked body that ends in a bare LF" in new Test {
+        Seq(prep(start), "0\r\n\nGET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a trailer field line ending in a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a trailer field line that is folded with a bare LF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\n apo\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a bare LF after a trailer field line that ends in CRLF" in new Test {
+        Seq(prep(start), "0\r\nFoo: pip\r\n\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal line end in chunk trailer, CRLF is required"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      // RFC 9112, section 7.1.1: an extension is `;name`, `;name=token` or `;name="quoted string"`
+      "a chunk extension that does not follow the chunk-ext grammar" in new Test {
+        val illegal = Seq(
+          ("", "\\r"), // no name after the `;`
+          ("=b", "="), // no name before the `=`
+          ("a;", "\\r"), // no name after the second `;`
+          ("a=", "\\r"), // no value after the `=`
+          ("a=;b", ";"), // no value after the `=`
+          ("a b", "b"), // a second token without a `;`
+          ("a=b c", "c"), // a second token without a `;`
+          ("a=b/c", "/"), // a value that is not a token has to be quoted
+          ("a=b=c", "="), // a value that is not a token has to be quoted
+          ("a/b", "/"), // a name has to be a token
+          ("a=\"b\"c", "c"), // text after the closing quote
+          ("a=\"b", "\\r"), // no closing quote
+          ("a=\"b\\", "\\r"), // a backslash that escapes nothing
+          ("a=\"b\u007fc\"", "\\u007f"), // DEL is not qdtext
+          ("a=\"b\\\u007fc\"", "\\u007f"), // DEL cannot be escaped in quoted-pair
+          ("a=\"b\\\rc\"", "\\r")) // CR cannot be escaped in quoted-pair
+        for ((extension, char) <- illegal)
+          withClue(s"extension '$extension': ") {
+            Seq(prep(start), s"3;$extension\r\nabc\r\n0\r\n\r\n") should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo(s"Illegal character '$char' in chunk extension"))))
+            (prep(start) +: s"3;$extension\r\nabc\r\n0\r\n\r\n".map(_.toString)) should generalRawMultiParseTo(
+              Right(baseRequest),
+              Left(EntityStreamError(ErrorInfo(s"Illegal character '$char' in chunk extension"))))
+          }
+      }
+
+      "a line end inside a quoted chunk extension value" in new Test {
+        // a parser that skips to the next CRLF would take `"` as the whole extension and `abc` as the chunk data, one
+        // that reads the quoted string would go on to the closing quote
+        Seq(prep(start), "3;a=\"\r\nabc\r\n0\r\n\r\nGET /x HTTP/1.1\r\nA: \"\r\n\r\n") should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal character '\\r' in chunk extension"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a quoted chunk extension value that is longer than the limit" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the quote
+        Seq(prep(start), "3;a=\"" + ("x" * 128), "x" * 128) should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("HTTP chunk extension length exceeds configured limit of 256 characters"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
@@ -881,9 +1236,33 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           rejectRawRequestLine(s"GET /$control HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
       }
 
+      // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
+      // line ends in both line-ending variants.
+      "a bare LF line end in the request line or header section when `strict-line-parsing = on`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        rejectRawRequestLine("GET / HTTP/1.1\nHost: x\r\n\r\n", BadRequest,
+          "Illegal line end in request line, CRLF is required")
+        for {
+          request <- Seq(
+            "GET / HTTP/1.1\r\nHost: x\nX-Test: a\r\n\r\n", // modelled header
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\nX-Other: b\r\n\r\n", // raw header
+            "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\n\r\n", // header with a specialized value parser
+            "GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\n b\r\n\r\n", // line break of a folded value
+            "GET / HTTP/1.1\r\nHost: x\r\n\n") // empty line ending the header section
+        } rejectRawRequestLine(request, BadRequest, "Illegal line end in header section, CRLF is required")
+      }
+
       "with an illegal char in a header name" in new Test {
         """GET / HTTP/1.1
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
+      }
+
+      "with DEL in a header value" in new Test {
+        s"""GET / HTTP/1.1
+           |X-Test: a\u007fb
+           |Host: x
+           |
+           |""" should parseToError(BadRequest, ErrorInfo("Illegal character '\\u007f' in header value"))
       }
 
       "with a too-long header name" in new Test {
@@ -917,6 +1296,28 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |Connection: a
           |Connection: b
           |Connection: c""" should parseToError(
+          BadRequest,
+          ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
+      }
+
+      "with more repeated identical Content-Length headers than the configured limit" in new Test {
+        // a repeated identical Content-Length header is dropped, but each still counts towards maxHeaderCount
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(2)
+        """GET / HTTP/1.1
+          |Content-Length: 0
+          |Content-Length: 0
+          |Content-Length: 0""" should parseToError(
+          BadRequest,
+          ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
+      }
+
+      "with more repeated identical Content-Type headers than the configured limit" in new Test {
+        // a repeated identical Content-Type header is dropped, but each still counts towards maxHeaderCount
+        override def parserSettings: ParserSettings = super.parserSettings.withMaxHeaderCount(2)
+        """GET / HTTP/1.1
+          |Content-Type: text/plain
+          |Content-Type: text/plain
+          |Content-Type: text/plain""" should parseToError(
           BadRequest,
           ErrorInfo("HTTP message contains more than the configured limit of 2 headers"))
       }
@@ -961,6 +1362,52 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |
           |""" should parseToError(400: StatusCode,
           ErrorInfo("`Content-Length` header value must not exceed 63-bit integer range"))
+      }
+
+      "with a Content-Length header value as long as the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${"0" * 31}3
+           |Host: x
+           |
+           |abc""" should parseTo(HttpRequest(PUT, "/", List(Host("x")), "abc".getBytes))
+      }
+
+      "with more leading zeros in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${"0" * 32}3
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with more leading whitespace in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: ${" " * 32}3
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with more trailing whitespace in the Content-Length header value than the configured limit" in new Test {
+        s"""PUT / HTTP/1.1
+           |Content-Length: 3${" " * 32}
+           |Host: x
+           |
+           |abc""" should parseToError(RequestHeaderFieldsTooLarge,
+          ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))
+      }
+
+      "with a Content-Length header value that passes the configured limit before its line ends" in new Test {
+        // the limit must stop the parse as soon as it is reached, instead of buffering more input to find the line end
+        for (filler <- Seq("0", " ", "3 "))
+          withClue(s"filler '$filler': ") {
+            Seq("PUT / HTTP/1.1\r\nContent-Length: ", filler.take(1) + filler.takeRight(1) * 16,
+              filler.takeRight(1) * 16) should generalRawMultiParseTo(
+              Left(MessageStartError(RequestHeaderFieldsTooLarge,
+                ErrorInfo("HTTP header value exceeds the configured limit of 32 characters"))))
+          }
       }
 
       "with several conflicting `Content-Type` headers" in new Test {
@@ -1208,7 +1655,25 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         .limit(100000).runWith(Sink.seq)
         .awaitResult(awaitAtMost)
 
-    protected def parserSettings: ParserSettings = ParserSettings(system)
+    // the LF variant of this spec ends the start-line and header lines with a bare LF, which is only accepted with
+    // `strict-line-parsing = off`
+    /** The raw parser output for `head`, followed by `rest` one byte at a time */
+    def parseInSingleBytes(head: String, rest: String): Seq[RequestOutput] =
+      parseAll(head +: rest.map(_.toString))
+
+    /** The raw parser output for `input`, with one byte per character */
+    def parseAll(input: Seq[String]): Seq[RequestOutput] =
+      Source(input.toVector)
+        .map(part => SessionBytes(TLSPlacebo.dummySession, ByteString(part, "ISO-8859-1")))
+        .via(newParser).runWith(Sink.seq).awaitResult(awaitAtMost)
+
+    def withoutEntityCreators(outputs: Seq[RequestOutput]): Seq[Any] = outputs.map {
+      case start: RequestStart => (start.method, start.uri, start.protocol, start.headers, start.closeRequested)
+      case other               => other
+    }
+
+    protected def parserSettings: ParserSettings =
+      ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
     protected def websocketSettings: WebSocketSettings = WebSocketSettingsImpl.serverFromRoot(system.settings.config)
     protected def newParser =
       new HttpRequestParser(parserSettings, websocketSettings, false, HttpHeaderParser(parserSettings, system.log))

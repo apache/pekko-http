@@ -254,7 +254,8 @@ private[http] object PerMessageDeflate {
           throw new ProtocolException("Unexpected data frame while fragmented message is open")
         if (header.rsv2 || header.rsv3) throw new ProtocolException("Unexpected reserved bit for compressed message")
         compressedMessageInProgress = !header.fin
-        compressedFrame = Some(CompressedFrame(header.copy(rsv1 = false, length = 0), data, appendTail = header.fin))
+        compressedFrame = Some(new CompressedFrame(header.copy(rsv1 = false, length = 0), appendTail = header.fin))
+        inflateFramePart(data)
         if (start.lastPart) finishFrame() else Nil
       case start @ FrameStart(header, _) if bypassFrameInProgress =>
         throw new ProtocolException(s"Unexpected frame ${header.opcode} while frame data is open")
@@ -267,7 +268,8 @@ private[http] object PerMessageDeflate {
         if (header.rsv1 || header.rsv2 || header.rsv3)
           throw new ProtocolException("Unexpected reserved bit for continuation frame")
         compressedMessageInProgress = !header.fin
-        compressedFrame = Some(CompressedFrame(header.copy(length = 0), data, appendTail = header.fin))
+        compressedFrame = Some(new CompressedFrame(header.copy(length = 0), appendTail = header.fin))
+        inflateFramePart(data)
         if (start.lastPart) finishFrame() else Nil
       case start @ FrameStart(header, _) if compressedFrame.isDefined || compressedMessageInProgress =>
         throw new ProtocolException(s"Unexpected frame ${header.opcode} while fragmented message is open")
@@ -275,35 +277,44 @@ private[http] object PerMessageDeflate {
         bypassFrameInProgress = !data.lastPart
         data :: Nil
       case data: FrameData if compressedFrame.isDefined =>
-        compressedFrame = compressedFrame.map(_.append(data.data))
+        inflateFramePart(data.data)
         if (data.lastPart) finishFrame() else Nil
       case other => other :: Nil
     }
 
+    // The compressed data of a frame is inflated as it arrives instead of being collected until the frame is
+    // complete: what is kept for the frame is then its inflated data only, which `max-allocation` limits, and that
+    // limit applies while the frame is still being received.
+    private def inflateFramePart(data: ByteString): Unit =
+      if (data.nonEmpty) {
+        val frame = compressedFrame.get
+        frame.isEmpty = false
+        inflate(data, frame.inflated)
+        if (!frame.appendTail) messageTail = (messageTail ++ data).takeRight(EmptyStoredBlock.length)
+      }
+
     private def finishFrame(): immutable.Iterable[FrameEventOrError] = {
       val frame = compressedFrame.get
       compressedFrame = None
-      val data = frame.data
-      val inflated =
+      if (frame.appendTail) {
         // Some peers (including Pekko HTTP before this was fixed) send an empty final fragment after a fragment
         // that already ended with a complete sync flush. Appending the tail there would be read as the start of a
         // stored block and corrupt the following messages, so there is nothing left to inflate instead.
-        if (frame.appendTail && data.isEmpty && messageTail == EmptyStoredBlock) ByteString.empty
-        else inflate(data, frame.appendTail)
-      messageTail = if (frame.appendTail) ByteString.empty else (messageTail ++ data).takeRight(EmptyStoredBlock.length)
-      if (frame.appendTail) decompressedMessageBytes = 0L
-      if (frame.appendTail && noContextTakeover) {
-        inflater.end()
-        inflater = compressionFactory.newInflater()
+        if (!(frame.isEmpty && messageTail == EmptyStoredBlock)) inflate(EmptyStoredBlock, frame.inflated)
+        messageTail = ByteString.empty
+        decompressedMessageBytes = 0L
+        if (noContextTakeover) {
+          inflater.end()
+          inflater = compressionFactory.newInflater()
+        }
       }
+      val inflated = frame.inflated.takeByteString()
       FrameStart(frame.header.copy(length = inflated.length), inflated) :: Nil
     }
 
-    private def inflate(data: ByteString, appendTail: Boolean): ByteString = {
+    private def inflate(data: ByteString, output: ByteStringOutputStream): Unit =
       try {
-        val input = if (appendTail) data ++ EmptyStoredBlock else data
-        inflater.setInput(input.toArrayUnsafe())
-        val output = new ByteStringOutputStream(1024)
+        inflater.setInput(data.toArrayUnsafe())
         var count = inflater.inflate(buffer)
         while (count > 0) {
           decompressedMessageBytes += count
@@ -312,12 +323,10 @@ private[http] object PerMessageDeflate {
           output.write(buffer, 0, count)
           count = inflater.inflate(buffer)
         }
-        output.takeByteString()
       } catch {
         case ex: DataFormatException =>
           throw new ProtocolException(s"Invalid WebSocket compressed message: ${ex.getMessage}")
       }
-    }
 
     override def close(): Unit =
       inflater.end()
@@ -464,18 +473,11 @@ private[http] object PerMessageDeflate {
       }
   }
 
-  private final case class CompressedFrame(
-      header: FrameHeader,
-      fragments: Vector[ByteString],
-      length: Int,
-      appendTail: Boolean) {
-    def data: ByteString = compact(fragments, length)
-    def append(next: ByteString): CompressedFrame = copy(fragments = fragments :+ next, length = length + next.length)
-  }
-
-  private object CompressedFrame {
-    def apply(header: FrameHeader, data: ByteString, appendTail: Boolean): CompressedFrame =
-      CompressedFrame(header, Vector(data), data.length, appendTail)
+  /** A compressed frame that is being received: `inflated` is what its data received so far inflates to. */
+  private final class CompressedFrame(val header: FrameHeader, val appendTail: Boolean) {
+    val inflated = new ByteStringOutputStream(1024)
+    // whether the frame has carried no compressed data so far
+    var isEmpty = true
   }
 
   private final case class UncompressedFrame(

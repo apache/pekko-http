@@ -31,25 +31,36 @@ partial response. A different date leaves the full response intact; previously a
 partial response. This change does not establish that a date is a strong validator. Use a strong entity tag
 when possible. See [RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5).
 
+For OPTIONS and TRACE, the directive skips precondition evaluation and calls the inner route. It still adds the
+usual default validator headers. See [RFC 9110, Section 13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
+
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
 If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
 it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
 Without an `eTag`, a concrete `If-None-Match` tag list cannot match, but for GET and HEAD it still takes
 precedence over `If-Modified-Since`. When `If-None-Match: *` is evaluated, a supplied `lastModified`
 indicates a current representation, so the directive returns `304 Not Modified` for GET and HEAD or
-`412 Precondition Failed` for other methods.
+`412 Precondition Failed` for other methods that evaluate the precondition.
 
 When a GET includes `Range` and a tag-form `If-Range`, a supplied entity tag must strongly match or `conditional`
 ignores `Range`. If this call was not supplied the relevant validator (an entity tag for the tag form or a modification
 time for the date form), it leaves `Range` unchanged. For example, `conditional(lastModified) { getFromFile(file) }`
 still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
 
-The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
-it produces and on responses from the inner route.
+When `conditional` evaluates a modeled `If-Unmodified-Since` with a known `lastModified`, this
+precondition fails only if `lastModified` is later than the supplied date. For example, a `PUT`
+with a date ahead of the server clock can proceed to the remaining preconditions.
+This does not change the handling of `If-Modified-Since` or `If-Range`.
+See [RFC 9110, Section 13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4).
 
-If the corresponding `200 OK` carries `Vary` or `Cache-Control`, add those fields outside `conditional` so they
-also appear on its `304 Not Modified` response. A header directive inside `conditional` is skipped when the
-condition prevents the inner route from running. See
+The directive adds the supplied @apidoc[ETag] and `Last-Modified` as default headers on a `304 Not Modified` response
+it produces and on responses from the inner route, except for successful `PUT` responses.
+On a successful `PUT`, the inner route may supply a validator only if the submitted representation data was saved unchanged
+and the validator describes the new representation. See [RFC 9110, Section 9.3.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.4).
+
+If the corresponding `200 OK` carries `Vary`, `Content-Location`, `Cache-Control` or `Expires`, add those fields
+outside `conditional` so they also appear on its `304 Not Modified` response. A header directive inside
+`conditional` is skipped when the condition prevents the inner route from running. See
 [RFC 9110, Section 15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5).
 
 For example, after selecting a language variant based on `Accept-Language`, give an ordinary GET and a matching
@@ -84,3 +95,21 @@ targeted by the request has already been established and the respective ETag/Las
 
 The @ref[FileAndResourceDirectives](../file-and-resource-directives/index.md) internally use the `conditional` directive for ETag and Last-Modified support
 (if the `pekko.http.routing.file-get-conditional` setting is enabled).
+
+### Conditional entity-tag lists
+
+When the selected representation has an ETag, `conditional` combines repeated `If-Match` or
+`If-None-Match` field lines only when all lines for that field are modeled concrete tag lists. Other
+shapes retain the existing decision based on the first modeled line, if any.
+
+`If-Match` uses strong comparison and takes precedence over `If-Unmodified-Since`; `If-None-Match` uses
+weak comparison and takes precedence over `If-Modified-Since`.
+When these preconditions are evaluated, a matching `If-None-Match` returns `304 Not Modified` for GET
+and HEAD or `412 Precondition Failed` for other methods. An unsatisfied `If-Match` returns `412 Precondition Failed`.
+
+For QUERY, call `conditional` after selecting the query result. Its ETag must describe that result
+after any content negotiation, not the request URI alone. See
+[RFC 10008, Section 2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6).
+
+The directive does not reparse raw conditional headers. For methods whose preconditions are evaluated,
+standalone wildcard and unavailable-validator handling are unchanged.

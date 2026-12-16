@@ -34,15 +34,21 @@ To make use of the support module for (un)marshalling from and to JSON with [Jac
 It is recommended that you read the @extref[pekko-serialization-jackson](pekko-docs:serialization-jackson.html) docs and in particular, the Security concerns.
 Pekko HTTP Jackson support also strongly discourages the use of `JsonTypeInfo` with `Id.CLASS` or `Id.MINIMAL_CLASS`. Use `Id.NAME` or another of the safe options.
 
-Use `org.apache.pekko.http.javadsl.marshallers.jackson.Jackson.unmarshaller(T.class)` to create an @apidoc[Unmarshaller[HttpEntity,T]] which expects the request
-body (HttpEntity) to be of type `application/json` and converts it to `T` using Jackson.
+The Pet Store example uses `Jackson.unmarshaller(Pet.class)` to read a JSON request body as a `Pet`.
+The resulting @apidoc[Unmarshaller[HttpEntity, Pet]] expects the content type `application/json`.
 
 @@snip [PetStoreExample.java](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) { #imports #unmarshall }
 
-Use `org.apache.pekko.http.javadsl.marshallers.jackson.Jackson.marshaller(T.class)` to create a @apidoc[Marshaller[T,RequestEntity]] which can be used with
-`RequestContext.complete` or `RouteDirectives.complete` to convert a POJO to an HttpResponse.
+To write JSON with either Jackson module, call `Jackson.marshaller()` without a class argument.
+It returns a @apidoc[Marshaller[T, RequestEntity]]. The `complete` directive below takes the status code,
+the value and this entity marshaller as separate arguments.
 
 @@snip [PetStoreExample.java](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) { #imports #marshall }
+
+`RequestContext.complete` and the two-argument `complete(value, marshaller)` directive require a
+@apidoc[Marshaller[T, HttpResponse]]. For a request context `ctx`, import
+`org.apache.pekko.http.javadsl.marshalling.Marshaller` and adapt the entity marshaller with
+`ctx.complete(thePet, Marshaller.entityToResponse(StatusCodes.OK, Jackson.<Pet>marshaller()))`.
 
 `pekko-http-jackson` uses a Jackson `ObjectMapper` config that closely matches the Jackson default config.
 If you want to control the setup of the `ObjectMapper` yourself, you can build your own
@@ -93,6 +99,36 @@ Finally, import the `FromEntityUnmarshaller[T]` and `ToEntityMarshaller[T]` impl
 Once you have done this (un)marshalling between JSON and your type `T` should work nicely and transparently.
 
 @@snip [SprayJsonExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/SprayJsonExampleSpec.scala) { #minimal-spray-json-example }
+
+## Using Jackson from Scala
+
+To read and write Java records with Jackson 2, add the following dependency:
+
+@@dependency [sbt,Gradle,Maven] {
+  symbol="PekkoHttpVersion"
+  value="$project.version$"
+  group="org.apache.pekko"
+  artifact="pekko-http-jackson_$scala.binary.version$"
+  version="PekkoHttpVersion"
+}
+
+You don't need a spray-json format for the record. Use `asScalaEntityMarshaller` to adapt the Java entity
+marshaller and `asScala` to adapt the unmarshaller.
+
+The example assumes the Pet Store's @github[Pet record](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/Pet.java)
+is in scope and an implicit actor system named `system` is available.
+
+@@snip [UnmarshalSpec.scala](/docs/src/test/scala/docs/http/scaladsl/UnmarshalSpec.scala) { #scala-jackson }
+
+For Jackson 3, import `org.apache.pekko.http.javadsl.marshallers.jackson3.Jackson` and use this dependency instead:
+
+@@dependency [sbt,Gradle,Maven] {
+  symbol="PekkoHttpVersion"
+  value="$project.version$"
+  group="org.apache.pekko"
+  artifact="pekko-http-jackson3_$scala.binary.version$"
+  version="PekkoHttpVersion"
+}
 
 @@@ 
 

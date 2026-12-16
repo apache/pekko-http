@@ -71,7 +71,8 @@ private[http] object RenderSupport {
     else if (ct eq `text/html(UTF-8)`) r ~~ TextHtmlContentType
     else if (ct eq `text/csv(UTF-8)`) r ~~ TextCsvContentType
     else
-      r ~~ headers.`Content-Type` ~~ ct ~~ CrLf
+      // rendered as a header, so that it gets the same character check as the other headers
+      r ~~ headers.`Content-Type`(ct)
   }
 
   object ChunkTransformer {
@@ -151,9 +152,9 @@ private[http] object RenderSupport {
       2 + 2
     val r = new ByteStringRendering(renderedSize)
     r ~~% data.length
-    // drop an extension carrying CR, LF or NUL: it is rendered raw into the chunk-size line, so a CR/LF would break the
-    // chunk framing / split the response, and a NUL is not a legal character there and can truncate the line in a
-    // consumer that treats it as a C string. The extension is optional metadata, so omitting an illegal one is safe
+    // drop an extension carrying an illegal header character (control chars other than HTAB, or DEL): it is rendered
+    // raw into the chunk-size line, so a CR/LF would break the chunk framing / split the response, and other control
+    // chars or DEL are not legal there either. The extension is optional metadata, so omitting an illegal one is safe.
     if (extension.nonEmpty && !extension.exists(ch => Rendering.isIllegalHeaderChar(ch))) r ~~ ';' ~~ extension
     r ~~ CrLf
     chunk match {
