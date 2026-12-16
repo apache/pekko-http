@@ -171,8 +171,7 @@ lazy val http2Tests = project("http2-tests")
     Test / run / fork := true,
     Test / fork := true,
     Test / run / sbt.Keys.connectInput := true,
-    Test / definedTests := (Test / http2DefinedTests).value.filterNot(_.name == h2specSuite),
-    ValidatePR / definedTests := (Test / definedTests).value,
+    Test / definedTests ~= (_.filterNot(_.name == h2specSuite)),
     ValidatePR / additionalTasks += h2specPrResults,
     h2specPrResults := Def.taskDyn {
       (ValidatePR / validatePRprojectBuildMode).value match {
