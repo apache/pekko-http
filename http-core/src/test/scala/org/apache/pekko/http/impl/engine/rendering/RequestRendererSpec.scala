@@ -74,6 +74,18 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
         }
       }
 
+      "leave out a Content-Type with characters that are illegal in a header" in new TestSetup() {
+        val Right(contentType) = ContentType.parse("text/x-foo; a=\"b\u010d\u010aTransfer-Encoding: chunked\"")
+        HttpRequest(POST, "/abc", List(Host("spray.io")), HttpEntity(contentType, ByteString("hi"))) should renderTo {
+          """POST /abc HTTP/1.1
+            |Host: spray.io
+            |User-Agent: pekko-http/1.0.0
+            |Content-Length: 2
+            |
+            |hi"""
+        }
+      }
+
       "POST request, a few headers (incl. a custom Host header) and no body" in new TestSetup() {
         HttpRequest(POST, "/abc/xyz",
           List(

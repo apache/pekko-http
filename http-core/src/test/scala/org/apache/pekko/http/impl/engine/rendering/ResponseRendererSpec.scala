@@ -312,6 +312,45 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "leave out a Content-Type with characters that are illegal in a header (parsed parameter)" in new TestSetup() {
+        val Right(contentType) = ContentType.parse("text/x-foo; a=\"b\u010d\u010aSet-Cookie: injected=1\"")
+        HttpResponse(entity = HttpEntity(contentType, ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
+      "leave out a Content-Type with characters that are illegal in a header (custom media type)" in new TestSetup() {
+        val mediaType =
+          MediaType.customBinary("application", "x-foo", MediaType.NotCompressible,
+            params = Map("a" -> "b\r\nSet-Cookie: injected=1"))
+        HttpResponse(entity = HttpEntity(ContentType(mediaType), ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
+      "keep a Content-Type with an ordinary quoted parameter" in new TestSetup() {
+        val Right(contentType) = ContentType.parse("text/x-foo; a=\"b c\"")
+        HttpResponse(entity = HttpEntity(contentType, ByteString("hi"))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Type: text/x-foo; a="b c"
+              |Content-Length: 2
+              |
+              |hi"""
+        }
+      }
+
       "status 200 and a custom Transfer-Encoding header" in new TestSetup() {
         HttpResponse(
           headers = List(`Transfer-Encoding`(TransferEncodings.Extension("fancy"))),
