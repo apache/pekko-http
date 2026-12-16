@@ -40,6 +40,9 @@ Three points catch most reporters:
   that depends on request **volume** — connection floods, slow-loris at scale —
   is the fronting proxy's job and will be closed as by-design. Load-generator
   output is not a finding. See §5a for the limits and §14 Q1 for the ruling.
+  Wherever TLS terminates, at that proxy or in the JVM, an ML-KEM hybrid key
+  exchange should be strongly considered (§10.10). Its absence is a deployment
+  choice, not a finding (§14 Q8).
 - **Pekko HTTP is a toolkit, not a security system.** It provides no
   authentication policy, no authorization model, no CSRF protection and no
   output encoding. The security directives route credentials to a verifier the
