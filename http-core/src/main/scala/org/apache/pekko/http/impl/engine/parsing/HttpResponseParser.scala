@@ -227,7 +227,9 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
               startNewMessage(input, bodyStart)
             case _ => finishEmptyResponse()
           }
-        case HttpMethods.CONNECT =>
+        // RFC 9112 section 6.3: only a 2xx response to CONNECT switches to a tunnel right after the header section,
+        // whatever Content-Length or Transfer-Encoding it carries. Any other response is framed as usual.
+        case HttpMethods.CONNECT if code >= 200 && code < 300 =>
           finishEmptyResponse()
         case _ =>
           if (!isChunked) {
