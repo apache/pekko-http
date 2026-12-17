@@ -104,6 +104,9 @@ trait OutgoingConnectionBuilder {
    * Results can arrive out of order. Once the client opens a stream, a local or peer stream reset or an upload
    * failure before final response headers produces a failure with that request's context. An upload failure retains
    * the source's original exception. A request waiting for an available stream has not yet been admitted.
+   * On graceful peer retirement, an admitted request excluded by the peer's processing boundary
+   * produces one failure with its original context; an admitted in-boundary request cut off by a
+   * clean read EOF also fails, and neither case replays the request.
    * Requests are not automatically retried.
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.

@@ -82,6 +82,13 @@ private[http2] final case class Http2LocalReset(
 
 /** INTERNAL API */
 @InternalApi
+private[http2] final case class Http2RetiredRequest(
+    streamId: Int,
+    cause: Throwable,
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
+
+/** INTERNAL API */
+@InternalApi
 private[http2] trait ClientResponseBodyRecipient {
   def onBodyNotExposed(): Unit
 }
@@ -485,6 +492,10 @@ private[http] object Http2Blueprint {
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
     BidiFlow.fromGraph(new Http2ClientResultDemux(
       settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes))
+
+  private[http2] def clientResultDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
+    BidiFlow.fromGraph(new Http2ClientResultDemux(settings, masterHttpHeaderParser, _ => None))
 
   /**
    * Translation between substream frames and Http messages (both directions)
