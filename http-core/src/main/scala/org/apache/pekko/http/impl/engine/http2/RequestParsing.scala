@@ -146,7 +146,6 @@ private[http2] object RequestParsing {
           val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
           Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
         }
-
         method match {
           case UnregisteredMethod =>
             // No request is created or dispatched, but still apply the request model's URI checks.
@@ -165,8 +164,14 @@ private[http2] object RequestParsing {
             // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
             val attributes =
               if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
+            val requestAttributes =
+              if (subStream.correlationAttributes.isEmpty) attributes
+              else subStream.correlationAttributes.get(EarlyHintsSender.key) match {
+                case Some(sender: EarlyHintsSender) => attributes.updated(EarlyHintsSender.key, sender)
+                case _                              => attributes
+              }
 
-            OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity,
+            OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), requestAttributes, entity,
               HttpProtocols.`HTTP/2.0`))
           case _ => throw new IllegalStateException("Expected a parsed HTTP/2 method")
         }
