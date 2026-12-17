@@ -20,7 +20,7 @@ import javax.net.ssl.SSLEngine
 
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
-import scala.util.Using
+import scala.util.{ Try, Using }
 
 import org.apache.pekko
 import pekko.Done
@@ -285,6 +285,81 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }
       }
     }
+    for ((transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)) {
+      s"preserve request contexts for out-of-order HTTP/2 results over $transport" in {
+        val http = Http()
+        val observedRequests = TestProbe()
+        val server = http.newServerAt("127.0.0.1", 0)
+        val builder = if (secure) server.enableHttps(ExampleHttpContexts.exampleServerContext) else server
+        val binding = builder.bind { request =>
+          val reply = Promise[HttpResponse]()
+          observedRequests.ref ! ServerRequest(request, reply)
+          reply.future
+        }.futureValue
+
+        try {
+          val connection =
+            if (secure)
+              http.connectionTo("pekko.example.org")
+                .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+                .withClientConnectionSettings(
+                  ClientConnectionSettings(system).withTransport(
+                    ExampleHttpContexts.proxyTransport(binding.localAddress)))
+                .http2WithResult[AnyRef]()
+            else
+              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledgeAndResult[
+                AnyRef]()
+
+          val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+          val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+          val connected = Source.fromPublisher(requests)
+            .viaMat(connection)(Keep.right)
+            .toMat(Sink.fromSubscriber(responses))(Keep.left)
+            .run()
+
+          def sendAndObserve(path: String, context: AnyRef): ServerRequest = {
+            requests.sendNext(HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path)) -> context)
+            val observed = observedRequests.expectMsgType[ServerRequest]
+            observed.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+            observed.request.uri.path.toString shouldBe path
+            observed
+          }
+
+          def expectResponse(path: String, context: AnyRef, status: StatusCode, body: String): HttpResponse = {
+            val (outcome, associated) = responses.expectNext()
+            (associated eq context) shouldBe true
+            outcome.isSuccess shouldBe true
+            val response = outcome.get
+            response.status shouldBe status
+            response.attribute(requestIdAttr) shouldBe Some(RequestId(path))
+            Unmarshal(response.entity).to[String].futureValue shouldBe body
+            response
+          }
+
+          try {
+            responses.request(2)
+            connected.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort
+            val firstContext = new Object
+            val secondContext = new Object
+            val first = sendAndObserve("/first", firstContext)
+            val second = sendAndObserve("/second", secondContext)
+
+            second.promise.success(HttpResponse(
+              StatusCodes.TooManyRequests, List(headers.`Retry-After`(7L)), entity = "slow down"))
+            val secondResponse = expectResponse("/second", secondContext, StatusCodes.TooManyRequests, "slow down")
+            secondResponse.header[headers.`Retry-After`].map(_.value) shouldBe Some("7")
+
+            first.promise.success(HttpResponse(headers = List(headers.RawHeader("x-result", "first")), entity = "done"))
+            val firstResponse = expectResponse("/first", firstContext, StatusCodes.OK, "done")
+            firstResponse.header("x-result").map(_.value) shouldBe Some("first")
+
+            requests.sendComplete()
+            responses.request(1).expectComplete()
+          } finally responses.cancel()
+        } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
     "decode a streamed request with built-in gzip over HTTP/2" in new TestSetup {
       import pekko.http.scaladsl.coding.Coders.Gzip
       import pekko.http.scaladsl.server.Directives._
@@ -1267,6 +1342,81 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           finally binding.terminate(1.second).futureValue(timeout(3.seconds))
         }
       }
+    }
+
+    "isolate an application-cancelled upload in direct HTTP/2 results" in {
+      val http = Http()
+      class WirePeer extends Http2FrameHpackSupport {
+        val fromNet = TestPublisher.probe[ByteString]()
+        val frameProbeDelegate = Http2FrameProbe()
+        def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+      }
+      val peer = new WirePeer
+      val peerFlow = Flow.fromSinkAndSource(peer.sink, Source.fromPublisher(peer.fromNet))
+      val binding = pekko.stream.scaladsl.Tcp(system).bindAndHandle(peerFlow, "127.0.0.1", 0).futureValue
+
+      try {
+        val connection = http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
+          .http2WithPriorKnowledgeAndResult[AnyRef]()
+        val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+        val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+        Source.fromPublisher(requests).via(connection).runWith(Sink.fromSubscriber(responses))
+
+        try {
+          responses.request(2)
+          peer.expectBytes(Http2Protocol.ClientConnectionPreface)
+          peer.expectSETTINGS()
+          peer.sendFrame(FrameEvent.SettingsFrame(Nil))
+          peer.sendFrame(FrameEvent.SettingsAckFrame(Nil))
+          peer.expectSettingsAck()
+
+          val uploadContext = new Object
+          val healthyContext = new Object
+          val upload = TestPublisher.probe[ByteString]()
+          val entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))
+          requests.sendNext(HttpRequest(method = HttpMethods.POST, uri = "/upload", entity = entity) -> uploadContext)
+
+          val uploadHeaders = peer.decodeHeaders(peer.expectHeaderBlock(1, endStream = false)).toMap
+          uploadHeaders(":method") shouldBe "POST"
+          uploadHeaders(":path") shouldBe "/upload"
+
+          requests.sendNext(HttpRequest(uri = "/healthy") -> healthyContext)
+          val healthyHeaders = peer.decodeHeaders(peer.expectHeaderBlock(3, endStream = true)).toMap
+          healthyHeaders(":method") shouldBe "GET"
+          healthyHeaders(":path") shouldBe "/healthy"
+
+          // Peer reads the first upload DATA chunk and resets only stream 1 with RST_STREAM(CANCEL).
+          upload.sendNext(ByteString("first upload chunk"))
+          peer.expectDATA(1, endStream = false, ByteString("first upload chunk"))
+          peer.sendRST_STREAM(1, Http2Protocol.ErrorCode.CANCEL)
+
+          val (uploadResult, returnedUploadContext) = responses.expectNext()
+          (returnedUploadContext eq uploadContext) shouldBe true
+          uploadResult match {
+            case scala.util.Failure(closed: pekko.http.scaladsl.model.http2.PeerClosedStreamException) =>
+              closed.numericErrorCode shouldBe 0x8
+            case other =>
+              fail(s"Expected an upload cancellation result, got $other")
+          }
+          upload.expectCancellation()
+
+          peer.sendHEADERS(3, endStream = false, Seq(headers.RawHeader(":status", "200")))
+          peer.sendDATA(3, endStream = true, ByteString("healthy response"))
+          val (healthyResult, returnedHealthyContext) = responses.expectNext()
+          (returnedHealthyContext eq healthyContext) shouldBe true
+          healthyResult.isSuccess shouldBe true
+          val response = healthyResult.get
+          response.status shouldBe StatusCodes.OK
+          Unmarshal(response.entity).to[String].futureValue shouldBe "healthy response"
+
+          requests.sendComplete()
+          responses.request(1).expectComplete()
+        } finally {
+          responses.cancel()
+          peer.fromNet.sendComplete()
+          peer.plainDataProbe.cancel()
+        }
+      } finally binding.unbind().futureValue(timeout(3.seconds))
     }
   }
 

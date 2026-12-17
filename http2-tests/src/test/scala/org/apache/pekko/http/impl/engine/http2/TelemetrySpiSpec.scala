@@ -113,6 +113,14 @@ abstract class TelemetrySpiSpec(useTls: Boolean) extends PekkoSpecWithMaterializ
 
   "Support for telemetry" should {
 
+    "reject direct result flows when the configured provider only supplies the legacy SPI" in {
+      val builder = Http().connectionTo("server.test")
+      intercept[UnsupportedOperationException] {
+        if (useTls) builder.http2WithResult[AnyRef]()
+        else builder.http2WithPriorKnowledgeAndResult[AnyRef]()
+      }
+    }
+
     "hook into HTTP2 client requests" in {
       val probe = TestProbe()
       val responseProbe = TestProbe()
