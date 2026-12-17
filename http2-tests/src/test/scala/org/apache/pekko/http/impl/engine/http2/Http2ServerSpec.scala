@@ -3434,6 +3434,211 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         }))
     }
 
+    "update receive credit and deliver another request while a request body is paused".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = ServerSettings("""
+          pekko.http.server.http2 {
+            incoming-connection-level-buffer-size = 131070
+            incoming-stream-level-buffer-size = 131070
+            incoming-flow-control-isolated-streams = 1
+          }
+          """).withServerHeader(None)
+
+        val upload = HttpRequest(HttpMethods.POST, "https://example.org/upload")
+        network.sendRequestHEADERS(1, upload, endStream = false)
+        val paused = user.expectRequest()
+        val chunk = ByteString("record " * 2048)
+        network.sendDATA(1, endStream = false, chunk)
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe (131070 - chunk.length)
+        network.remainingWindowForIncomingData(1) shouldBe (65535 - chunk.length)
+        network.sendDATA(1, endStream = false, chunk)
+        network.sendDATA(1, endStream = false, chunk)
+
+        network.sendRequestHEADERS(3, upload.withUri("https://example.org/independent"), endStream = false)
+        val independent = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+        // This ordinary entity needs more credit than is left on the paused stream.
+        val partOne = ByteString("a" * 12288)
+        val partTwo = ByteString("b" * 12288)
+        val bodySize = partOne.length + partTwo.length
+        network.remainingWindowForIncomingData(1) should be < bodySize
+        network.remainingWindowForIncomingData(3) should be >= bodySize
+        network.sendDATA(3, endStream = false, partOne)
+        network.sendDATA(3, endStream = true, partTwo)
+        independent.expectBytes(partOne ++ partTwo)
+        independent.expectComplete()
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+
+        val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+        resumed.expectBytes(chunk ++ chunk ++ chunk)
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        network.remainingWindowForIncomingDataOnConnection shouldBe 131070
+        network.remainingWindowForIncomingData(1) shouldBe 65535
+        network.sendDATA(1, endStream = true, ByteString("done"))
+        resumed.expectUtf8EncodedString("done")
+        resumed.expectComplete()
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+      })
+
+    for ((policy, isolatedStreams, expectedRemainingConnCredit) <- Seq(
+        ("without receive isolation (starving sibling stream)", 0, 0),
+        ("with receive isolation (leaving headroom for sibling stream)", 1, Http2Protocol.InitialWindowSize))) {
+      s"control connection-window starvation when a paused stream fills its 65535-byte window $policy" in
+      StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(2 * Http2Protocol.InitialWindowSize)
+              .withIncomingStreamLevelBufferSize(2 * Http2Protocol.InitialWindowSize)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val upload = HttpRequest(HttpMethods.POST, "https://example.org/paused")
+          network.sendRequestHEADERS(1, upload, endStream = false)
+          val paused = user.expectRequest()
+
+          // Fill stream 1's entire initial 65535-byte window without consuming it.
+          val fullChunk = ByteString(Array.fill[Byte](16384)('p'.toByte))
+          val lastChunk = ByteString(Array.fill[Byte](16383)('p'.toByte))
+          network.sendDATA(1, endStream = false, fullChunk)
+          if (isolatedStreams == 1) network.expectWindowUpdate()
+          network.sendDATA(1, endStream = false, fullChunk)
+          network.sendDATA(1, endStream = false, fullChunk)
+          network.sendDATA(1, endStream = false, lastChunk)
+
+          // Sync via PING so any pending WINDOW_UPDATE from the server is observed deterministically.
+          network.sendFrame(PingFrame(ack = false, ByteString("ctrl1234")))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, ByteString("ctrl1234"))
+
+          // Under default policy (0), connection window is 0 (starved); under isolation (1), 65535 bytes remain.
+          network.remainingWindowForIncomingDataOnConnection shouldBe expectedRemainingConnCredit
+          network.remainingWindowForIncomingData(1) shouldBe 0
+
+          network.sendRequestHEADERS(3, upload.withUri("https://example.org/sibling"), endStream = false)
+          val sibling = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          if (isolatedStreams == 1) {
+            val siblingBody = ByteString("sibling-body")
+            network.sendDATA(3, endStream = true, siblingBody)
+            sibling.expectBytes(siblingBody)
+            sibling.expectComplete()
+            user.emitResponse(3, HttpResponse())
+            network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+          }
+
+          // Resume stream 1; under default policy, consuming stream 1 is what finally restores connection credit.
+          val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+          resumed.expectBytes(fullChunk ++ fullChunk ++ fullChunk ++ lastChunk)
+          network.expectWindowUpdate()
+          network.expectWindowUpdate()
+          network.sendDATA(1, endStream = true, ByteString("end"))
+          resumed.expectUtf8EncodedString("end")
+          resumed.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+
+          if (isolatedStreams == 0) {
+            network.remainingWindowForIncomingDataOnConnection should be > 0
+            val siblingBody = ByteString("sibling-body")
+            network.sendDATA(3, endStream = true, siblingBody)
+            sibling.expectBytes(siblingBody)
+            sibling.expectComplete()
+            user.emitResponse(3, HttpResponse())
+            network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+          }
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
+    for ((policy, isolatedStreams, expectedCredit) <- Seq(
+        ("without receive isolation", 0, 48 * 1024),
+        ("with receive isolation", 1, 96 * 1024))) {
+      s"replenish shared credit while a request body waits $policy" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(128 * 1024)
+              .withIncomingStreamLevelBufferSize(64 * 1024)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val request = HttpRequest(HttpMethods.POST, "https://example.org/paused")
+          val chunk = ByteString("a" * 16384)
+          network.sendRequestHEADERS(1, request, endStream = false)
+          val paused = user.expectRequest()
+          network.sendDATA(1, endStream = false, chunk)
+          network.expectWindowUpdate()
+          network.sendDATA(1, endStream = true, chunk)
+          network.remainingWindowForIncomingDataOnConnection shouldBe 96 * 1024
+
+          network.sendRequestHEADERS(3, request.withUri("https://example.org/active"), endStream = false)
+          val active = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          network.sendDATA(3, endStream = false, chunk)
+          active.expectBytes(chunk)
+          network.sendDATA(3, endStream = false, chunk)
+          active.expectBytes(chunk)
+          network.expectWindowUpdate() // stream 3
+          network.sendDATA(3, endStream = true, chunk)
+          active.expectBytes(chunk)
+          active.expectComplete()
+
+          // 32 KiB is still buffered. Only the opt-in policy refills at half of the 96 KiB free.
+          user.emitResponse(3, HttpResponse())
+          if (isolatedStreams == 1) network.expectWindowUpdate()
+          network.expectDecodedHEADERS(3).status shouldBe StatusCodes.OK
+          network.remainingWindowForIncomingDataOnConnection shouldBe expectedCredit
+
+          val resumed = ByteStringSinkProbe(paused.entity.dataBytes)
+          resumed.expectBytes(chunk ++ chunk)
+          resumed.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          if (isolatedStreams == 0) network.expectWindowUpdate()
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
+    for ((policy, isolatedStreams, expectedStreamCredit) <- Seq(
+        ("without receive isolation", 0, 256 * 1024),
+        ("with receive isolation", 1, 192 * 1024))) {
+      s"replenish the advertised stream credit $policy" in StreamTestKit.assertAllStagesStopped {
+        val setup = new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(
+            _.withIncomingConnectionLevelBufferSize(384 * 1024)
+              .withIncomingStreamLevelBufferSize(256 * 1024)
+              .withIncomingFlowControlIsolatedStreams(isolatedStreams))
+        }
+        import setup.{ expectGracefulCompletion, network, user }
+
+        try {
+          val request = HttpRequest(HttpMethods.POST, "https://example.org/receive-credit")
+          network.sendRequestHEADERS(1, request, endStream = false)
+          val received = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          network.sendDATA(1, endStream = false, ByteString("sample"))
+          received.expectUtf8EncodedString("sample")
+
+          network.expectWindowUpdate()
+          network.expectWindowUpdate()
+          // The probe returns the smaller of stream and connection credit.
+          network.remainingWindowForIncomingDataOnConnection should be > expectedStreamCredit
+          network.remainingWindowForIncomingData(1) shouldBe expectedStreamCredit
+
+          network.sendDATA(1, endStream = true, ByteString("done"))
+          received.expectUtf8EncodedString("done")
+          received.expectComplete()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        } finally network.fromNet.sendComplete()
+        expectGracefulCompletion()
+      }
+    }
+
     "respect flow-control" should {
       "not exceed connection-level window while sending" in pending
       "not exceed stream-level window while sending" in pending
