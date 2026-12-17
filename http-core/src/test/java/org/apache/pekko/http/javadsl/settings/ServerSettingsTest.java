@@ -14,6 +14,8 @@
 package org.apache.pekko.http.javadsl.settings;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
@@ -42,6 +44,50 @@ public class ServerSettingsTest {
     } finally {
       TestKit.shutdownActorSystem(sys);
     }
+  }
+
+  @Test
+  public void testWebSocketFramePayloadLimit() {
+    ServerSettings server =
+        ServerSettings.create("pekko.http.server.websocket.max-inbound-frame-payload-length = 512");
+    ClientConnectionSettings client = ClientConnectionSettings.create("");
+    assertEquals(512L, server.getWebsocketSettings().getMaxInboundFramePayloadLength());
+    assertEquals(Long.MAX_VALUE, client.getWebsocketSettings().getMaxInboundFramePayloadLength());
+
+    ClientConnectionSettings updated =
+        client.withWebsocketSettings(
+            client
+                .getWebsocketSettings()
+                .withMaxInboundFramePayloadLength(256L)
+                .withLogFrames(true));
+    assertEquals(256L, updated.getWebsocketSettings().getMaxInboundFramePayloadLength());
+    assertEquals(512L, server.getWebsocketSettings().getMaxInboundFramePayloadLength());
+  }
+
+  @Test
+  public void testWebSocketFramePayloadLimitAndClientCompressionAreIndependent() {
+    WebSocketSettings defaults = ClientConnectionSettings.create("").getWebsocketSettings();
+    WebSocketSettings limitFirst =
+        defaults
+            .withMaxInboundFramePayloadLength(512L)
+            .withClientCompressionEnabled(true)
+            .withClientCompressionSettings(4096L, 3);
+    WebSocketSettings compressionFirst =
+        defaults
+            .withClientCompressionEnabled(true)
+            .withClientCompressionSettings(4096L, 3)
+            .withMaxInboundFramePayloadLength(512L);
+
+    for (WebSocketSettings configured : List.of(limitFirst, compressionFirst)) {
+      assertEquals(512L, configured.getMaxInboundFramePayloadLength());
+      assertTrue(configured.getClientCompressionEnabled());
+      assertEquals(4096L, configured.getClientCompressionMaxAllocation());
+      assertEquals(3, configured.getClientCompressionLevel());
+    }
+    assertEquals(Long.MAX_VALUE, defaults.getMaxInboundFramePayloadLength());
+    assertFalse(defaults.getClientCompressionEnabled());
+    assertEquals(256L * 1024, defaults.getClientCompressionMaxAllocation());
+    assertEquals(6, defaults.getClientCompressionLevel());
   }
 
   @Test

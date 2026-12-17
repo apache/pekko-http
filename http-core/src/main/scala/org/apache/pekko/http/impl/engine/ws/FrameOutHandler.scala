@@ -96,6 +96,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
               if (serverSide) inheritedAttributes.get[FrameOutHandler.CompletionClose].map(_.frame)
               else inheritedAttributes.get[ClientCompletionClose].map(_.frame)
             push(out, frame.getOrElse(FrameEvent.closeFrame(Protocol.CloseCodes.Regular)))
+          case UserHandlerErredOut(_: FramePayloadLimitExceeded) =>
+            push(out, FrameEvent.closeFrame(Protocol.CloseCodes.TooBig))
+            completeStage()
           case UserHandlerErredOut(e) =>
             log.error(e, "Websocket handler failed with {}", e.getMessage)
             setHandler(in, new WaitingForPeerCloseFrame)
@@ -133,6 +136,14 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
       override def onUpstreamFinish(): Unit =
         fail(out, new IllegalStateException("Mustn't complete before user has completed"))
+
+      override def onUpstreamFailure(cause: Throwable): Unit = cause match {
+        case _: FramePayloadLimitExceeded =>
+          // The peer has already initiated the close; keep its pending reply.
+          becomeSendOutCloseFrameAndComplete(closeFrame)
+          absorbTermination()
+        case _ => super.onUpstreamFailure(cause)
+      }
     }
 
     /**
@@ -154,7 +165,7 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
         }
 
       // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
-      override protected def onProtocolException(): Unit = completeStage()
+      override protected def onProtocolException(closeCode: Int): Unit = completeStage()
     }
 
     /**
@@ -169,7 +180,7 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
       }
 
       // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
-      override protected def onProtocolException(): Unit = completeStage()
+      override protected def onProtocolException(closeCode: Int): Unit = completeStage()
     }
 
     /** If upstream has already failed we just wait to be able to deliver our close frame and complete */
@@ -185,6 +196,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
       override def onUpstreamFinish(): Unit =
         absorbTermination()
+
+      // keep the close frame that is already waiting for demand
+      override protected def onProtocolException(closeCode: Int): Unit = absorbTermination()
     }
 
     def becomeSendOutCloseFrameAndComplete(frameStart: FrameStart): Unit = {
@@ -196,16 +210,17 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
     /** We handle [[ProtocolException]] in a special way (by terminating with a ProtocolError) */
     private trait ProcotolExceptionHandling extends InHandler {
-      protected def onProtocolException(): Unit = {
-        becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(Protocol.CloseCodes.ProtocolError))
+      protected def onProtocolException(closeCode: Int): Unit = {
+        becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(closeCode))
         absorbTermination()
       }
 
       @tailrec override final def onUpstreamFailure(cause: Throwable): Unit =
         cause match {
-          case p: ProtocolException    => onProtocolException()
-          case x if x.getCause ne null => onUpstreamFailure(x.getCause)
-          case _                       =>
+          case _: FramePayloadLimitExceeded => onProtocolException(Protocol.CloseCodes.TooBig)
+          case _: ProtocolException         => onProtocolException(Protocol.CloseCodes.ProtocolError)
+          case x if x.getCause ne null      => onUpstreamFailure(x.getCause)
+          case _                            =>
             super.onUpstreamFailure(cause)
         }
     }
