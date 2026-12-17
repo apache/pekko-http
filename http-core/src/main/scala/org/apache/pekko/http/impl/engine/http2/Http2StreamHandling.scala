@@ -55,8 +55,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
       correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
     dispatchSubstream(initialHeaders, Right(source), correlationAttributes)
-  def dispatchClientStreamFailure(frame: RstStreamFrame, correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
-    false
+
+  /** Completes a client request whose stream the peer reset before the final response headers. */
+  def dispatchClientStreamFailure(frame: RstStreamFrame, correlationAttributes: Map[AttributeKey[?], ?]): Unit = ()
   def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
       correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
   def dispatchClientLocalReset(streamId: Int, code: ErrorCode, correlationAttributes: Map[AttributeKey[?], ?]): Unit =
@@ -946,7 +947,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
         this
-      case r: RstStreamFrame if dispatchClientStreamFailure(r, correlationAttributes) =>
+      case r: RstStreamFrame =>
+        // An error of this stream only (RFC 9113 section 5.4.2), the connection and its other streams carry on.
+        dispatchClientStreamFailure(r, correlationAttributes)
         Closed
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes,

@@ -243,6 +243,25 @@ safely sent again, including whether its entity can be replayed. The result-awar
 support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
 if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
 
+## Streams reset by the server before a response
+
+A server can reset a single stream before it sends the final response headers, for example with `REFUSED_STREAM`
+when it has reached its limit of concurrent streams. Only that request fails: the connection stays open and other
+requests on it are not affected.
+
+`http2()`, `http2WithPriorKnowledge()` and the managed persistent variants can only emit responses, so the client
+completes the request with a response it generates itself. The response carries the request's
+`RequestResponseAssociation` attributes and its status is
+
+* `503 Service Unavailable` if the server reset the stream with `REFUSED_STREAM`. The server has not processed the
+  request, so it is safe to send it again.
+* `502 Bad Gateway` for any other error code. The server may have processed the request.
+
+Reading the entity of a generated response fails with a `PeerClosedStreamException`, which has the error code. The
+entity of a response that the server has sent does not fail in this way unless the stream is reset later. The client
+does not retry the request. Use the flows with per-request results described above to get a failure instead of a
+generated response.
+
 ## Server-wide OPTIONS requests
 
 By default, the HTTP/2 client keeps the existing `/` target for an `OPTIONS` request to an absolute HTTP or HTTPS URI

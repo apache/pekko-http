@@ -58,6 +58,7 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
+import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
@@ -1012,6 +1013,45 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         }
       }
 
+      for (uploading <- Seq(false, true)) {
+        val request = if (uploading) "an upload" else "a request without content"
+        s"release the stream of $request after a zero-length response with trailers".inAssertAllStagesStopped(
+          new TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+            val upload = TestPublisher.probe[ByteString]()
+            user.emitRequest(
+              if (uploading)
+                Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+              else Get("/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+
+            network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+            user.expectResponse().entity.isStrict() shouldBe true
+            network.sendHEADERS(1, endStream = true, Seq(RawHeader("x-trailer", "value")))
+
+            if (uploading) {
+              upload.sendNext(ByteString("abc"))
+              network.expectDATA(1, endStream = false, ByteString("abc"))
+              upload.sendComplete()
+              network.expectDATA(1, endStream = true, ByteString.empty)
+            }
+
+            // the peer allows a single stream, so this needs the first one to be released
+            connectionShouldStillBeUsable()
+          })
+      }
+      for ((errorCode, status) <- Seq(
+          ErrorCode.REFUSED_STREAM -> StatusCodes.ServiceUnavailable,
+          ErrorCode.INTERNAL_ERROR -> StatusCodes.BadGateway))
+        s"fail only the request if the peer resets its stream with $errorCode before the response".inAssertAllStagesStopped(
+          new TestSetup with NetProbes {
+            user.emitRequest(Get("/"))
+            val streamId = network.expect[HeadersFrame]().streamId
+
+            network.sendRST_STREAM(streamId, errorCode)
+            expectResetResponse(streamId, errorCode, status)
+
+            connectionShouldStillBeUsable()
+          })
       "fail entity stream if peer sends RST_STREAM frame".inAssertAllStagesStopped(new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)
@@ -1267,9 +1307,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
         entityDataOut.expectCancellation()
+        expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
 
         connectionShouldStillBeUsable()
       })
+      "fail only the request if the peer refuses its stream while the entity is being sent".inAssertAllStagesStopped(
+        new WaitingForRequestData {
+          network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
+          entityDataOut.expectCancellation()
+          expectResetResponse(TheStreamId, ErrorCode.REFUSED_STREAM, StatusCodes.ServiceUnavailable)
+
+          connectionShouldStillBeUsable()
+        })
       "handle RST_STREAM while waiting for a window update".inAssertAllStagesStopped(new WaitingForRequestData {
         val entitySize = 70000
         entityDataOut.sendNext(ByteString(Array.fill[Byte](entitySize)(0x23))) // 70000 > Http2Protocol.InitialWindowSize
@@ -1290,6 +1339,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendWINDOW_UPDATE(0, 10000)
         network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
 
+        expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
         connectionShouldStillBeUsable()
       })
       "handle unknown frames while waiting for a window update".inAssertAllStagesStopped(new WaitingForRequestData {
@@ -3032,6 +3082,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
     network.sendFrame(SettingsFrame(Seq.empty ++ initialServerSettings))
     network.expectSettingsAck()
+
+    /** Expects the response the client creates for a request whose stream was reset before response headers arrived */
+    def expectResetResponse(streamId: Int, errorCode: ErrorCode, status: StatusCode): Unit = {
+      val response = user.expectResponse()
+      response.status shouldBe status
+      ByteStringSinkProbe(response.entity.dataBytes).expectError() match {
+        case ex: PeerClosedStreamException =>
+          ex.streamId shouldBe streamId
+          ex.numericErrorCode shouldBe errorCode.id
+        case other => fail(s"Unexpected entity failure: $other")
+      }
+    }
 
     def connectionShouldStillBeUsable(): Unit = {
       user.emitRequest(Get("/"))

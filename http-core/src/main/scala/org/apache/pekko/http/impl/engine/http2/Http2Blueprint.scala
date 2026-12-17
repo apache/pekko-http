@@ -43,7 +43,7 @@ import pekko.http.scaladsl.settings.{
 }
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Source }
-import pekko.stream.{ BidiShape, Graph, RateExceededException, StreamTcpException, ThrottleMode }
+import pekko.stream.{ Attributes, BidiShape, Graph, RateExceededException, StreamTcpException, ThrottleMode }
 import pekko.util.Helpers.toRootLowerCase
 import pekko.util.{ ByteString, OptionVal }
 
@@ -247,18 +247,9 @@ private[http] object Http2Blueprint {
       : BidiFlow[HttpRequest, ByteString, ByteString, ClientResult, NotUsed] = {
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     val parsed = StreamUtils.statefulAttrsMap[Http2IncomingStreamEvent, ClientResult] { attrs =>
-      val parseResponse = ResponseParsing.parseResponse(
-        masterHttpHeaderParser.createShallowCopy(),
-        settings.parserSettings,
-        attrs,
-        settings.http2Settings.exposeZeroLengthResponseTrailers)
+      val parseResponse = clientResponseParsing(masterHttpHeaderParser, settings, attrs)
       (event: Http2IncomingStreamEvent) =>
         event match {
-          case substream: Http2ClientResponseSubStream =>
-            val response = parseResponse(substream)
-            // The parser, not the wire state, knows whether it used the transport-owned source.
-            if (response.entity.isStrict) substream.bodyRecipient.onBodyNotExposed()
-            Right(response)
           case substream: Http2SubStream         => Right(parseResponse(substream))
           case failure: Http2ClientStreamFailure => Left(ClientFailure(failure.cause, failure.correlationAttributes))
         }
@@ -299,11 +290,28 @@ private[http] object Http2Blueprint {
       : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
     BidiFlow.fromFlows(
       clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
-      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse] { attrs =>
-        val headerParser = masterHttpHeaderParser.createShallowCopy()
-        ResponseParsing.parseResponse(
-          headerParser, settings.parserSettings, attrs, settings.http2Settings.exposeZeroLengthResponseTrailers)
-      }.filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse](
+        clientResponseParsing(masterHttpHeaderParser, settings, _))
+        .filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+
+  private def clientResponseParsing(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      attrs: Attributes): Http2SubStream => HttpResponse = {
+    val parseResponse = ResponseParsing.parseResponse(
+      masterHttpHeaderParser.createShallowCopy(),
+      settings.parserSettings,
+      attrs,
+      settings.http2Settings.exposeZeroLengthResponseTrailers)
+    substream => {
+      val response = parseResponse(substream)
+      substream match {
+        // The parser, not the wire state, knows whether it used the transport-owned source.
+        case streamed: Http2ClientResponseSubStream if response.entity.isStrict =>
+          streamed.bodyRecipient.onBodyNotExposed()
+        case _ =>
+      }
+      response
+    }
+  }
 
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {

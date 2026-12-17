@@ -51,6 +51,15 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   supply an entity with the media type of the query instead of using an untyped request. See the
   @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
 
+* The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
+  generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
+  Before, such a reset closed the whole connection if the request had been sent completely, and otherwise the request
+  never completed. See the @ref[HTTP/2 client documentation](../client-side/http2.md)
+  ([#2282](https://github.com/apache/pekko-http/issues/2282)).
+
+* The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
+  the stream counted towards the server's limit of concurrent streams until the connection closed.
+
 * The HTTP/1 client now reads the content of a non-2xx response to a `CONNECT` request as its `Content-Length` or
   `Transfer-Encoding` says, and delivers it as the entity of that response. Before, every response to `CONNECT` was
   taken to end after its header section. A 2xx response still does

@@ -681,19 +681,26 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
-        if (isClientResultAware)
+        if (!isServer)
           bufferedSubStreamOutput.push(new Http2ClientResponseSubStream(
             initialHeaders, Right(source), correlationAttributes, buffer.clientResponseBodyRecipient))
         else super.dispatchStreamingSubstream(initialHeaders, source, correlationAttributes, buffer)
 
       override def dispatchClientStreamFailure(frame: RstStreamFrame,
-          correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
+        val cause = new PeerClosedStreamException(frame.streamId, frame.errorCode)
         failureOutput match {
           case Some(output) =>
-            enqueueClientFailure(output(Http2PeerReset(
-              frame.streamId, new PeerClosedStreamException(frame.streamId, frame.errorCode), correlationAttributes)))
-          case None => false
+            val _ = enqueueClientFailure(output(Http2PeerReset(frame.streamId, cause, correlationAttributes)))
+          case None =>
+            // This flow can only emit responses, so the request is completed with a generated one. The entity fails
+            // with the reason, which also tells the response apart from one that the server has sent.
+            val status = if (frame.errorCode == ErrorCode.REFUSED_STREAM) "503" else "502"
+            dispatchSubstream(
+              ParsedHeadersFrame(frame.streamId, endStream = false, Seq(":status" -> status), None, None),
+              Right(Source.failed(cause)), correlationAttributes)
         }
+      }
 
       override def dispatchClientUploadFailure(streamId: Int, cause: Throwable,
           correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
