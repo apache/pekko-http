@@ -42,14 +42,14 @@ abstract class TestRouteResult(_result: Future[RouteResult], awaitAtMost: Finite
     materializer: Materializer) {
 
   private def _response = _result.awaitResult(awaitAtMost) match {
-    case scaladsl.server.RouteResult.Complete(r)          => r
-    case scaladsl.server.RouteResult.Rejected(rejections) =>
-      doFail("Expected route to complete, but was instead rejected with " + rejections)
+    case scaladsl.server.RouteResult.Complete(r) => r
+    case scaladsl.server.RouteResult.Rejected(_) =>
+      doFail("Expected route to complete, but was instead rejected with " + _rejections)
   }
 
-  private def _rejections = _result.awaitResult(awaitAtMost) match {
+  private lazy val _rejections = _result.awaitResult(awaitAtMost) match {
     case scaladsl.server.RouteResult.Complete(r)  => doFail("Request was not rejected, response was " + r)
-    case scaladsl.server.RouteResult.Rejected(ex) => ex
+    case scaladsl.server.RouteResult.Rejected(ex) => scaladsl.server.RejectionHandler.applyTransformations(ex)
   }
 
   /**
@@ -118,8 +118,7 @@ abstract class TestRouteResult(_result: Future[RouteResult], awaitAtMost: Finite
       .getOrElse(doFail(s"Expected header of type ${clazz.getSimpleName} but wasn't found."))
 
   /**
-   * Expects the route to have been rejected, returning the list of rejections, or empty list if the route
-   * was rejected with an empty rejection list.
+   * Returns the rejections after applying rejection transformations. The list may be empty.
    * Fails the test if the route completes with a response rather than having been rejected.
    */
   def rejections: java.util.List[Rejection] = _rejections.map(_.asJava).asJava
