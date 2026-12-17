@@ -108,6 +108,7 @@ trait CacheConditionDirectives {
           addResponseHeaders)(route)
 
         def isGetOrHead = method == HEAD || method == GET
+        val isQuery = method == QUERY
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
@@ -138,6 +139,12 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
               if (matched) step3() else complete412()
+            case Some(`If-Match`(EntityTagRange.`*`)) if isQuery && lastModified.isDefined =>
+              // The wildcard asks whether a result exists, which the modification date establishes.
+              step3()
+            case Some(`If-Match`(_: EntityTagRange.Default)) if isQuery && lastModified.isDefined =>
+              // The result is known to exist, but has no entity tag to compare.
+              complete412()
             case _ => step2()
           }
         def step2(): Route =
@@ -152,20 +159,21 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, inm, weakComparison = true) ||
                 matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
               if (!matched) step5()
-              else if (isGetOrHead) complete304()
+              else if (isGetOrHead || isQuery) complete304()
               else complete412()
-            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead || isQuery =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
               step5()
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
               // The wildcard matches any current representation, which the modification date shows to exist,
               // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetOrHead) complete304() else complete412()
+              if (isGetOrHead || isQuery) complete304() else complete412()
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
+          if (isGetOrHead || isQuery) {
             header[`If-Modified-Since`] match {
+              // QUERY revalidates like GET (RFC 10008 §2.6): same clock cutoff as GET/HEAD.
               case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
               case _                                                                           => step5()
             }

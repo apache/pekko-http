@@ -195,6 +195,79 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "revalidate selected QUERY results over HTTP/1.1 with tag conditions taking precedence" in {
+      val selectedDate = DateTime(2025, 3, 1, 12, 0, 0)
+      val resultCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+      def report(tag: Option[EntityTag]): Route = query {
+        entity(as[String]) { payload =>
+          val completeResult = complete(s"results for $payload")
+          val result: Route = context => {
+            val _ = resultCalls.incrementAndGet()
+            completeResult(context)
+          }
+          // The fixed query payload has these selected-result validators.
+          conditional(tag, Some(selectedDate)) { result }
+        }
+      }
+      val dateOnly = report(None)
+      val tagged = report(Some(EntityTag("current")))
+      def request(conditions: HttpHeader*): HttpRequest =
+        HttpRequest(
+          method = HttpMethods.QUERY,
+          uri = Uri("/report"),
+          headers = List(`If-Modified-Since`(selectedDate)) ++ conditions,
+          entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "north zone"))
+
+      request() ~!> dateOnly ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NotModified
+        header[`Last-Modified`].map(_.value) shouldBe Some("Sat, 01 Mar 2025 12:00:00 GMT")
+        responseEntity.isKnownEmpty shouldBe true
+        resultCalls.get() shouldBe 0
+      }
+
+      request(`If-None-Match`(EntityTag("previous"))) ~!> dateOnly ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        responseAs[String] shouldBe "results for north zone"
+        header[`Last-Modified`].map(_.value) shouldBe Some("Sat, 01 Mar 2025 12:00:00 GMT")
+        resultCalls.get() shouldBe 1
+      }
+
+      request(`If-None-Match`(EntityTag("current"))) ~!> tagged ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        // RFC 10008 §2.6: a matching conditional QUERY revalidation is a 304, like GET (not 412).
+        status shouldBe NotModified
+        responseEntity.isKnownEmpty shouldBe true
+        resultCalls.get() shouldBe 1
+      }
+    }
+
+    "evaluate QUERY If-Unmodified-Since against the result and prefer If-Match" in {
+      val selectedDate = DateTime(2025, 3, 1, 12, 0, 0)
+      val beforeResult = `If-Unmodified-Since`(selectedDate - 1000)
+      val afterResult = `If-Unmodified-Since`(DateTime(2099, 3, 1, 12, 0, 0))
+      val request = HttpRequest(method = HttpMethods.QUERY, entity = HttpEntity("north zone"))
+      val dateOnly = conditional(selectedDate) { completeOk }
+      val weaklyTagged = conditional(EntityTag("current", weak = true)) { completeOk }
+
+      request.withHeaders(beforeResult) ~> dateOnly ~> check {
+        status shouldBe PreconditionFailed
+      }
+      request.withHeaders(afterResult) ~> dateOnly ~> check {
+        status shouldBe OK
+      }
+      request.withHeaders(beforeResult, `If-Match`.`*`) ~> dateOnly ~> check {
+        status shouldBe OK
+      }
+      request.withHeaders(afterResult, `If-Match`(EntityTag("current"))) ~> dateOnly ~> check {
+        status shouldBe PreconditionFailed
+      }
+      request.withHeaders(`If-Match`.`*`) ~> weaklyTagged ~> check {
+        status shouldBe OK
+      }
+    }
+
     "return OK for non-matching resources" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
@@ -308,7 +381,8 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       val nonMatchingLater = `If-None-Match`(EntityTagRange(EntityTag("another"), EntityTag("different")))
 
       request.withHeaders(first, later) ~> route ~> check {
-        status shouldEqual PreconditionFailed
+        // RFC 10008 §2.6: a matching conditional QUERY revalidates like GET, with 304.
+        status shouldEqual NotModified
       }
       request.withHeaders(first, nonMatchingLater) ~> route ~> check {
         status shouldEqual OK
@@ -322,7 +396,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
       for (additional <- List[HttpHeader](ifModifiedSince, note)) {
         request.withHeaders(first, later, additional) ~> route ~> check {
-          status shouldEqual PreconditionFailed
+          status shouldEqual NotModified
         }
       }
     }
