@@ -473,8 +473,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.keys.toVector.foreach { id =>
       updateState(id.toInt,
         {
-          case draining: DrainingCompletedClientResponse                                     => draining
-          case receiving: ReceivingDataWithBuffer if receiving.canDrainAfterClientReadClosed =>
+          case draining: DrainingCompletedClientResponse                                   => draining
+          case receiving: ReceivingDataWithBuffer if receiving.hasCompletedResponseToDrain =>
             receiving.finishSendingForClientReadClosed()
           case state =>
             state match {
@@ -489,22 +489,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   private lazy val responseBodyNotExposed = getAsyncCallback[IncomingStreamBuffer] { buffer =>
-    def discard(): Unit = {
-      buffer.discardUnexposedCompletedResponse()
-      streamClosed(buffer.streamId)
-    }
-
     streamStates.getOrNull(buffer.streamId) match {
-      case receiving: Open if receiving.buffer eq buffer =>
-        buffer.markResponseBodyNotExposed()
-      case retained: DrainingCompletedClientResponse if retained.buffer eq buffer =>
-        discard()
-      case receiving: HalfClosedLocal if receiving.buffer eq buffer =>
-        // The parser dropped the source, so this completed response can never be pulled or cancelled:
-        // discard it even on a live connection, or it would occupy a stream slot for the connection's life.
-        // Read EOF can also move a retained response here while the parser's notice is in flight.
-        if (buffer.receivedEndStream && !buffer.isDone) discard()
-        else buffer.markResponseBodyNotExposed()
+      case receiving: ReceivingDataWithBuffer if receiving.ownsBuffer(buffer) =>
+        updateState(buffer.streamId, _ => receiving.handleResponseBodyNotExposed(), "responseBodyNotExposed")
       case _ => // no longer owned by this stream
     }
   }
@@ -1111,9 +1098,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     // A reset or downstream cancellation can also mark the buffer closed, but closes its outlet as well.
     final def hasCompletedResponseToDrain: Boolean = buffer.receivedEndStream && !buffer.isDone
 
-    // There is nothing for the application to drain when the parser has already suppressed the source.
-    final def canDrainAfterClientReadClosed: Boolean =
-      buffer.receivedEndStream && !buffer.isDone && !buffer.isResponseBodyNotExposed
+    final def ownsBuffer(other: IncomingStreamBuffer): Boolean = buffer eq other
+
+    /**
+     * The parser dropped the source of this response, so the application can never pull or cancel it. The wire side
+     * still has to end before the stream can be released, see `IncomingStreamBuffer.markResponseBodyNotExposed`.
+     */
+    final def handleResponseBodyNotExposed(): StreamState = {
+      buffer.markResponseBodyNotExposed()
+      afterBufferEvent
+    }
 
     /**
      * Settles the response buffer after a local reset instead of orphaning it: a completed unread response
@@ -1289,8 +1283,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override def onBodyNotExposed(): Unit = responseBodyNotExposed.invoke(this)
-    def markResponseBodyNotExposed(): Unit = responseBodyNotExposedToApplication = true
-    def isResponseBodyNotExposed: Boolean = responseBodyNotExposedToApplication
+
+    /**
+     * Nobody is going to read this response, so it must not wait for demand to finish: it is done as soon as the
+     * peer has ended the stream, which can be before or after this is called (see `dispatchNextChunk`). Otherwise
+     * the stream would take up one of the peer's concurrent streams for as long as the connection lives.
+     */
+    def markResponseBodyNotExposed(): Unit = {
+      responseBodyNotExposedToApplication = true
+      if (wasClosed) discardUnexposedCompletedResponse()
+    }
 
     /** Whether the application cancelled the request entity while the stream was kept for the response. */
     def abandonedByApplication: Boolean = abandoned
@@ -1470,7 +1472,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       } else if (replenishPadding && !wasClosed && !isClientReadClosed) {
         updateWindows()
       }
-      if (buffer.isEmpty && wasClosed) {
+      if (wasClosed && responseBodyNotExposedToApplication) discardUnexposedCompletedResponse()
+      else if (buffer.isEmpty && wasClosed) {
         trailingHeaders match {
           case Some(trailer) =>
             if (outlet.isAvailable) {
@@ -1523,7 +1526,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (discardedData && !isClientReadClosed) reconcileConnectionReceiveCredit()
     }
 
-    def discardUnexposedCompletedResponse(): Unit = {
+    private def discardUnexposedCompletedResponse(): Unit = {
       val discardedData = buffer.nonEmpty
       discardBuffer()
       trailingHeaders = None
@@ -1715,7 +1718,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           val buffer = receiving.buffer
           // Final headers already created the request's result. Only its unfinished entity can fail.
           if (!buffer.receivedEndStream) buffer.failFromLocalUpload(ex)
-          else if (buffer.isResponseBodyNotExposed) buffer.discardUnexposedCompletedResponse()
           else {
             // An already parsed or still queued response may expose this complete entity.
             updateState(streamId, _ => DrainingCompletedClientResponse(buffer), "handleOutgoingFailed")

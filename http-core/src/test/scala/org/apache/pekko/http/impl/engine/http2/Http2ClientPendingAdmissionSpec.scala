@@ -841,6 +841,87 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    for {
+      uploading <- Seq(false, true)
+      trailersFirst <- Seq(false, true)
+    } {
+      val request = if (uploading) "an upload" else "a request without content"
+      val order = if (trailersFirst) "before" else "after"
+      s"release the stream of $request whose trailers arrive $order the parser drops the response body" in
+      assertAllStagesStopped {
+        val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
+        val demux = Http2Blueprint.clientResultDemux(settings, HttpHeaderParser(settings.parserSettings, system.log))
+        val upload = TestPublisher.probe[ByteString]()
+        val first =
+          if (uploading)
+            HttpRequest(HttpMethods.POST, Uri("https://witness.invalid/first"),
+              entity = HttpEntity.Chunked.fromData(
+                ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+          else HttpRequest(uri = Uri("https://witness.invalid/first"))
+        val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
+        val ((requests, (wire, peer)), results) = TestSource[HttpRequest]()
+          .map(new RequestRendering(settings, system.log))
+          .viaMat(demux.joinMat(transport)(Keep.right))(Keep.both)
+          .toMat(TestSink[Http2IncomingStreamEvent]())(Keep.both)
+          .run()
+
+        try {
+          wire.request(10)
+          results.request(3)
+          wire.expectNext() shouldBe a[SettingsFrame]
+          peer.sendNext(SettingsFrame(Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1))))
+          wire.expectNext() shouldBe a[SettingsAckFrame]
+          peer.sendNext(SettingsAckFrame(Nil))
+
+          requests.sendNext(first)
+          wire.expectNext() match {
+            case headers: ParsedHeadersFrame =>
+              headers.streamId shouldBe 1
+              headers.endStream shouldBe !uploading
+            case other => fail(s"expected request headers, got $other")
+          }
+
+          peer.sendNext(ParsedHeadersFrame(
+            1, endStream = false, Seq(":status" -> "200", "content-length" -> "0"), None, None))
+          val recipient = results.expectNext() match {
+            case response: Http2ClientResponseSubStream => response.bodyRecipient
+            case other                                  => fail(s"expected a response substream, got $other")
+          }
+          val trailers = ParsedHeadersFrame(
+            1, endStream = true, Seq("x-completion-marker" -> "complete"), None, None)
+          // Both reach the stage in the order they are sent from this thread.
+          if (trailersFirst) {
+            peer.sendNext(trailers)
+            recipient.onBodyNotExposed()
+          } else {
+            recipient.onBodyNotExposed()
+            peer.sendNext(trailers)
+          }
+
+          if (uploading) {
+            // The complete response does not stop the upload, which still owns the stream.
+            upload.sendNext(ByteString("x"))
+            wire.expectNext() shouldBe DataFrame(1, endStream = false, ByteString("x"))
+            upload.sendComplete()
+            wire.expectNext() shouldBe DataFrame(1, endStream = true, ByteString.empty)
+          }
+
+          // The peer allows a single stream, so this needs the first one to be released.
+          requests.sendNext(HttpRequest(uri = Uri("https://witness.invalid/second")))
+          expectRequest(wire.expectNext(), "/second") shouldBe 3
+          peer.sendNext(ParsedHeadersFrame(3, endStream = true, Seq(":status" -> "204"), None, None))
+          results.expectNext().streamId shouldBe 3
+
+          requests.sendComplete()
+          results.expectComplete()
+          wire.expectComplete()
+        } finally {
+          wire.cancel()
+          results.cancel()
+        }
+      }
+    }
+
     "retire a parked entity after its connection materializer has stopped" in {
       val completionMarker = new FiniteDuration(17L, TimeUnit.SECONDS)
       val settings = ClientConnectionSettings(system).mapHttp2Settings { h2 =>
