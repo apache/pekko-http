@@ -35,21 +35,30 @@ For OPTIONS and TRACE, the directive skips precondition evaluation and calls the
 usual default validator headers. See [RFC 9110, Section 13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
 
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
-If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
-it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
+If no `eTag` is supplied, `conditional` skips its `If-Match` check so routes that supply an `ETag` in an inner
+directive or response handler continue to work. If no `lastModified` is supplied, it skips its
+`If-Unmodified-Since` and `If-Modified-Since` checks.
 `If-Match: *` matches any current representation, which a supplied `lastModified` shows to exist, so the
 directive then does not evaluate `If-Unmodified-Since`
 ([RFC 9110, Section 13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4)). A concrete `If-Match`
 tag list cannot be evaluated without an `eTag`; `If-Unmodified-Since` is still checked in that case.
+When a selected representation is known to have no entity tag (only a `Last-Modified` timestamp), use
+`conditionalWithoutEntityTag(lastModified)` to evaluate `If-Match` explicitly: a modeled `If-Match` with
+concrete entity tags returns `412 Precondition Failed` without evaluating `If-Unmodified-Since` or invoking
+the inner route ([RFC 9110, Section 13.1.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.1)),
+while a wildcard `If-Match: *` is handled as in `conditional`: it matches the current representation and
+proceeds directly to `If-None-Match`, taking precedence over `If-Unmodified-Since`.
 Without an `eTag`, a concrete `If-None-Match` tag list cannot match, but for GET and HEAD it still takes
 precedence over `If-Modified-Since`. When `If-None-Match: *` is evaluated, a supplied `lastModified`
 indicates a current representation, so the directive returns `304 Not Modified` for GET and HEAD or
 `412 Precondition Failed` for other methods that evaluate the precondition.
 
 When a GET includes `Range` and a tag-form `If-Range`, a supplied entity tag must strongly match or `conditional`
-ignores `Range`. If this call was not supplied the relevant validator (an entity tag for the tag form or a modification
-time for the date form), it leaves `Range` unchanged. For example, `conditional(lastModified) { getFromFile(file) }`
-still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
+ignores `Range` (`conditionalWithoutEntityTag` likewise ignores `Range` for a tag-form `If-Range`, because the
+selected representation is declared to have no entity tag). If `conditional` was not supplied the relevant validator
+(an entity tag for the tag form or a modification time for the date form), it leaves `Range` unchanged. For example,
+`conditional(lastModified) { getFromFile(file) }` still allows the file route to evaluate a tag-form `If-Range`
+when `pekko.http.routing.file-get-conditional` is enabled.
 
 When `conditional` evaluates a modeled `If-Unmodified-Since` with a known `lastModified`, this
 precondition fails only if `lastModified` is later than the supplied date. For example, a `PUT`
