@@ -4,14 +4,16 @@
 
 Release notes for Apache Pekko HTTP 1.4.2. See [GitHub Milestone for 1.4.2](https://github.com/apache/pekko-http/milestone/18?closed=1) for a fuller list of changes.
 
-This is a bug fix release. It includes further hardening changes to the HTTP parsing, HTTP/2 and directive code.
+This is a bug fix release that includes fixes for two security issues. Users are recommended to upgrade. It also includes further hardening changes to the HTTP parsing, HTTP/2 and directive code.
+
+### Security Fixes
+* Reject whitespace between chunk-size digits ([PR1257](https://github.com/apache/pekko-http/pull/1257), [PR1290](https://github.com/apache/pekko-http/pull/1290)) ([CVE-2026-152014](https://nvd.nist.gov/vuln/detail/CVE-2026-152014))
+* Reject a message whose `Transfer-Encoding` value cannot be parsed ([PR1267](https://github.com/apache/pekko-http/pull/1267), [PR1291](https://github.com/apache/pekko-http/pull/1291)) ([CVE-2026-152008](https://nvd.nist.gov/vuln/detail/CVE-2026-152008))
 
 ### Bug Fixes
 * Escape HTML in `FileAndResourceDirectives` directory listings ([PR1191](https://github.com/apache/pekko-http/pull/1191))
-* Reject whitespace between chunk-size digits ([PR1257](https://github.com/apache/pekko-http/pull/1257))
 * HTTP/2: release connection-level buffered data accounting when data is discarded ([PR1259](https://github.com/apache/pekko-http/pull/1259), [PR1281](https://github.com/apache/pekko-http/pull/1281))
 * CORS: require every `Origin` to be allowed on a request ([PR1262](https://github.com/apache/pekko-http/pull/1262))
-* Reject a message whose `Transfer-Encoding` value cannot be parsed ([PR1267](https://github.com/apache/pekko-http/pull/1267))
 * Start each multipart part with its own header state ([PR1279](https://github.com/apache/pekko-http/pull/1279))
 * HTTP/2: reject a header field carrying CR, LF or NUL ([PR1297](https://github.com/apache/pekko-http/pull/1297))
 
