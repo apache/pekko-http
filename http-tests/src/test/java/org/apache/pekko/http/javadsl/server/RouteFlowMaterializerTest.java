@@ -18,11 +18,17 @@
 package org.apache.pekko.http.javadsl.server;
 
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
+import static org.apache.pekko.http.javadsl.server.Directives.extractExecutionContext;
 import static org.apache.pekko.http.javadsl.server.Directives.extractMaterializer;
+import static org.apache.pekko.http.javadsl.server.Directives.onSuccess;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import org.apache.pekko.NotUsed;
@@ -80,6 +86,39 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
   }
 
   @Test
+  public void functionUsesTheGivenExecutorForRouteAndAsyncWork() throws Exception {
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(task -> new Thread(task, "java-route-executor"));
+    try {
+      Route inspect =
+          extractExecutionContext(
+              ec -> {
+                String entry = Thread.currentThread().getName();
+                return onSuccess(
+                    CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), ec),
+                    worker -> complete(entry + "/" + worker));
+              });
+      HttpResponse response =
+          inspect
+              .function(system(), executor)
+              .apply(HttpRequest.GET("/"))
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS);
+      assertEquals(
+          "java-route-executor/java-route-executor",
+          response
+              .entity()
+              .toStrict(5000, materializer())
+              .toCompletableFuture()
+              .get(5, TimeUnit.SECONDS)
+              .getData()
+              .utf8String());
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
+  @Test
   public void boundRouteUsesTheGivenMaterializer() throws Exception {
     Materializer custom = Materializer.createMaterializer(system());
     try {
@@ -97,6 +136,32 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
         SystemMaterializer.get(system()).materializer());
   }
 
+  @Test
+  public void boundRouteUsesTheGivenExecutorForTheHandlerAndRouteContext() throws Exception {
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(
+            task -> new Thread(task, "java-binding-request-executor"));
+    try {
+      Route inspect =
+          extractExecutionContext(
+              ec -> {
+                String entry = Thread.currentThread().getName();
+                return onSuccess(
+                    CompletableFuture.supplyAsync(() -> Thread.currentThread().getName(), ec),
+                    worker -> complete(entry + "/" + worker));
+              });
+      ServerBuilder builder =
+          Http.get(system())
+              .newServerAt("127.0.0.1", 0, executor)
+              .adaptSettings(settings -> settings.withEnableHttp2(false));
+      assertEquals(
+          "java-binding-request-executor/java-binding-request-executor",
+          readBoundResponseBody(builder, inspect));
+    } finally {
+      executor.shutdownNow();
+    }
+  }
+
   private void assertBoundRouteMaterializer(ServerBuilder builder, Materializer expected)
       throws Exception {
     AtomicReference<Materializer> observed = new AtomicReference<>();
@@ -106,7 +171,12 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
               observed.set(materializer);
               return complete("ok");
             });
-    ServerBinding binding = builder.bind(inspect).toCompletableFuture().get(5, TimeUnit.SECONDS);
+    assertEquals("ok", readBoundResponseBody(builder, inspect));
+    assertSame(expected, observed.get());
+  }
+
+  private String readBoundResponseBody(ServerBuilder builder, Route route) throws Exception {
+    ServerBinding binding = builder.bind(route).toCompletableFuture().get(5, TimeUnit.SECONDS);
     try {
       HttpResponse response =
           Http.get(system())
@@ -114,18 +184,19 @@ public class RouteFlowMaterializerTest extends JUnitJupiterRouteTest {
                   HttpRequest.GET("http://127.0.0.1:" + binding.localAddress().getPort()))
               .toCompletableFuture()
               .get(5, TimeUnit.SECONDS);
-      assertEquals(
-          "ok",
-          response
-              .entity()
-              .toStrict(5000, materializer())
-              .toCompletableFuture()
-              .get(5, TimeUnit.SECONDS)
-              .getData()
-              .utf8String());
-      assertSame(expected, observed.get());
+      return response
+          .entity()
+          .toStrict(5000, materializer())
+          .toCompletableFuture()
+          .get(5, TimeUnit.SECONDS)
+          .getData()
+          .utf8String();
     } finally {
-      binding.unbind().toCompletableFuture().get(5, TimeUnit.SECONDS);
+      Http.get(system())
+          .shutdownAllConnectionPools()
+          .toCompletableFuture()
+          .get(5, TimeUnit.SECONDS);
+      binding.terminate(Duration.ofSeconds(3)).toCompletableFuture().get(5, TimeUnit.SECONDS);
     }
   }
 }
