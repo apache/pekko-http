@@ -30,12 +30,12 @@ jobs:
     if: github.repository == 'apache/pekko-http'
     steps:
       - name: Checkout current branch (full)
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Check project is formatted
-        uses: jrouly/scalafmt-native-action@v4
+        uses: jrouly/scalafmt-native-action@v5
         with:
           arguments: '--list --mode diff-ref=origin/main'
