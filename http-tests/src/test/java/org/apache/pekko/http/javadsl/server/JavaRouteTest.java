@@ -155,11 +155,9 @@ public class JavaRouteTest extends JUnitJupiterRouteTest {
 
   @Test
   public void requiredParamCausesRejectionWhenMissing() {
-    // The rejection on "amount" appears twice because we have two route alternatives both requiring
-    // it.
+    // Both route alternatives require "amount", and the testkit deduplicates identical rejections.
     runRouteUnSealed(route, HttpRequest.GET("/cookies"))
-        .assertRejections(
-            Rejections.missingQueryParam("amount"), Rejections.missingQueryParam("amount"));
+        .assertRejections(Rejections.missingQueryParam("amount"));
   }
 
   @Test
