@@ -168,6 +168,8 @@ private[http2] class Http2ServerDemux(
   def maxConnectionAge: Duration = http2Settings.maxConnectionAge
   def maxConnectionAgeGrace: Duration = http2Settings.maxConnectionAgeGrace
   def maxConnectionAgeJitter: Double = http2Settings.maxConnectionAgeJitter
+
+  override protected def applicationEarlyHintsEnabled: Boolean = http2Settings.earlyHintsEnabled
 }
 
 /**
@@ -329,6 +331,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
   def maxConnectionAgeGrace: Duration
   def maxConnectionAgeJitter: Double
 
+  protected def applicationEarlyHintsEnabled: Boolean = false
+
   // Only clients interpret response status codes.
   def isContentFreeFinalStatus(status: String): Boolean = false
 
@@ -459,8 +463,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         case _ => // no deadline, wait for open requests to complete
       }
 
+      private var earlyHints: ServerEarlyHints = null
+
+      override protected def beforeStreamClosed(streamId: Int): Unit =
+        if (earlyHints ne null) earlyHints.close(streamId)
+
       def frameOutFinished(cause: Throwable): Unit = {
         connectionAbortedBy(cause)
+        if (earlyHints ne null) earlyHints.shutdown()
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
@@ -476,6 +486,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (!clientReadClosed) {
           pingState.onDataFrameSeen()
           push(frameOut, event)
+          if (earlyHints ne null) earlyHints.onFrameOutput(event)
         }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
@@ -495,6 +506,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var awaitingServerSettings = !isServer
 
       override def preStart(): Unit = {
+        if (isServer && stage.applicationEarlyHintsEnabled)
+          earlyHints = new ServerEarlyHints(f => getAsyncCallback(f), () => multiplexer, log)
+
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
@@ -600,6 +614,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
         // No stream can follow the one with the last ID. Retire before opening it, which can already end it.
         if (sub.streamId == lastClientStreamId) retireClient()
+        if (earlyHints ne null) earlyHints.close(sub.streamId)
         handleOutgoingCreated(sub)
         tryPullSubStreams()
       }
@@ -765,8 +780,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           }
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
-          correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
+        val attributes =
+          if (earlyHints eq null) correlationAttributes
+          else earlyHints.attributesFor(initialHeaders.streamId, correlationAttributes)
+        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, attributes))
+      }
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
@@ -1097,6 +1116,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           info(message)
 
           connectionAbortedBy(new TimeoutException(message))
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           completeStage()
       }
@@ -1124,6 +1144,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       override def postStop(): Unit = {
         try discardPendingSubstream()
         finally {
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           terminationPromise.success(Http.HttpConnectionTerminated)
         }
