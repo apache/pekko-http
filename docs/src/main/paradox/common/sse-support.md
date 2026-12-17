@@ -46,6 +46,11 @@ SSE marshaller would write for this event, including the terminating blank line.
 the bytes or map a source of events to bytes when integrating with another streaming API. To serve an
 HTTP response, prefer the marshaller below; it uses the same encoder and sets the media type.
 
+For a comment-only keepalive that does not dispatch an EventSource message, use
+`ServerSentEventEncoder.encodeComment("")`. Use `ServerSentEventEncoder.encode(event, comment)` to
+prefix an ordinary event with a comment in the same record. The event bytes are unchanged, including
+for the existing empty-data `heartbeat`. The application schedules and sends these bytes.
+
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.
 
