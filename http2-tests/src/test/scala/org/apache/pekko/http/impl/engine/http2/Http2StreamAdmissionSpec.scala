@@ -39,6 +39,7 @@ class Http2StreamAdmissionSpec extends PekkoSpec {
       override def isServer: Boolean = false
       override def isUpgraded: Boolean = false
       override def isClientReadClosed: Boolean = false
+      override def isPeerRetiring: Boolean = false
       override def log: LoggingAdapter = system.log
       override def multiplexer: Http2Multiplexer = unexpectedStageOperation()
       override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit = unexpectedStageOperation()
