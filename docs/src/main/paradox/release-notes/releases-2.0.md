@@ -29,6 +29,150 @@ and upgrade directly to the latest 2.0.x release.
 
 @@@
 
+## 2.0.2
+
+Release notes for Apache Pekko HTTP 2.0.2. See [GitHub Milestone for 2.0.2](https://github.com/apache/pekko-http/milestone/22?closed=1) for a fuller list of changes.
+
+This is a bug fix release. It is binary compatible with Pekko HTTP 2.0.0 and 2.0.1. It includes further hardening
+changes to the HTTP/1 and HTTP/2 message handling. Several of the changes reject input that 2.0.1 accepted; see
+the Behavior Changes below.
+
+### Behavior Changes
+* HTTP/1.1: the chunked transfer coding now requires CRLF line ends, as specified in
+  [RFC 9112 section 7.1](https://www.rfc-editor.org/rfc/rfc9112#section-7.1). A bare LF at the end of a
+  chunk-size line, at the end of a chunk extension or after the chunk data is no longer accepted, and nor is a
+  control character other than HTAB in a chunk extension. This applies to requests and to responses; a peer
+  that sends such a message now gets an entity stream error. The same applies to the trailer section and to
+  the empty line that ends the chunked body, including a line break inside a folded trailer value. A bare LF is
+  still accepted in the start line and in the header fields of a message
+  ([PR1531](https://github.com/apache/pekko-http/pull/1531),
+  [PR2298](https://github.com/apache/pekko-http/pull/2298))
+* HTTP/1.0: a message with a `Transfer-Encoding` header is now rejected, whether or not it also has a
+  `Content-Length` header. HTTP/1.0 has no transfer codings, and such a message was previously framed as
+  chunked. The server answers such a request with `400 Bad Request` and closes the connection, and the client
+  fails such a response ([PR1532](https://github.com/apache/pekko-http/pull/1532))
+* HTTP/2 server: the `content-length` declared by a request is now checked against the DATA frames received.
+  If they do not match, the stream is reset with `RST_STREAM(PROTOCOL_ERROR)` and a request entity that has
+  already been dispatched fails with an `EntityStreamException`. Other streams on the connection are not
+  affected. Previously such a request was delivered with whatever data had arrived
+  ([PR1534](https://github.com/apache/pekko-http/pull/1534))
+* Client: the target host name of an HTTP(S) proxy `CONNECT` must be non-empty and contain only visible ASCII
+  characters. A host name with whitespace, control characters or non-ASCII characters is now rejected with an
+  `IllegalArgumentException`, as it would otherwise change the request sent to the proxy. This affects host
+  names passed as a `String`, for instance to `ClientTransport.connectTo`; an internationalized domain name
+  has to be given in its ASCII (Punycode) form. Host names taken from a parsed `Uri` are not affected
+  ([PR1539](https://github.com/apache/pekko-http/pull/1539))
+* HTTP/2: a dynamic table size update is only accepted at the start of a header block, as specified in
+  [RFC 7541 section 4.2](https://www.rfc-editor.org/rfc/rfc7541#section-4.2). A header block with a size
+  update after a header field was previously decoded and is now rejected
+  ([PR1425](https://github.com/apache/pekko-http/pull/1425))
+* HTTP/2 client: if the connection is closed while a response entity that has already been handed to the
+  application is still open, consuming that entity now fails with a connection-aborted
+  `IllegalStateException`. Previously the entity could complete normally although not all of its data had
+  been delivered. Server request entities are not affected
+  ([PR1525](https://github.com/apache/pekko-http/pull/1525))
+* HTTP/2 client: the `:authority` pseudo-header is rendered from the host and the optional port only. URI
+  userinfo is no longer sent in it, as required by
+  [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.1). The request URI model is
+  unchanged ([PR1680](https://github.com/apache/pekko-http/pull/1680))
+* HTTP/1.0 server: `Expect: 100-continue` is ignored on an HTTP/1.0 request, as required by
+  [RFC 9110 section 10.1.1](https://www.rfc-editor.org/rfc/rfc9110#section-10.1.1), so the server no longer
+  sends `100 Continue` for it. The header is still present on the request, and HTTP/1.1 requests are not
+  affected ([PR1626](https://github.com/apache/pekko-http/pull/1626))
+* Reject empty cookie names. Constructing an `HttpCookie` or an `HttpCookiePair` with an empty name now throws
+  `IllegalArgumentException`; such a cookie was previously rendered as `Set-Cookie: =value`
+  ([PR1677](https://github.com/apache/pekko-http/pull/1677))
+* Parsing a `Content-Length` header into the model keeps its exact value. A value of 19 digits or more was
+  previously replaced with a smaller number, even when it fitted in a `Long`. A value above `Long.MaxValue`
+  is now a parsing error ([PR1913](https://github.com/apache/pekko-http/pull/1913))
+* The built-in `deflate` decoder now fails with a `ZipException` at the end of the input if the zlib-wrapped
+  member it is decoding has not finished. Such a truncated request or response entity previously completed
+  normally with the data decoded so far. Decoded chunks can still be delivered before the failure. Raw DEFLATE
+  and `gzip` decoding are unchanged ([PR1916](https://github.com/apache/pekko-http/pull/1916))
+* HTTP/1.1: `max-header-value-length` now also applies to the value of a `Content-Length` header. A longer
+  value, for instance one padded with leading zeros or whitespace, is rejected like any other header value
+  that is too long; the server answers with `431 Request Header Fields Too Large`
+  ([PR2291](https://github.com/apache/pekko-http/pull/2291))
+* HTTP/1.1: the chunk size of a chunked message is now limited in length. A chunk size whose digits and
+  trailing whitespace are longer than 16 + `max-chunk-ext-length` characters (272 by default) fails the entity
+  stream. No setting is added ([PR2292](https://github.com/apache/pekko-http/pull/2292))
+* A repeated `Content-Length` or `Content-Type` header with the same value as the first one now counts towards
+  `max-header-count`, in a message and, for `Content-Type`, in a multipart body part. The repeated header is
+  still dropped. A message that was only under the limit because such repeats were not counted is now rejected
+  ([PR2293](https://github.com/apache/pekko-http/pull/2293))
+* HTTP/1.1: a chunk extension must follow the `chunk-ext` grammar of
+  [RFC 9112 section 7.1.1](https://www.rfc-editor.org/rfc/rfc9112#section-7.1.1): any number of `;name`,
+  `;name=token` or `;name="quoted string"`, with optional whitespace around `;` and `=`. Anything else, such as
+  `;a=`, `;a b`, an unterminated quoted value, an unquoted value containing `/` or `=`, or a trailing `;`, now
+  fails the entity stream. In 2.0.1 everything after the `;` up to the line end was accepted. This applies to
+  requests and to responses
+  ([PR2299](https://github.com/apache/pekko-http/pull/2299))
+* HTTP/1 client: the content of a non-2xx response to a `CONNECT` request is now read as its `Content-Length` or
+  `Transfer-Encoding` says, and delivered as the entity of that response. Before, every response to `CONNECT` was
+  taken to end after its header section, so such content was parsed as the start of the next response. A 2xx
+  response still ends after its header section
+  ([PR2389](https://github.com/apache/pekko-http/pull/2389))
+* HTTP/2 server: a request is rejected with `400 Bad Request` if it has both a non-empty `:authority` and a `Host`
+  header that names a different host or port, as recommended by
+  [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.3.1). This includes requests from the
+  Pekko HTTP client with an absolute URI and a different explicit `Host` header
+  ([PR1535](https://github.com/apache/pekko-http/pull/1535))
+
+### Bug Fixes
+* Read a folded header line the same way whether or not its first line is cached. A folded header whose first
+  line had been sent earlier on the connection, or matched a predefined value such as `Accept: */*`, was
+  rejected with `400 Bad Request` ([PR1536](https://github.com/apache/pekko-http/pull/1536))
+* HTTP/2: do not add a header field with a character above `U+00FF` in its name or value to the HPACK
+  encoder's dynamic table. Such a field is sent as a literal without indexing, which keeps the encoder's table
+  the same as the peer's ([PR1552](https://github.com/apache/pekko-http/pull/1552))
+* Generate the default multipart boundary with a `SecureRandom`. The boundary format and length are unchanged,
+  and an explicitly supplied boundary or `Random` is still used as given
+  ([PR1689](https://github.com/apache/pekko-http/pull/1689))
+* HTTP/2: count the name of a header field with an indexed name towards the header size limit using that
+  name's own length rather than the length of an earlier name
+  ([PR1600](https://github.com/apache/pekko-http/pull/1600))
+* HTTP/2: reject an attempt to reparent the root of the priority tree, leaving the tree unchanged
+  ([PR1674](https://github.com/apache/pekko-http/pull/1674))
+* HTTP/2 server: return connection-level receive window credit when a request entity with buffered data is
+  discarded. The credit was previously only returned when a later DATA frame arrived, so the connection could
+  stay short of it ([PR1662](https://github.com/apache/pekko-http/pull/1662))
+* HTTP/2 client: read the peer's `SETTINGS_MAX_CONCURRENT_STREAMS` as an unsigned 32-bit value. A value of
+  2<sup>31</sup> or more was treated as negative and stopped the client from starting new streams
+  ([PR1687](https://github.com/apache/pekko-http/pull/1687))
+* Release every `Inflater` the `deflate` and `gzip` decoders create, including when decoding stops early or moves
+  on to a further concatenated member ([PR1915](https://github.com/apache/pekko-http/pull/1915))
+* Range requests: resolve the end of a byte range against the entity length before converting it to an
+  exclusive offset, so that a range ending at `Long.MaxValue` no longer overflows
+  ([PR1979](https://github.com/apache/pekko-http/pull/1979))
+* HTTP/2 server: after answering a malformed request with `400 Bad Request`, reset the stream with
+  `RST_STREAM(PROTOCOL_ERROR)` if the client has not finished sending the request. The stream previously stayed
+  half-closed, so the client could keep sending DATA for the rejected request. A `400` generated by the
+  application is not affected ([PR1663](https://github.com/apache/pekko-http/pull/1663))
+* HTTP/2: a frame that is too short for the fields its type and flags require, such as a DATA frame with the
+  `PADDED` flag and a length of 0, now ends the connection with `GOAWAY(FRAME_SIZE_ERROR)`. Such a frame
+  previously stopped the frame parser, and the frames after it were never processed
+  ([PR2061](https://github.com/apache/pekko-http/pull/2061))
+* HTTP/1.1 client: a `1xx` response is always treated as an interim response, also when its status code is
+  registered as a custom status code. Such a registration could previously make the response look like the
+  final one, so that the real final response was matched to the wrong request
+  ([PR2004](https://github.com/apache/pekko-http/pull/2004))
+* WebSocket: inflate the data of a compressed (`permessage-deflate`) frame as it arrives instead of once the
+  frame is complete. `compression.max-allocation` is now applied while the frame is being received, and the
+  compressed data of a frame is no longer buffered without a limit
+  ([PR2294](https://github.com/apache/pekko-http/pull/2294))
+* HTTP/1: the stack depth of the message parser no longer grows with the number of messages in one buffer.
+  Enough small pipelined requests on the server, or interim `100 Continue` responses on the client, in a single
+  read could make the parse run out of stack ([PR2303](https://github.com/apache/pekko-http/pull/2303))
+* HTTP/1.1: the `Content-Type` of an entity is rendered with the same check as other headers, so it is left out
+  if it contains a CR, LF or NUL. This covers requests, responses and multipart body parts
+  ([PR2381](https://github.com/apache/pekko-http/pull/2381))
+
+### Other Changes
+* spray-json: do not copy a `ByteString` that is backed by a single array before parsing it
+  ([PR1891](https://github.com/apache/pekko-http/pull/1891))
+* Add `pekko-http-jackson3` to the BOM (`pekko-http-bom`), which only managed `pekko-http-jackson`
+  ([PR2295](https://github.com/apache/pekko-http/pull/2295))
+
 ## 2.0.1
 
 Release notes for Apache Pekko HTTP 2.0.1. See [GitHub Milestone for 2.0.1](https://github.com/apache/pekko-http/milestone/21?closed=1) for a fuller list of changes.
