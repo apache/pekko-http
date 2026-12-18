@@ -23,7 +23,14 @@ import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EntityStreamException,
+  ErrorInfo,
+  Http2ConnectData,
+  HttpEntity,
+  HttpMethods
+}
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -65,6 +72,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
+  def acceptConnectRequests: Boolean = false
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
 
@@ -128,6 +136,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         }
       case None => false
     }
+  private val connectRequests = mutable.Map.empty[Int, Http2ConnectData.Acceptance]
+  private var unacceptedConnectSuccessWarned = false
+  private val rejectedConnects = mutable.Set.empty[Int]
+  private lazy val finishRejectedConnect = getAsyncCallback[Int] { streamId =>
+    streamStates.get(streamId.toLong) match {
+      case Some(s: HalfClosedLocal) if rejectedConnects(streamId) =>
+        val peerEnded = s.peerEndedStream
+        val bufferedBeforeRelease = totalBufferedData
+        s.shutdown()
+        if (totalBufferedData < bufferedBeforeRelease) reconcileConnectionReceiveCredit()
+        if (!peerEnded) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.NO_ERROR))
+        streamClosed(streamId)
+      case _ =>
+    }
+  }
   private var largestIncomingStreamId = 0
   private var outstandingConnectionLevelWindow = Http2Protocol.InitialWindowSize
   private var totalBufferedData = 0
@@ -229,6 +252,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
+    val malformedRequest = outgoing.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
+    val status = if (connectRequests.contains(outgoing.streamId))
+      outgoing.initialHeaders.keyValuePairs.collectFirst { case (":status", value: String) => value }
+    else None
+    val connect =
+      if (status.exists(Http2ResponseStatus.isInformational)) None else connectRequests.remove(outgoing.streamId)
+    val successfulConnect = !malformedRequest && connect.nonEmpty && status.exists(_.startsWith("2"))
+    val accepted =
+      connect.exists(token => outgoing.correlationAttributes.get(Http2ConnectData.acceptance).contains(token))
+    if (!malformedRequest && connect.nonEmpty && !(successfulConnect && accepted)) rejectedConnects += outgoing.streamId
+
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
     // representation length a GET would have received (section 8.6).
     val stream =
@@ -239,6 +273,33 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             outgoing.withoutData
           } else outgoing
         omitZeroHeadContentLength(headResponse)
+      } else if (successfulConnect && accepted) {
+        streamFor(outgoing.streamId) match {
+          case receiving: ReceivingDataWithBuffer => receiving.acceptConnect()
+          case _                                  =>
+        }
+        // After success DATA bytes belong to the tunnel; they are not HTTP response content.
+        outgoing.copy(
+          initialHeaders = outgoing.initialHeaders.copy(
+            endStream = false,
+            keyValuePairs = outgoing.initialHeaders.keyValuePairs.filterNot { case (name, _) =>
+              name == "content-length" || name == "content-type"
+            }),
+          trailingHeaders = OptionVal.None,
+          data = outgoing.data match {
+            case Left(bytes) if bytes.isEmpty => Right(Source.empty)
+            case data                         => data.map(_.filterNot(_.isInstanceOf[HttpEntity.LastChunk]))
+          })
+      } else if (successfulConnect) {
+        // A generic application success is not permission to establish a tunnel. Warn once per
+        // connection: this is a handler configuration error, not a deliberate client rejection.
+        if (!unacceptedConnectSuccessWarned && streamFor(outgoing.streamId) != Closed) {
+          unacceptedConnectSuccessWarned = true
+          warning("HTTP/2 CONNECT handler returned success without explicitly accepting the tunnel")
+        }
+        outgoing.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+        outgoing.withoutData.copy(initialHeaders =
+          outgoing.initialHeaders.copy(endStream = true, keyValuePairs = Vector(":status" -> "500")))
       } else outgoing
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
@@ -246,7 +307,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (!isServer && stream.initialHeaders.keyValuePairs.contains(":method" -> HttpMethods.HEAD.value))
         headRequestStreamIds += stream.streamId
       multiplexer.pushControlFrame(stream.initialHeaders)
-      val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
       if (stream.initialHeaders.endStream) {
         updateState(stream.streamId, _.handleOutgoingCreatedAndFinished(stream.correlationAttributes),
@@ -432,6 +492,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     malformedRequestStreamIds -= streamId
     requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
+    connectRequests -= streamId
+    rejectedConnects -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
     tryPullSubStreams()
   }
@@ -450,6 +512,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         case Closed   => streamClosed(streamId)
         case newState => streamStates.put(streamId, newState)
       }
+      // Enqueue the reset after the response's final frame, never ahead of the rejection response.
+      if (newState.isInstanceOf[HalfClosedLocal] && rejectedConnects(streamId)) finishRejectedConnect.invoke(streamId)
 
       debug(
         s"Incoming side of stream [$streamId] changed state: ${oldState.stateName} -> ${newState.stateName} after handling [$event${if (eventArg ne
@@ -672,8 +736,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           this
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
+          val isConnect = isServer && acceptConnectRequests && frame.keyValuePairs.exists {
+            case (name, value) => name == ":method" && (value eq HttpMethods.CONNECT)
+          }
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
-          val contentLength = if (isServer) declaredContentLength(frame) else announcedResponseLength(frame)
+          val contentLength =
+            if (isServer) if (isConnect) -1L else declaredContentLength(frame)
+            else announcedResponseLength(frame)
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
           // informational field block, not the start of the final response substream.
@@ -695,18 +764,26 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             // the request ends without the content its `content-length` announces, so it is malformed
             multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
             Closed
-          } else if (endStream) {
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
-            nextStateEmpty
-          } else if (noContentState.isDefined && isContentFreeFinalResponse(frame)) {
-            // A content-free response can end in a later empty DATA frame. Expose its known-empty entity now,
-            // but keep the wire stream alive until END_STREAM, without creating an unconsumed entity source.
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
-            noContentState.get
-          } else if (settings.minCollectStrictEntitySize > 0)
-            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
-          else
-            dispatchStream(streamId, frame, correlationAttributes, nextStateStream)
+          } else {
+            val messageAttributes =
+              if (isConnect) {
+                val token = new Http2ConnectData.Acceptance
+                connectRequests.put(streamId, token)
+                correlationAttributes.updated(Http2ConnectData.acceptance, token)
+              } else correlationAttributes
+            if (endStream) {
+              dispatchSubstream(frame, Left(ByteString.empty), messageAttributes)
+              nextStateEmpty
+            } else if (noContentState.isDefined && isContentFreeFinalResponse(frame)) {
+              // A content-free response can end in a later empty DATA frame. Expose its known-empty entity now,
+              // but keep the wire stream alive until END_STREAM, without creating an unconsumed entity source.
+              dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+              noContentState.get
+            } else if (!isConnect && settings.minCollectStrictEntitySize > 0)
+              CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
+            else
+              dispatchStream(streamId, frame, messageAttributes, nextStateStream)
+          }
 
         case x => receivedUnexpectedFrame(x)
       }
@@ -728,7 +805,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         correlationAttributes: Map[AttributeKey[?], ?],
         nextStateStream: IncomingStreamBuffer => StreamState): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource)
+      val buffer = new IncomingStreamBuffer(streamId, subSource,
+        correlationAttributes.contains(Http2ConnectData.acceptance))
       if (initialData.nonEmpty || initialStreamWindow != Http2Protocol.InitialWindowSize)
         buffer.initWithCollectedData(initialData, initialStreamWindow)
       dispatchStreamingSubstream(headers, Source.fromGraph(subSource.source), correlationAttributes, buffer)
@@ -1098,6 +1176,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     self: Product =>
     protected def buffer: IncomingStreamBuffer
 
+    final def acceptConnect(): Unit = buffer.markConnectAccepted()
+    final def ownsIncoming(candidate: IncomingStreamBuffer): Boolean = buffer eq candidate
+
     // A reset or downstream cancellation can also mark the buffer closed, but closes its outlet as well.
     final def hasCompletedResponseToDrain: Boolean = buffer.receivedEndStream && !buffer.isDone
 
@@ -1147,10 +1228,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         totalBufferedData -= dataFrame.payload.length
         rejectStreamWindow(dataFrame.streamId)
       }
-    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
-      buffer.onTrailingHeaders(parsedHeadersFrame)
-      afterBufferEvent
-    }
+    override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState =
+      if (buffer.isRegularConnect) {
+        val bufferedBeforeRelease = totalBufferedData
+        failIncoming(new Http2Compliance.Http2ProtocolException(
+          ErrorCode.PROTOCOL_ERROR,
+          s"Peer sent trailing headers on CONNECT stream ${parsedHeadersFrame.streamId}"))
+        this match {
+          case sending: Sending => sending.cancelSending()
+          case _                =>
+        }
+        if (totalBufferedData < bufferedBeforeRelease) reconcileConnectionReceiveCredit()
+        multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
+        Closed
+      } else {
+        buffer.onTrailingHeaders(parsedHeadersFrame)
+        afterBufferEvent
+      }
 
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState =
       if (!isServer && rstStreamFrame.errorCode == ErrorCode.NO_ERROR && hasCompletedResponseToDrain) {
@@ -1266,12 +1360,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any])
+  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any], val isRegularConnect: Boolean = false)
       extends OutHandler with ClientResponseBodyRecipient {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
     private var wasClosed: Boolean = false
     private var responseBodyNotExposedToApplication: Boolean = false
+    private var connectAccepted: Boolean = false
     private var outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize // adapt if we negotiate greater sizes by settings
     // set when a server application cancels the entity of a request it has not completely responded to yet
     private var abandoned: Boolean = false
@@ -1297,6 +1392,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (wasClosed) discardUnexposedCompletedResponse()
     }
 
+    def markConnectAccepted(): Unit = connectAccepted = true
+
     /** Whether the application cancelled the request entity while the stream was kept for the response. */
     def abandonedByApplication: Boolean = abandoned
 
@@ -1306,7 +1403,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * that the application has cancelled.
      */
     def responseEnded(malformedRequest: Boolean): StreamState = {
-      if (isServer && !malformedRequest && !abandoned && !pulled && !outlet.isClosed &&
+      if (isServer && !isRegularConnect && !malformedRequest && !abandoned && !pulled && !outlet.isClosed &&
         scheduleRequestEntitySubscriptionTimeout(streamId))
         requestEntitySubscriptionTimeoutStreamIds += streamId
       HalfClosedLocal(this)
@@ -1337,10 +1434,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
     override def onDownstreamFinish(cause: Throwable): Unit = {
       debug(s"Incoming side of stream [$streamId]: cancelling because downstream finished")
-      streamStates.getOrNull(streamId) match {
-        case _: OpenReceivingDataFirst | _: Open if isServer => abandonRequestEntity()
-        case state                                           => resetCancelledStream(state)
-      }
+      if (connectAccepted) abortAcceptedTunnel()
+      else
+        streamStates.getOrNull(streamId) match {
+          case _: OpenReceivingDataFirst | _: Open if isServer && !isRegularConnect => abandonRequestEntity()
+          case state                                                                => resetCancelledStream(state)
+        }
     }
 
     /**
@@ -1396,6 +1495,33 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       if (hadBufferedData && !readClosed) reconcileConnectionReceiveCredit()
       // FIXME: go through state machine and don't manipulate vars directly here
       streamClosed(streamId)
+    }
+
+    private def abortAcceptedTunnel(): Unit = {
+      // A late subscriber may cancel after the stream has already been retired. Only its current owner
+      // may stop the writer, use the stream ID on the wire, or release its slot.
+      streamStates.getOrNull(streamId) match {
+        case owner: ReceivingDataWithBuffer if owner.ownsIncoming(this) =>
+          val localStillSending = owner match {
+            case sending: Sending =>
+              sending.cancelSending()
+              true
+            case _ => false
+          }
+          val peerStillSending = !wasClosed
+          val hadBufferedData = buffer.nonEmpty
+          wasClosed = true
+          discardBuffer()
+          trailingHeaders = None
+          if (!isClientReadClosed) {
+            // If both directions have already finished on the wire, only local buffered input remains.
+            if (localStillSending || peerStillSending)
+              multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.CANCEL))
+            if (hadBufferedData) reconcileConnectionReceiveCredit()
+          }
+          streamClosed(streamId)
+        case _ =>
+      }
     }
 
     /**
