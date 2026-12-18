@@ -102,6 +102,9 @@ Scala
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute
     org.apache.pekko.http.scaladsl.model.RequestResponseAssociation
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry.RequestMetadata
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry.ResponseMetadata
     ```
 
 Java
@@ -123,6 +126,9 @@ Java
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#withResponseEntitySubscriptionTimeout
     org.apache.pekko.http.javadsl.settings.PoolImplementation
     org.apache.pekko.http.javadsl.settings.ServerSentEventSettings
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry.RequestMetadata
+    org.apache.pekko.http.telemetry.Http2ClientResultTelemetry.ResponseMetadata
     ```
   
 ## Versioning and Compatibility

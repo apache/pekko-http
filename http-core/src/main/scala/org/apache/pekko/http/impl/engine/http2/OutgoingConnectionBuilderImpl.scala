@@ -13,9 +13,12 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
-import java.util.concurrent.CompletionStage
+import java.net.InetSocketAddress
+import java.util.IdentityHashMap
+import java.util.concurrent.{ CancellationException, CompletionStage }
 
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
@@ -34,9 +37,12 @@ import pekko.http.scaladsl.HttpsConnectionContext
 import pekko.http.scaladsl.OutgoingConnectionBuilder
 import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
+import pekko.http.telemetry.{ Http2ClientResultMetadata, Http2ClientResultTelemetry }
 import pekko.japi.Pair
 import pekko.stream.javadsl.{ Flow => JFlow }
-import pekko.stream.scaladsl.{ Flow, Keep }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
+import pekko.stream.{ Attributes, BidiShape, Inlet, Outlet }
 
 /**
  * INTERNAL API
@@ -96,6 +102,156 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         // This is the same typed key populated above and carried by the request's stream or managed state.
         val context = failure.correlationAttributes(contextKey).asInstanceOf[ResultContext[T]].value
         (Failure(failure.cause), context)
+    }
+  }
+
+  private sealed trait ResultObservation[T, Token] {
+    def context: T
+  }
+
+  private final case class StartedResultObservation[T, Token](context: T, token: Token)
+      extends ResultObservation[T, Token]
+  private final case class SkippedResultObservation[T, Token](context: T)
+      extends ResultObservation[T, Token]
+
+  // A custom logging adapter must not fail the result flow while reporting an observer failure.
+  private def reportObservationFailure(log: LoggingAdapter, cause: Throwable, message: String): Unit =
+    try log.error(cause, message)
+    catch { case NonFatal(_) => () }
+
+  // Wrap the already-correlated flow in a single per-materialization BidiStage.
+  private[http2] def observeResult[T, Token, M](
+      flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M],
+      telemetry: Http2ClientResultTelemetry[Token],
+      remote: InetSocketAddress,
+      secure: Boolean,
+      log: LoggingAdapter): Flow[(HttpRequest, T), (Try[HttpResponse], T), M] =
+    BidiFlow.fromGraph(new ResultObservationBidi[T, Token](telemetry, remote, secure, log))
+      .joinMat(correlateResult[ResultObservation[T, Token], M](flow))(Keep.right)
+
+  /**
+   * Tracks active telemetry tokens per materialization inside a single GraphStageLogic and releases
+   * every started observation exactly once: on result delivery or with `onFailure` when the flow ends.
+   */
+  private final class ResultObservationBidi[T, Token](
+      telemetry: Http2ClientResultTelemetry[Token],
+      remote: InetSocketAddress,
+      secure: Boolean,
+      log: LoggingAdapter)
+      extends GraphStage[
+        BidiShape[
+          (HttpRequest, T),
+          (HttpRequest, ResultObservation[T, Token]),
+          (Try[HttpResponse], ResultObservation[T, Token]),
+          (Try[HttpResponse], T)]] {
+    private val reqIn = Inlet[(HttpRequest, T)]("ResultObservationBidi.reqIn")
+    private val reqOut = Outlet[(HttpRequest, ResultObservation[T, Token])]("ResultObservationBidi.reqOut")
+    private val resIn = Inlet[(Try[HttpResponse], ResultObservation[T, Token])]("ResultObservationBidi.resIn")
+    private val resOut = Outlet[(Try[HttpResponse], T)]("ResultObservationBidi.resOut")
+    override val shape: BidiShape[
+      (HttpRequest, T),
+      (HttpRequest, ResultObservation[T, Token]),
+      (Try[HttpResponse], ResultObservation[T, Token]),
+      (Try[HttpResponse], T)] =
+      BidiShape(reqIn, reqOut, resIn, resOut)
+
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic = new GraphStageLogic(shape) {
+      private val active = new IdentityHashMap[StartedResultObservation[T, Token], java.lang.Boolean]()
+
+      private def reportResultFailure(token: Token, cause: Throwable): Unit =
+        try telemetry.onFailure(token, cause)
+        catch {
+          case NonFatal(e) =>
+            reportObservationFailure(log, e, "HTTP/2 client result telemetry failed while observing a result")
+        }
+
+      private def failInFlight(cause: Throwable): Unit =
+        if (!active.isEmpty) {
+          val pending = active.keySet().toArray(new Array[StartedResultObservation[T, Token]](active.size()))
+          active.clear()
+          var i = 0
+          while (i < pending.length) {
+            reportResultFailure(pending(i).token, cause)
+            i += 1
+          }
+        }
+
+      setHandler(reqIn,
+        new InHandler {
+          override def onPush(): Unit = {
+            val (request, context) = grab(reqIn)
+            val observation: ResultObservation[T, Token] =
+              try {
+                val metadata = Http2ClientResultMetadata.request(request.method, request.getUri, remote, secure)
+                val started = StartedResultObservation(context, telemetry.onRequest(metadata))
+                active.put(started, java.lang.Boolean.TRUE)
+                started
+              } catch {
+                case NonFatal(cause) =>
+                  reportObservationFailure(log, cause,
+                    "HTTP/2 client result telemetry failed while observing a request")
+                  SkippedResultObservation[T, Token](context)
+              }
+            push(reqOut, (request, observation))
+          }
+          override def onUpstreamFinish(): Unit = complete(reqOut)
+          override def onUpstreamFailure(ex: Throwable): Unit = fail(reqOut, ex)
+        })
+      setHandler(reqOut,
+        new OutHandler {
+          override def onPull(): Unit = pull(reqIn)
+          override def onDownstreamFinish(cause: Throwable): Unit = cancel(reqIn, cause)
+        })
+      setHandler(resIn,
+        new InHandler {
+          override def onPush(): Unit = {
+            val (result, observation) = grab(resIn)
+            observation match {
+              case started: StartedResultObservation[T, Token] if active.remove(started) != null =>
+                try {
+                  result match {
+                    case Success(response) =>
+                      telemetry.onResponse(started.token,
+                        Http2ClientResultMetadata.response(response.status, response.protocol))
+                    case Failure(cause) => telemetry.onFailure(started.token, cause)
+                  }
+                } catch {
+                  case NonFatal(cause) =>
+                    reportObservationFailure(log, cause,
+                      "HTTP/2 client result telemetry failed while observing a result")
+                }
+              case _ => ()
+            }
+            push(resOut, (result, observation.context))
+          }
+          override def onUpstreamFinish(): Unit = {
+            failInFlight(new CancellationException("HTTP/2 result flow completed before a result was emitted"))
+            completeStage()
+          }
+          override def onUpstreamFailure(ex: Throwable): Unit = {
+            failInFlight(ex)
+            failStage(ex)
+          }
+        })
+      setHandler(resOut,
+        new OutHandler {
+          override def onPull(): Unit = pull(resIn)
+          override def onDownstreamFinish(cause: Throwable): Unit = {
+            // Downstream cancellation arrives as an internal subscription exception; surface a plain
+            // CancellationException (with it chained) to providers instead.
+            val terminationCause = cause match {
+              case ce: CancellationException => ce
+              case _                         =>
+                val ce = new CancellationException("HTTP/2 result flow was cancelled before a result was emitted")
+                ce.initCause(cause)
+                ce
+            }
+            failInFlight(terminationCause)
+            cancelStage(cause)
+          }
+        })
+      override def postStop(): Unit =
+        failInFlight(new CancellationException("HTTP/2 result flow stopped before a result was emitted"))
     }
   }
 
@@ -175,11 +331,23 @@ private[pekko] object OutgoingConnectionBuilderImpl {
 
     def directResult[T](priorKnowledge: Boolean)
         : Flow[(HttpRequest, T), (Try[HttpResponse], T), Future[OutgoingConnection]] =
-      correlateResult[T, Future[OutgoingConnection]](resultConnection(priorKnowledge))
+      resultFlow[T, Future[OutgoingConnection]](resultConnection(priorKnowledge), priorKnowledge)
 
     def managedResult[T](priorKnowledge: Boolean): Flow[(HttpRequest, T), (Try[HttpResponse], T), NotUsed] =
-      correlateResult[T, NotUsed](PersistentConnection.managedConnectionWithResult(
-        resultConnection(priorKnowledge), clientConnectionSettings.http2Settings))
+      resultFlow[T, NotUsed](
+        PersistentConnection.managedConnectionWithResult(
+          resultConnection(priorKnowledge), clientConnectionSettings.http2Settings),
+        priorKnowledge)
+
+    private def resultFlow[T, M](
+        flow: Flow[HttpRequest, Http2Blueprint.ClientResult, M],
+        priorKnowledge: Boolean): Flow[(HttpRequest, T), (Try[HttpResponse], T), M] =
+      Http2(system.classicSystem).telemetry match {
+        case telemetry: Http2ClientResultTelemetry[?] =>
+          val remote = InetSocketAddress.createUnresolved(host, port.getOrElse(if (priorKnowledge) 80 else 443))
+          observeResult(flow, telemetry, remote, !priorKnowledge, log)
+        case _ => correlateResult[T, M](flow)
+      }
 
     private def resultConnection(priorKnowledge: Boolean)
         : Flow[HttpRequest, Http2Blueprint.ClientResult, Future[OutgoingConnection]] = {
