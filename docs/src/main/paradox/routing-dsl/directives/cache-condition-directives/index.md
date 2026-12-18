@@ -9,6 +9,11 @@
 
 # CacheConditionDirectives
 
+For a GET received as HTTP/2, `conditionalWithRepresentationLength` can advertise the known selected
+representation length on a bodyless `304 Not Modified` response. See
+@ref[Known representation size on a 304 response](../../../server-side/http2.md#known-representation-size-on-a-304-response).
+Use @ref[conditional](conditional.md) when that length is unknown.
+
 @@toc { depth=1 }
 
 @@@ index
