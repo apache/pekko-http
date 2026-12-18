@@ -109,4 +109,56 @@ class IncomingFlowControllerSpec extends AnyWordSpec with Matchers {
         streamBufferedData = 0) shouldBe IncomingFlowController.WindowIncrements(2 * bytesPerStream, 0)
     }
   }
+
+  "Isolated incoming flow control" should {
+    "never advertise credit for bytes already buffered or credited and batch small refills" in {
+      val budget = Int.MaxValue
+      val minBatch = Http2Protocol.InitialWindowSize / 2
+      val controller = IncomingFlowController.isolated(budget, budget / 2)
+      val freeSpace = Vector(0, 1, minBatch - 1, minBatch, 65535, budget)
+      for {
+        free <- freeSpace
+        outstanding <- Vector(0, free / 2, free).distinct
+      } {
+        val buffered = budget - free
+        val increment = controller.onConnectionDataReceived(outstanding, buffered)
+        increment should be >= 0
+        (increment.toLong + outstanding + buffered) should be <= budget.toLong
+      }
+      controller.onConnectionDataReceived(0, budget) shouldBe 0
+      // Freeing fewer than minBatch bytes near a full buffer does not emit tiny WINDOW_UPDATE frames.
+      controller.onConnectionDataReceived(0, budget - 1) shouldBe 0
+      controller.onConnectionDataReceived(0, budget - (minBatch - 1)) shouldBe 0
+      controller.onStreamDataDispatched(0, budget - 1, 0, budget / 2 - 1) shouldBe
+      IncomingFlowController.WindowIncrements.NoIncrements
+      // Once free space reaches the batching floor, the full free increment is granted.
+      controller.onConnectionDataReceived(0, budget - minBatch) shouldBe minBatch
+      controller.onStreamDataDispatched(0, budget - minBatch, 0, budget / 2 - minBatch) shouldBe
+      IncomingFlowController.WindowIncrements(minBatch, minBatch)
+    }
+
+    "batch discarded DATA connection-window refills near capacity and replenish when headroom exists" in {
+      val connectionBudget = 2 * Http2Protocol.InitialWindowSize
+      val streamBudget = Http2Protocol.InitialWindowSize
+      val controller = IncomingFlowController.isolated(connectionBudget, streamBudget)
+      val tinyDiscarded = FrameEvent.DataFrame(1, endStream = false, ByteString("x"))
+
+      // When buffered bytes leave less than the batching floor free, a tiny discarded DATA frame does not spam updates.
+      IncomingFlowController.onDiscardedData(
+        tinyDiscarded,
+        outstandingConnectionLevelWindow = 10,
+        totalBufferedData = connectionBudget - 100,
+        controller) shouldBe IncomingFlowController.DiscardedDataReceipt(9, 0)
+
+      // When one paused stream occupies its share (65535 bytes), discarded DATA still replenishes once credit drops
+      // to at most half of the remaining 65535-byte share.
+      val chunk = FrameEvent.DataFrame(1, endStream = false, ByteString("x" * 1024))
+      val receipt = IncomingFlowController.onDiscardedData(
+        chunk,
+        outstandingConnectionLevelWindow = 32768,
+        totalBufferedData = streamBudget,
+        controller)
+      receipt shouldBe IncomingFlowController.DiscardedDataReceipt(31744, streamBudget - 31744)
+    }
+  }
 }
