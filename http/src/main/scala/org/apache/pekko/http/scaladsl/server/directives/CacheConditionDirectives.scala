@@ -108,6 +108,8 @@ trait CacheConditionDirectives {
           addResponseHeaders)(route)
 
         def isGetOrHead = method == HEAD || method == GET
+        val isQuery = method == QUERY
+        def hasSelectedRepresentation = eTag.isDefined || lastModified.isDefined
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
@@ -133,11 +135,19 @@ trait CacheConditionDirectives {
 
         def step1(): Route =
           header[`If-Match`] match {
+            // A wildcard asks whether a representation exists, not about the strength of its tag.
+            // Keep existing tagged-route matching for non-QUERY methods.
+            case Some(`If-Match`(EntityTagRange.`*`))
+                if (eTag.isEmpty && lastModified.isDefined) || (isQuery && hasSelectedRepresentation) =>
+              step3()
             case Some(`If-Match`(im)) if eTag.isDefined =>
               val tag = eTag.get
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
               if (matched) step3() else complete412()
+            case Some(`If-Match`(_: EntityTagRange.Default)) if isQuery && lastModified.isDefined =>
+              // The result is known to exist, but has no entity tag to compare.
+              complete412()
             case _ => step2()
           }
         def step2(): Route =
@@ -152,20 +162,21 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, inm, weakComparison = true) ||
                 matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
               if (!matched) step5()
-              else if (isGetOrHead) complete304()
+              else if (isGetOrHead || isQuery) complete304()
               else complete412()
-            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead || isQuery =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
               step5()
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
               // The wildcard matches any current representation, which the modification date shows to exist,
               // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetOrHead) complete304() else complete412()
+              if (isGetOrHead || isQuery) complete304() else complete412()
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
+          if (isGetOrHead || isQuery) {
             header[`If-Modified-Since`] match {
+              // QUERY revalidates like GET (RFC 10008 §2.6): same clock cutoff as GET/HEAD.
               case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
               case _                                                                           => step5()
             }
@@ -182,15 +193,26 @@ trait CacheConditionDirectives {
               case _ => step6()
             }
           else step6()
-        def step6(): Route =
-          if (method == PUT)
-            mapResponse { response =>
-              val code = response.status.intValue
-              // On success, only the route can attest to an unchanged saved representation (RFC 9110 section 9.3.4).
-              if (code >= 200 && code < 300) response
-              else addDefaultValidators(response)
-            }(route)
-          else addResponseHeaders(route)
+        def step6(): Route = {
+          val withValidators: Route =
+            if (method == PUT)
+              mapResponse { response =>
+                val code = response.status.intValue
+                // On success, only the route can attest to an unchanged saved representation (RFC 9110 section 9.3.4).
+                if (code >= 200 && code < 300) response
+                else addDefaultValidators(response)
+              }(route)
+            else addResponseHeaders(route)
+          if (isQuery && header[Range].isDefined)
+            header[`If-Range`] match {
+              case Some(`If-Range`(Left(_))) if eTag.isDefined =>
+                mapRequest(_.addAttribute(RangeDirectives.queryIfRangeEntityTag, eTag.get))(withValidators)
+              case Some(`If-Range`(Right(_))) if lastModified.isDefined =>
+                mapRequest(_.addAttribute(RangeDirectives.queryIfRangeLastModified, lastModified.get))(withValidators)
+              case _ => withValidators
+            }
+          else withValidators
+        }
 
         if (method == OPTIONS || method == TRACE) step6()
         else step1()

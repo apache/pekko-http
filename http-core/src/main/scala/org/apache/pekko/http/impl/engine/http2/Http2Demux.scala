@@ -92,11 +92,14 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
-    Some(LastChunk(extension = "",
-      headers.keyValuePairs.map {
-        case (name, value: HttpHeader) => value
-        case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
-      }.toList))
+    val fields = headers.keyValuePairs.map {
+      case (_, value: HttpHeader) =>
+        headerParser.preserveLegacyResponseTrailerField(value)
+      case (name, value) =>
+        val field = parseHeaderPair(headerParser, name, value.asInstanceOf[String])
+        headerParser.preserveLegacyResponseTrailerField(field)
+    }.toList
+    Some(LastChunk(trailer = fields))
   }
 
   override def isContentFreeFinalStatus(status: String): Boolean =

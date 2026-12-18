@@ -301,6 +301,15 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
       }
     }
 
+    "authorize QUERY with an explicit CORS preflight policy" in {
+      val settings = referenceSettings.withAllowedMethods(Seq(QUERY))
+      Options() ~> Origin(exampleOrigin) ~> `Access-Control-Request-Method`(QUERY) ~> route(settings) ~> check {
+        status shouldBe StatusCodes.OK
+        response.entity shouldBe HttpEntity.Empty
+        header[`Access-Control-Allow-Methods`] shouldBe Some(`Access-Control-Allow-Methods`(QUERY))
+      }
+    }
+
     for (connection <- Seq(None, Some(Connection("keep-alive")), Some(Connection("close")))) {
       val close = connection.exists(_.hasClose)
       val connectionDescription = connection.fold("no Connection header")(header => s"Connection: ${header.value}")

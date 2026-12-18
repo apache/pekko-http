@@ -106,6 +106,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A received field with an ill-formed language tag still falls back to `RawHeader`, but can now log an
   illegal-header warning when `pekko.http.parsing.illegal-header-warnings` is enabled (the default).
 
+* The `conditional` directive now honors wildcard `If-Match` when `Last-Modified` is the only supplied
+  validator for an existing representation. A lower-priority `If-Unmodified-Since` no longer rejects
+  those requests on its own. This affects `PUT` and other non-`QUERY` routes that use the directive;
+  any remaining preconditions still apply.
+
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
   `HttpCookie.partitioned` field instead of the generic `extension` field. If your code detects
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`
