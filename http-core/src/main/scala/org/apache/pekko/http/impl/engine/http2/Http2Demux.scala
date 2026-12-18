@@ -31,6 +31,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode.FLOW_CONTROL_ERROR
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.RequestParsing.parseHeaderPair
+import pekko.http.impl.engine.http2.client.PersistentConnection
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.ContentLength
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.server.ServerTerminator
@@ -39,7 +40,7 @@ import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
+import pekko.http.scaladsl.model.{ AttributeKey, EarlyHintsObserver, HttpEntity, HttpHeader, HttpMethod, StatusCode }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
 import pekko.stream.ActorAttributes
@@ -68,8 +69,10 @@ import pekko.util.OptionVal
 private[http2] class Http2ClientDemux(
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    customStatusCodes: Int => Option[StatusCode])
-    extends Http2ClientDemuxBase[Http2SubStream](http2Settings, masterHttpHeaderParser, None, customStatusCodes)
+    customStatusCodes: Int => Option[StatusCode],
+    trackEarlyHintsOffers: Boolean = false)
+    extends Http2ClientDemuxBase[Http2SubStream](
+      http2Settings, masterHttpHeaderParser, None, customStatusCodes, trackEarlyHintsOffers)
 
 @InternalApi
 private[http2] final class Http2ClientResultDemux(
@@ -80,15 +83,17 @@ private[http2] final class Http2ClientResultDemux(
       http2Settings,
       masterHttpHeaderParser,
       Some(implicitly[Http2ClientStreamFailure <:< Http2IncomingStreamEvent]),
-      customStatusCodes)
+      customStatusCodes,
+      trackEarlyHintsOffers = false)
 
 @InternalApi
 private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http2IncomingStreamEvent](
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
     failureOutput: Option[Http2ClientStreamFailure <:< Out],
-    customStatusCodes: Int => Option[StatusCode])
-    extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput) {
+    customStatusCodes: Int => Option[StatusCode],
+    trackEarlyHintsOffers: Boolean = false)
+    extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput, trackEarlyHintsOffers) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
     val headerParser = masterHttpHeaderParser.createShallowCopy()
@@ -156,6 +161,8 @@ private[http2] class Http2ServerDemux(
   def maxConnectionAge: Duration = http2Settings.maxConnectionAge
   def maxConnectionAgeGrace: Duration = http2Settings.maxConnectionAgeGrace
   def maxConnectionAgeJitter: Double = http2Settings.maxConnectionAgeJitter
+
+  override protected def applicationEarlyHintsEnabled: Boolean = http2Settings.earlyHintsEnabled
 }
 
 /**
@@ -296,8 +303,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
     initialRemoteSettings: Seq[Setting],
     upgraded: Boolean,
     isServer: Boolean,
-    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None)
-    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out], ServerTerminator] {
+    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None,
+    trackEarlyHintsOffers: Boolean = false)
+    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out],
+      Http2Demux.Materialized] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
   val frameOut = Outlet[FrameEvent]("Demux.frameOut")
@@ -316,15 +325,20 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
   // Only clients interpret response status codes.
   def isContentFreeFinalStatus(status: String): Boolean = false
+  protected def applicationEarlyHintsEnabled: Boolean = false
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
-  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes)
+      : (GraphStageLogic, Http2Demux.Materialized) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
-        with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
+        with GenericOutletSupport with StageLogging with LogHelper with Http2Demux.Materialized {
       logic =>
 
       import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout, RequestEntitySubscriptionTimeout }
+
+      override val earlyHintsHandoff: EarlyHintsDelivery.Handoff =
+        if (trackEarlyHintsOffers) new EarlyHintsDelivery.Handoff else null
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] =
         stage.wrapTrailingHeaders(headers)
@@ -372,6 +386,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private val terminationPromise = Promise[Http.HttpTerminated]()
       private var terminating: Boolean = false
       private var clientReadClosed = false
+      private var readDrainEarlyHints: List[EarlyHintsObserver] = Nil
+      private var managedReadDrainEarlyHints: List[EarlyHintsObserver] = Nil
       private var closingClientStreams = false
       private var unansweredAtReadCompletion = false
       private var clientResponseAwaitingPull = false
@@ -410,7 +426,13 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         case _ => // no deadline, wait for open requests to complete
       }
 
+      private var earlyHints: ServerEarlyHints = null
+
+      override protected def beforeStreamClosed(streamId: Int): Unit =
+        if (earlyHints ne null) earlyHints.close(streamId)
+
       def frameOutFinished(): Unit = {
+        if (earlyHints ne null) earlyHints.shutdown()
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
@@ -426,6 +448,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (!clientReadClosed) {
           pingState.onDataFrameSeen()
           push(frameOut, event)
+          if (earlyHints ne null) earlyHints.onFrameOutput(event)
         }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
@@ -445,6 +468,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var awaitingServerSettings = !isServer
 
       override def preStart(): Unit = {
+        if (isServer && stage.applicationEarlyHintsEnabled)
+          earlyHints = new ServerEarlyHints(f => getAsyncCallback(f), () => multiplexer, log)
+
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
@@ -542,6 +568,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       }
 
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
+        if (earlyHints ne null) earlyHints.close(sub.streamId)
         handleOutgoingCreated(sub)
         tryPullSubStreams()
       }
@@ -645,6 +672,33 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           }
         })
 
+      private def directEarlyHintsObserverOrNull(attributes: Map[AttributeKey[?], ?]): EarlyHintsObserver =
+        attributes.get(EarlyHintsObserver.attributeKey) match {
+          case Some(candidate) if !PersistentConnection.hasManagedAssociation(attributes) =>
+            EarlyHintsObserver.materializedObserverOrNull(candidate)
+          case _ => null
+        }
+
+      private def completeDirectEarlyHintsObserver(attributes: Map[AttributeKey[?], ?]): Unit = {
+        val observer = directEarlyHintsObserverOrNull(attributes)
+        if (observer ne null) observer.complete()
+      }
+
+      private def completeReadDrainEarlyHints(): Unit = {
+        val observers = readDrainEarlyHints
+        readDrainEarlyHints = Nil
+        observers.foreach(_.complete())
+      }
+
+      private def abandonBufferedEarlyHints(): Unit =
+        if ((earlyHintsHandoff ne null) && earlyHintsHandoff.isTracking)
+          bufferedSubStreamOutput.buffer.iterator().asScala.foreach {
+            case subStream: Http2SubStream =>
+              val receipt = EarlyHintsDelivery.receiptOf(subStream)
+              if (receipt ne null) receipt.settle()
+            case _ =>
+          }
+
       // -----------------------------------------------------------------
       // FIXME: What if user handler doesn't pull in new substreams? Should we reject them
       //        after a while or buffer only a limited amount?
@@ -652,7 +706,27 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         override protected def doPush(event: Out): Unit = {
           if (!isServer) clientResponseAwaitingPull = true
           if (queuedFailureResults > 0 && event.isInstanceOf[Http2ClientStreamFailure]) queuedFailureResults -= 1
-          super.doPush(event)
+          event match {
+            case subStream: Http2SubStream if (earlyHintsHandoff ne null) && earlyHintsHandoff.isTracking =>
+              val receipt = EarlyHintsDelivery.receiptOf(subStream)
+              if (receipt eq null) super.doPush(event)
+              else {
+                if (!earlyHintsHandoff.transfer(subStream)) receipt.settle()
+                try super.doPush(event)
+                catch {
+                  case NonFatal(ex) =>
+                    if (earlyHintsHandoff.claim(subStream)) receipt.settle()
+                    throw ex
+                }
+              }
+            case _ =>
+              super.doPush(event)
+          }
+        }
+
+        override def fail(cause: Throwable): Unit = {
+          abandonBufferedEarlyHints()
+          super.fail(cause)
         }
 
         override def onPull(): Unit = {
@@ -663,21 +737,41 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           else if (before > 0 && queuedFailureResults == 0) tryPullSubStreams()
         }
 
-        override def onDownstreamFinish(cause: Throwable): Unit =
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          if (!isServer) {
+            // The response consumer left: these models are still owned here and can no longer be delivered.
+            // Paired client stages retire admitted observers at their actual state/FIFO ownership boundaries.
+            if (earlyHintsHandoff eq null) {
+              foreachClientAwaitingFinal(completeDirectEarlyHintsObserver)
+              buffer.iterator().asScala.foreach(sub => completeDirectEarlyHintsObserver(sub.correlationAttributes))
+            }
+            if (pendingSubstream.isDefined)
+              completeDirectEarlyHintsObserver(pendingSubstream.get.correlationAttributes)
+            if (clientReadClosed) {
+              managedReadDrainEarlyHints = Nil
+              completeReadDrainEarlyHints()
+            }
+          }
           if (!clientReadClosed) super.onDownstreamFinish(cause)
           else {
             // Only close streams that are still queued here; a pushed response may already have reached the application.
             val discardedIds = buffer.iterator().asScala.map(_.streamId).toVector
+            abandonBufferedEarlyHints()
             buffer.clear()
             closingClientStreams = true
             try discardedIds.foreach(discardUndeliveredClientEntity)
             finally closingClientStreams = false
             completeIfDone()
           }
+        }
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
-          correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
+        val attributes =
+          if (earlyHints eq null) correlationAttributes
+          else earlyHints.attributesFor(initialHeaders.streamId, correlationAttributes)
+        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, attributes))
+      }
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
@@ -691,6 +785,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         val cause = new PeerClosedStreamException(frame.streamId, frame.errorCode)
         failureOutput match {
           case Some(output) =>
+            completeDirectEarlyHintsObserver(correlationAttributes)
             val _ = enqueueClientFailure(output(Http2PeerReset(frame.streamId, cause, correlationAttributes)))
           case None =>
             // This flow can only emit responses, so the request is completed with a generated one. The entity fails
@@ -706,6 +801,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           correlationAttributes: Map[AttributeKey[?], ?]): Boolean =
         failureOutput match {
           case Some(output) =>
+            completeDirectEarlyHintsObserver(correlationAttributes)
             enqueueClientFailure(output(Http2LocalUploadFailure(streamId, cause, correlationAttributes)))
           case None => false
         }
@@ -713,6 +809,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       override def dispatchClientLocalReset(streamId: Int, code: ErrorCode,
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
         if (!isClosed(substreamOut)) failureOutput.foreach { output =>
+          completeDirectEarlyHintsObserver(correlationAttributes)
           val cause = new LocallyResetStreamException(streamId, code)
           val _ = enqueueClientFailure(output(Http2LocalReset(streamId, cause, correlationAttributes)))
         }
@@ -734,9 +831,23 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         setKeepGoing(true)
         cancelTimer(ConfigurablePing.Tick)
         if (!isClosed(substreamIn)) cancel(substreamIn, Http2Demux.IncomingReadComplete)
+        // A request held before admission could not have received any hints.
+        if (pendingSubstream.isDefined)
+          completeDirectEarlyHintsObserver(pendingSubstream.get.correlationAttributes)
         discardPendingSubstream()
         // Retire the writer at the same time; retained response buffers no longer need to send frames.
         if (!isClosed(frameOut)) complete(frameOut)
+        // For an unpaired stage, keep the existing observer handling while earlier responses drain.
+        if (earlyHintsHandoff eq null)
+          foreachClientAwaitingFinal { attributes =>
+            attributes.get(EarlyHintsObserver.attributeKey).foreach { candidate =>
+              val observer = EarlyHintsObserver.materializedObserverOrNull(candidate)
+              if (observer ne null) {
+                if (PersistentConnection.hasManagedAssociation(attributes)) managedReadDrainEarlyHints ::= observer
+                else readDrainEarlyHints ::= observer
+              }
+            }
+          }
         unansweredAtReadCompletion = retainCompletedClientEntities()
         closingClientStreams = false
         scheduleOnce(ReadCompletionTimeout, completionTimeout)
@@ -746,6 +857,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private def abortClientReadDrain(): Unit = {
         debug("HTTP/2 client response drain reached its deadline after read completion " +
           "(the 'completion-timeout' setting or an earlier graceful close deadline).")
+        // A deadline can still leave unparsed hints for managed requests.
+        managedReadDrainEarlyHints = Nil
+        completeReadDrainEarlyHints()
         if (!isClosed(substreamOut))
           bufferedSubStreamOutput.fail(Http2StreamHandling.ConnectionWasAbortedException)
         shutdownStreamHandling()
@@ -762,8 +876,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
               if (!unansweredAtReadCompletion) complete(substreamOut)
               // Failing a graph outlet can overtake an element just pushed to it. Let the response advance
               // before failing on more demand; the drain deadline also applies if no further demand arrives.
-              else if (!clientResponseAwaitingPull)
+              else if (!clientResponseAwaitingPull) {
+                completeReadDrainEarlyHints()
+                // These managed requests were admitted, and the manager will report them as unanswered, not retry them.
+                val observers = managedReadDrainEarlyHints
+                managedReadDrainEarlyHints = Nil
+                observers.foreach(_.complete())
                 fail(substreamOut, Http2StreamHandling.ConnectionWasAbortedException)
+              }
             }
             if (activeStreamCount() == 0 && isClosed(substreamOut)) completeStage()
           }
@@ -897,6 +1017,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             info(
               "Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting.")
 
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           completeStage()
       }
@@ -916,8 +1037,16 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       }
 
       override def postStop(): Unit = {
-        try discardPendingSubstream()
-        finally {
+        try {
+          abandonBufferedEarlyHints()
+          if (earlyHintsHandoff ne null) bufferedSubStreamOutput.buffer.clear()
+          discardPendingSubstream()
+        } finally {
+          if (clientReadClosed) {
+            managedReadDrainEarlyHints = Nil
+            completeReadDrainEarlyHints()
+          }
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           terminationPromise.success(Http.HttpConnectionTerminated)
         }
@@ -932,6 +1061,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
  */
 @InternalApi
 private[pekko] object Http2Demux {
+  private[http2] trait Materialized extends ServerTerminator {
+    def earlyHintsHandoff: EarlyHintsDelivery.Handoff
+  }
+
   case object IncomingReadComplete
       extends RuntimeException("HTTP/2 peer completed its input") with scala.util.control.NoStackTrace
 
