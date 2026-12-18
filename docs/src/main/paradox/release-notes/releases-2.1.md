@@ -50,6 +50,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the
   @ref[QUERY guide](../routing-dsl/directives/method-directives/query.md).
+* An eligible final HEAD response with a `Content-Length` field now carries the experimental
+  `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
+  absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
+  and hash codes include attributes, so responses with this metadata may now compare or hash differently.
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response).
+* A conditional HTTP/2 `GET` request (with `If-None-Match` or `If-Modified-Since`) answered with
+  `304 Not Modified` and a `Content-Length` field likewise carries the experimental
+  `AttributeKeys.representationContentLength` response attribute.
 
 * The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
   generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
