@@ -15,6 +15,7 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -160,7 +161,9 @@ trait RangeDirectives {
         }
 
       def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
-        if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
+        if (ctx.request.method == HttpMethods.GET &&
+          ctx.request.attribute(ParserOutput.TranslatedHeadRequest).isEmpty) ctx.request.header[Range]
+        else None
 
       extract(rangeHeaderOfGetRequests).flatMap {
         case Some(Range(RangeUnits.Bytes, ranges)) =>

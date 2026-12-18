@@ -154,6 +154,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   unchanged, and recognized methods unsupported by a route continue to use normal routing rejections.
   See @ref[Request methods](../server-side/http2.md#request-methods).
 
+* With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
+  for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
+  listener is unchanged ([RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2)).
+
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
   response. Prefer a strong entity tag for range revalidation.
