@@ -60,3 +60,7 @@ or use another built-in coder. The chosen coder must match the last coding liste
 which is the outermost layer. Decoding removes that coding only. If another coding remains, the body is still
 encoded and the remaining `Content-Encoding` values are preserved, whether they arrived in one field or several.
 If the chosen coder does not match, the response is returned unchanged.
+
+When a built-in or flow-based decoder decodes a request or response, it removes any explicitly supplied
+`Content-Length` header because that length describes the encoded entity. The decoded length may be unknown
+until the stream completes.
