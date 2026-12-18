@@ -80,7 +80,8 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
               initialHeaders = headers,
               trailingHeaders = OptionVal.None,
               data = Right(data),
-              correlationAttributes = Map.empty)
+              correlationAttributes = Map.empty,
+              requestTrailers = OptionVal.None)
         }
         .map(parseRequest)
         .runWith(Sink.head)

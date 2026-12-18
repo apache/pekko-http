@@ -22,6 +22,14 @@
 
 Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged so far.
 
+### New Features
+
+* HTTP/2 servers now expose trailers on streamed `Chunked` request entities. If the parser exposes trailer fields,
+  on normal completion the chunk stream delivers them in a `LastChunk` after the body, in received order and
+  separate from the initial request headers. Consume the chunk stream rather than the byte-only body stream to
+  read trailers. Strict and known-empty request entities do not expose them.
+  See @ref[HTTP/2 trailing headers](../server-side/http2.md#trailing-headers).
+
 ### API Compatibility
 
 * `RangeUnit.create` in Java now returns `RangeUnits.BYTES` for ASCII case variants of `bytes`.
