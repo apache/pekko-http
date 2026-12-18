@@ -21,7 +21,7 @@ import scala.jdk.CollectionConverters._
 import scala.jdk.OptionConverters._
 
 import org.apache.pekko
-import pekko.annotation.DoNotInherit
+import pekko.annotation.{ ApiMayChange, DoNotInherit }
 import pekko.http.impl.util.JavaDurationConverter
 import pekko.http.scaladsl
 
@@ -63,6 +63,19 @@ trait Http2ServerSettings {
    */
   def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ServerSettings =
     (self: scaladsl.settings.Http2ServerSettings).withHpackIndexingPolicy(policy)
+
+  /**
+   * Whether application-handled regular HTTP/2 CONNECT requests are enabled. Disabled by default.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def getAcceptConnectRequests: Boolean = acceptConnectRequests
+
+  /** @since 2.1.0 */
+  @ApiMayChange
+  def withAcceptConnectRequests(value: Boolean): Http2ServerSettings =
+    withAcceptConnectRequestsImpl(value)
 
   def getRequestEntityChunkSize: Int = requestEntityChunkSize
   def withRequestEntityChunkSize(newRequestEntityChunkSize: Int): Http2ServerSettings
