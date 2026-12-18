@@ -198,6 +198,21 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
   }
 
   "Coders.decodeMessage" should {
+    for (status <- Seq(StatusCodes.Continue, StatusCodes.EarlyHints, StatusCodes.NoContent,
+        StatusCodes.ResetContent, StatusCodes.NotModified)) {
+      s"preserve the empty entity and Content-Encoding of a $status response" in {
+        val response = HttpResponse(status, headers = List(`Content-Encoding`(HttpEncodings.gzip)))
+        (Coders.decodeMessage(response) should be).theSameInstanceAs(response)
+      }
+
+      s"preserve a raw Content-Encoding on a $status response with a flow-based decoder" in {
+        val gzip = Coders.Gzip
+        val flowBasedGzip = Coders.fromFlows(HttpEncodings.gzip, gzip.encoderFlow, _ => gzip.decoderFlow)
+        val response = HttpResponse(status, headers = List(RawHeader("Content-Encoding", "gzip")))
+        (Coders.decodeMessage(response, Seq(flowBasedGzip)) should be).theSameInstanceAs(response)
+      }
+    }
+
     "decode a message with the decoder matching its Content-Encoding" in {
       for (coder <- Seq(Coders.Zstd, Coders.Gzip, Coders.Deflate)) {
         val response = encoded(coder)
