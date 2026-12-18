@@ -9,7 +9,7 @@
 
 # Server-Sent Events Support
 
-Server-Sent Events (SSE) is a lightweight and [standardized](https://www.w3.org/TR/eventsource/)
+Server-Sent Events (SSE) is a lightweight and [standardized](https://html.spec.whatwg.org/multipage/server-sent-events.html)
 protocol for pushing notifications from an HTTP server to a client. In contrast to WebSocket, which
 offers bi-directional communication, SSE only allows for one-way communication from the server to
 the client. If that's all you need, SSE has the advantages to be much simpler, to rely on HTTP only
@@ -40,6 +40,11 @@ Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_
 - @scala[`eventType: Option[String]`]@java[`Optional<String> type`] – optional qualifier, e.g. "added", "removed", etc.
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
 - @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds
+
+For direct use, @scala[`event.encode`]@java[`event.encode()`] returns the UTF-8 `ByteString` that the
+SSE marshaller would write for this event, including the terminating blank line. You can concatenate
+the bytes or map a source of events to bytes when integrating with another streaming API. To serve an
+HTTP response, prefer the marshaller below; it uses the same encoder and sets the media type.
 
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.
