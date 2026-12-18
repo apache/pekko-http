@@ -47,3 +47,5 @@ Java
 * [listDirectoryContents](listDirectoryContents.md)
 
 @@@
+
+See also @ref[getFromFileWithPrecompressedGzip](getFromFile.md#serving-a-precompressed-gzip-variant).

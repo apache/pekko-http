@@ -433,6 +433,166 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
     }
   }
 
+  "getFromFileWithPrecompressedGzip" should {
+    "choose the file before evaluating preconditions" in {
+      val file = Files.createTempFile("pekko-http-identity", ".txt")
+      val gzipFile = Files.createTempFile("pekko-http-gzip", ".txt.gz")
+      val identityTag = EntityTag("identity-v1")
+      val gzipTag = EntityTag("gzip-v1")
+      val gzipModifiedAt = DateTime(2020, 1, 2, 3, 4, 6)
+      val body = "asset content"
+      val gzipAccepted = `Accept-Encoding`(HttpEncodings.gzip)
+      val vary = RawHeader("Vary", "Accept-Encoding")
+      try {
+        val bytes = body.getBytes(StandardCharsets.UTF_8)
+        Files.write(file, bytes)
+        val gzipOut = new java.util.zip.GZIPOutputStream(Files.newOutputStream(gzipFile))
+        try gzipOut.write(bytes)
+        finally gzipOut.close()
+        Files.setLastModifiedTime(gzipFile, FileTime.fromMillis(gzipModifiedAt.clicks))
+
+        // #getFromFileWithPrecompressedGzip
+        val route = getFromFileWithPrecompressedGzip(
+          file.toFile, identityTag, gzipFile.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
+        Get() ~> route ~> check {
+          status shouldEqual StatusCodes.OK
+          headers.filter(_.is("vary")) shouldEqual List(vary)
+          header[ETag] shouldEqual Some(ETag(identityTag))
+          header[`Content-Encoding`] shouldEqual None
+          responseAs[String] shouldEqual body
+        }
+        // #getFromFileWithPrecompressedGzip
+        val gzipRequest = Get().withHeaders(
+          gzipAccepted, `If-None-Match`(EntityTagRange(identityTag)), Range(ByteRange(0, 3)))
+        gzipRequest ~> route ~> check {
+          status shouldEqual StatusCodes.OK
+          headers.filter(_.is("vary")) shouldEqual List(vary)
+          header[ETag] shouldEqual Some(ETag(gzipTag))
+          header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(HttpEncodings.gzip))
+          header[`Content-Range`] shouldEqual None
+          header[`Accept-Ranges`] shouldEqual None
+          responseAs[Array[Byte]].toSeq shouldEqual Files.readAllBytes(gzipFile).toSeq
+        }
+        val revalidation = `If-None-Match`(EntityTagRange(gzipTag))
+        val notModifiedRequests = List(
+          Get().withHeaders(gzipAccepted, revalidation),
+          Get().withHeaders(gzipAccepted, `If-Match`(EntityTagRange(gzipTag)), revalidation))
+        for (req <- notModifiedRequests) {
+          req ~> route ~> check {
+            status shouldEqual StatusCodes.NotModified
+            headers.filter(_.is("vary")) shouldEqual List(vary)
+            header[ETag] shouldEqual Some(ETag(gzipTag))
+            header[`Content-Encoding`] shouldEqual None
+            response.entity shouldEqual HttpEntity.Empty
+          }
+        }
+        val futureDate = `If-Modified-Since`(DateTime(2100, 1, 1))
+        val futureDateRequests = List(
+          Get().withHeaders(gzipAccepted, futureDate),
+          Get().withHeaders(gzipAccepted, `If-Match`(EntityTagRange(gzipTag)), futureDate))
+        for (req <- futureDateRequests) {
+          req ~> route ~> check {
+            status shouldEqual StatusCodes.OK
+            header[ETag] shouldEqual Some(ETag(gzipTag))
+            responseAs[Array[Byte]].toSeq shouldEqual Files.readAllBytes(gzipFile).toSeq
+          }
+        }
+
+        val pastDate = `If-Modified-Since`(gzipModifiedAt)
+        val pastDateRequests = List(
+          Get().withHeaders(gzipAccepted, pastDate),
+          Get().withHeaders(gzipAccepted, `If-Match`(EntityTagRange(gzipTag)), pastDate))
+        for (req <- pastDateRequests) {
+          req ~> route ~> check {
+            status shouldEqual StatusCodes.NotModified
+            header[ETag] shouldEqual Some(ETag(gzipTag))
+            header[`Last-Modified`] shouldEqual Some(`Last-Modified`(gzipModifiedAt))
+            response.entity shouldEqual HttpEntity.Empty
+          }
+        }
+
+        val earlierPrecondition = Get().withHeaders(
+          gzipAccepted, `If-Match`(EntityTagRange(identityTag)), revalidation)
+        earlierPrecondition ~> route ~> check {
+          status shouldEqual StatusCodes.PreconditionFailed
+        }
+        val missing = file.resolveSibling(s"${file.getFileName}.missing")
+        val missingRoute = getFromFileWithPrecompressedGzip(
+          missing.toFile, identityTag, gzipFile.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
+        Get().withHeaders(gzipAccepted, revalidation) ~> missingRoute ~> check {
+          handled shouldEqual false
+        }
+
+        Files.notExists(missing) shouldBe true
+        val identityOnlyRoute = getFromFileWithPrecompressedGzip(
+          file.toFile, identityTag, missing.toFile, gzipTag, ContentTypes.`text/plain(UTF-8)`)
+        Get().withHeaders(gzipAccepted) ~> identityOnlyRoute ~> check {
+          status shouldEqual StatusCodes.OK
+          headers.filter(_.is("vary")) shouldEqual List(vary)
+          header[ETag] shouldEqual Some(ETag(identityTag))
+          header[`Content-Encoding`] shouldEqual None
+          responseAs[Array[Byte]].toSeq shouldEqual bytes.toSeq
+        }
+      } finally {
+        Files.deleteIfExists(gzipFile)
+        Files.deleteIfExists(file)
+      }
+    }
+
+    "reject when no offered encoding is acceptable" in {
+      val file = Files.createTempFile("pekko-http-identity", ".txt")
+      val gzipFile = Files.createTempFile("pekko-http-gzip", ".txt.gz")
+      try {
+        val route = getFromFileWithPrecompressedGzip(
+          file.toFile, EntityTag("identity-v1"), gzipFile.toFile, EntityTag("gzip-v1"),
+          ContentTypes.`text/plain(UTF-8)`)
+        val expected =
+          UnacceptedResponseEncodingRejection(Set(HttpEncodings.identity, HttpEncodings.gzip))
+        Get() ~> addHeader(`Accept-Encoding`(HttpEncodingRange.`*`(0f))) ~> route ~> check {
+          rejection shouldEqual expected
+        }
+        Get()                                                                        ~> addHeader(`Accept-Encoding`(
+          HttpEncodings.gzip.withQValue(0f), HttpEncodings.identity.withQValue(0f))) ~> route ~> check {
+          rejection shouldEqual expected
+        }
+      } finally {
+        Files.deleteIfExists(gzipFile)
+        Files.deleteIfExists(file)
+      }
+    }
+
+    "require distinct strong variant tags" in {
+      val file = new File("identity.txt")
+      val gzipFile = new File("identity.txt.gz")
+      val contentType = ContentTypes.`text/plain(UTF-8)`
+      intercept[IllegalArgumentException] {
+        getFromFileWithPrecompressedGzip(file, EntityTag("a").copy(weak = true), gzipFile, EntityTag("b"), contentType)
+      }
+      intercept[IllegalArgumentException] {
+        getFromFileWithPrecompressedGzip(file, EntityTag("a"), gzipFile, EntityTag("b").copy(weak = true), contentType)
+      }
+      intercept[IllegalArgumentException] {
+        getFromFileWithPrecompressedGzip(file, EntityTag("a"), gzipFile, EntityTag("a"), contentType)
+      }
+    }
+
+    "merge Vary instead of duplicating Accept-Encoding" in {
+      def varyOf(response: HttpResponse): List[HttpHeader] =
+        FileAndResourceDirectives.withVaryAcceptEncoding(response).headers.filter(_.is("vary")).toList
+
+      varyOf(HttpResponse()) shouldEqual List(RawHeader("Vary", "Accept-Encoding"))
+      varyOf(HttpResponse(headers = List(RawHeader("Vary", "Origin")))) shouldEqual
+      List(RawHeader("Vary", "Origin, Accept-Encoding"))
+      varyOf(HttpResponse(headers = List(RawHeader("Vary", "accept-encoding")))) shouldEqual
+      List(RawHeader("Vary", "accept-encoding"))
+      varyOf(HttpResponse(headers = List(RawHeader("Vary", "*")))) shouldEqual
+      List(RawHeader("Vary", "*"))
+      varyOf(HttpResponse(headers =
+        List(RawHeader("Vary", "Origin"), RawHeader("Vary", "Accept-Language")))) shouldEqual
+      List(RawHeader("Vary", "Origin, Accept-Encoding"), RawHeader("Vary", "Accept-Language"))
+    }
+  }
+
   "getFromDirectory" should {
     def _getFromDirectory(directory: String) = getFromDirectory(new File(testRoot, directory).getCanonicalPath)
 
@@ -1104,6 +1264,12 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         dir.listFiles().foreach(_.delete())
         dir.delete()
       }
+    }
+
+    "replace an empty Vary header cleanly in withVaryAcceptEncoding" in {
+      val updated =
+        FileAndResourceDirectives.withVaryAcceptEncoding(HttpResponse(headers = List(RawHeader("Vary", "   "))))
+      updated.headers.filter(_.is("vary")).map(_.value) shouldEqual List("Accept-Encoding")
     }
 
   }
