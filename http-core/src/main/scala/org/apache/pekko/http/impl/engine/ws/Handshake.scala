@@ -15,7 +15,11 @@ package org.apache.pekko.http.impl.engine.ws
 
 import java.util.Random
 
+import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.util.Failure
+
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.server.WebSocketUpgradeResponseHeader
@@ -23,9 +27,10 @@ import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
-import pekko.http.scaladsl.model.ws.Message
+import pekko.http.scaladsl.model.ws.{ Message, WebSocketCommand, WebSocketPeerClose }
 import pekko.http.scaladsl.settings.WebSocketSettings
 import pekko.stream.{ FlowShape, Graph }
+import pekko.stream.scaladsl.Flow
 import pekko.util.OptionVal
 
 /**
@@ -41,6 +46,15 @@ private[http] object Handshake {
 
     private val CompressEveryMessage: Message => Boolean = _ => true
     private val CompressEveryFrame: FrameStart => Boolean = _ => true
+
+    // This capability is deliberately not added to the public upgrade traits.
+    trait CommandUpgrade {
+      def handleCommands(
+          createHandler: Future[Option[WebSocketPeerClose]] => Flow[Message, WebSocketCommand, Any],
+          subprotocol: Option[String],
+          compressionEnabled: Boolean,
+          shouldCompress: Message => Boolean): HttpResponse
+    }
 
     /**
      * Checks the WebSocket opening handshake headers and returns an upgrade handler if they are accepted.
@@ -100,8 +114,16 @@ private[http] object Handshake {
               case _ => None
             }
 
-          val header = new UpgradeToWebSocketLowLevel {
+          val header = new UpgradeToWebSocketLowLevel with CommandUpgrade {
             def requestedProtocols: Seq[String] = clientSupportedSubprotocols
+
+            private def selectCompression(subprotocol: Option[String], compressionEnabled: Boolean)
+                : Option[PerMessageDeflate.Negotiated] = {
+              require(
+                subprotocol.forall(chosen => clientSupportedSubprotocols.contains(chosen)),
+                s"Tried to choose invalid subprotocol '$subprotocol' which wasn't offered by the client: [${requestedProtocols.mkString(", ")}]")
+              if (compressionEnabled) perMessageDeflate else None
+            }
 
             def handle(
                 handler: Either[Graph[FlowShape[FrameEvent, FrameEvent], Any], Graph[FlowShape[Message, Message], Any]],
@@ -109,10 +131,7 @@ private[http] object Handshake {
                 compressionEnabled: Boolean,
                 shouldCompressMessage: Message => Boolean = CompressEveryMessage,
                 shouldCompressFrame: FrameStart => Boolean = CompressEveryFrame): HttpResponse = {
-              require(
-                subprotocol.forall(chosen => clientSupportedSubprotocols.contains(chosen)),
-                s"Tried to choose invalid subprotocol '$subprotocol' which wasn't offered by the client: [${requestedProtocols.mkString(", ")}]")
-              val acceptedPerMessageDeflate = if (compressionEnabled) perMessageDeflate else None
+              val acceptedPerMessageDeflate = selectCompression(subprotocol, compressionEnabled)
               buildResponse(
                 key.get,
                 handler,
@@ -156,6 +175,34 @@ private[http] object Handshake {
                 subprotocol: Option[String],
                 shouldCompress: Message => Boolean): HttpResponse =
               handle(Right(handlerFlow), subprotocol, compressionEnabled = true, shouldCompressMessage = shouldCompress)
+
+            override def handleCommands(
+                createHandler: Future[Option[WebSocketPeerClose]] => Flow[Message, WebSocketCommand, Any],
+                subprotocol: Option[String],
+                compressionEnabled: Boolean,
+                shouldCompress: Message => Boolean): HttpResponse = {
+              val acceptedPerMessageDeflate = selectCompression(subprotocol, compressionEnabled)
+              val frameHandler = Flow.fromMaterializer[FrameEvent, FrameEvent, NotUsed] { (_, _) =>
+                val peerClose = Promise[Option[WebSocketPeerClose]]()
+                // The user graph may fail to materialize. Set up its lifecycle separately so it cannot strand
+                // the peer-close future or prevent the native stack from handling termination.
+                val handler = Flow.fromMaterializer[Message, WebSocketCommand, Any] { (_, _) =>
+                  createHandler(peerClose.future)
+                }
+                WebSocket.stackWithCommands(true, settings, acceptedPerMessageDeflate, log, shouldCompress)
+                  .joinMat(handler) { (observedClose, handlerMaterialized) =>
+                    observedClose.onComplete(peerClose.tryComplete)(ExecutionContext.parasitic)
+                    handlerMaterialized.onComplete {
+                      case Failure(cause) =>
+                        peerClose.tryFailure(cause)
+                        ()
+                      case _ => ()
+                    }(ExecutionContext.parasitic)
+                    NotUsed
+                  }
+              }
+              buildSwitchingResponse(key.get, frameHandler, subprotocol, acceptedPerMessageDeflate)
+            }
           }
           OptionVal.Some(header)
         } else OptionVal.None
@@ -199,7 +246,14 @@ private[http] object Handshake {
           WebSocket.stack(true, settings, perMessageDeflate, log, shouldCompressMessage)
             .join(messageHandler)
       }
+      buildSwitchingResponse(key, frameHandler, subprotocol, perMessageDeflate)
+    }
 
+    private def buildSwitchingResponse(
+        key: `Sec-WebSocket-Key`,
+        frameHandler: Graph[FlowShape[FrameEvent, FrameEvent], Any],
+        subprotocol: Option[String],
+        perMessageDeflate: Option[PerMessageDeflate.Negotiated]): HttpResponse = {
       val accept = `Sec-WebSocket-Accept`.forKey(key)
       val extensionHeaders = perMessageDeflate.map(p => `Sec-WebSocket-Extensions`(Seq(p.responseExtension))).toList
       val responseHeaders =
