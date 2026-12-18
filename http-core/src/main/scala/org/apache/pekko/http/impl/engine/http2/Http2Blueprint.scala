@@ -131,6 +131,33 @@ private[http2] case class Http2SubStream(
   def createEntity(contentLength: Long, contentTypeOption: OptionVal[ContentType]): RequestEntity =
     createEntity(contentTypeOption, knownEmpty = contentLength == 0)
 
+  /**
+   * Like [[createEntity]], but with the `max-content-length` of the parser settings attached to an entity whose
+   * message declared a `content-length` (`contentLength` is -1 if it did not).
+   *
+   * The limit is attached the way the HTTP/1.1 engines attach it: it is only checked once the entity data is read,
+   * and the application can still replace it with `withSizeLimit` or `withoutSizeLimit` before that. An entity
+   * without a declared length is left alone. Such a message is an open-ended stream more often than not over
+   * HTTP/2 - a gRPC call, for one - and a default limit on the total of its bytes would end it at some point.
+   *
+   * With `contentLengthEnforced` the caller states that the DATA of the stream cannot add up to more than
+   * `contentLength`, which the stream handling makes sure of for a request and for a response other than one to HEAD. The declared length is then checked
+   * against the limit when the entity data is first read, as for an HTTP/1.1 entity with a `Content-Length`,
+   * rather than after the limit's worth of data has been passed on.
+   */
+  def createEntity(
+      contentLength: Long,
+      contentTypeOption: OptionVal[ContentType],
+      maxContentLength: Long,
+      contentLengthEnforced: Boolean): RequestEntity =
+    if (contentLength < 0) createEntity(contentLength, contentTypeOption)
+    else
+      createEntity(contentLength, contentTypeOption) match {
+        case chunked: HttpEntity.Chunked if contentLengthEnforced =>
+          HttpEntity.limitChunkedWithContentLength(chunked, maxContentLength, contentLength)
+        case entity => entity.withSizeLimit(maxContentLength)
+      }
+
   def createResponseEntityWithTrailers(contentTypeOption: OptionVal[ContentType]): ResponseEntity =
     createEntity(contentTypeOption, knownEmpty = false)
 
@@ -316,12 +343,10 @@ private[http] object Http2Blueprint {
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (settings.http2Settings.exposeZeroLengthResponseTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
+      (renderer, request) => {
+        val stream = renderer(request)
+        (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
+      }
     Flow[HttpRequest].statefulMap(() =>
       new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
   }
