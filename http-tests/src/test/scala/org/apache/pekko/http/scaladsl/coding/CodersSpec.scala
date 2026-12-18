@@ -55,6 +55,36 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
       Coders.Gzip.encodeAsync(ByteString(smallText)).awaitResult(3.seconds.dilated))
 
   "Encoder.encodeMessage" should {
+    for ((kind, entity) <- Seq(
+        "strict" -> HttpEntity(smallText),
+        "streamed" -> HttpEntity(ContentTypes.`text/plain(UTF-8)`, 5L, Source.single(ByteString("hello"))))) {
+      s"preserve a $kind HTTP/1.0 request with a known length" in {
+        val request = HttpRequest(HttpMethods.POST, entity = entity, protocol = HttpProtocols.`HTTP/1.0`)
+        (Coders.Gzip.encodeMessage(request) should be).theSameInstanceAs(request)
+      }
+
+      s"preserve a $kind HTTP/1.0 response with a known length" in {
+        val response = HttpResponse(entity = entity, protocol = HttpProtocols.`HTTP/1.0`)
+        (Coders.Gzip.encodeMessage(response) should be).theSameInstanceAs(response)
+      }
+    }
+
+    val closeDelimited =
+      HttpEntity.CloseDelimited(ContentTypes.`text/plain(UTF-8)`, Source.single(ByteString(smallText)))
+    for ((protocol, entity, expectChunked) <- Seq(
+        (HttpProtocols.`HTTP/1.0`, closeDelimited, false),
+        (HttpProtocols.`HTTP/1.1`, HttpEntity(smallText), true))) {
+      val framing = if (expectChunked) "chunked" else "close-delimited"
+      s"encode an ${protocol.value} response with $framing framing" in {
+        val response = HttpResponse(entity = entity, protocol = protocol)
+        val compressed = Coders.Gzip.encodeMessage(response)
+        compressed.entity.isChunked shouldBe expectChunked
+        compressed.entity.isCloseDelimited shouldBe !expectChunked
+        compressed.encoding shouldEqual HttpEncodings.gzip
+        body(Coders.Gzip.decodeMessage(compressed)) shouldEqual smallText
+      }
+    }
+
     for (coder <- Seq(Coders.Gzip, Coders.Deflate)) {
       s"preserve a pre-encoded request with a raw ${coder.encoding} Content-Encoding header" in {
         val bytes = coder.encodeAsync(ByteString(smallText)).awaitResult(3.seconds.dilated)
