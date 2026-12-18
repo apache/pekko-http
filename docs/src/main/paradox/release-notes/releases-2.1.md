@@ -34,6 +34,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
   over-long request target is; before, the limit was not applied to HTTP/2
   ([PR2304](https://github.com/apache/pekko-http/pull/2304)).
+
+* An eligible final HEAD response with a `Content-Length` field now carries the experimental
+  `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
+  absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
+  and hash codes include attributes, so responses with this metadata may now compare or hash differently.
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response).
+
 * The HTTP/1 parser now requires CRLF line ends in the start-line (request-line or status-line) and the header
   section. A message with a bare LF line end there is rejected: the server answers such a request with
   `400 Bad Request`, and the client fails such a response. Bare LF line ends were accepted before, as RFC 9112
