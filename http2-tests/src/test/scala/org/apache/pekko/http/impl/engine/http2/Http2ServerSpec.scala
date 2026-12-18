@@ -4118,6 +4118,129 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
     }
     "support graceful shutdown" should {
+      "acknowledge a client GOAWAY and close an idle connection".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          user.requestIn.ensureSubscription()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          val (lastStreamId, errorCode) = network.expectGOAWAY(0)
+          lastStreamId shouldBe 0
+          errorCode shouldBe ErrorCode.NO_ERROR
+          expectGracefulCompletion()
+        })
+      "drain a client request after its GOAWAY and flush the response trailers".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequestHEADERS(1, HttpRequest(method = HttpMethods.POST), endStream = false)
+          val request = user.expectRequest()
+          val body = ByteStringSinkProbe(request.entity.dataBytes)
+
+          // The client has not accepted any server-initiated streams; that does not exclude request 1.
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          network.sendDATA(1, endStream = true, ByteString("request"))
+          body.expectUtf8EncodedString("request")
+          body.expectComplete()
+          val credit = network.expect[WindowUpdateFrame]()
+          credit.streamId shouldBe 0
+
+          val response = HttpEntity.Chunked(
+            ContentTypes.`application/octet-stream`,
+            Source(List(HttpEntity.Chunk("response"), HttpEntity.LastChunk(trailer = Seq(RawHeader("x-end", "done"))))))
+          user.emitResponse(1, HttpResponse(entity = response))
+          network.expectDecodedHEADERS(1, endStream = false)
+          network.expectDATA(1, endStream = false, ByteString("response"))
+          network.expectDecodedHEADERS(1).headers shouldBe Seq(RawHeader("x-end", "done"))
+          expectGracefulCompletion()
+        })
+      "refuse a new stream opened after a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendRequest(3, HttpRequest())
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1)
+          expectGracefulCompletion()
+        })
+      "close when the grace period expires after a client GOAWAY despite an infinite connection age"
+        .inAssertAllStagesStopped(
+          new TestSetup with RequestResponseProbes {
+            override def settings: ServerSettings = {
+              val default = super.settings
+              default.withHttp2Settings(
+                default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(300.millis))
+            }
+
+            network.sendRequest(1, HttpRequest())
+            user.expectRequest()
+
+            network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+            network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+            // the in-flight request never completes, so the connection is closed at the grace deadline
+            network.expectNoBytes(100.millis)
+            network.expectComplete()
+          })
+      "ignore a repeated client GOAWAY without sending a second GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val default = super.settings
+            default.withHttp2Settings(
+              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(600.millis))
+          }
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          network.expectNoBytes(150.millis)
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          // no second server GOAWAY is emitted for the repeated client GOAWAY
+          network.expectNoBytes(150.millis)
+          network.expectComplete()
+        })
+      "not postpone an in-progress termination deadline when a client GOAWAY arrives".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val default = super.settings
+            default.withHttp2Settings(
+              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(1.minute))
+          }
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          val terminated = serverTerminator.terminate(300.millis)
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // A 1-minute grace period would exceed expectComplete's default timeout if client GOAWAY postponed it
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectNoBytes(100.millis)
+          network.expectComplete()
+          terminated.futureValue
+        })
+      "also drain when a client sends a non-NO_ERROR GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.PROTOCOL_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendRequest(3, HttpRequest())
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse(entity = HttpEntity.Empty))
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
+        })
       "close when the last request whose entity was cancelled is answered during graceful shutdown".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           network.sendRequestHEADERS(1, HttpRequest(), endStream = false)
