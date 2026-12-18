@@ -44,6 +44,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   supplied by an application, including when a handler copies the header from the request. The renderer
   does not add this header on its own ([PR1796](https://github.com/apache/pekko-http/pull/1796)).
 
+* An eligible final HEAD response with a `Content-Length` field now carries the experimental
+  `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
+  absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
+  and hash codes include attributes, so responses with this metadata may now compare or hash differently.
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response)
+  ([PR1814](https://github.com/apache/pekko-http/pull/1814)).
+
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the
