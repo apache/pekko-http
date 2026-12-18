@@ -63,6 +63,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def dispatchClientLocalReset(streamId: Int, code: ErrorCode, correlationAttributes: Map[AttributeKey[?], ?]): Unit =
     ()
   def isClientResultAware: Boolean = false
+
+  def dispatchSubstream(subStream: Http2SubStream): Unit =
+    dispatchSubstream(subStream.initialHeaders, subStream.data, subStream.correlationAttributes)
+
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
@@ -728,10 +732,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         correlationAttributes: Map[AttributeKey[?], ?],
         nextStateStream: IncomingStreamBuffer => StreamState): StreamState = {
       val subSource = new SubSourceOutlet[Any](s"substream-out-$streamId")
-      val buffer = new IncomingStreamBuffer(streamId, subSource)
+      val requestTrailers = if (isServer) OptionVal.Some(new IncomingRequestTrailers) else OptionVal.None
+      val buffer = new IncomingStreamBuffer(streamId, subSource, requestTrailers)
       if (initialData.nonEmpty || initialStreamWindow != Http2Protocol.InitialWindowSize)
         buffer.initWithCollectedData(initialData, initialStreamWindow)
-      dispatchStreamingSubstream(headers, Source.fromGraph(subSource.source), correlationAttributes, buffer)
+      if (isServer)
+        dispatchSubstream(Http2SubStream(
+          headers, OptionVal.None, Right(Source.fromGraph(subSource.source)), correlationAttributes, requestTrailers))
+      else
+        dispatchStreamingSubstream(headers, Source.fromGraph(subSource.source), correlationAttributes, buffer)
       nextStateStream(buffer)
     }
 
@@ -794,7 +803,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         totalBufferedData -= collectedData.length
         pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
         Closed
-      } else if (isMalformedTrailer(parsedHeadersFrame)) {
+      } else if (malformedRequestTrailers(parsedHeadersFrame)) {
         // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR.
         totalBufferedData -= collectedData.length
         multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
@@ -807,14 +816,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         // Unlike the final DATA path, the caller does not reconcile connection credit.
         if (hadCollectedData) reconcileConnectionReceiveCredit()
         nextState
-      }
-
-    private def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
-      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
-      parsedHeadersFrame.keyValuePairs.exists {
-        // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
-        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
-        case (name, _)                                                                               => name.startsWith(":")
       }
 
     private def finishCollectedData(data: ByteString): StreamState = {
@@ -1043,6 +1044,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         reconcileConnectionReceiveCredit()
         nextState
 
+      case h: ParsedHeadersFrame if isServer && h.endStream && acceptsRequestTrailers && malformedRequestTrailers(h) =>
+        val nextState =
+          rejectIncomingRequest(h.streamId, ErrorInfo("Malformed HTTP/2 request trailer section"))
+        reconcileConnectionReceiveCredit()
+        nextState
+
       case h: ParsedHeadersFrame =>
         onTrailer(h)
 
@@ -1067,6 +1074,27 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       multiplexer.dequeueOutStream(streamId)
       Closed
     }
+
+    private def rejectIncomingRequest(streamId: Int, info: ErrorInfo): StreamState = {
+      failIncoming(EntityStreamException(info))
+      shutdown()
+      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      multiplexer.dequeueOutStream(streamId)
+      Closed
+    }
+
+    // RFC 9113 sections 8.1 and 8.2.2. Validate the decoded END_STREAM trailer section here, after HPACK has finished.
+    protected final def malformedRequestTrailers(frame: ParsedHeadersFrame): Boolean =
+      frame.headerParseErrorDetails.isDefined ||
+      frame.keyValuePairs.exists { case (name, _) =>
+        name match {
+          case "connection" | "keep-alive" | "proxy-connection" | "transfer-encoding" | "upgrade" => true
+          case _                                                                                  => name.startsWith(":")
+        }
+      }
+
+    // A stream which has already received END_STREAM keeps the existing state-specific frame handling.
+    protected def acceptsRequestTrailers: Boolean = true
 
     /** Replenishes receive credit for discarded padding without waiting for application demand. */
     protected final def replenishDiscardedPadding(frame: DataFrameEvent, window: Int, bufferedData: Int): Int =
@@ -1147,6 +1175,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         totalBufferedData -= dataFrame.payload.length
         rejectStreamWindow(dataFrame.streamId)
       }
+    override protected def acceptsRequestTrailers: Boolean = !buffer.receivedEndStream
     override protected def onTrailer(parsedHeadersFrame: ParsedHeadersFrame): StreamState = {
       buffer.onTrailingHeaders(parsedHeadersFrame)
       afterBufferEvent
@@ -1266,7 +1295,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  class IncomingStreamBuffer(val streamId: Int, outlet: SubSourceOutlet[Any])
+  class IncomingStreamBuffer(
+      val streamId: Int,
+      outlet: SubSourceOutlet[Any],
+      requestTrailers: OptionVal[IncomingRequestTrailers] = OptionVal.None)
       extends OutHandler with ClientResponseBodyRecipient {
     private var buffer: ByteString = ByteString.empty
     private var trailingHeaders: Option[HttpEntity.ChunkStreamPart] = None
@@ -1404,6 +1436,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * connection window and every stream on the connection eventually stalls.
      */
     private def discardBuffer(): Unit = {
+      if (requestTrailers.isDefined) requestTrailers.get.discardPending()
       totalBufferedData -= buffer.length
       buffer = ByteString.empty
     }
@@ -1446,10 +1479,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     def onTrailingHeaders(headers: ParsedHeadersFrame): Unit = {
       if (!abandoned) trailingHeaders = wrapTrailingHeaders(headers)
-      if (headers.endStream)
+      if (headers.endStream) {
+        // The server keeps trailer metadata off the raw upload outlet: completion must not await
+        // application demand for LastChunk (#1709).
+        if (!abandoned && !wasClosed && requestTrailers.isDefined) requestTrailers.get.record(headers.keyValuePairs)
         // simulate end stream by empty dataframe, which takes nothing from the stream-level window
         onDataFrame(DataFrame(headers.streamId, endStream = true, ByteString.empty)): Unit
-      else
+      } else
         pushGOAWAY(Http2Protocol.ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
     }
     def onRstStreamFrame(rst: RstStreamFrame): Unit = {
@@ -1485,6 +1521,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
               outlet.complete()
             }
           case None =>
+            if (requestTrailers.isDefined) requestTrailers.get.publish()
             outlet.complete()
         }
 

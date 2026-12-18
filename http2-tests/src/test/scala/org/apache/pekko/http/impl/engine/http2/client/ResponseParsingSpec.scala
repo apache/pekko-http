@@ -55,7 +55,8 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
               initialHeaders = headers,
               trailingHeaders = OptionVal.None,
               data = Right(Source.empty[ByteString]),
-              correlationAttributes = Map.empty)
+              correlationAttributes = Map.empty,
+              requestTrailers = OptionVal.None)
         }
         .map(subStream =>
           Try(ResponseParsing.parseResponse(headerParser, settings.parserSettings, Attributes())(subStream)))
@@ -92,7 +93,7 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
       for (code <- Seq(199, 299, 399, 471, 597)) {
         val headers = ParsedHeadersFrame(1, endStream = false, Seq(":status" -> code.toString), None, None)
         val data = if (code < 200) ByteString.empty else body
-        val response = parseTyped(Http2SubStream(headers, OptionVal.None, Left(data), Map.empty))
+        val response = parseTyped(Http2SubStream(headers, OptionVal.None, Left(data), Map.empty, OptionVal.None))
 
         response.status.intValue shouldBe code
         response.status.isSuccess shouldBe (code < 400)
@@ -113,7 +114,7 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
 
       for (expected <- Seq(StatusCodes.OK, registered)) {
         val headers = ParsedHeadersFrame(1, endStream = false, Seq(":status" -> expected.intValue.toString), None, None)
-        val response = parseTyped(Http2SubStream(headers, OptionVal.None, Left(body), Map.empty))
+        val response = parseTyped(Http2SubStream(headers, OptionVal.None, Left(body), Map.empty, OptionVal.None))
         response.status shouldBe theSameInstanceAs(expected)
         response.entity shouldBe HttpEntity.Strict(ContentTypes.`application/octet-stream`, body)
       }
