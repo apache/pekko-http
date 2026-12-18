@@ -540,4 +540,47 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
       an[IllegalArgumentException] should be thrownBy `Raw-Request-URI`("/a").copy(uri = "/a\u000d\u000a")
     }
   }
+  "Accept-Query.combinedMediaRanges should" - {
+    "return None when no Accept-Query headers are present" in {
+      `Accept-Query`.combinedMediaRanges(HttpResponse()) shouldBe None
+      `Accept-Query`.combinedMediaRanges(Seq(Allow(HttpMethods.GET))) shouldBe None
+    }
+    "combine multiple modeled Accept-Query headers in response order" in {
+      val response = HttpResponse(headers = List(
+        `Accept-Query`(MediaTypes.`text/xml`),
+        Allow(HttpMethods.GET),
+        `Accept-Query`(MediaTypes.`application/json`, MediaRanges.`text/*`)))
+      `Accept-Query`.combinedMediaRanges(response) shouldBe Some(
+        Seq(
+          MediaRange(MediaTypes.`text/xml`),
+          MediaRange(MediaTypes.`application/json`),
+          MediaRanges.`text/*`))
+    }
+    "parse valid raw Accept-Query lines alongside modeled headers" in {
+      val response = HttpResponse(headers = List(
+        RawHeader("Accept-Query", "text/xml"),
+        `Accept-Query`(MediaTypes.`application/json`),
+        RawHeader("accept-query", """"text/plain";format=flowed""")))
+      `Accept-Query`.combinedMediaRanges(response) shouldBe Some(
+        Seq(
+          MediaRange(MediaTypes.`text/xml`),
+          MediaRange(MediaTypes.`application/json`),
+          MediaRange(MediaTypes.`text/plain`.withParams(Map("format" -> "flowed")))))
+    }
+    "return None when any Accept-Query line cannot be parsed (all-or-nothing)" in {
+      val response = HttpResponse(headers = List(
+        `Accept-Query`(MediaTypes.`text/xml`),
+        RawHeader("Accept-Query", "application/json;q=0.8"),
+        `Accept-Query`(MediaTypes.`application/json`)))
+      `Accept-Query`.combinedMediaRanges(response) shouldBe None
+    }
+    "return Some(empty) for an explicit empty Accept-Query header" in {
+      val response = HttpResponse(headers = List(`Accept-Query`(Seq.empty)))
+      `Accept-Query`.combinedMediaRanges(response) shouldBe Some(Seq.empty)
+    }
+    "reject null response or header sequence with NullPointerException" in {
+      a[NullPointerException] shouldBe thrownBy(`Accept-Query`.combinedMediaRanges(null: HttpResponse))
+      a[NullPointerException] shouldBe thrownBy(`Accept-Query`.combinedMediaRanges(null: Seq[HttpHeader]))
+    }
+  }
 }
