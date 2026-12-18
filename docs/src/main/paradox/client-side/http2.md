@@ -116,6 +116,26 @@ being established or waiting to reconnect leaves a final buffered, not-yet-dispa
 The client can send that request if a connection is established within the configured retry policy.
 This does not replay requests already dispatched to a connection.
 
+## Local stream identifier exhaustion
+
+Local stream identifiers cannot be reused, so a connection stops accepting new requests after opening its last
+local stream. It keeps serving previously admitted responses within the configured `completion-timeout`.
+
+On an ordinary direct connection, the application owns the next connection and the materialized value stays
+unchanged. A request buffered or offered after the last local stream ID is not admitted and can go unanswered
+with neither a response nor a request-specific error; an open request producer is cancelled only when the drain
+deadline (`completion-timeout`) expires. A peer reset before final response headers completes only that request
+as usual, whereas a local upload failure before final response headers drains earlier responses and then fails
+the response stream. On a result-aware direct connection (`http2WithResult` or `http2WithPriorKnowledgeAndResult`),
+pre-header resets and upload failures are reported for their respective requests, while if `completion-timeout`
+expires while an admitted stream still awaits final response headers, the retirement timeout fails the result
+stream. A response already delivered can still have an entity that fails if the drain times out.
+
+Managed connections report their usual `502 Bad Gateway` for requests dispatched to the retiring connection
+for which no final response was delivered. A request still waiting to be dispatched can use the replacement
+connection. Requests already handed to the connection flow are not replayed: for example, a custom telemetry
+provider might have consumed the request entity before it reached the HTTP/2 codec.
+
 ## Peer stream concurrency
 
 An HTTP/2 connection stops pulling requests for new streams while it is at the peer's stream limit. If the

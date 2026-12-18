@@ -342,13 +342,7 @@ private[http] object Http2Blueprint {
 
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
-    val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      (renderer, request) => {
-        val stream = renderer(request)
-        (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-      }
-    Flow[HttpRequest].statefulMap(() =>
-      new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
+    Flow.fromGraph(new ClientRequestRendering(settings, log, connectionScheme, connectionAuthority))
   }
 
   def idleTimeoutIfConfigured(timeout: Duration): BidiFlow[ByteString, ByteString, ByteString, ByteString, NotUsed] =

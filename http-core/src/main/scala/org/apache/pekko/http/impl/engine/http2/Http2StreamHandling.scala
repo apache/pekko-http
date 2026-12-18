@@ -227,7 +227,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  /** Called by Http2ServerDemux when a stream comes in from the user-handler */
+  /** Called only for a locally committed client stream, before initial headers can leave this stage. */
+  def onOutgoingClientStreamCommitted(streamId: Int): Unit = ()
+
+  /** Called before a locally failed client upload loses its pre-final-response stream state. */
+  def onClientUploadFailedBeforeFinalHeaders(cause: Throwable): Unit = ()
+
+  /** Called when a stream comes in from the user-handler. */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
     // representation length a GET would have received (section 8.6).
@@ -245,6 +251,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (streamFor(stream.streamId) != Closed) {
       if (!isServer && stream.initialHeaders.keyValuePairs.contains(":method" -> HttpMethods.HEAD.value))
         headRequestStreamIds += stream.streamId
+      if (!isServer) onOutgoingClientStreamCommitted(stream.streamId)
       multiplexer.pushControlFrame(stream.initialHeaders)
       val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
@@ -505,8 +512,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     case _ =>
   }
 
+  def hasClientStreamsAwaitingFinalHeaders: Boolean = streamStates.valuesIterator.exists {
+    case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream => true
+    case _                                                           => false
+  }
+
   /** Called to cleanup any state when the connection is torn down */
-  def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
+  def shutdownStreamHandling(): Unit = shutdownStreamHandling(Http2StreamHandling.ConnectionWasAbortedException)
+
+  def shutdownStreamHandling(cause: Throwable): Unit =
+    updateAllStates({ state => state.shutdown(cause); Closed }, "shutdownStreamHandling")
 
   def resetStream(streamId: Int, errorCode: ErrorCode): Unit =
     updateState(streamId, closeOnLocalReset(_, streamId, errorCode), "resetStream")
@@ -741,7 +756,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       throw new IllegalStateException(s"incomingStreamPulled not supported in state $stateName")
 
     /** Called to cleanup any state when the connection is torn down */
-    def shutdown(): Unit = ()
+    final def shutdown(): Unit = shutdown(Http2StreamHandling.ConnectionWasAbortedException)
+
+    def shutdown(cause: Throwable): Unit = ()
   }
 
   case object Idle extends StreamState {
@@ -910,9 +927,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     override def handleOutgoingFailed(cause: Throwable): StreamState = Closed
 
-    abstract override def shutdown(): Unit = {
+    abstract override def shutdown(cause: Throwable): Unit = {
       outStream.cancelStream()
-      super.shutdown()
+      super.shutdown(cause)
     }
 
     def applyInitialWindowDelta(delta: Int): Boolean = outStream.increaseWindow(delta)
@@ -938,6 +955,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _ =>
         outStream.cancelStream()
         receivedUnexpectedFrame(event)
+    }
+
+    override def handleOutgoingFailed(cause: Throwable): StreamState = {
+      if (!isServer) onClientUploadFailedBeforeFinalHeaders(cause)
+      super.handleOutgoingFailed(cause)
     }
 
     override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
@@ -1168,9 +1190,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       afterBufferEvent
     }
 
-    override def shutdown(): Unit = {
-      buffer.shutdown()
-      super.shutdown()
+    override def shutdown(cause: Throwable): Unit = {
+      buffer.fail(cause)
+      super.shutdown(cause)
     }
 
     def incrementWindow(delta: Int): StreamState
