@@ -77,6 +77,12 @@ Scala
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.scaladsl.Http2ClientConnection
+    org.apache.pekko.http.scaladsl.Http2ClientConnection.Retirement
+    org.apache.pekko.http.scaladsl.Http2ClientConnection.StreamIdsExhausted
+    org.apache.pekko.http.scaladsl.Http2ClientConnection.NotRetired
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithRetirement
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndRetirement
     org.apache.pekko.http.scaladsl.settings.PoolImplementation
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#transport
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withTransport
@@ -96,6 +102,8 @@ Scala
     org.apache.pekko.http.scaladsl.model.headers.X-Forwarded-Proto
     org.apache.pekko.http.scaladsl.model.headers.Trailer
     org.apache.pekko.http.scaladsl.model.http2.PeerClosedStreamException
+    org.apache.pekko.http.scaladsl.model.http2.GoAwayExcludedStreamException
+    org.apache.pekko.http.scaladsl.model.http2.UncertainStreamException
     org.apache.pekko.http.scaladsl.model.http2.LocallyResetStreamException
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute
@@ -109,6 +117,10 @@ Java
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.javadsl.Http2ClientConnection
+    org.apache.pekko.http.javadsl.Http2ClientConnectionRetirement
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithRetirement
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndRetirement
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#appendHostOverride

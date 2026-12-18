@@ -82,6 +82,13 @@ private[http2] final case class Http2LocalReset(
 
 /** INTERNAL API */
 @InternalApi
+private[http2] final case class Http2RetiredRequest(
+    streamId: Int,
+    cause: Throwable,
+    correlationAttributes: Map[AttributeKey[?], ?]) extends Http2ClientStreamFailure
+
+/** INTERNAL API */
+@InternalApi
 private[http2] trait ClientResponseBodyRecipient {
   def onBodyNotExposed(): Unit
 }
@@ -226,15 +233,36 @@ private[http] object Http2Blueprint {
    */
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] =
+    clientStackWithControl(settings, log, telemetry, connectionScheme, connectionAuthority, observeRetirement = false)
+      .mapMaterializedValue(_ => NotUsed)
+
+  private[http2] def clientStackWithControl(
+      settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
+      connectionScheme: String, connectionAuthority: Uri.Authority, observeRetirement: Boolean)
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, Http2ConnectionControl] = {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
-    telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(settings, masterHttpHeaderParser)).atop(
-      clientWireStack(masterHttpHeaderParser, settings, log))
+    val httpLayer = httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+    val demux = BidiFlow.fromGraph(
+      if (observeRetirement)
+        new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser,
+          settings.parserSettings.customStatusCodes) {
+          override protected def observeClientRetirement: Boolean = true
+        }
+      else
+        new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser,
+          settings.parserSettings.customStatusCodes))
+    val applicationLayer =
+      if (observeRetirement && (telemetry ne NoOpTelemetry)) {
+        DirectRetirementGuard.wrap(telemetry.client).atop(httpLayer).atopMat(demux) { (bind, control) =>
+          bind(control.retirementState)
+          control
+        }
+      } else telemetry.client.atop(httpLayer).atopKeepRight(demux)
+    applicationLayer.atop(clientWireStack(masterHttpHeaderParser, settings, log))
   }
 
   /** INTERNAL API */
@@ -258,7 +286,7 @@ private[http] object Http2Blueprint {
       case Left(_)         => false
     }
     BidiFlow.fromFlows(
-      clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
+      Flow.fromGraph(new ClientRequestRendering(settings, log, connectionScheme, connectionAuthority)),
       parsed).atop(clientResultDemux(settings, masterHttpHeaderParser)).atop(
       clientWireStack(masterHttpHeaderParser, settings, log))
   }
@@ -287,12 +315,14 @@ private[http] object Http2Blueprint {
 
   def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
+      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] = {
+    val exposeTrailers = settings.http2Settings.exposeZeroLengthResponseTrailers
     BidiFlow.fromFlows(
       clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
       StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse](
         clientResponseParsing(masterHttpHeaderParser, settings, _))
         .filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+  }
 
   private def clientResponseParsing(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
       attrs: Attributes): Http2SubStream => HttpResponse = {
@@ -315,15 +345,7 @@ private[http] object Http2Blueprint {
 
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
-    val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (settings.http2Settings.exposeZeroLengthResponseTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
-    Flow[HttpRequest].statefulMap(() =>
-      new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
+    Flow.fromGraph(new ClientRequestRendering(settings, log, connectionScheme, connectionAuthority))
   }
 
   def idleTimeoutIfConfigured(timeout: Duration): BidiFlow[ByteString, ByteString, ByteString, ByteString, NotUsed] =
@@ -493,6 +515,10 @@ private[http] object Http2Blueprint {
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
     BidiFlow.fromGraph(new Http2ClientResultDemux(
       settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes))
+
+  private[http2] def clientResultDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
+      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
+    BidiFlow.fromGraph(new Http2ClientResultDemux(settings, masterHttpHeaderParser, _ => None))
 
   /**
    * Translation between substream frames and Http messages (both directions)
