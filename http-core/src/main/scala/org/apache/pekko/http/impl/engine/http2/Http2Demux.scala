@@ -126,7 +126,7 @@ private[http2] class Http2ServerDemux(
     upgraded: Boolean,
     requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
     extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true) {
-  // We don't provide access to incoming trailing request headers on the server side
+  // Request trailers are projected from separate metadata only for a modeled chunk stream.
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
   override def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = requestParser match {
@@ -145,7 +145,7 @@ private[http2] class Http2ServerDemux(
         } && {
           // A placeholder with unknown length also exercises the request model's entity checks.
           // It is never materialized; the normal parser still constructs the real entity.
-          val head = Http2SubStream(frame, OptionVal.None, Right(Source.maybe[Any]), Map.empty)
+          val head = Http2SubStream(frame, OptionVal.None, Right(Source.maybe[Any]), Map.empty, OptionVal.None)
           try parse(head).isInstanceOf[RequestParsing.OkRequest]
           catch {
             // Preserve the normal request parser's existing error path.
@@ -739,7 +739,11 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+        bufferedSubStreamOutput.push(
+          Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes, OptionVal.None))
+
+      override def dispatchSubstream(subStream: Http2SubStream): Unit =
+        bufferedSubStreamOutput.push(subStream)
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
