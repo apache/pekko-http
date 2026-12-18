@@ -603,6 +603,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
               // are enforced from the start of the connection so there's no need to invoke
               // `enforceSettings(initialLocalSettings)`
 
+              case _: GoAwayFrame if isServer =>
+                // The client's last stream ID covers server-initiated streams (push is not supported).
+                // Start draining on any client GOAWAY (matching Go's HTTP/2 server): our own GOAWAY
+                // reports the highest incoming stream ID recorded so far without implying acceptance.
+                if (!terminating) triggerTermination(maxConnectionAgeGrace)
+
               case PingFrame(true, data) =>
                 if (data != ConfigurablePing.Ping.data) {
                   // We only ever push static data, so this does not acknowledge one of our pings. RFC 9113,

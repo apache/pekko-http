@@ -208,6 +208,13 @@ A jitter is applied to the configured value for each connection (by default +/- 
 `pekko.http.server.http2.max-connection-age-jitter`), so that connections that were opened together are not
 all closed at the same time.
 
+If a client sends an HTTP/2 `GOAWAY` while the server is not already draining, the server starts a drain
+and sends its own `GOAWAY` with the highest incoming client stream ID recorded by that connection. This is an
+upper bound on the streams the server might have processed, not confirmation of application acceptance.
+Requests already accepted can finish their uploads and receive their complete responses before the connection closes.
+The same `max-connection-age-grace` bounds this drain, even when `max-connection-age` is disabled.
+A client `GOAWAY` received during a drain neither triggers another `GOAWAY` nor restarts the drain.
+
 ## Trailing headers
 
 Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2),
