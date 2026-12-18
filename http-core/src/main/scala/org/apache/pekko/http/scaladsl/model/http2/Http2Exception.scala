@@ -35,3 +35,15 @@ class PeerClosedStreamException(val streamId: Int, val errorCode: String, val nu
     with NoStackTrace {
   private[http] def this(streamId: Int, errorCode: ErrorCode) = this(streamId, errorCode.toString, errorCode.id)
 }
+
+/**
+ * Exception reported for a stream that was reset locally before its final response headers were received,
+ * for example because a peer `WINDOW_UPDATE` overflowed the stream window.
+ */
+@ApiMayChange
+class LocallyResetStreamException(val streamId: Int, val errorCode: String, val numericErrorCode: Int)
+    extends Http2Exception(
+      f"Stream with ID [$streamId%d] was reset locally with code $errorCode%s(0x$numericErrorCode%02x)")
+    with NoStackTrace {
+  private[http] def this(streamId: Int, errorCode: ErrorCode) = this(streamId, errorCode.toString, errorCode.id)
+}
