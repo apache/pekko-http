@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.Done
@@ -56,6 +57,7 @@ import pekko.http.scaladsl.model.{
   Uri
 }
 import pekko.http.scaladsl.model.headers.RawHeader
+import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.{ Attributes, Inlet, SinkShape }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, Tcp }
@@ -392,6 +394,91 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       } finally {
         requests.sendComplete()
         results.cancel()
+      }
+    }
+
+    "report each request once on a managed result-aware connection and take a refused one again on the replacement" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val client = new ManagedResultClient(connections)
+
+      client.send("/accepted", "accepted")
+      val first = connections.expectMsgType[Transport]
+      val accepted = first.startForRequest("/accepted")
+      client.send("/reset", "reset")
+      val reset = first.expectRequest("/reset")
+      client.send("/refused", "refused")
+      first.expectRequest("/refused") should be > reset
+      // The connection has already asked for another request, which now has to wait for a free stream.
+      first.peer.sendNext(SettingsFrame(List(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 3))))
+      first.wire.expectNext() shouldBe SettingsAckFrame(Nil)
+      client.send("/unopened", "unopened")
+      first.wire.expectNoMessage(100.millis)
+
+      first.peer.sendNext(retire(reset))
+      first.peer.sendNext(FrameEvent.RstStreamFrame(reset, Http2Protocol.ErrorCode.INTERNAL_ERROR))
+      client.expectResult("reset").failed.get shouldBe a[PeerClosedStreamException]
+
+      // The accepted response has no deadline. The failures of the requests that the server left out follow it.
+      client.send("/refused", "refused again")
+      advanceTime(drainTimeout * 2)
+      first.peer.sendNext(headers(accepted, endStream = true, ":status" -> "204"))
+      client.expectResult("accepted").get.status shouldBe StatusCodes.NoContent
+      val lost = List.fill(2)(client.results.expectNext())
+      lost.map(_._2) should contain theSameElementsAs Seq("refused", "unopened")
+      lost.foreach(_._1.failed.get shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException))
+      expectReciprocalGoAwayBeforeClose(first.wire)
+
+      val second = connections.expectMsgType[Transport]
+      val again = second.startForRequest("/refused")
+      second.peer.sendNext(headers(again, endStream = true, ":status" -> "200"))
+      client.expectResult("refused again").get.status shouldBe StatusCodes.OK
+
+      client.requests.sendComplete()
+      client.results.expectComplete()
+      first.peer.sendComplete()
+      second.peer.sendComplete()
+    }
+
+    for (retired <- Seq(false, true)) {
+      val connectionState = if (retired) "that the server is retiring" else "in use"
+      s"report the results of a managed result-aware connection $connectionState at its maximum age" in
+      assertAllStagesStopped {
+        val connections = TestProbe()
+        val maxAge = drainTimeout * 4
+        val client = new ManagedResultClient(connections,
+          settings.mapHttp2Settings(
+            _.withPersistentConnectionMaxAge(maxAge).withPersistentConnectionMaxAgeJitter(0.0)))
+
+        client.send("/slow", "slow")
+        val first = connections.expectMsgType[Transport]
+        val slow = first.startForRequest("/slow")
+        client.send("/endless", "endless")
+        val endless = first.expectRequest("/endless")
+        if (retired) first.peer.sendNext(retire(endless))
+
+        advanceTime(maxAge)
+        client.send("/fresh", "fresh")
+        first.peer.sendNext(headers(slow, endStream = true, ":status" -> "204"))
+        client.expectResult("slow").get.status shouldBe StatusCodes.NoContent
+
+        // The completion timeout starts when the connection sees the end of the requests, which cannot be observed here.
+        val (endlessResult, context) = connections.awaitAssert {
+          advanceTime(drainTimeout)
+          client.results.expectNext(100.millis)
+        }
+        context shouldBe "endless"
+        endlessResult.isFailure shouldBe true
+
+        val second = connections.expectMsgType[Transport]
+        val fresh = second.startForRequest("/fresh")
+        second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "200"))
+        client.expectResult("fresh").get.status shouldBe StatusCodes.OK
+
+        client.requests.sendComplete()
+        client.results.expectComplete()
+        first.peer.sendComplete()
+        second.peer.sendComplete()
       }
     }
 
@@ -1473,7 +1560,8 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
   // Exercise the public connection builder and the full byte stack; only the peer transport is in memory.
   private def publicHttp2Connection(
       connections: TestProbe,
-      streamCancellationDelay: FiniteDuration = Duration.Zero) = {
+      streamCancellationDelay: FiniteDuration = Duration.Zero,
+      baseSettings: ClientConnectionSettings = settings) = {
     val transport = new ClientTransport {
       override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
           implicit system: ActorSystem): Flow[ByteString, ByteString, Future[OutgoingConnection]] = {
@@ -1484,7 +1572,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
         }
       }
     }
-    val clientSettings = settings.withTransport(transport)
+    val clientSettings = baseSettings.withTransport(transport)
       // The prior-knowledge transport does not have a TLS close sequence to reorder.
       .withStreamCancellationDelay(streamCancellationDelay)
       .mapHttp2Settings(_.withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize))
@@ -1538,6 +1626,25 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       .via(PersistentConnection.managedConnection(connection, clientSettings.http2Settings))
       .toMat(TestSink[HttpResponse]())(Keep.both)
       .run()
+  }
+
+  private class ManagedResultClient(connections: TestProbe, clientSettings: ClientConnectionSettings = settings) {
+    val (requests, results) = TestSource[(HttpRequest, String)]()
+      .via(publicHttp2Connection(connections, baseSettings = clientSettings)
+        .managedPersistentHttp2WithPriorKnowledgeAndResult[String]())
+      .toMat(TestSink[(Try[HttpResponse], String)]())(Keep.both)
+      .run()
+    results.request(16)
+
+    def send(path: String, context: String): Unit = {
+      val _ = requests.sendNext(HttpRequest(uri = s"http://example.invalid$path") -> context)
+    }
+
+    def expectResult(context: String): Try[HttpResponse] = {
+      val (result, actualContext) = results.expectNext()
+      actualContext shouldBe context
+      result
+    }
   }
 
   private def expectBodyAndTrailer(response: HttpResponse): Unit = {
