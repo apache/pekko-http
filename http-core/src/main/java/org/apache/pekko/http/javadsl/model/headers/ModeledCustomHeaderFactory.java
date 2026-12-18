@@ -13,8 +13,11 @@
 
 package org.apache.pekko.http.javadsl.model.headers;
 
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
 import java.util.Optional;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
+import org.apache.pekko.http.javadsl.model.HttpMessage;
 import org.apache.pekko.util.Helpers;
 
 /**
@@ -22,6 +25,32 @@ import org.apache.pekko.util.Helpers;
  * ModeledCustomHeader} from {@code String} or {@link HttpHeader}.
  */
 public abstract class ModeledCustomHeaderFactory<H extends ModeledCustomHeader> {
+
+  private final Class<?> modeledType = resolveModeledType(getClass());
+
+  private static Class<?> resolveModeledType(Class<?> current) {
+    while (current != null && current != ModeledCustomHeaderFactory.class) {
+      final Type genericSuper = current.getGenericSuperclass();
+      if (genericSuper instanceof ParameterizedType) {
+        final ParameterizedType pt = (ParameterizedType) genericSuper;
+        if (pt.getRawType() == ModeledCustomHeaderFactory.class) {
+          final Type arg = pt.getActualTypeArguments()[0];
+          if (arg instanceof Class<?>) {
+            return (Class<?>) arg;
+          }
+          if (arg instanceof ParameterizedType) {
+            final Type rawArg = ((ParameterizedType) arg).getRawType();
+            if (rawArg instanceof Class<?>) {
+              return (Class<?>) rawArg;
+            }
+          }
+          return null;
+        }
+      }
+      current = current.getSuperclass();
+    }
+    return null;
+  }
 
   public abstract String name();
 
@@ -49,5 +78,25 @@ public abstract class ModeledCustomHeaderFactory<H extends ModeledCustomHeader> 
       return Optional.of(parse(header.value()));
     }
     return Optional.empty();
+  }
+
+  /**
+   * Parses the first field in the message whose name matches this factory, ignoring case. Returns
+   * an empty optional only when the field is absent. This does not change the message or try
+   * subsequent occurrences after a parse error.
+   *
+   * @throws RuntimeException if the factory's parser rejects the value
+   * @since 2.1.0
+   */
+  @SuppressWarnings("unchecked")
+  public Optional<H> findIn(final HttpMessage message) {
+    final Optional<HttpHeader> header = message.getHeader(lowercaseName());
+    if (!header.isPresent()) return Optional.empty();
+    final HttpHeader found = header.get();
+    // Already modeled as this factory's concrete type: return the instance without reparsing.
+    if (modeledType != null && modeledType.isInstance(found)) {
+      return Optional.of((H) found);
+    }
+    return Optional.of(parse(found.value()));
   }
 }
