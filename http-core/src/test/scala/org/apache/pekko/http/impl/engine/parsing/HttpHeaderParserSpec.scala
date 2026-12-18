@@ -609,8 +609,57 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         charGen: () => Char, len: Int, sb: JStringBuilder = new JStringBuilder): String =
       if (sb.length < len) nextRandomString(charGen, len, sb.append(charGen())) else sb.toString
   }
+
+  s"HTTP/1 field-section size accounting (mode: $mode)" should {
+    "debit the physical width of parsed fields with the same modeled value" in new TestSetup() {
+      val nlLen = newLine.length
+      val firstField = s"x: a$newLine"
+      // Budget matches "x-budget:  b  " + newLine (14 + nlLen).
+      val paddedBudget = 14L + nlLen
+      for ((line, expectedWidth, expectedRemaining) <- Seq(
+          ("x-budget: b", 11 + nlLen, 3L),
+          ("x-budget:  b  ", 14 + nlLen, 0L))) {
+        val input = ByteString(s"$firstField$line$newLine$newLine")
+        val start = parser.parseHeaderLine(input)()
+        start shouldBe (4 + nlLen)
+        val end = parser.parseHeaderLine(input, start)()
+        parser.resultHeader shouldBe RawHeader("x-budget", "b")
+        end shouldBe (start + expectedWidth)
+        HttpMessageParser.remainingBytesAfterField(paddedBudget, start, end) shouldBe expectedRemaining
+      }
+
+      // obs-fold continuation adds an extra line ending to the physical width for the same normalized value.
+      val foldedBudget = 13L + 2 * nlLen
+      for ((line, expectedWidth, expectedRemaining) <- Seq(
+          ("x-budget: a b", 13 + nlLen, nlLen.toLong),
+          (s"x-budget: a${newLine} b", 13 + 2 * nlLen, 0L))) {
+        val input = ByteString(s"$firstField$line$newLine$newLine")
+        val start = parser.parseHeaderLine(input)()
+        start shouldBe (4 + nlLen)
+        val end = parser.parseHeaderLine(input, start)()
+        parser.resultHeader shouldBe RawHeader("x-budget", "a b")
+        end shouldBe (start + expectedWidth)
+        HttpMessageParser.remainingBytesAfterField(foldedBudget, start, end) shouldBe expectedRemaining
+      }
+    }
+  }
 }
 
-class HttpHeaderParserCRLFSpec extends HttpHeaderParserSpec("CRLF", "\r\n")
+class HttpHeaderParserCRLFSpec extends HttpHeaderParserSpec("CRLF", "\r\n") {
+  "HTTP/1 field-section size accounting" should {
+    "debit every complete field by its width independently of offsets and limits" in {
+      def debit(remaining: Long, start: Int, end: Int): Long =
+        HttpMessageParser.remainingBytesAfterField(remaining, start, end)
+
+      val first = debit(11L, 13, 18)
+      first shouldBe 6L
+      debit(first, 18, 24) shouldBe 0L
+      debit(first, 0, 6) shouldBe 0L
+      debit(first - 1L, 0, 6) shouldBe -1L
+      debit(Long.MaxValue, 13, 18) shouldBe Long.MaxValue
+      debit(11L, 0, 6) shouldBe 5L // a distinct field section starts with its full budget again
+    }
+  }
+}
 
 class HttpHeaderParserLFSpec extends HttpHeaderParserSpec("LF", "\n")
