@@ -464,6 +464,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A typed `Content-Language` header model ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
 * WebSocket client: the close code and reason sent when the outgoing messages complete normally can be set
   with `WebSocketSettings.withClientCompletionClose`. The default stays `1000` without a reason ([PR1830](https://github.com/apache/pekko-http/pull/1830)).
+* HTTP/2 client: `http2WithResult()` and `http2WithPriorKnowledgeAndResult()` on `OutgoingConnectionBuilder`
+  give a direct connection a result per request, paired with a caller-defined context. A stream reset or
+  upload failure before the response headers fails only that request instead of the connection. These
+  methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
+  ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
 
 ### Bug Fixes
 
