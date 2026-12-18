@@ -101,6 +101,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         }
       }
 
+      "combine Accept-Query response field lines in order" in new Test {
+        """HTTP/1.1 200 OK
+          |Accept-Query: application/json
+          |X-Example: preserved
+          |Accept-Query: "text/xml", application/*
+          |Content-Length: 0
+          |
+          |""" should parseTo(HttpResponse(headers = List(
+          `Accept-Query`(`application/json`, `text/xml`, MediaRanges.`application/*`),
+          RawHeader("X-Example", "preserved"))))
+      }
+
       // https://www.rfc-editor.org/rfc/rfc9112.html#section-6.3
       "a 200 response to a HEAD request" in new Test {
         """HTTP/1.1 200 OK
@@ -162,7 +174,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
 
       "a 205 response only after its empty transfer framing completes" in new Test {
-        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser.forResponse(parserSettings, system.log))
         parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
         parser.parseBytes(ByteString(prep("HTTP/1.1 205 Reset Content\nTransfer-Encoding: chunked\n\n"))) shouldEqual
         NeedMoreData
@@ -191,7 +203,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       }
 
       "a chunked 205 response to HEAD without waiting for a chunk" in new Test {
-        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+        val parser = new HttpResponseParser(parserSettings, HttpHeaderParser.forResponse(parserSettings, system.log))
         parser.setContextForNextResponse(HttpResponseParser.ResponseContext(HEAD, None))
         val start = parser.parseBytes(ByteString(prep("HTTP/1.1 205 Reset Content\nTransfer-Encoding: chunked\n\n")))
           .asInstanceOf[ResponseStart]
@@ -857,7 +869,7 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       ParserSettings(system).withStrictLineParsing(newLine == "\r\n")
 
     def newParserStage(requestMethod: HttpMethod = GET) = {
-      val parser = new HttpResponseParser(parserSettings, HttpHeaderParser(parserSettings, system.log))
+      val parser = new HttpResponseParser(parserSettings, HttpHeaderParser.forResponse(parserSettings, system.log))
       parser.setContextForNextResponse(HttpResponseParser.ResponseContext(requestMethod, None))
 
       // Note that this GraphStage mutates the HttpMessageParser instance, use with caution.

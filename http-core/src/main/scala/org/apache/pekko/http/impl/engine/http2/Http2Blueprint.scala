@@ -230,7 +230,7 @@ private[http] object Http2Blueprint {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
-    val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
+    val masterHttpHeaderParser = HttpHeaderParser.forResponse(settings.parserSettings, log)
     telemetry.client.atop(
       httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
       clientDemux(settings, masterHttpHeaderParser)).atop(
@@ -245,7 +245,7 @@ private[http] object Http2Blueprint {
   private[http2] def clientResultStack(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
       : BidiFlow[HttpRequest, ByteString, ByteString, ClientResult, NotUsed] = {
-    val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
+    val masterHttpHeaderParser = HttpHeaderParser.forResponse(settings.parserSettings, log)
     val parsed = StreamUtils.statefulAttrsMap[Http2IncomingStreamEvent, ClientResult] { attrs =>
       val parseResponse = clientResponseParsing(masterHttpHeaderParser, settings, attrs)
       (event: Http2IncomingStreamEvent) =>
@@ -265,6 +265,7 @@ private[http] object Http2Blueprint {
 
   private def clientWireStack(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
       log: LoggingAdapter): BidiFlow[FrameEvent, ByteString, ByteString, FrameEvent, NotUsed] = {
+
     val http2Settings = settings.http2Settings
     val frameTypesForThrottle = getFrameTypesForThrottle(http2Settings.frameTypeThrottleFrameTypes)
     val possibleThrottle =

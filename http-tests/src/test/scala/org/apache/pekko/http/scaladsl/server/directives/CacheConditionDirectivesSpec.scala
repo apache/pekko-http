@@ -280,6 +280,59 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "revalidate the selected QUERY result with If-Modified-Since" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { taggedAndTimestamped }
+
+      request ~> ifModifiedSince ~> route ~> check {
+        status shouldEqual NotModified
+        headers should contain theSameElementsAs responseHeaders
+        response.entity shouldEqual HttpEntity.Empty
+      }
+      request ~> `If-Modified-Since`(timestamp - 1000) ~> route ~> check {
+        status shouldEqual OK
+        headers should contain theSameElementsAs responseHeaders
+      }
+      request ~> `If-None-Match`(EntityTag("old")) ~> ifModifiedSince ~> route ~> check {
+        status shouldEqual OK
+      }
+      request ~> `If-None-Match`(tag) ~> ifModifiedSince ~> route ~> check {
+        status shouldEqual NotModified
+      }
+
+      val dateOnlyRoute = query { timestampedOnly }
+      request ~> `If-None-Match`(EntityTag("old")) ~> ifModifiedSince ~> dateOnlyRoute ~> check {
+        status shouldEqual OK
+      }
+    }
+
+    "evaluate If-Unmodified-Since for the selected QUERY result" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = query { timestampedOnly }
+
+      for (date <- Seq(timestamp, DateTime.now + 86400000L)) {
+        request ~> `If-Unmodified-Since`(date) ~> route ~> check {
+          status shouldEqual OK
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+      request ~> `If-Unmodified-Since`(timestamp - 1000) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
+    "evaluate QUERY If-Match before date conditions" in {
+      val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
+      val route = conditional(tag, timestamp) { complete("result") }
+      val older = `If-Unmodified-Since`(timestamp - 1000)
+      request.withHeaders(`If-Match`(tag), older) ~> route ~> check {
+        status shouldEqual OK
+      }
+      request.withHeaders(`If-Match`(EntityTag("different")), `If-Unmodified-Since`(timestamp)) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
     "evaluate modeled QUERY If-Match tag lists with strong comparison" in {
       val request = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("status=active"))
       val route = query { conditional(tag, timestamp) { complete("query-result") } }
@@ -292,6 +345,9 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
         responseAs[String] shouldEqual "query-result"
       }
       request.withHeaders(first, weakLater) ~> route ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      request.withHeaders(first, weakLater, `If-Unmodified-Since`(timestamp)) ~> route ~> check {
         status shouldEqual PreconditionFailed
       }
       request.withHeaders(first, later, `If-Unmodified-Since`(timestamp - 1000)) ~> route ~> check {
@@ -308,7 +364,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       val nonMatchingLater = `If-None-Match`(EntityTagRange(EntityTag("another"), EntityTag("different")))
 
       request.withHeaders(first, later) ~> route ~> check {
-        status shouldEqual PreconditionFailed
+        status shouldEqual NotModified
       }
       request.withHeaders(first, nonMatchingLater) ~> route ~> check {
         status shouldEqual OK
@@ -322,7 +378,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
       for (additional <- List[HttpHeader](ifModifiedSince, note)) {
         request.withHeaders(first, later, additional) ~> route ~> check {
-          status shouldEqual PreconditionFailed
+          status shouldEqual NotModified
         }
       }
     }
@@ -847,6 +903,34 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
       Put() ~> `If-Match`(EntityTag("old")) ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
         status shouldEqual PreconditionFailed
+      }
+    }
+
+    "let a wildcard If-Match take precedence for a date-only HTTP/1.1 PUT" in {
+      val lastModified = DateTime(2024, 1, 2, 3, 4, 5)
+      val stale = `If-Unmodified-Since`(lastModified - 1000)
+      val request = Put("/report", HttpEntity("updated report"))
+      val updates = new java.util.concurrent.atomic.AtomicInteger(0)
+      val route = put {
+        conditional(lastModified) {
+          entity(as[String]) { report =>
+            updates.incrementAndGet()
+            complete(report)
+          }
+        }
+      }
+
+      request.withHeaders(stale) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe PreconditionFailed
+        responseEntity.discardBytes().future.futureValue shouldBe pekko.Done
+        updates.get() shouldBe 0
+      }
+      request.withHeaders(`If-Match`.`*`, stale) ~!> route ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        responseAs[String] shouldBe "updated report"
+        updates.get() shouldBe 1
       }
     }
 

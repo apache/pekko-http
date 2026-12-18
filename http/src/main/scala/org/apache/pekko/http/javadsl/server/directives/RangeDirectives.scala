@@ -37,4 +37,26 @@ abstract class RangeDirectives extends PathDirectives {
   def withRangeSupport(inner: Supplier[Route]): Route = RouteAdapter {
     D.withRangeSupport { inner.get.delegate }
   }
+
+  /**
+   * Applies byte ranges to a QUERY response. Place conditional outside the range directive to evaluate
+   * preconditions first and pass the selected result's validator to range selection. If-Range uses a response
+   * validator when present, otherwise it uses the outer conditional's validator. An unverifiable If-Range
+   * leaves an otherwise successful 200 response intact.
+   *
+   * @since 2.1.0
+   */
+  final def withQueryRangeSupport(inner: Supplier[? <: Route]): Route = RouteAdapter {
+    D.withQueryRangeSupport() { inner.get.delegate }
+  }
+
+  /**
+   * Applies byte ranges to a QUERY response with the same conditional ordering as the other overload.
+   * Set lastModifiedIsStrong only if the resource guarantees that its Last-Modified timestamp is strong.
+   *
+   * @since 2.1.0
+   */
+  final def withQueryRangeSupport(lastModifiedIsStrong: Boolean, inner: Supplier[? <: Route]): Route = RouteAdapter {
+    D.withQueryRangeSupport(lastModifiedIsStrong) { inner.get.delegate }
+  }
 }

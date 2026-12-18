@@ -13,13 +13,23 @@
 
 package docs.http.javadsl.server.directives;
 
+import java.util.function.Supplier;
+
 import org.junit.jupiter.api.Test;
 
+import org.apache.pekko.http.javadsl.model.DateTime;
+import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.HttpMethods;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
+import org.apache.pekko.http.javadsl.model.headers.ByteRange;
+import org.apache.pekko.http.javadsl.model.headers.Range;
+import org.apache.pekko.http.javadsl.model.headers.RangeUnits;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
+
+import static org.apache.pekko.http.javadsl.server.Directives.conditional;
+import static org.apache.pekko.http.javadsl.server.Directives.withQueryRangeSupport;
 
 // #delete
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
@@ -154,6 +164,37 @@ public class MethodDirectivesExamplesTest extends JUnitJupiterRouteTest {
         .run(HttpRequest.QUERY("/").withEntity("query content"))
         .assertEntity("This is a QUERY request.");
     // #query
+  }
+
+  @Test
+  public void testQueryRange() {
+    final Supplier<? extends Route> innerRoute = () -> complete("abcdef");
+    final Route route = withQueryRangeSupport(innerRoute);
+
+    testRoute(route)
+        .run(
+            HttpRequest.QUERY("/")
+                .withEntity("team=blue")
+                .addHeader(Range.create(RangeUnits.BYTES, ByteRange.createSlice(1, 2))))
+        .assertStatusCode(StatusCodes.PARTIAL_CONTENT)
+        .assertEntity("bc");
+  }
+
+  @Test
+  public void testQueryRangeWithStrongLastModified() {
+    final DateTime lastModified = DateTime.create(2025, 1, 1, 0, 0, 0);
+    final Supplier<? extends Route> innerRoute = () -> complete("abcdef");
+    final Route route = conditional(lastModified, () -> withQueryRangeSupport(true, innerRoute));
+
+    testRoute(route)
+        .run(
+            HttpRequest.QUERY("/")
+                .withEntity("team=blue")
+                .addHeader(Range.create(RangeUnits.BYTES, ByteRange.createSlice(1, 2)))
+                .addHeader(HttpHeader.parse("If-Range", lastModified.toRfc1123DateTimeString())))
+        .assertStatusCode(StatusCodes.PARTIAL_CONTENT)
+        .assertHeaderExists("Content-Range", "bytes 1-2/6")
+        .assertEntity("bc");
   }
 
   @Test

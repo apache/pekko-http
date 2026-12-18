@@ -181,6 +181,13 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         }
       }
 
+      "reject a QUERY missing its Content-Type" in new Test {
+        """QUERY /search HTTP/1.1
+          |Host: example.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("QUERY request requires a valid Content-Type header"))
+      }
+
       "with 3 headers, a body and remaining content" in new Test {
         """POST /resource/yes HTTP/1.0
           |User-Agent: curl/7.19.7 xyz

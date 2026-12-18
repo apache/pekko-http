@@ -155,7 +155,8 @@ private[http] object WebSocketClientBlueprint {
 
           // Report one complete handshake response and pass any subsequent bytes to the WebSocket framing layer.
           val parser: HttpResponseParser =
-            new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
+            new HttpResponseParser(settings.parserSettings,
+              HttpHeaderParser.forResponse(settings.parserSettings, log)) {
               override def handleInformationalResponses = false
 
               // RFC 9110 §15.2 and RFC 6455 §4.1: only 101 switches protocols. Ignore other HTTP/1.1
