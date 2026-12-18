@@ -256,6 +256,26 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         responses.expectComplete()
       }
 
+      "preserves separate Vary lines in order for cache selection" in new TestSetup {
+        sendStandardRequest()
+        sendWireData(
+          """HTTP/1.1 200 OK
+            |Vary: Origin, Accept-Encoding
+            |Vary: *
+            |Content-Length: 0
+            |
+            |""")
+
+        val response = expectResponse()
+        response.headers[Vary] shouldBe Seq(Vary("Origin", "Accept-Encoding"), Vary("*"))
+        Vary.combined(response).map(_.isWildcard) shouldBe Some(true)
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        netInSub.sendComplete()
+        responses.expectComplete()
+      }
+
       "preserves both Content-Language tags from separate response fields" in new TestSetup {
         sendStandardRequest()
         sendWireData(

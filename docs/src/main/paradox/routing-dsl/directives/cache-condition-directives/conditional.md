@@ -70,7 +70,7 @@ outside the condition:
 @@@ div { .group-scala }
 
 ```scala
-respondWithHeader(RawHeader("Vary", "Accept-Language")) {
+respondWithHeader(Vary("Accept-Language")) {
   conditional(selectedTag) {
     complete(selectedContent)
   }
@@ -83,7 +83,7 @@ respondWithHeader(RawHeader("Vary", "Accept-Language")) {
 
 ```java
 respondWithHeader(
-    RawHeader.create("Vary", "Accept-Language"),
+    Vary.create("Accept-Language"),
     () -> conditional(selectedTag, () -> complete(selectedContent)));
 ```
 

@@ -91,6 +91,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
   can enable `pekko.http.server.raw-request-uri-header` and inspect the unchanged `Raw-Request-URI` value.
 
+* Scala and Java now parse valid `Vary` fields as `Vary` when modeled header parsing is enabled.
+  Applications that match `RawHeader` can match `Vary` or read the header by name. Use `Vary.combined(response)`
+  or `Vary.combined(headers)` to combine modeled and raw lines. Treat a malformed line as a cache miss.
+
 * Valid `Content-Language` fields are now modeled as Scala `Content-Language` and Java `ContentLanguage` headers when
   modeled header parsing is enabled. Code that previously matched a `RawHeader` can instead match the new type or read
   the header by name. With modeled header parsing disabled, received fields still use `RawHeader`.

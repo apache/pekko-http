@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertIterableEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayDeque;
@@ -35,9 +36,52 @@ import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Language;
 import org.apache.pekko.http.javadsl.model.headers.Location;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
+import org.apache.pekko.http.javadsl.model.headers.Vary;
 import org.junit.jupiter.api.Test;
 
 public class HttpMessageTest {
+  @Test
+  public void testVary() {
+    final HttpHeader parsed = HttpHeader.parse("Vary", "Origin, Accept-Encoding");
+    final Vary first = assertInstanceOf(Vary.class, parsed);
+    assertEquals("Origin, Accept-Encoding", first.value());
+    assertFalse(first.isWildcard());
+    final Vary wildcard = assertInstanceOf(Vary.class, HttpHeader.parse("Vary", "*"));
+    assertEquals("*", wildcard.value());
+    assertTrue(wildcard.isWildcard());
+
+    final HttpResponse response =
+        HttpResponse.create().withHeaders(List.of(first, Vary.create("Accept"), wildcard));
+    final Vary combined = Vary.combine(response.getHeaders(Vary.class));
+    assertIterableEquals(
+        List.of("Origin", "Accept-Encoding", "Accept", "*"), combined.getFieldNames());
+    assertTrue(combined.isWildcard());
+  }
+
+  @Test
+  public void testVaryCombined() {
+    final HttpResponse response =
+        HttpResponse.create()
+            .withHeaders(List.of(Vary.create("Origin"), RawHeader.create("vary", "*")));
+    assertEquals(Vary.create("Origin", "*"), Vary.combined(response).orElseThrow());
+    assertEquals(Vary.combined(response), Vary.combined(response.getHeaders()));
+    final HttpResponse malformed = response.addHeader(RawHeader.create("Vary", "bad name"));
+    assertFalse(Vary.combined(malformed).isPresent());
+    assertFalse(Vary.combined(malformed.getHeaders()).isPresent());
+    assertEquals(Vary.create(), Vary.combined(HttpResponse.create()).orElseThrow());
+    final List<? extends HttpHeader> raw = List.of(RawHeader.create("Vary", ""));
+    assertEquals(Vary.create(), Vary.combined(raw).orElseThrow());
+  }
+
+  @Test
+  public void testVaryCombineAcceptsBoundedCollections() {
+    final List<? extends Vary> lines = List.of(Vary.create("Origin"), Vary.create("Accept"));
+    assertEquals(Vary.create("Origin", "Accept"), Vary.combine(lines));
+    assertEquals(
+        "lines must not be null",
+        assertThrows(NullPointerException.class, () -> Vary.combine(null)).getMessage());
+  }
+
   @Test
   public void testContentLanguageOffersTypedAndByNameAccess() {
     final ContentLanguage first =
