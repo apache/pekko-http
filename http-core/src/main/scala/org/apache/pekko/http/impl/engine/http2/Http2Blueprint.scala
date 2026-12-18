@@ -316,12 +316,14 @@ private[http] object Http2Blueprint {
   private def clientRequestRendering(settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority): Flow[HttpRequest, Http2SubStream, NotUsed] = {
     val renderRequest: (RequestRendering, HttpRequest) => (RequestRendering, Http2SubStream) =
-      if (settings.http2Settings.exposeZeroLengthResponseTrailers)
-        (renderer, request) => {
-          val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
-        }
-      else (renderer, request) => (renderer, renderer(request))
+      (renderer, request) => {
+        val stream = renderer(request)
+        val associated =
+          if (request.method.value == HttpMethods.HEAD.value) ResponseParsing.expectHeadResponse(stream)
+          else if (request.method.value == HttpMethods.GET.value) ResponseParsing.correlateConditionalGet(stream)
+          else stream
+        (renderer, associated)
+      }
     Flow[HttpRequest].statefulMap(() =>
       new RequestRendering(settings, log, connectionScheme, connectionAuthority))(renderRequest, _ => None)
   }

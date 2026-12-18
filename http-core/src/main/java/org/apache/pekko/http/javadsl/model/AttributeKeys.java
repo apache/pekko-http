@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.javadsl.model;
 
+import org.apache.pekko.annotation.ApiMayChange;
 import org.apache.pekko.http.javadsl.model.ws.WebSocketUpgrade;
 
 @SuppressWarnings("unchecked")
@@ -36,4 +37,16 @@ public final class AttributeKeys {
    */
   public static final AttributeKey<String> asteriskRequestTarget =
       org.apache.pekko.http.scaladsl.model.AttributeKeys.asteriskRequestTarget();
+
+  /**
+   * The Content-Length advertised by the peer in a final HEAD response that permits this field or
+   * in a conditional HTTP/2 GET 304 response. This is received metadata, not a body length to read
+   * or a verified size.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  public static final AttributeKey<Long> representationContentLength =
+      (AttributeKey<Long>)
+          (Object) org.apache.pekko.http.scaladsl.model.AttributeKeys.representationContentLength();
 }

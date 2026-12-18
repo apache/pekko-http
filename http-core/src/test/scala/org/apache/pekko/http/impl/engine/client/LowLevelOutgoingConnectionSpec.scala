@@ -1604,12 +1604,91 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    "preserve the advertised HEAD length across real HTTP/1.1 TCP" in StreamTestKit.assertAllStagesStopped {
+      val replies = Vector(
+        ("absent", StatusCodes.OK, Option.empty[Long]),
+        ("zero", StatusCodes.OK, Some(0L)),
+        ("positive", StatusCodes.NotFound, Some(27L)),
+        ("no-content", StatusCodes.NoContent, None))
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 4096))
+        .take(1)
+        .map { bytes =>
+          val (_, status, advertised) =
+            replies.find { case (path, _, _) => bytes.utf8String.startsWith(s"HEAD /$path HTTP/1.1\r\n") }
+              .getOrElse(fail("Expected one of the configured HEAD requests"))
+          val length = advertised.fold("")(value => s"Content-Length: $value\r\n")
+          // Even when Content-Length is present, a HEAD response has no body.
+          ByteString(s"HTTP/1.1 ${status.intValue} ${status.reason}\r\nConnection: close\r\n$length\r\n")
+        }
+      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).awaitResult(3.seconds.dilated)
+
+      try {
+        val http = pekko.http.scaladsl.Http()(system)
+        for ((path, status, advertised) <- replies) {
+          val client = http.outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort)
+          val response = Source.single(HttpRequest(HEAD, uri = s"/$path"))
+            .via(client).runWith(Sink.head).awaitResult(3.seconds.dilated)
+
+          response.status shouldBe status
+          response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+          response.attribute(AttributeKeys.representationContentLength) shouldBe advertised
+          response.entity.contentLengthOption shouldBe Some(advertised.getOrElse(0L))
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated) shouldBe
+          ByteString.empty
+          val javaResponse: pekko.http.javadsl.model.HttpResponse = response
+          javaResponse.getAttribute(pekko.http.javadsl.model.AttributeKeys.representationContentLength) shouldBe
+          java.util.Optional.ofNullable(advertised.map(Long.box).orNull)
+        }
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
+    }
+
+    "isolate HEAD metadata on a reused HTTP/1.1 socket" in StreamTestKit.assertAllStagesStopped {
+      val observed = TestProbe()
+      val ok = "HTTP/1.1 200 OK\r\nDate: Mon, 01 Jan 2024 00:00:00 GMT\r\n"
+      val peer = Flow[ByteString]
+        .via(Framing.delimiter(ByteString("\r\n\r\n"), maximumFrameLength = 4096))
+        .take(2)
+        .zipWithIndex
+        .map { case (bytes, index) =>
+          val line = bytes.utf8String.takeWhile(_ != '\r')
+          // The index starts at zero for each accepted socket.
+          observed.ref ! (index -> line)
+          if (line.startsWith("HEAD "))
+            ByteString(ok + "Content-Length: 27\r\n\r\n")
+          else
+            ByteString(ok + "Content-Length: 3\r\nConnection: close\r\n\r\nabc")
+        }
+      val binding = Tcp(system).bindAndHandle(peer, "127.0.0.1", 0).awaitResult(3.seconds.dilated)
+      try {
+        val address = binding.localAddress
+        val client = pekko.http.scaladsl.Http()(system).outgoingConnection(address.getHostString, address.getPort)
+        val responses = Source(List(HttpRequest(HEAD, uri = "/info"), HttpRequest(GET, uri = "/body")))
+          .via(client)
+          .mapAsync(1) { response =>
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map { body =>
+              (response.status, response.attribute(AttributeKeys.representationContentLength),
+                response.entity.contentLengthOption, body)
+            }
+          }
+          .completionTimeout(3.seconds.dilated)
+          .runWith(Sink.seq).awaitResult(5.seconds.dilated)
+
+        observed.expectMsg(0L -> "HEAD /info HTTP/1.1")
+        observed.expectMsg(1L -> "GET /body HTTP/1.1")
+        responses shouldBe Seq(
+          (StatusCodes.OK, Some(27L), Some(27L), ByteString.empty),
+          (StatusCodes.OK, None, Some(3L), ByteString("abc")))
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
+    }
+
     List(
-      ("without Content-Length", Option.empty[Long]),
-      ("with zero Content-Length", Some(0L)),
-      ("with positive Content-Length", Some(6L))).foreach {
-      case (description, declaredLength) =>
-        s"receive an HTTP/1.1 HEAD 200 response $description" in new TestSetup {
+      ("without Content-Length", StatusCodes.OK, Option.empty[Long]),
+      ("with zero Content-Length", StatusCodes.OK, Some(0L)),
+      ("with positive Content-Length", StatusCodes.OK, Some(6L)),
+      ("with positive Content-Length", StatusCodes.NotFound, Some(27L))).foreach {
+      case (description, status, declaredLength) =>
+        s"receive an HTTP/1.1 HEAD ${status.intValue} response $description" in new TestSetup {
           requestsSub.sendNext(HttpRequest(method = HttpMethods.HEAD))
           expectWireData(
             """HEAD / HTTP/1.1
@@ -1619,11 +1698,12 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
               |""")
 
           val header = declaredLength.fold("")(length => s"Content-Length: $length\r\n")
-          sendWireData(ByteString(s"HTTP/1.1 200 OK\r\n$header\r\n"))
+          sendWireData(ByteString(s"HTTP/1.1 ${status.intValue} ${status.reason}\r\n$header\r\n"))
 
           val response = expectResponse()
-          response.status shouldEqual StatusCodes.OK
+          response.status shouldEqual status
           response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+          response.attribute(AttributeKeys.representationContentLength) shouldEqual declaredLength
           response.entity.contentLengthOption shouldEqual Some(declaredLength.getOrElse(0L))
           val chunks = response.entity.dataBytes.runWith(Sink.seq).awaitResult(3.seconds.dilated)
           if (declaredLength.exists(_ > 0L)) {
