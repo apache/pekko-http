@@ -30,8 +30,8 @@ import pekko.japi.function.{ Function, Function2 }
  * The outcome of sending a request through a result-aware client flow: either the [[HttpResponse]] or the
  * failure that prevented one from being received.
  *
- * Emitted by the `*WithResult` connection pool flows of [[Http]] and the result-aware HTTP/2 flows of
- * [[OutgoingConnectionBuilder]] as a Java-friendly alternative to `scala.util.Try`.
+ * Emitted by the `*WithResult` connection pool flows of [[Http]] and the direct or managed result-aware
+ * HTTP/2 flows of [[OutgoingConnectionBuilder]] as a Java-friendly alternative to `scala.util.Try`.
  *
  * @since 2.0.0
  */

@@ -34,9 +34,11 @@ import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.SystemMaterializer;
+import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.testkit.javadsl.TestKit;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -70,7 +72,31 @@ public class Http2JavaServerTest {
   @ParameterizedTest(name = "direct result with TLS = {0}")
   @ValueSource(booleans = {true, false})
   public void preservesDirectResponseAndContext(boolean tls) throws Exception {
-    ActorSystem system = ActorSystem.create("java-direct-http2");
+    assertResponseAndContext(
+        tls,
+        tls
+            ? OutgoingConnectionBuilder::<Object>http2WithResult
+            : OutgoingConnectionBuilder::<Object>http2WithPriorKnowledgeAndResult);
+  }
+
+  @ParameterizedTest(name = "managed result with TLS = {0}")
+  @ValueSource(booleans = {true, false})
+  public void preservesManagedResponseAndContext(boolean tls) throws Exception {
+    assertResponseAndContext(
+        tls,
+        tls
+            ? OutgoingConnectionBuilder::<Object>managedPersistentHttp2WithResult
+            : OutgoingConnectionBuilder::<Object>managedPersistentHttp2WithPriorKnowledgeAndResult);
+  }
+
+  private static void assertResponseAndContext(
+      boolean tls,
+      Function<
+              OutgoingConnectionBuilder,
+              Flow<Pair<HttpRequest, Object>, Pair<HttpResponseResult, Object>, ?>>
+          toConnection)
+      throws Exception {
+    ActorSystem system = ActorSystem.create("java-http2-results");
     try {
       Http http = Http.get(system);
       ServerBuilder server = http.newServerAt("127.0.0.1", 0);
@@ -87,7 +113,7 @@ public class Http2JavaServerTest {
               .get(5, SECONDS);
 
       try {
-        var connection =
+        OutgoingConnectionBuilder client =
             tls
                 ? http.connectionTo("pekko.example.org")
                     .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext())
@@ -96,15 +122,12 @@ public class Http2JavaServerTest {
                             .withTransport(
                                 ClientTransport.fromScala(
                                     ExampleHttpContexts.proxyTransport(binding.localAddress()))))
-                    .<Object>http2WithResult()
-                : http.connectionTo("127.0.0.1")
-                    .toPort(binding.localAddress().getPort())
-                    .<Object>http2WithPriorKnowledgeAndResult();
+                : http.connectionTo("127.0.0.1").toPort(binding.localAddress().getPort());
         Object context = new Object();
         Materializer materializer = SystemMaterializer.get(system).materializer();
         var observed =
-            Source.single(Pair.create(HttpRequest.GET("/direct-result"), context))
-                .via(connection)
+            Source.single(Pair.create(HttpRequest.GET("/result"), context))
+                .via(toConnection.apply(client))
                 .mapAsync(
                     1,
                     result ->
@@ -127,6 +150,54 @@ public class Http2JavaServerTest {
         assertEquals("retry later", observed.second());
       } finally {
         binding.terminate(Duration.ofSeconds(1)).toCompletableFuture().get(5, SECONDS);
+      }
+    } finally {
+      TestKit.shutdownActorSystem(system);
+    }
+  }
+
+  @Test
+  public void managedFailurePreservesContext() throws Exception {
+    ActorSystem system = ActorSystem.create("java-http2-managed-failure");
+    boolean terminated = false;
+    try {
+      Http http = Http.get(system);
+      CompletableFuture<HttpResponse> never = new CompletableFuture<>();
+      java.util.concurrent.CountDownLatch handlerInvoked =
+          new java.util.concurrent.CountDownLatch(1);
+      ServerBinding binding =
+          http.newServerAt("127.0.0.1", 0)
+              .bind(
+                  (Function<HttpRequest, CompletionStage<HttpResponse>>)
+                      request -> {
+                        handlerInvoked.countDown();
+                        return never;
+                      })
+              .toCompletableFuture()
+              .get(5, SECONDS);
+      try {
+        Object context = new Object();
+        Materializer materializer = SystemMaterializer.get(system).materializer();
+        CompletionStage<Pair<HttpResponseResult, Object>> result =
+            Source.single(Pair.create(HttpRequest.GET("/never"), context))
+                .via(
+                    http.connectionTo("127.0.0.1")
+                        .toPort(binding.localAddress().getPort())
+                        .managedPersistentHttp2WithPriorKnowledgeAndResult())
+                .runWith(Sink.head(), materializer);
+
+        assertTrue(handlerInvoked.await(5, SECONDS));
+        binding.terminate(Duration.ofSeconds(1)).toCompletableFuture().get(5, SECONDS);
+        terminated = true;
+
+        Pair<HttpResponseResult, Object> observed = result.toCompletableFuture().get(10, SECONDS);
+        assertSame(context, observed.second());
+        assertTrue(observed.first().isFailure());
+        assertTrue(observed.first().getFailure() != null);
+      } finally {
+        if (!terminated) {
+          binding.terminate(Duration.ofSeconds(1)).toCompletableFuture().get(5, SECONDS);
+        }
       }
     } finally {
       TestKit.shutdownActorSystem(system);
