@@ -181,8 +181,10 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
         else Map.empty
 
       val attributes =
-        if (clh.isDefined && contextForCurrentResponse.get.requestMethod == HttpMethods.HEAD)
-          AttributeKeys.withHeadRepresentationLength(baseAttributes, statusCode, clh.get.length)
+        if (clh.isDefined)
+          AttributeKeys.withRepresentationLength(baseAttributes,
+            isHeadResponse = contextForCurrentResponse.get.requestMethod == HttpMethods.HEAD, statusCode,
+            clh.get.length)
         else baseAttributes
 
       val close =

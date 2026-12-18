@@ -90,10 +90,9 @@ private[http2] object ResponseParsing {
           // HEAD, whose content-length describes the content a GET would have received (RFC 9110 section 8.6).
           else subStream.createEntity(contentLength, contentType, settings.maxContentLength,
             contentLengthEnforced = !isHeadResponse)
-        val responseAttributes: Map[AttributeKey[?], Any] =
-          if (isHeadResponse)
-            AttributeKeys.withHeadRepresentationLength(correlationAttributes - headRequestKey, status, contentLength)
-          else correlationAttributes
+        val responseAttributes = AttributeKeys.withRepresentationLength(
+          if (isHeadResponse) correlationAttributes - headRequestKey else correlationAttributes,
+          isHeadResponse, status, contentLength)
 
         // user access to tls session info
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get

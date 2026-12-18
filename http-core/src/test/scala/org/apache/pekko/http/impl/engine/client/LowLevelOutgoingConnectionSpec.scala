@@ -1636,6 +1636,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    for (method <- Seq(GET, HEAD); framing <- Seq("", "Transfer-Encoding: chunked\n"))
+      s"reuse a connection after a 304 response to ${method.value} with Content-Length${
+          if (framing.isEmpty) "" else " and Transfer-Encoding"
+        }" in new TestSetup {
+        requestsSub.sendNext(HttpRequest(method, uri = "/report", headers = List(`If-None-Match`(EntityTag("cached")))))
+        expectWireData(
+          s"""${method.value} /report HTTP/1.1
+            |If-None-Match: "cached"
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |
+            |""")
+        // A 304 ends with its header section, whatever its framing fields say.
+        sendWireData(s"HTTP/1.1 304 Not Modified\nContent-Length: 27\n$framing\n")
+
+        val notModified = expectResponse()
+        notModified.status shouldEqual StatusCodes.NotModified
+        notModified.entity shouldEqual HttpEntity.Empty
+        notModified.attribute(AttributeKeys.representationContentLength) shouldEqual Some(27L)
+
+        sendStandardRequest()
+        sendWireData("HTTP/1.1 200 OK\nContent-Length: 5\n\nready")
+
+        val ok = expectResponse()
+        ok.status shouldEqual StatusCodes.OK
+        ok.entity shouldEqual HttpEntity(ContentTypes.`application/octet-stream`, ByteString("ready"))
+        ok.attribute(AttributeKeys.representationContentLength) shouldEqual None
+
+        requestsSub.sendComplete()
+        netOut.expectComplete()
+        closeNetworkInput()
+        responses.expectComplete()
+      }
+
     "preserve the advertised HEAD length across real HTTP/1.1 TCP" in StreamTestKit.assertAllStagesStopped {
       val replies = Vector(
         ("absent", StatusCodes.OK, Option.empty[Long]),

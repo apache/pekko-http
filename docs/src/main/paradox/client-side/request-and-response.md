@@ -81,3 +81,11 @@ this metadata without reading the entity or manufacturing a zero for an absent f
 This does not change how either protocol exposes the entity. For example, the HTTP/1.1 client can report
 a positive entity length with an empty byte stream, while an HTTP/2 response ending with its initial
 headers has a known-empty entity. See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
+
+### Representation length of a 304 response
+
+A `304 Not Modified` response to a conditional request, such as a GET or HEAD with `If-None-Match` or
+`If-Modified-Since`, has no body either, but can advertise the length of the corresponding `200 OK`. On both
+HTTP/1.1 and HTTP/2, and for every request method, read it with the attribute described above. The entity of a
+304 response is empty on both protocols, so the attribute is the only place where this value is available. See
+[RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5).

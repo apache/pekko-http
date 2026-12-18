@@ -48,7 +48,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
   absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
   and hash codes include attributes, so responses with this metadata may now compare or hash differently.
-  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response)
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response).
+  A `304 Not Modified` response with a `Content-Length` field carries the attribute as well, whatever the request
+  method. See @ref[Representation length of a 304 response](../client-side/request-and-response.md#representation-length-of-a-304-response)
   ([PR1814](https://github.com/apache/pekko-http/pull/1814)).
 
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.

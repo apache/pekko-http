@@ -491,6 +491,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           val response = user.expectResponse()
           response.status shouldBe StatusCodes.NotModified
           response.entity shouldBe HttpEntity.Empty
+          response.attribute(AttributeKeys.representationContentLength) shouldBe Some(123L)
           network.sendDATA(1, endStream = true, ByteString.empty)
         })
 
@@ -2499,17 +2500,21 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         }
       }
 
-      for ((status, declaredLength, exposeTrailers) <- Seq(
-          (StatusCodes.OK, Option.empty[Long], false),
-          (StatusCodes.OK, Some(0L), false),
-          (StatusCodes.OK, Some(42L), false),
-          (StatusCodes.OK, Some(42L), true),
-          (StatusCodes.NonAuthoritativeInformation, Some(19L), false),
-          (StatusCodes.NotFound, Some(27L), false),
-          (StatusCodes.NotModified, Some(0L), true),
-          (StatusCodes.NotModified, Some(31L), false))) {
+      for ((method, status, declaredLength, exposeTrailers) <- Seq(
+          (HttpMethods.HEAD, StatusCodes.OK, Option.empty[Long], false),
+          (HttpMethods.HEAD, StatusCodes.OK, Some(0L), false),
+          (HttpMethods.HEAD, StatusCodes.OK, Some(42L), false),
+          (HttpMethods.HEAD, StatusCodes.OK, Some(42L), true),
+          (HttpMethods.HEAD, StatusCodes.NonAuthoritativeInformation, Some(19L), false),
+          (HttpMethods.HEAD, StatusCodes.NotFound, Some(27L), false),
+          (HttpMethods.HEAD, StatusCodes.NotModified, Some(0L), true),
+          (HttpMethods.HEAD, StatusCodes.NotModified, Some(31L), false),
+          (HttpMethods.GET, StatusCodes.NotModified, Option.empty[Long], false),
+          (HttpMethods.GET, StatusCodes.NotModified, Some(0L), false),
+          (HttpMethods.GET, StatusCodes.NotModified, Some(123L), false),
+          (HttpMethods.QUERY, StatusCodes.NotModified, Some(12L), false))) {
         val suffix = if (exposeTrailers) " with zero-length response trailers enabled" else ""
-        s"expose HEAD representation length $declaredLength on ${status.intValue}$suffix" in
+        s"expose ${method.value} representation length $declaredLength on ${status.intValue}$suffix" in
         StreamTestKit.assertAllStagesStopped {
           val setup = new TestSetup with NetProbes {
             override def settings: ClientConnectionSettings =
@@ -2519,13 +2524,12 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           import setup._
           try {
             val streamId = 1
-            val callerKey = AttributeKey[SimpleRequestResponseAttribute[String]]("head-representation-length-caller")
-            val caller = SimpleRequestResponseAttribute("head")
-            val head =
-              HttpRequest(HttpMethods.HEAD, uri = "https://www.example.com/head").addAttribute(callerKey, caller)
-            user.emitRequest(if (status == StatusCodes.NotModified) head.addHeader(ifNoneMatch) else head)
+            val callerKey = AttributeKey[SimpleRequestResponseAttribute[String]]("representation-length-caller")
+            val caller = SimpleRequestResponseAttribute(method.value)
+            val request = HttpRequest(method, uri = "https://www.example.com/item").addAttribute(callerKey, caller)
+            user.emitRequest(if (status == StatusCodes.NotModified) request.addHeader(ifNoneMatch) else request)
             val sent = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
-            sent should contain(":method" -> "HEAD")
+            sent should contain(":method" -> method.value)
             if (status == StatusCodes.NotModified) sent should contain("if-none-match" -> "\"cached\"")
 
             val fields = Seq[HttpHeader](RawHeader(":status", status.intValue.toString)) ++
