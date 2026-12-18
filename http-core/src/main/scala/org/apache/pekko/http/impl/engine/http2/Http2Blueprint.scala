@@ -311,7 +311,9 @@ private[http] object Http2Blueprint {
       if (settings.http2Settings.exposeZeroLengthResponseTrailers)
         (renderer, request) => {
           val stream = renderer(request)
-          (renderer, if (request.method == HttpMethods.HEAD) ResponseParsing.expectHeadResponse(stream) else stream)
+          (renderer,
+            if (request.method.value == HttpMethods.HEAD.value) ResponseParsing.expectHeadResponse(stream)
+            else stream)
         }
       else (renderer, request) => (renderer, renderer(request))
     Flow[HttpRequest].statefulMap(() =>
