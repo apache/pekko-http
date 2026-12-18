@@ -79,7 +79,7 @@ class Http2SettingsAckSpec extends PekkoSpecWithMaterializer("") {
             received.expectNext().initialHeaders shouldBe request
           }
 
-          send.sendNext(Http2SubStream(outgoing, OptionVal.None, Left(ByteString("abcd")), Map.empty))
+          send.sendNext(Http2SubStream(outgoing, OptionVal.None, Left(ByteString("abcd")), Map.empty, OptionVal.None))
           wire.expectNext() shouldBe outgoing
           wire.expectNext() shouldBe DataFrame(1, endStream = false, ByteString("ab"))
 

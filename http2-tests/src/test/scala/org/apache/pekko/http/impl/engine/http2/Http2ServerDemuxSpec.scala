@@ -30,7 +30,15 @@ import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.util.PekkoSpecWithMaterializer
-import pekko.http.scaladsl.model.{ ErrorInfo, HttpMethods, HttpRequest, HttpResponse, Uri }
+import pekko.http.scaladsl.model.{
+  EntityStreamException,
+  ErrorInfo,
+  HttpEntity,
+  HttpMethods,
+  HttpRequest,
+  HttpResponse,
+  Uri
+}
 import pekko.http.scaladsl.model.headers.Expect
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep }
@@ -89,6 +97,76 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    for (minCollect <- Seq(0, 32)) {
+      s"close only the affected stream for preclassified request trailer errors at threshold $minCollect" in {
+        val settings = Http2ServerSettings("")
+          .withMinCollectStrictEntitySize(minCollect)
+          .withIncomingConnectionLevelBufferSize(Http2Protocol.InitialWindowSize)
+          .withIncomingStreamLevelBufferSize(Http2Protocol.InitialWindowSize)
+        val bidi = BidiFlow.fromGraph(new Http2ServerDemux(settings, Nil, upgraded = false))
+        val ((responseProducer, (frameConsumer, frameProducer)), requestConsumer) = TestSource[Http2SubStream]()
+          .viaMat(bidi.joinMat(Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(
+            Keep.both))(Keep.right))(Keep.both)
+          .toMat(TestSink[Http2SubStream]())(Keep.both)
+          .run()
+
+        try {
+          frameConsumer.request(8)
+          requestConsumer.request(1)
+          responseProducer.ensureSubscription()
+          frameProducer.ensureSubscription()
+          val serverSettings = frameConsumer.expectNext().asInstanceOf[SettingsFrame]
+          frameProducer.sendNext(SettingsFrame(Nil))
+          frameProducer.sendNext(SettingsAckFrame(serverSettings.settings))
+          frameConsumer.expectNext() shouldBe SettingsAckFrame(Nil)
+
+          val body = ByteString("ok")
+          val initial = ParsedHeadersFrame(1, endStream = false,
+            Seq(":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> "/upload",
+              "content-length" -> "2"),
+            None, None)
+          frameProducer.sendNext(initial)
+          val streamedChunks =
+            if (minCollect == 0) {
+              val request = requestConsumer.expectNext()
+              request.initialHeaders shouldBe initial
+              val chunks = request.createEntity(body.length.toLong, OptionVal.None) match {
+                case HttpEntity.Chunked(_, source) => source.runWith(TestSink[HttpEntity.ChunkStreamPart]())
+                case other                         => fail(s"Expected a streamed request entity, got $other")
+              }
+              chunks.request(2)
+              requestConsumer.request(1)
+              Some(chunks)
+            } else None
+
+          try {
+            frameProducer.sendNext(DataFrame(1, endStream = false, body))
+            streamedChunks.foreach(_.expectNext(HttpEntity.Chunk(body)))
+            // Inject classification metadata after decoding, not malformed wire bytes.
+            frameProducer.sendNext(ParsedHeadersFrame(1, endStream = true, Nil, None,
+              Some(ErrorInfo("Preclassified request trailer error"))))
+            frameConsumer.expectNext() shouldBe RstStreamFrame(1, ErrorCode.PROTOCOL_ERROR)
+            streamedChunks.foreach { chunks =>
+              chunks.expectError() shouldBe an[EntityStreamException]
+            }
+
+            val followUp = ParsedHeadersFrame(3, endStream = true,
+              Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.test", ":path" -> "/next"),
+              None, None)
+            frameProducer.sendNext(followUp)
+            requestConsumer.expectNext().initialHeaders shouldBe followUp
+            val response = ParsedHeadersFrame(3, endStream = true, Seq(":status" -> "200"), None, None)
+            responseProducer.sendNext(
+              Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty, OptionVal.None))
+            frameConsumer.expectNext() shouldBe response
+          } finally streamedChunks.foreach(_.cancel())
+        } finally {
+          requestConsumer.cancel()
+          frameConsumer.cancel()
+        }
+      }
+    }
+
     "not pull twice when started with initial RemoteSettings from HTTP/1.1 Upgrade" in {
       val settings = Http2ServerSettings("")
       val initialRemoteSettings = Seq[Setting](
@@ -116,7 +194,8 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
         response,
         OptionVal.None,
         Left(ByteString.empty),
-        Map.empty))
+        Map.empty,
+        OptionVal.None))
 
       frameConsumer.expectNext() shouldBe an[SettingsFrame]
       // The client could send an 'ack' here, but doesn't need to
@@ -150,7 +229,8 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
         request.initialHeaders shouldBe requestHeaders
 
         val response = ParsedHeadersFrame(1, endStream = true, Seq(":status" -> "200"), None, None)
-        responseProducer.sendNext(Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty))
+        responseProducer.sendNext(
+          Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty, OptionVal.None))
         frameConsumer.expectNext() shouldBe response
 
         frameProducer.sendNext(FrameEvent.DataFrame(1, endStream = false, ByteString("ab")))
@@ -368,7 +448,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           // the 400 that `RequestErrorFlow` generates for a malformed request
           val response = ParsedHeadersFrame(1, endStream = responseData.isEmpty, Seq(":status" -> "400"), None, None)
           responses.sendNext(Http2SubStream(response, OptionVal.None, Left(responseData),
-            Map(RequestErrorFlow.MalformedRequestKey -> RequestErrorFlow.MalformedRequest)))
+            Map(RequestErrorFlow.MalformedRequestKey -> RequestErrorFlow.MalformedRequest), OptionVal.None))
           outgoing.expectNext() shouldBe response
           if (responseData.nonEmpty) outgoing.expectNext() shouldBe DataFrame(1, endStream = true, responseData)
           // the stream is reset only if the peer has not ended the request, and only after the response
@@ -424,7 +504,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           requests.expectNext().initialHeaders shouldBe request
 
           val response = ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "200"), None, None)
-          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(data), Map.empty))
+          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(data), Map.empty, OptionVal.None))
           outgoingFrames.expectNext() shouldBe response
           outgoingFrames.expectNext() shouldBe DataFrame(streamId, endStream = false, data.take(initialCredit))
         }
@@ -479,7 +559,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           requests.expectNext().initialHeaders shouldBe request
 
           val response = ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "200"), None, None)
-          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(body), Map.empty))
+          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(body), Map.empty, OptionVal.None))
           response
         }
 
