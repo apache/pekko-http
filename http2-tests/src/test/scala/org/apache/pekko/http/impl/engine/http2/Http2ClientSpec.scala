@@ -33,6 +33,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.Flags
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
@@ -1436,6 +1437,65 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "publish local retirement only after admitting the final rendered stream" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val retirement = new ClientRetirement
+      val rendered = Promise[Int]()
+      val admit = Promise[Unit]()
+      val gate = Flow[Http2SubStream].mapAsync(1) { stream =>
+        rendered.success(stream.streamId)
+        admit.future.map(_ => stream)(ExecutionContext.parasitic)
+      }
+
+      val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+        .atop(BidiFlow.fromFlows(gate, Flow[Http2SubStream]))
+        .atop(BidiFlow.fromGraph(new Http2ClientDemux(settings.http2Settings, parser, _ => None)))
+        .addAttributes(Attributes(ClientStreamIds.Limit(1)).and(Attributes(retirement)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val framesIn = TestPublisher.probe[FrameEvent]()
+      val framesOut = TestSubscriber.probe[FrameEvent]()
+      val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+      Source.fromPublisher(requests)
+        .via(client.join(peer))
+        .to(Sink.fromSubscriber(responses))
+        .run()
+
+      try {
+        framesOut.requestNext() shouldBe a[SettingsFrame]
+        framesIn.sendNext(SettingsFrame(Nil))
+        framesIn.sendNext(SettingsAckFrame(Nil))
+        framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+        requests.sendNext(Get("https://www.example.com/retire"))
+        rendered.future.futureValue shouldBe 1
+        // The final substream has been rendered, but cannot have entered the demux yet.
+        retirement.result.isCompleted shouldBe false
+
+        admit.success(())
+        val sent = framesOut.requestNext() match {
+          case headers: ParsedHeadersFrame => headers
+          case frame                       => fail(s"Expected request HEADERS, got $frame")
+        }
+        sent.streamId shouldBe 1
+        sent.endStream shouldBe true
+        sent.keyValuePairs should contain(":path" -> "/retire")
+        retirement.result.futureValue shouldBe ClientRetirement.StreamIdsExhausted
+
+        framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
+          priorityInfo = None, headerParseErrorDetails = None))
+        responses.requestNext().status shouldBe StatusCodes.OK
+      } finally {
+        admit.trySuccess(())
+        requests.sendComplete()
+        framesIn.sendComplete()
+        framesOut.cancel()
+        responses.cancel()
+      }
+    }
+
     "respect settings" should {
       "apply a table resize beside an unsupported peer setting on a live TCP connection" in
       StreamTestKit.assertAllStagesStopped {
@@ -2096,17 +2156,19 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       case class UploadStopCase(
           action: String,
           cancelUnread: Boolean = false,
-          closePeerFirst: Boolean = false,
+          bareEof: Boolean = false,
+          peerGoAway: Boolean = false,
           trailer: Option[RawHeader] = None,
           finishUploadFirst: Boolean = false)
       Seq(
         UploadStopCase("read the complete response"),
         UploadStopCase("cancel the unread response", cancelUnread = true),
-        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response after peer EOF", bareEof = true),
+        UploadStopCase("read the complete response after graceful retirement", peerGoAway = true),
         UploadStopCase("read the complete response with trailing fields",
           trailer = Some(RawHeader("x-upload-result", "complete"))),
         UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
-        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
+        .foreach { case UploadStopCase(action, cancelUnread, bareEof, peerGoAway, trailer, finishUploadFirst) =>
           s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
             val frames = Http2FrameProbe()
             val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
@@ -2225,15 +2287,20 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
                   chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
               }
 
-              if (closePeerFirst) {
-                // Complete the peer's TCP write side, then observe the production client close its
-                // request/response flow and TCP write side before the entity is materialized.
-                network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+              if (bareEof || peerGoAway) {
+                if (peerGoAway) {
+                  // Keep the peer writable until the reciprocal GOAWAY arrives.
+                  network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+                  network.expect[GoAwayFrame]() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
+                }
                 finishPeerWrite()
-                requests.expectCancellation()
+                if (bareEof) requests.expectCancellation()
                 responses.expectComplete()
                 network.plainDataProbe.expectComplete()
+                // A direct client defers request cancellation during graceful retirement so that
+                // a coupled request producer cannot cut off the accepted response entity.
                 readResponse()
+                if (peerGoAway) requests.expectCancellation()
                 earlyCredit shouldBe 0
               } else {
                 if (cancelUnread) {

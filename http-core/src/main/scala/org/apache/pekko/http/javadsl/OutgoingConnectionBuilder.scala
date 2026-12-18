@@ -104,6 +104,9 @@ trait OutgoingConnectionBuilder {
    * Results can arrive out of order. Once the client opens a stream, a local or peer stream reset or an upload
    * failure before final response headers produces a failure with that request's context. An upload failure retains
    * the source's original exception. A request waiting for an available stream has not yet been admitted.
+   * On graceful peer retirement, an admitted request excluded by the peer's processing boundary
+   * produces one failure with its original context; an admitted in-boundary request cut off by a
+   * clean read EOF also fails, and neither case replays the request.
    * Requests are not automatically retried.
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
@@ -126,6 +129,27 @@ trait OutgoingConnectionBuilder {
   def http2WithPriorKnowledgeAndResult[T]()
       : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], CompletionStage[OutgoingConnection]] =
     OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = true)
+
+  /**
+   * Opens one TLS HTTP/2 connection materializing as [[Http2ClientConnection]], whose `retirement()`
+   * stage completes independently of response status and entity completion when admission retires
+   * or the flow terminates without exhausting stream identifiers.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    OutgoingConnectionBuilderImpl.directRetirementJava(this, priorKnowledge = false)
+
+  /**
+   * Opens one cleartext HTTP/2 connection using prior knowledge, materializing as
+   * [[Http2ClientConnection]] like [[http2WithRetirement]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithPriorKnowledgeAndRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    OutgoingConnectionBuilderImpl.directRetirementJava(this, priorKnowledge = true)
 
   /**
    * Use a custom [[HttpsConnectionContext]] for the connection.

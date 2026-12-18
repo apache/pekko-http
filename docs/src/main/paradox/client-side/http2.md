@@ -116,6 +116,40 @@ being established or waiting to reconnect leaves a final buffered, not-yet-dispa
 The client can send that request if a connection is established within the configured retry policy.
 This does not replay requests already dispatched to a connection.
 
+## Local stream identifier exhaustion
+
+Local stream identifiers cannot be reused, so a connection stops accepting new requests after opening its last
+local stream. It keeps serving previously admitted responses within the configured `completion-timeout`.
+A request buffered by the application is not necessarily admitted to the connection.
+
+The ordinary direct connection builders retain their original materialized values.
+To observe local retirement, pass the configured connection builder to
+`Http2ClientConnection.http2(builder)` for TLS or `Http2ClientConnection.http2WithPriorKnowledge(builder)`
+for cleartext. The factory returns a flow in a Scala `Option` or Java `Optional`.
+For a builder other than one supplied by Pekko HTTP it returns empty before materialization.
+Each materialization exposes separate connection and retirement outcomes.
+The retirement future reports `StreamIdsExhausted` (Java: `STREAM_IDS_EXHAUSTED`) when the connection stops
+admitting requests without waiting for the responses to complete. Other causes of closure report
+`NotRetired` (Java: `NOT_RETIRED`). Neither value substitutes for the response or entity outcome.
+
+At the retirement deadline the observed direct connection fails the response stream if a final response is still
+outstanding or queued for downstream demand. The failure is `java.util.concurrent.TimeoutException` unless an
+earlier failure before final headers was already recorded for the retirement-aware connection.
+With the retirement-aware direct builders, the same deadline also bounds delivery of final responses held by
+custom telemetry that forwards the responses with their attributes. Delivery here means the response leaving
+the connection's response outlet, not completion of any subsequent application callback. This adds no response
+stage to the existing direct builders or to connections with no custom telemetry.
+
+If a retiring connection has not received final headers for a stream and its upload fails or the peer resets it,
+the retirement-aware direct connection reports that failure after delivering any already-queued successful
+responses that can drain within the deadline. A response already delivered remains successful as a response:
+an entity that has not drained can report failure separately.
+
+Managed connections report their usual `502 Bad Gateway` for requests dispatched to the retiring connection
+for which no final response was delivered. A request still waiting to be dispatched can use the replacement
+connection. Requests already handed to the connection flow are not replayed: for example, a custom telemetry
+provider might have consumed the request entity before it reached the HTTP/2 codec.
+
 ## Peer stream concurrency
 
 An HTTP/2 connection stops pulling requests for new streams while it is at the peer's stream limit. If the
@@ -124,6 +158,40 @@ opening a stream. No additional requests are pulled while waiting for capacity.
 
 The held request can start when capacity becomes available, for example after an active HTTP/2 stream closes
 or the peer raises its stream limit. Response headers alone do not necessarily close a stream.
+
+## Peer-initiated connection retirement
+
+After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
+or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
+See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
+
+After the old connection's response side drains, the managed client can send new requests on a replacement
+connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
+already dispatched on the old one: a request left without a response receives the usual
+`502 Bad Gateway`. You can still consume a fully received response body after the old connection closes.
+The client's `completion-timeout` bounds draining from the first graceful `GOAWAY`, unless an earlier
+connection completion deadline applies.
+
+On a direct connection using the ordinary response-only API, a graceful `GOAWAY` stops new request admission.
+While accepted work drains, the client can keep the request input open so that stopping admission alone does
+not cut off a coupled response consumer. If a dispatched request is left without a final response, the direct connection
+still reports a connection-level failure. An application that couples entity consumption to that
+response stream can have its body processing interrupted by the failure. The drain deadline and
+explicit cancellation of the response stream or entity still apply.
+
+### Adapting streaming responses
+
+Use a `RequestResponseAssociation` to match each final response to the caller that submitted its request.
+Complete the adapter's header result once, then hand off its entity as a separate stream. A body
+completion, cancellation, or failure does not deliver a second response. Cancelling an entity stops
+consuming it; discarding it instead reads and drops its bytes.
+
+Connection retirement is not a request outcome. For a direct connection, settle only the callers still
+waiting for final headers when the outer response stream terminates. Keep entity consumption separate
+from that stream if a connection-level failure must not cancel work that already has a response.
+The managed client's `502 Bad Gateway` for a request without a response still carries its request
+association, but does not prove the request was unprocessed.
 
 ## Consuming responses after the peer closes
 
@@ -233,7 +301,14 @@ the original context. An upload-source failure retains the original exception. I
 settle the request. While the connection and result outlet remain open, each admitted request that reaches one
 of these outcomes or a final response has one result, delivered on demand. Cancelling the outlet stops delivery.
 
-An actual HTTP response, including a non-success status such as `429`, is still a response result.
+During graceful `GOAWAY` retirement, each admitted request left without final response headers receives
+one failure with its original context (`GoAwayExcludedStreamException` above the peer's `Last-Stream-ID`,
+or `UncertainStreamException` if clean read EOF arrives first within that boundary), never a synthetic HTTP
+status. A real server response, including a `429` or `502 Bad Gateway`, is still a successful response
+result and carries the server's headers and entity.
+If a clean read EOF follows retirement before final headers arrive for an admitted request inside that
+boundary, the failure does **not** mean the peer did not process the request. Neither case replays a request.
+These rules do not promise a result for an element for which no stream was ever admitted.
 
 After a final response, the client does not emit a second result for that request. Read the response entity
 separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
