@@ -108,7 +108,8 @@ trait OutgoingConnectionBuilder {
    * Requests are not automatically retried.
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
-   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   * This method throws `UnsupportedOperationException` if the configured HTTP telemetry provider
+   * does not implement `Http2ClientResultTelemetry`.
    *
    * @since 2.1.0
    */
@@ -128,8 +129,37 @@ trait OutgoingConnectionBuilder {
     OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = true)
 
   /**
+   * Like [[http2WithResult]], but manages a persistent TLS HTTP/2 connection. While the managed flow
+   * remains open, later requests can use a replacement connection. A reset affects only its matching
+   * request. Admitted requests that still await final response headers when the connection ends complete
+   * with a failure; they are never replayed. Already delivered responses retain their original entity lifecycle.
+   * Before its first dispatch, a waiting request keeps the same configured attempt budget and retry backoff,
+   * even if a connection opens and then closes. On exhaustion, its correlated failure result is emitted
+   * before the managed flow fails.
+   *
+   * This method throws `UnsupportedOperationException` if the configured HTTP telemetry provider
+   * does not implement `Http2ClientResultTelemetry`.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def managedPersistentHttp2WithResult[T](): Flow[(HttpRequest, T), (Try[HttpResponse], T), NotUsed] =
+    OutgoingConnectionBuilderImpl.managedResult[T](this, priorKnowledge = false)
+
+  /**
+   * Like [[managedPersistentHttp2WithResult]] but uses cleartext HTTP/2 with prior knowledge.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def managedPersistentHttp2WithPriorKnowledgeAndResult[T]()
+      : Flow[(HttpRequest, T), (Try[HttpResponse], T), NotUsed] =
+    OutgoingConnectionBuilderImpl.managedResult[T](this, priorKnowledge = true)
+
+  /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
-   * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
+   * Overrides the default client HTTPS context for `https()`, `http2()`, `http2WithResult()`,
+   * `managedPersistentHttp2()`, and `managedPersistentHttp2WithResult()`.
    * Cleartext prior-knowledge connections do not use this context.
    */
   def withCustomHttpsConnectionContext(httpsConnectionContext: HttpsConnectionContext): OutgoingConnectionBuilder
