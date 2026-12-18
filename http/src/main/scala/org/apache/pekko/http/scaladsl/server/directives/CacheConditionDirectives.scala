@@ -90,7 +90,35 @@ trait CacheConditionDirectives {
    *
    * @group cachecondition
    */
-  def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 = {
+  def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 =
+    conditionalImpl(eTag, lastModified, representationHasNoEntityTag = false)
+
+  /**
+   * Wraps its inner route with support for Conditional Requests for a representation that is known to have
+   * no `ETag` validator, only a `Last-Modified` timestamp.
+   *
+   * Unlike `conditional(lastModified)`, which skips `If-Match` so that inner directives or response headers
+   * can supply an entity tag, this directive evaluates `If-Match` assuming the selected representation has
+   * no entity tag: a modeled concrete `If-Match` tag list returns `412 Precondition Failed` without evaluating
+   * `If-Unmodified-Since` or invoking the inner route, while `If-Match: *` matches the current representation
+   * and takes precedence over `If-Unmodified-Since` (RFC 9110 §§13.1.1 and 13.2.2).
+   *
+   * Note: if you want to combine this directive with `withRangeSupport(...)` you need to put
+   * it on the *outside* of the `withRangeSupport(...)` directive, i.e. `withRangeSupport(...)`
+   * must be on a deeper level in your route structure in order to function correctly.
+   *
+   * @since 2.1.0
+   * @group cachecondition
+   */
+  def conditionalWithoutEntityTag(lastModified: DateTime): Directive0 = {
+    java.util.Objects.requireNonNull(lastModified, "lastModified must not be null")
+    conditionalImpl(None, Some(lastModified), representationHasNoEntityTag = true)
+  }
+
+  private def conditionalImpl(
+      eTag: Option[EntityTag],
+      lastModified: Option[DateTime],
+      representationHasNoEntityTag: Boolean): Directive0 = {
     def addDefaultValidators(response: HttpResponse): HttpResponse =
       response.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList)
 
@@ -138,6 +166,14 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
               if (matched) step3() else complete412()
+            case Some(`If-Match`(_: EntityTagRange.Default))
+                if representationHasNoEntityTag && lastModified.isDefined =>
+              // The route explicitly declared that the selected representation has no ETag for a strong match.
+              complete412()
+            case Some(`If-Match`(EntityTagRange.`*`)) if representationHasNoEntityTag && lastModified.isDefined =>
+              // The wildcard matches any current representation, which the modification date shows to exist,
+              // and If-Match takes precedence over If-Unmodified-Since.
+              step3()
             case _ => step2()
           }
         def step2(): Route =
@@ -173,7 +209,9 @@ trait CacheConditionDirectives {
         def step5(): Route =
           if (method == GET && header[Range].isDefined)
             header[`If-Range`] match {
-              case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
+              case Some(`If-Range`(Left(tag)))
+                  if representationHasNoEntityTag ||
+                  (eTag.isDefined && !matches(eTag.get, tag, weakComparison = false)) =>
                 innerRouteWithRangeHeaderFilteredOut
               case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
                 // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.

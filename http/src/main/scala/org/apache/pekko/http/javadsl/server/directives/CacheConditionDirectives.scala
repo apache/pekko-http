@@ -86,4 +86,24 @@ abstract class CacheConditionDirectives extends BasicDirectives {
       D.conditional(eTag.asScala, lastModified.asScala) { inner.get.delegate }
     }
 
+  /**
+   * Wraps its inner route with support for Conditional Requests for a representation that is known to have
+   * no `ETag` validator, only a `Last-Modified` timestamp.
+   *
+   * Unlike `conditional(lastModified, inner)`, which skips `If-Match` so that inner directives or response
+   * headers can supply an entity tag, this directive evaluates `If-Match` assuming the selected representation
+   * has no entity tag: a modeled concrete `If-Match` tag list returns `412 Precondition Failed` without
+   * evaluating `If-Unmodified-Since` or invoking the inner route, while `If-Match: *` matches the current
+   * representation and takes precedence over `If-Unmodified-Since` (RFC 9110 §§13.1.1 and 13.2.2).
+   *
+   * @since 2.1.0
+   */
+  def conditionalWithoutEntityTag(lastModified: DateTime, inner: Supplier[Route]): Route = {
+    java.util.Objects.requireNonNull(lastModified, "lastModified must not be null")
+    java.util.Objects.requireNonNull(inner, "inner must not be null")
+    RouteAdapter {
+      D.conditionalWithoutEntityTag(lastModified.asScala) { inner.get.delegate }
+    }
+  }
+
 }
