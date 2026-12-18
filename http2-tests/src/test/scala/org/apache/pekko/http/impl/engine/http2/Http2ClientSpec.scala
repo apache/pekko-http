@@ -1589,23 +1589,24 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         .addAttributes(Attributes(ClientStreamIds.Limit(5)))
       val requests = TestPublisher.probe[HttpRequest]()
       val results = TestSubscriber.probe[Http2Blueprint.ClientResult]()
+      val fromNet = TestPublisher.probe[ByteString]()
       val network = new Http2FrameHpackSupport {
-        val fromNet = TestPublisher.probe[ByteString]()
         val frameProbeDelegate = Http2FrameProbe()
         def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
       }
-      val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+      val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(fromNet))
       Source.fromPublisher(requests).via(client.join(peer)).to(Sink.fromSubscriber(results)).run()
 
       val upload = TestPublisher.probe[ByteString]()
       val uploadFailure = new RuntimeException("result-aware final upload boom") with scala.util.control.NoStackTrace
       try {
         results.request(4)
-        requests.sendNext(Get("https://www.example.com/first"))
         network.expectBytes(Http2Protocol.ClientConnectionPreface)
         network.expectSETTINGS()
         network.sendFrame(SettingsFrame(Nil))
         network.expectSettingsAck()
+
+        requests.sendNext(Get("https://www.example.com/first"))
         network.expect[HeadersFrame]().streamId shouldBe 1
 
         requests.sendNext(Get("https://www.example.com/reset"))
@@ -1634,7 +1635,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         results.expectComplete()
       } finally {
         requests.sendComplete()
-        network.fromNet.sendComplete()
+        fromNet.sendComplete()
         results.cancel()
       }
     }
