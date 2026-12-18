@@ -51,6 +51,7 @@ import pekko.util.{ ByteString, OptionVal }
 @InternalApi
 private[http2] sealed trait Http2IncomingStreamEvent {
   def streamId: Int
+  def correlationAttributes: Map[AttributeKey[?], ?]
 }
 
 /** INTERNAL API */
@@ -232,8 +233,7 @@ private[http] object Http2Blueprint {
     // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(settings, masterHttpHeaderParser)).atop(
+      clientHttpAndDemux(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
       clientWireStack(masterHttpHeaderParser, settings, log))
   }
 
@@ -288,11 +288,28 @@ private[http] object Http2Blueprint {
   def httpLayerClient(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings, log: LoggingAdapter,
       connectionScheme: String, connectionAuthority: Uri.Authority)
       : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, NotUsed] =
-    BidiFlow.fromFlows(
+    clientModelLayer(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+      .mapMaterializedValue(_ => NotUsed)
+
+  private[http2] def clientHttpAndDemux(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      log: LoggingAdapter, connectionScheme: String, connectionAuthority: Uri.Authority)
+      : BidiFlow[HttpRequest, FrameEvent, FrameEvent, HttpResponse, ServerTerminator] =
+    clientModelLayer(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)
+      .atopMat(BidiFlow.fromGraph(new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser,
+        settings.parserSettings.customStatusCodes, trackEarlyHintsOffers = true))) {
+        (parser, demux) =>
+          parser.attach(demux.earlyHintsHandoff)
+          demux
+      }
+
+  private def clientModelLayer(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
+      log: LoggingAdapter, connectionScheme: String, connectionAuthority: Uri.Authority)
+      : BidiFlow[HttpRequest, Http2SubStream, Http2SubStream, HttpResponse, EarlyHintsDelivery.ParserLifetime] =
+    BidiFlow.fromFlowsMat(
       clientRequestRendering(settings, log, connectionScheme, connectionAuthority),
-      StreamUtils.statefulAttrsMap[Http2SubStream, HttpResponse](
-        clientResponseParsing(masterHttpHeaderParser, settings, _))
-        .filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))
+      Flow.fromGraph(new ResponseParsing.ParseStage(
+        clientResponseParsing(masterHttpHeaderParser, settings, _)))
+        .filterNot(response => Http2ResponseStatus.isInformational(response.status.intValue)))(Keep.right)
 
   private def clientResponseParsing(masterHttpHeaderParser: HttpHeaderParser, settings: ClientConnectionSettings,
       attrs: Attributes): Http2SubStream => HttpResponse = {
