@@ -45,6 +45,14 @@ abstract class RoutingSettings private[pekko] () { self: RoutingSettingsImpl =>
    */
   def getRejectUnsafeResourceNames: Boolean
 
+  /**
+   * Whether to send surviving multipart byte ranges in request order for strict entities.
+   * Disabled by default. Streamed entities still use ascending byte-offset order.
+   *
+   * @since 2.1.0
+   */
+  def getPreserveRangeRequestOrder: Boolean = self.preserveRangeRequestOrder
+
   def withVerboseErrorMessages(verboseErrorMessages: Boolean): RoutingSettings =
     self.copy(verboseErrorMessages = verboseErrorMessages)
   def withFileGetConditional(fileGetConditional: Boolean): RoutingSettings =
@@ -68,6 +76,12 @@ abstract class RoutingSettings private[pekko] () { self: RoutingSettingsImpl =>
    */
   def withRejectUnsafeResourceNames(rejectUnsafeResourceNames: Boolean): RoutingSettings =
     self.copy(rejectUnsafeResourceNames = rejectUnsafeResourceNames)
+
+  /**
+   * @since 2.1.0
+   */
+  def withPreserveRangeRequestOrder(preserveRangeRequestOrder: Boolean): RoutingSettings =
+    self.copy(preserveRangeRequestOrder = preserveRangeRequestOrder)
 }
 
 object RoutingSettings extends SettingsCompanion[RoutingSettings] {
