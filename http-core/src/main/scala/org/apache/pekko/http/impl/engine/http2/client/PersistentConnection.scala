@@ -54,7 +54,7 @@ private[http2] object PersistentConnection {
    *
    * Error reporting logic when connection breaks while requests are running:
    *  * generate error responses with 502 status code
-   *  * custom attribute contains internal error information
+   *  * preserve the caller's request-response association attributes
    */
   def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] =
@@ -84,6 +84,7 @@ private[http2] object PersistentConnection {
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new TimerGraphStageLogic(shape) with StageLogging {
         private var currentConnection: Option[Connected] = None
+        private var retiredDuringSetup = false
 
         become(Unconnected)
 
@@ -111,11 +112,18 @@ private[http2] object PersistentConnection {
           val requestOut = new SubSourceOutlet[HttpRequest]("PersistentConnection.requestOut")
           val responseIn = new SubSinkInlet[HttpResponse]("PersistentConnection.responseIn")
           val connection = Promise[OutgoingConnection]()
+          var onRetiredAction: () => Unit = () => ()
+          val admissionRetiredCallback = getAsyncCallback[Unit](_ => onRetiredAction())
+          val retirementSignal = new Http2Demux.RequestAdmissionRetirement(() => admissionRetiredCallback.invoke(()))
+          val connecting =
+            new Connecting(connection.future, requestOut, responseIn, retirementSignal, connectsLeft.map(_ - 1),
+              lastEmbargo)
+          onRetiredAction = () => connecting.onAdmissionRetired()
 
-          become(new Connecting(connection.future, requestOut, responseIn, connectsLeft.map(_ - 1), lastEmbargo))
+          become(connecting)
 
           connection.completeWith(Source.fromGraph(requestOut.source)
-            .viaMat(connectionFlow)(Keep.right)
+            .viaMat(connectionFlow.addAttributes(Attributes(retirementSignal)))(Keep.right)
             .toMat(responseIn.sink)(Keep.left)
             .run()(subFusingMaterializer))
         }
@@ -124,6 +132,7 @@ private[http2] object PersistentConnection {
             connected: Future[OutgoingConnection],
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse],
+            retirementSignal: Http2Demux.RequestAdmissionRetirement,
             connectsLeft: Option[Int],
             lastEmbargo: FiniteDuration) extends WaitingForConnection {
           connected.onComplete {
@@ -134,6 +143,34 @@ private[http2] object PersistentConnection {
           }(ExecutionContext.parasitic)
 
           var requestOutPulled = false
+          private var attemptFinished = false
+          private var connectedState: Option[Connected] = None
+
+          def onAdmissionRetired(): Unit =
+            if (!attemptFinished) attemptRetired()
+            else connectedState.foreach(_.onAdmissionRetired())
+
+          /**
+           * The server sent a graceful GOAWAY before the connection was ready for requests. One orderly
+           * rolling-restart hop reconnects at once without burning an attempt or backing off; consecutive
+           * setup retirements before any request is dispatched count as failed attempts with normal backoff.
+           */
+          private def attemptRetired(): Unit = if (!attemptFinished) {
+            if (!retiredDuringSetup) {
+              retiredDuringSetup = true
+              attemptFinished = true
+              log.debug("HTTP/2 connection was retired by the server before request dispatch, reconnecting")
+              if (!responseIn.isClosed) responseIn.cancel()
+              if (!requestOut.isClosed) requestOut.complete()
+              setHandler(requestIn, Unconnected)
+              // `connect` takes one attempt off again
+              connect(connectsLeft.map(_ + 1), lastEmbargo)
+            } else {
+              attemptFailed(
+                new StreamTcpException("HTTP/2 server retired consecutive connections before request dispatch"))
+            }
+          }
+
           requestOut.setHandler(new OutHandler {
             override def onPull(): Unit =
               requestOutPulled = true
@@ -153,19 +190,35 @@ private[http2] object PersistentConnection {
           }
 
           val onConnected = getAsyncCallback[Unit] { _ =>
-            val newState = new Connected(requestOut, responseIn)
-            currentConnection = Some(newState)
-            become(newState)
-            if (requestOutPulled) {
-              if (isAvailable(requestIn)) newState.dispatchBufferedRequest()
-              else if (!hasBeenPulled(requestIn)) pull(requestIn)
+            if (!attemptFinished) {
+              // the retirement callback may not have run yet
+              if (retirementSignal.isRetired) attemptRetired()
+              else if (requestOut.isClosed || responseIn.isClosed)
+                attemptFailed(new StreamTcpException("HTTP/2 connection closed before request dispatch"))
+              else {
+                attemptFinished = true
+                val newState = new Connected(requestOut, responseIn, retirementSignal)
+                connectedState = Some(newState)
+                currentConnection = Some(newState)
+                become(newState)
+                if (requestOutPulled) {
+                  if (isAvailable(requestIn)) newState.dispatchBufferedRequest()
+                  else if (!hasBeenPulled(requestIn)) pull(requestIn)
+                }
+              }
             }
           }
-          val onFailed = getAsyncCallback[Throwable] { cause =>
-            // If the materialized value is failed, then the stream should be broken by design.
-            // Nevertheless also kick our ends of the stream.
-            responseIn.cancel()
-            requestOut.fail(new StreamTcpException("connection broken"))
+          val onFailed = getAsyncCallback[Throwable](attemptFailed)
+
+          private def attemptFailed(cause: Throwable): Unit = if (!attemptFinished) {
+            // The stream can retire before its materialized connection completes. Ignore the later
+            // connection callback so it cannot replace the new attempt or consume the buffered request.
+            attemptFinished = true
+            if (!responseIn.isClosed) responseIn.cancel()
+            if (!requestOut.isClosed) {
+              if (retirementSignal.isRetired) requestOut.complete()
+              else requestOut.fail(new StreamTcpException("connection broken"))
+            }
 
             if (connectsLeft.contains(0)) {
               if (isAvailable(requestIn)) {
@@ -217,10 +270,14 @@ private[http2] object PersistentConnection {
 
         class Connected(
             requestOut: SubSourceOutlet[HttpRequest],
-            responseIn: SubSinkInlet[HttpResponse]) extends State {
+            responseIn: SubSinkInlet[HttpResponse],
+            retirementSignal: Http2Demux.RequestAdmissionRetirement) extends State {
           private var ongoingRequests: Map[AssociationTag, Map[AttributeKey[?], RequestResponseAssociation]] = Map.empty
           private var retiring = false
           private var disconnected = false
+
+          def onAdmissionRetired(): Unit =
+            if (!disconnected) stopAcceptingRequests()
 
           persistentConnectionMaxAge match {
             case age: FiniteDuration =>
@@ -236,14 +293,17 @@ private[http2] object PersistentConnection {
 
           requestOut.setHandler(new OutHandler {
             override def onPull(): Unit =
-              if (isAvailable(requestIn)) dispatchBufferedRequest()
+              if (retiring || retirementSignal.isRetired) {
+                if (!disconnected) stopAcceptingRequests()
+              } else if (isAvailable(requestIn)) dispatchBufferedRequest()
               else if (isClosed(requestIn)) requestOut.complete()
               else if (!hasBeenPulled(requestIn)) pull(requestIn)
 
             override def onDownstreamFinish(cause: Throwable): Unit =
-              if (cause eq Http2Demux.IncomingReadComplete) {
-                if (!disconnected) stopAcceptingRequests()
-              } else onDisconnected()
+              // The demux cancels with `IncomingReadComplete` on a clean read EOF if the retirement signal did not
+              // reach it, for example through a nested materialization that does not inherit attributes.
+              if (cause eq Http2Demux.IncomingReadComplete) { if (!disconnected) stopAcceptingRequests() }
+              else if (!retiring && !retirementSignal.isRetired) onDisconnected()
           })
           responseIn.setHandler(new InHandler {
             override def onPush(): Unit = {
@@ -258,6 +318,7 @@ private[http2] object PersistentConnection {
             override def onUpstreamFailure(ex: Throwable): Unit = onDisconnected() // FIXME: log error
           })
           def onDisconnected(): Unit = if (!disconnected) {
+            val wasRetiring = retiring || retirementSignal.isRetired
             disconnected = true
             cancelTimer(MaxConnectionAgeReached)
             currentConnection = None
@@ -266,7 +327,10 @@ private[http2] object PersistentConnection {
               ongoingRequests.values.map(errorResponse.withAttributes(_)).toVector,
               () => setHandler(responseOut, Unconnected))
             responseIn.cancel()
-            requestOut.fail(new RuntimeException("connection broken"))
+            if (!requestOut.isClosed) {
+              if (wasRetiring) requestOut.complete()
+              else requestOut.fail(new RuntimeException("connection broken"))
+            }
 
             if (isClosed(requestIn) && !isAvailable(requestIn)) {
               // user closed PersistentConnection before and there is no buffered request left to dispatch
@@ -284,7 +348,6 @@ private[http2] object PersistentConnection {
 
           def retire(): Unit =
             if (!retiring) {
-              retiring = true
               log.debug("Persistent HTTP/2 connection reached its configured maximum age, retiring it")
               stopAcceptingRequests()
               requestOut.complete()
@@ -295,7 +358,8 @@ private[http2] object PersistentConnection {
             if (isClosed(requestIn)) requestOut.complete()
           }
 
-          private def stopAcceptingRequests(): Unit = {
+          private def stopAcceptingRequests(): Unit = if (!retiring) {
+            retiring = true
             cancelTimer(MaxConnectionAgeReached)
             setHandler(requestIn,
               new InHandler {
@@ -309,6 +373,7 @@ private[http2] object PersistentConnection {
           }
 
           private def dispatchRequest(req: HttpRequest): Unit = {
+            retiredDuringSetup = false
             val tag = new AssociationTag
             // Some cross-compilation woes here:
             // Explicit type ascription is needed to make both 2.12 and 2.13 compile.
@@ -319,7 +384,9 @@ private[http2] object PersistentConnection {
             requestOut.push(req.addAttribute(associationTagKey, tag))
           }
 
-          override def onPush(): Unit = dispatchRequest(grab(requestIn))
+          override def onPush(): Unit =
+            if (retiring || retirementSignal.isRetired) stopAcceptingRequests()
+            else dispatchRequest(grab(requestIn))
           override def onPull(): Unit = responseIn.pull()
 
           // onUpstreamFinish expects "reasonable behavior" from downstream stages, i.e. that
