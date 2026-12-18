@@ -699,7 +699,9 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       val marker = SimpleRequestResponseAttribute("stuck")
       val twoAttempts =
         settings.mapHttp2Settings(_.withBaseConnectionBackoff(40.millis).withMaxPersistentAttempts(2))
-      val (requests, responses) = managedClient(connections, clientSettings = twoAttempts)
+      // Keep every attempt in setup: once connected, the buffered request would be dispatched ahead of the GOAWAY.
+      val neverConnected = Promise[OutgoingConnection]()
+      val (requests, responses) = managedClient(connections, _ => neverConnected.future, twoAttempts)
 
       responses.request(2)
       requests.sendNext(request("/stuck").addAttribute(requestId, marker))
@@ -717,10 +719,13 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       second.peer.sendNext(retire(0))
       // 2nd consecutive setup GOAWAY counts as attempt 1 of 2 and waits on backoff in [40ms, 80ms).
       connections.expectNoMessage(30.millis)
-      scheduler.timePasses(100.millis)
 
       // 3rd consecutive setup GOAWAY exhausts max-persistent-attempts (2), answering 503 and failing the flow.
-      val third = connections.expectMsgType[Transport]
+      // The backoff timer may not be registered yet, so keep passing time until it fires.
+      val third = connections.awaitAssert {
+        scheduler.timePasses(100.millis)
+        connections.expectMsgType[Transport](100.millis)
+      }
       third.start()
       third.peer.sendNext(retire(0))
 
