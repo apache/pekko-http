@@ -39,8 +39,9 @@ public final class AttributeKeys {
       org.apache.pekko.http.scaladsl.model.AttributeKeys.asteriskRequestTarget();
 
   /**
-   * The Content-Length advertised by the peer in a final HEAD response that permits this field.
-   * This is received metadata, not a body length to read or a verified size.
+   * The Content-Length advertised by the peer in a final HEAD response that permits this field or
+   * in a 304 response to any request. This is received metadata, not a body length to read or a
+   * verified size.
    *
    * @since 2.1.0
    */
