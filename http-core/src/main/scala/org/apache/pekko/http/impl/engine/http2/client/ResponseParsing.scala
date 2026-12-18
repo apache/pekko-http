@@ -21,6 +21,7 @@ import scala.collection.immutable.VectorBuilder
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import pekko.http.impl.engine.http2.Http2Compliance.Http2ProtocolException
 import pekko.http.impl.engine.http2.Http2ResponseStatus
 import pekko.http.impl.engine.http2.RequestParsing._
@@ -29,10 +30,10 @@ import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.`Tls-Session-Info`
+import pekko.http.scaladsl.model.headers.{ `Content-Type`, `Tls-Session-Info` }
 import pekko.http.scaladsl.settings.ParserSettings
 import pekko.stream.Attributes
-import pekko.util.OptionVal
+import pekko.util.{ ByteString, OptionVal }
 
 @InternalApi
 private[http2] object ResponseParsing {
@@ -155,6 +156,26 @@ private[http2] object ResponseParsing {
       // missing ':status' rather than as what was wrong
       case Some(info) => malformedResponse(info.summary)
       case None       => rec(subStream.initialHeaders.keyValuePairs)
+    }
+  }
+
+  /**
+   * Parses a `103 Early Hints` response for an `EarlyHintsObserver`: all fields in the order in which they were
+   * received, except for `:status` and `content-length`. It is validated like any other response, so this throws for
+   * the same responses as `parseResponse`.
+   */
+  def parseEarlyHints(httpHeaderParser: HttpHeaderParser, settings: ParserSettings)
+      : ParsedHeadersFrame => Seq[HttpHeader] = {
+    // Without the attributes of the connection there is no local TLS metadata among the headers.
+    val parse = parseResponse(httpHeaderParser, settings, Attributes.none)
+    frame => {
+      val response = parse(Http2SubStream(frame, OptionVal.None, Left(ByteString.empty), Map.empty))
+      // The model keeps the content-type in the entity. All other regular fields are in the headers, in their order.
+      val received = frame.keyValuePairs.iterator.map(_._1).filterNot(name =>
+        name.startsWith(':') || name == "content-length")
+      val index = received.indexOf("content-type")
+      if (index < 0) response.headers
+      else response.headers.patch(index, `Content-Type`(response.entity.contentType) :: Nil, 0)
     }
   }
 
