@@ -102,6 +102,8 @@ Scala
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute
     org.apache.pekko.http.scaladsl.model.RequestResponseAssociation
+    org.apache.pekko.http.scaladsl.model.EarlyHints
+    org.apache.pekko.http.scaladsl.model.EarlyHintsObserver
     ```
 
 Java
@@ -121,6 +123,8 @@ Java
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#withResponseEntitySubscriptionTimeout
     org.apache.pekko.http.javadsl.settings.PoolImplementation
     org.apache.pekko.http.javadsl.settings.ServerSentEventSettings
+    org.apache.pekko.http.javadsl.model.EarlyHints
+    org.apache.pekko.http.javadsl.model.EarlyHintsObserver
     ```
   
 ## Versioning and Compatibility

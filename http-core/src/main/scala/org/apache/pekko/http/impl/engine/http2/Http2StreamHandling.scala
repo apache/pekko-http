@@ -23,7 +23,15 @@ import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EarlyHintsObserver,
+  EntityStreamException,
+  ErrorInfo,
+  HttpEntity,
+  HttpHeader,
+  HttpMethods
+}
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
 import pekko.stream.SubscriptionWithCancelException
@@ -68,6 +76,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def isClientResultAware: Boolean = false
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
+  /**
+   * The fields of a `103 Early Hints` response in the order in which they were received, or `None` if the response is
+   * malformed. Only used on the client, for a request with an `EarlyHintsObserver`.
+   */
+  def parseEarlyHints: ParsedHeadersFrame => Option[Seq[HttpHeader]] = _ => None
+
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
 
   def flowController: IncomingFlowController = IncomingFlowController.default(settings)
@@ -107,6 +121,35 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    * up to its `content-length` malformed, and that is a stream error of type PROTOCOL_ERROR.
    */
   private val remainingContentLength = mutable.Map.empty[Int, Long]
+
+  /**
+   * Client side: the observers of the requests that asked for `103 Early Hints` and whose final response headers have
+   * not arrived yet. Hints are offered and observers are completed right here, while the frame is handled. This keeps
+   * both in the order of the frames and independent of whether the application pulls responses.
+   */
+  private val earlyHintsObservers = mutable.Map.empty[Int, EarlyHintsObserver]
+
+  /** No hint can follow the final response headers or the end of the stream. */
+  private def completeEarlyHints(streamId: Int): Unit =
+    if (earlyHintsObservers.nonEmpty) earlyHintsObservers.remove(streamId).foreach(_.complete())
+
+  /**
+   * Offers a `103` to the observer of its request. Returns false if there is none, or if the response is malformed. The
+   * HTTP layer then has to parse the response like any other informational response, which fails a malformed one.
+   */
+  private def offerEarlyHints(frame: ParsedHeadersFrame): Boolean =
+    earlyHintsObservers.nonEmpty && isEarlyHints(frame) &&
+    (earlyHintsObservers.get(frame.streamId) match {
+      case Some(observer) =>
+        parseEarlyHints(frame) match {
+          case Some(headers) => observer.publish(headers); true
+          case None          => false
+        }
+      case None => false
+    })
+
+  private def isEarlyHints(frame: ParsedHeadersFrame): Boolean =
+    frame.keyValuePairs.exists { case (name, value) => name == ":status" && value == "103" }
 
   /**
    * The `content-length` of a request or response, or -1 if it has none or one that `RequestParsing` or
@@ -262,7 +305,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def onClientUploadFailedBeforeFinalHeaders(cause: Throwable): Unit = ()
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
-  def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
+  def handleOutgoingCreated(created: Http2SubStream): Unit = {
+    // The observer belongs to the stream from here on. It is not an association that the response carries.
+    val observer = if (isServer) null else EarlyHintsObserver.attachedOrNull(created.correlationAttributes)
+    val outgoing =
+      if (observer eq null) created
+      else created.withCorrelationAttributes(created.correlationAttributes - EarlyHintsObserver.attributeKey)
+
     // A response to a HEAD request must not carry content (RFC 9110 section 9.3.2), but it can advertise the
     // representation length a GET would have received (section 8.6).
     val stream =
@@ -279,6 +328,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     if (streamFor(stream.streamId) != Closed) {
       if (!isServer && stream.initialHeaders.keyValuePairs.contains(":method" -> HttpMethods.HEAD.value))
         headRequestStreamIds += stream.streamId
+      if (observer ne null) earlyHintsObservers.update(stream.streamId, observer)
       multiplexer.pushControlFrame(stream.initialHeaders)
       val malformedRequest = stream.correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey)
 
@@ -298,9 +348,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           handleOutgoingEnded(stream.streamId)
         }
       }
-    } else
+    } else {
       // stream was cancelled by peer before our response was ready
       stream.data.foreach(_.runWith(Sink.cancelled)(subFusingMaterializer))
+      if (observer ne null) observer.complete()
+    }
 
   }
 
@@ -476,6 +528,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     malformedRequestStreamIds -= streamId
     requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
+    completeEarlyHints(streamId)
     if (streamStates.isEmpty) onAllStreamsClosed()
     else if (isClientRetiring) onRetiringStreamClosed()
     tryPullSubStreams()
@@ -775,10 +828,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           // Fully parse each informational section in the HTTP layer before filtering it from delivery.
           // There is no per-stream count limit on informational responses before the final response.
           // Keep waiting for the final response without changing an ongoing request upload.
-          dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+          if (!offerEarlyHints(frame)) dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
           this
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
+          completeEarlyHints(streamId)
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
           // Looked up once, as it scans the field block.
           val contentFree = if (isServer) None else contentFreeResponseAllowsTrailers(frame)

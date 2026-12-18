@@ -32,6 +32,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode.FLOW_CONTROL_ERROR
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.RequestParsing.parseHeaderPair
+import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.ContentLength
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.server.ServerTerminator
@@ -45,8 +46,14 @@ import pekko.http.scaladsl.model.http2.{
   LocallyResetStreamException,
   PeerClosedStreamException
 }
-import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
-import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
+import pekko.http.scaladsl.model.{ AttributeKey, EarlyHintsObserver, HttpEntity, HttpHeader, HttpMethod, StatusCode }
+import pekko.http.scaladsl.settings.{
+  Http2ClientSettings,
+  Http2CommonSettings,
+  Http2ServerSettings,
+  ParserSettings,
+  ServerSettings
+}
 import pekko.macros.LogHelper
 import pekko.stream.ActorAttributes
 import pekko.stream.Attributes
@@ -75,26 +82,31 @@ import pekko.util.OptionVal
 private[http2] class Http2ClientDemux(
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    customStatusCodes: Int => Option[StatusCode])
-    extends Http2ClientDemuxBase[Http2SubStream](http2Settings, masterHttpHeaderParser, None, customStatusCodes)
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings] = None)
+    extends Http2ClientDemuxBase[Http2SubStream](
+      http2Settings, masterHttpHeaderParser, None, customStatusCodes, earlyHintsParserSettings)
 
 @InternalApi
 private[http2] final class Http2ClientResultDemux(
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    customStatusCodes: Int => Option[StatusCode])
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings] = None)
     extends Http2ClientDemuxBase[Http2IncomingStreamEvent](
       http2Settings,
       masterHttpHeaderParser,
       Some(implicitly[Http2ClientStreamFailure <:< Http2IncomingStreamEvent]),
-      customStatusCodes)
+      customStatusCodes,
+      earlyHintsParserSettings)
 
 @InternalApi
 private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http2IncomingStreamEvent](
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
     failureOutput: Option[Http2ClientStreamFailure <:< Out],
-    customStatusCodes: Int => Option[StatusCode])
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings])
     extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
@@ -108,6 +120,16 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
         case (name, value) => parseHeaderPair(headerParser, name, value.toString)
       }.toList))
   }
+
+  override def createEarlyHintsParser(): ParsedHeadersFrame => Option[Seq[HttpHeader]] =
+    earlyHintsParserSettings match {
+      case Some(settings) =>
+        val parse = ResponseParsing.parseEarlyHints(masterHttpHeaderParser.createShallowCopy(), settings)
+        frame =>
+          try Some(parse(frame))
+          catch { case NonFatal(_) => None }
+      case None => super.createEarlyHintsParser()
+    }
 
   override def isContentFreeFinalStatus(status: String): Boolean =
     Http2ResponseStatus.isContentFreeFinal(status, customStatusCodes)
@@ -334,6 +356,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
+  def createEarlyHintsParser(): ParsedHeadersFrame => Option[Seq[HttpHeader]] = _ => None
+
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
@@ -373,6 +397,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
+
+      override lazy val parseEarlyHints: ParsedHeadersFrame => Option[Seq[HttpHeader]] =
+        stage.createEarlyHintsParser()
 
       override def settings: Http2CommonSettings = http2Settings
 
@@ -1116,6 +1143,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       /** Ends a request that was pulled but never opened a stream, with a result if this connection can deliver one. */
       private def settleUnadmittedSubstream(sub: Http2SubStream): Unit = {
         val _ = dispatchClientRetirementFailure(sub.streamId, sub.correlationAttributes, excluded = true)
+        val observer = EarlyHintsObserver.attachedOrNull(sub.correlationAttributes)
+        if (observer ne null) observer.complete()
         // Admission never materialized this entity. Cancel its source in a separate graph.
         try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
         catch {
