@@ -21,9 +21,17 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
+import pekko.http.impl.engine.http2.client.PersistentConnection
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EarlyHintsObserver,
+  EntityStreamException,
+  ErrorInfo,
+  HttpEntity,
+  HttpMethods
+}
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -65,6 +73,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
+
+  private[http2] def earlyHintsHandoff: EarlyHintsDelivery.Handoff = null
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
 
@@ -447,7 +457,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
       val (newState, ret) = handle(oldState)
       newState match {
-        case Closed   => streamClosed(streamId)
+        case Closed =>
+          oldState match {
+            case waiting: AwaitingClientFinal => waiting.retireEarlyHints()
+            case _                            =>
+          }
+          streamClosed(streamId)
         case newState => streamStates.put(streamId, newState)
       }
 
@@ -653,6 +668,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         s"HTTP/2 ${if (isServer) "request" else "response"} content does not match its content-length",
         s"The DATA frames received on stream $streamId do not add up to the declared content-length."))
 
+    protected def informationalCorrelationAttributes(
+        frame: ParsedHeadersFrame, attributes: Map[AttributeKey[?], ?]): Map[AttributeKey[?], ?] = attributes
+
+    protected def finalCorrelationAttributes(attributes: Map[AttributeKey[?], ?]): Map[AttributeKey[?], ?] = attributes
+
     protected def expectIncomingStream(
         event: StreamFrameEvent,
         nextStateEmpty: StreamState,
@@ -668,7 +688,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           // Fully parse each informational section in the HTTP layer before filtering it from delivery.
           // There is no per-stream count limit on informational responses before the final response.
           // Keep waiting for the final response without changing an ongoing request upload.
-          dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+          val attributes = informationalCorrelationAttributes(frame, correlationAttributes)
+          dispatchSubstream(frame, Left(ByteString.empty), attributes)
           this
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
@@ -684,7 +705,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             // The response ends without the content its `content-length` announces. The request is still waiting for
             // a response, so hand it over with an entity that fails, as if the stream had ended a moment later.
             dispatchSubstream(frame.copy(endStream = false), Right(Source.failed(contentLengthMismatch(streamId))),
-              correlationAttributes)
+              finalCorrelationAttributes(correlationAttributes))
             if (nextStateEmpty != Closed) {
               // the request is still being sent: stop it
               nextStateEmpty.shutdown()
@@ -696,12 +717,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
             Closed
           } else if (endStream) {
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+            dispatchSubstream(frame, Left(ByteString.empty), finalCorrelationAttributes(correlationAttributes))
             nextStateEmpty
           } else if (noContentState.isDefined && isContentFreeFinalResponse(frame)) {
             // A content-free response can end in a later empty DATA frame. Expose its known-empty entity now,
             // but keep the wire stream alive until END_STREAM, without creating an unconsumed entity source.
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+            dispatchSubstream(frame, Left(ByteString.empty), finalCorrelationAttributes(correlationAttributes))
             noContentState.get
           } else if (settings.minCollectStrictEntitySize > 0)
             CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
@@ -731,7 +752,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val buffer = new IncomingStreamBuffer(streamId, subSource)
       if (initialData.nonEmpty || initialStreamWindow != Http2Protocol.InitialWindowSize)
         buffer.initWithCollectedData(initialData, initialStreamWindow)
-      dispatchStreamingSubstream(headers, Source.fromGraph(subSource.source), correlationAttributes, buffer)
+      dispatchStreamingSubstream(
+        headers, Source.fromGraph(subSource.source), finalCorrelationAttributes(correlationAttributes), buffer)
       nextStateStream(buffer)
     }
 
@@ -923,8 +945,70 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  case class OpenSendingData(outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]) extends StreamState
-      with Sending {
+  // Once admitted, both client states can still receive hints until the final model is dispatched.
+  sealed abstract class AwaitingClientFinal extends StreamState { self: Product =>
+    def correlationAttributes: Map[AttributeKey[?], ?]
+
+    private var earlyHintsReceipt: EarlyHintsDelivery.Receipt = null
+
+    private def observerOrNull: EarlyHintsObserver =
+      correlationAttributes.get(EarlyHintsObserver.attributeKey) match {
+        case Some(candidate) => EarlyHintsObserver.materializedObserverOrNull(candidate)
+        case _               => null
+      }
+
+    private def acquireObserver(observer: EarlyHintsObserver): Boolean = (observer ne null) &&
+      ((earlyHintsReceipt ne null) ||
+      PersistentConnection.takeAdmittedEarlyHintsObserver(correlationAttributes, observer))
+
+    private def reserveObservedModel(attributes: Map[AttributeKey[?], ?]): Map[AttributeKey[?], ?] = {
+      if (earlyHintsReceipt eq null) earlyHintsReceipt = earlyHintsHandoff.newReceipt()
+      earlyHintsReceipt.reserve()
+      attributes.updated(EarlyHintsDelivery.receiptKey, earlyHintsReceipt)
+    }
+
+    override protected def informationalCorrelationAttributes(
+        frame: ParsedHeadersFrame, attributes: Map[AttributeKey[?], ?]): Map[AttributeKey[?], ?] = {
+      if (earlyHintsHandoff eq null) attributes
+      else {
+        val observer = observerOrNull
+        if ((observer ne null) &&
+          frame.keyValuePairs.exists { case (name, value) => name == ":status" && value == "103" } &&
+          acquireObserver(observer)) reserveObservedModel(attributes)
+        else attributes
+      }
+    }
+
+    override protected def finalCorrelationAttributes(attributes: Map[AttributeKey[?], ?]): Map[AttributeKey[?], ?] = {
+      if (earlyHintsHandoff eq null) attributes
+      else {
+        val observer = observerOrNull
+        if (!acquireObserver(observer)) attributes
+        else {
+          // The final model's reservation also covers abandonment before the parser can claim it.
+          val result = reserveObservedModel(attributes)
+          earlyHintsReceipt.retire(observer)
+          result
+        }
+      }
+    }
+
+    final def retireEarlyHints(): Unit = if (earlyHintsHandoff ne null) {
+      val observer = observerOrNull
+      if (acquireObserver(observer)) {
+        if (earlyHintsReceipt eq null) observer.complete()
+        else earlyHintsReceipt.retire(observer)
+      }
+    }
+
+    protected final def continueAwaitingFinal(next: AwaitingClientFinal): StreamState = {
+      next.earlyHintsReceipt = earlyHintsReceipt
+      next
+    }
+  }
+
+  case class OpenSendingData(outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?])
+      extends AwaitingClientFinal with Sending {
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: ParsedHeadersFrame =>
         expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes,
@@ -940,9 +1024,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         receivedUnexpectedFrame(event)
     }
 
-    override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
+    override def handleOutgoingEnded(): StreamState =
+      continueAwaitingFinal(HalfClosedLocalWaitingForPeerStream(correlationAttributes))
   }
-  case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[?], ?]) extends StreamState {
+  case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[?], ?])
+      extends AwaitingClientFinal {
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: WindowUpdateFrame =>
         // We're not planning on sending any data on this stream anymore, so we don't care about window updates.
