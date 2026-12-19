@@ -469,6 +469,9 @@ private[http] object BodyPartParser {
     override def eol: String = "\r\n"
     override def isDefined: Boolean = false
 
+    // the boundary only contains ASCII characters, see `boundaryChar`
+    private val boundaryBytes: Array[Byte] = boundary.asciiBytes
+
     override def defineOnce(byteString: ByteString): EndOfLineConfiguration = {
       // Hypothesis: There is either CRLF or LF as EOL, no mix possible
       checkForBoundary(byteString) match {
@@ -480,11 +483,10 @@ private[http] object BodyPartParser {
 
     // returns CR for CRLF, LF for LF, 0 otherwise
     private def checkForBoundary(byteString: ByteString): Byte = {
-      val check = ByteString(boundary)
       @tailrec def findBoundary(offset: Int): Byte = {
-        val index = byteString.indexOfSlice(check, offset)
+        val index = byteString.indexOfSlice(boundaryBytes, offset)
         if (index != -1) {
-          val newIndex = index + boundary.length
+          val newIndex = index + boundaryBytes.length
           byteAt(byteString, newIndex) match {
             case CR_BYTE =>
               if (byteAt(byteString, newIndex + 1) == LF_BYTE) CR_BYTE else findBoundary(index + 1)
