@@ -30,7 +30,7 @@ object Dependencies {
   val h2specUrl =
     s"https://github.com/summerwind/h2spec/releases/download/v$h2specVersion/$h2specName.$h2specArtifactExtension"
   val classGraphVersion = "5.0.3"
-  val zstdJniVersion = "1.6.0-2"
+  val zstdJniVersion = "1.6.0-3"
   val bouncyCastleVersion = "1.87"
   val conscryptVersion = "2.10.0"
 
