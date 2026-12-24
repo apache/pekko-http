@@ -57,6 +57,10 @@ Once you have done this (un)marshalling between XML and `NodeSeq` instances shou
 by either using `import org.apache.pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport._` or mixing in the
 `org.apache.pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport` trait.
 
+When unmarshalling, a `charset` parameter in the `Content-Type` determines how the entity is decoded. If there is no
+`charset` parameter, the XML parser detects the encoding from the document itself (from its byte order mark or its XML
+encoding declaration, defaulting to UTF-8), as described in [RFC 7303](https://www.rfc-editor.org/rfc/rfc7303#section-3.2).
+
 @@@
 
  [scala-xml]: https://github.com/scala/scala-xml

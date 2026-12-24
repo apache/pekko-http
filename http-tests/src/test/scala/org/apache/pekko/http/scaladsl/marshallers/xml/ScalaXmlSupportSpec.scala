@@ -72,6 +72,30 @@ class ScalaXmlSupportSpec extends AnyFreeSpec with Matchers with ScalatestRouteT
         parsed should evaluateTo("message" -> "Hällö")
       }
     }
+    "detect the encoding from the document if the content type has no charset" - {
+      val declaredLatin1 = """<?xml version="1.0" encoding="ISO-8859-1"?><int>Hällö</int>"""
+      val undeclared = "<int>Hällö</int>"
+      val utf16LeBom = ByteString(0xFF, 0xFE)
+      val utf8Bom = ByteString(0xEF, 0xBB, 0xBF)
+
+      Seq[(String, ByteString)](
+        "an ISO-8859-1 encoding declaration" -> ByteString(declaredLatin1, StandardCharsets.ISO_8859_1),
+        "a UTF-16LE byte order mark" -> (utf16LeBom ++ ByteString(undeclared, StandardCharsets.UTF_16LE)),
+        "a UTF-8 byte order mark" -> (utf8Bom ++ ByteString(undeclared, StandardCharsets.UTF_8)),
+        "neither a byte order mark nor a declaration (UTF-8)" -> ByteString(undeclared, StandardCharsets.UTF_8)
+      ).foreach { case (description, bytes) =>
+        s"with $description" in {
+          Seq(`text/xml`, `application/xml`).foreach { mediaType =>
+            Unmarshal(HttpEntity(mediaType.withMissingCharset, bytes)).to[NodeSeq].map(
+              _.text) should evaluateTo("Hällö")
+          }
+        }
+      }
+    }
+    "prefer an explicit charset over the encoding declared in the document" in {
+      val xml = """<?xml version="1.0" encoding="ISO-8859-1"?><int>Hällö</int>"""
+      Unmarshal(HttpEntity(ContentTypes.`text/xml(UTF-8)`, xml)).to[NodeSeq].map(_.text) should evaluateTo("Hällö")
+    }
     "reject `application/octet-stream`" in {
       Unmarshal(HttpEntity(`application/octet-stream`, ByteString("<int>Hällö</int>"))).to[NodeSeq].map(_.text) should
       haveFailedWith(UnsupportedContentTypeException(Some(ContentTypes.`application/octet-stream`),
@@ -104,6 +128,17 @@ class ScalaXmlSupportSpec extends AnyFreeSpec with Matchers with ScalatestRouteT
             shouldHaveFailedWithSAXParseException(Unmarshal(HttpEntity(ContentTypes.`text/xml(UTF-8)`, xml)).to[
               NodeSeq])
           }
+        }
+      }
+      "parse XML bodies without a charset without loading in a related schema" in {
+        withTempFile("I shouldn't be there!") { f =>
+          val xml = s"""<?xml version="1.0" encoding="ISO-8859-1"?>
+                     | <!DOCTYPE foo [
+                     |   <!ELEMENT foo ANY >
+                     |   <!ENTITY xxe SYSTEM "${f.toURI}">]><foo>hello&xxe;</foo>""".stripMargin
+
+          shouldHaveFailedWithSAXParseException(
+            Unmarshal(HttpEntity(`text/xml`.withMissingCharset, ByteString(xml))).to[NodeSeq])
         }
       }
       "gracefully fail when there are too many nested entities" in {
