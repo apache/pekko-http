@@ -297,16 +297,17 @@ public final class Encoder {
       return null;
     }
     // An empty name bucket rules out an exact hit; the newest match needs no second lookup.
-    HeaderEntry newest = headerFields[index(hash(name))];
+    int nameHash = hash(name);
+    HeaderEntry newest = headerFields[index(nameHash)];
     if (newest == null) {
       return null;
     }
-    if (name.equals(newest.name) && value.equals(newest.value)) {
+    if (newest.hash == nameHash && name.equals(newest.name) && value.equals(newest.value)) {
       return newest;
     }
     int h = pairHash(name, value);
     for (HeaderEntry e = exactFields[exactIndex(h)]; e != null; e = e.nextExact) {
-      if (name.equals(e.name) && value.equals(e.value)) {
+      if (e.exactHash == h && name.equals(e.name) && value.equals(e.value)) {
         return e;
       }
     }
@@ -360,7 +361,8 @@ public final class Encoder {
     HeaderEntry old = headerFields[i];
     HeaderEntry e = new HeaderEntry(h, name, value, head.before.index - 1, old);
     headerFields[i] = e;
-    int key = exactIndex(pairHash(name, value));
+    e.exactHash = pairHash(name, value);
+    int key = exactIndex(e.exactHash);
     e.nextExact = exactFields[key];
     exactFields[key] = e;
     e.addBefore(head);
@@ -398,11 +400,14 @@ public final class Encoder {
 
   private static int pairHash(String name, String value) {
     // A bounded fingerprint chooses the bucket; getEntry compares both fields before returning.
+    // Values of one name often share a long prefix, so it reads mostly the last chars.
     int length = value.length();
     int h = 31 * name.hashCode() + length;
     if (length != 0) {
-      h = 31 * h + value.charAt(length - 1);
       h = 31 * h + value.charAt(length >>> 1);
+      for (int i = Math.max(0, length - 4); i < length; i++) {
+        h = 31 * h + value.charAt(i);
+      }
     }
     return h ^ (h >>> 16);
   }
@@ -412,7 +417,7 @@ public final class Encoder {
   }
 
   private void unlinkExact(HeaderEntry entry) {
-    int bucket = exactIndex(pairHash(entry.name, entry.value));
+    int bucket = exactIndex(entry.exactHash);
     HeaderEntry current = exactFields[bucket];
     if (current == entry) {
       exactFields[bucket] = entry.nextExact;
@@ -458,6 +463,9 @@ public final class Encoder {
     // next follows the name bucket; nextExact follows the name/value fingerprint bucket.
     HeaderEntry next, nextExact;
     int hash;
+
+    // The fingerprint of name and value: checked before the strings, and finds the bucket again.
+    int exactHash;
 
     // This is used to compute the index in the dynamic table.
     int index;
