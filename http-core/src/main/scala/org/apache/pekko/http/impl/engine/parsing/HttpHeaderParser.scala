@@ -16,7 +16,6 @@ package org.apache.pekko.http.impl.engine.parsing
 import java.lang.{ StringBuilder => JStringBuilder }
 import java.nio.{ ByteBuffer, CharBuffer }
 import java.util.Arrays.copyOf
-import java.util.{ BitSet => JBitSet }
 
 import scala.annotation.tailrec
 
@@ -184,10 +183,10 @@ private[engine] final class HttpHeaderParser private (
       parseHeaderLineAt(input, lineStart, cursor, nodeIx)
     } catch {
       case OutOfTrieSpaceException => // if we cannot insert we drop back to simply creating new header instances
-        val scanned = scanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,
+        val (headerValue, endIx) = scanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,
           log, settings.illegalResponseHeaderValueProcessingMode)()
-        resultHeader = RawHeader(headerName, scanned.value.trim)
-        scanned.endIx
+        resultHeader = RawHeader(headerName, headerValue.trim)
+        endIx
     }
   }
 
@@ -583,28 +582,15 @@ private[http] object HttpHeaderParser {
     val parser = HeaderParser.lookupParserWithTimeDependence(headerName, settings).getOrElse(
       throw new IllegalStateException(s"Missing parser for modeled [$headerName]."))
 
-    private val recordTabs = headerName == "content-type"
-
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
         : (HttpHeader, Int) = {
       // TODO: optimize by running the header value parser directly on the input ByteString (rather than an extracted String); seems done?
-      val scanned = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
-        settings.illegalResponseHeaderValueProcessingMode, recordTabs)()
-      val trimmedHeaderValue = scanned.value.trim
-      val parsed =
-        if (scanned.tabs eq null) parser(trimmedHeaderValue, hhp.markTimeDependent)
-        else {
-          // The modeled grammar indexes the trimmed string, but the scanner records positions before trimming.
-          var start = 0
-          while (start < scanned.value.length && scanned.value.charAt(start) <= ' ') start += 1
-          val firstTab = scanned.tabs.nextSetBit(start)
-          if (firstTab < 0 || firstTab - start >= trimmedHeaderValue.length)
-            parser(trimmedHeaderValue, hhp.markTimeDependent)
-          else
-            HeaderParser.parseContentTypeWithWireTabs(
-              trimmedHeaderValue, settings, hhp.markTimeDependent, scanned.tabs, start)
-        }
-      val header = parsed match {
+      val (headerValue, endIx) = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
+        settings.illegalResponseHeaderValueProcessingMode)()
+      val trimmedHeaderValue = headerValue.trim
+      val modeledValue =
+        if (headerName == "content-type") withQuotedTabs(input, valueStart, headerValue).trim else trimmedHeaderValue
+      val header = parser(modeledValue, hhp.markTimeDependent) match {
         case HeaderParser.Success(h)     => h
         case HeaderParser.Failure(error) =>
           onIllegalHeader(error.withSummaryPrepended(s"Illegal '$headerName' header").withErrorHeaderName(headerName))
@@ -612,53 +598,50 @@ private[http] object HttpHeaderParser {
         case HeaderParser.RuleNotFound =>
           throw new IllegalStateException(s"Unexpected RuleNotFound exception for modeled header [$headerName]")
       }
-      header -> scanned.endIx
+      header -> endIx
     }
   }
+
+  /**
+   * `scanHeaderValue` replaces every tab with a space. Between the parts of a field value they mean the same, but a tab
+   * in a quoted string is data (RFC 9110 section 5.6.4). Returns the value with its original tabs if it has a quoted
+   * string and only differs from the input in them. A value that was changed in another way (a line fold, UTF-8 or an
+   * illegal character) is returned as it is.
+   */
+  private def withQuotedTabs(input: ByteString, valueStart: Int, value: String): String =
+    if (value.indexOf('"') < 0) value
+    else {
+      val original = asciiString(input, valueStart, valueStart + value.length)
+      if (original.replace('\t', ' ') == value) original else value
+    }
 
   private[parsing] class RawHeaderValueParser(headerName: String, maxHeaderValueLength: Int, maxValueCount: Int,
       log: LoggingAdapter, mode: IllegalResponseHeaderValueProcessingMode)
       extends HeaderValueParser(headerName, maxValueCount) {
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
         : (HttpHeader, Int) = {
-      val scanned = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)()
-      RawHeader(headerName, scanned.value.trim) -> scanned.endIx
+      val (headerValue, endIx) =
+        scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log, mode)()
+      RawHeader(headerName, headerValue.trim) -> endIx
     }
   }
 
-  private final class ScannedHeaderValue(val value: String, val endIx: Int, val tabs: JBitSet)
-
   @tailrec private def scanHeaderValue(hhp: HttpHeaderParser, input: ByteString, start: Int, limit: Int,
       log: LoggingAdapter,
-      mode: IllegalResponseHeaderValueProcessingMode, recordTabs: Boolean = false)(
-      sb: JStringBuilder = null,
-      ix: Int = start,
-      tabs: JBitSet = null): ScannedHeaderValue = {
+      mode: IllegalResponseHeaderValueProcessingMode)(sb: JStringBuilder = null, ix: Int = start): (String, Int) = {
     hhp.byteBuffer.clear()
 
     def appended(c: Char) = (if (sb != null) sb else new JStringBuilder(asciiString(input, start, ix))).append(c)
     def appended2(c: Int) = if ((c >> 16) != 0) appended(c.toChar).append((c >> 16).toChar) else appended(c.toChar)
-    def finish(endIx: Int): ScannedHeaderValue =
-      new ScannedHeaderValue(if (sb != null) sb.toString else asciiString(input, start, ix), endIx, tabs)
-
     if (ix < limit)
       byteChar(input, ix) match {
-        case '\t' if recordTabs =>
-          val next = appended(' ')
-          val positions = if (tabs != null) tabs else new JBitSet()
-          positions.set(next.length() - 1)
-          scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(next, ix + 1, positions)
-        case '\t' =>
-          scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(appended(' '), ix + 1, tabs)
+        case '\t'                                     => scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 1)
         case '\r' if byteAt(input, ix + 1) == LF_BYTE =>
-          // Keep the previous normalization for the entire field if it contains an obsolete fold.
-          if (WSP(byteChar(input, ix + 2)))
-            scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs = false)(appended(' '), ix + 3, tabs = null)
-          else finish(ix + 2)
+          if (WSP(byteChar(input, ix + 2))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 3)
+          else (if (sb != null) sb.toString else asciiString(input, start, ix), ix + 2)
         case '\n' =>
-          if (WSP(byteChar(input, ix + 1)))
-            scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs = false)(appended(' '), ix + 2, tabs = null)
-          else finish(ix + 1)
+          if (WSP(byteChar(input, ix + 1))) scanHeaderValue(hhp, input, start, limit, log, mode)(appended(' '), ix + 2)
+          else (if (sb != null) sb.toString else asciiString(input, start, ix), ix + 1)
         case c if c >= 0xC0 && c <= 0xF7 => // lead byte of a 2-, 3- or 4-byte UTF-8 sequence
           val length = if (c < 0xE0) 2 else if (c < 0xF0) 3 else 4
           var i = 0
@@ -667,8 +650,7 @@ private[http] object HttpHeaderParser {
             i += 1
           }
           val cc = hhp.decodeByteBuffer()
-          if (cc != -1)
-            scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(appended2(cc), ix + length, tabs)
+          if (cc != -1) scanHeaderValue(hhp, input, start, limit, log, mode)(appended2(cc), ix + length)
           else {
             // Not valid UTF-8: copy the bytes as they are, one char per byte. Only the lead byte and the continuation
             // bytes (10xxxxxx) right after it are taken as the sequence. Anything else - CR and LF in particular - is
@@ -685,14 +667,13 @@ private[http] object HttpHeaderParser {
                 }
                 sb
               } else null
-            scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(nsb, end, tabs)
+            scanHeaderValue(hhp, input, start, limit, log, mode)(nsb, end)
           }
         case c if c >= 0x80 =>
           // Any other obs-text octet (RFC 9110 section 5.5): a continuation byte without a lead byte, or 0xF8-0xFF,
           // which never occur in UTF-8. Recipients should treat obs-text as opaque data, so copy it as one char per
           // byte, as for an invalid sequence above, rather than rejecting it as an illegal character.
-          scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(if (sb != null) sb.append(c) else null,
-            ix + 1, tabs)
+          scanHeaderValue(hhp, input, start, limit, log, mode)(if (sb != null) sb.append(c) else null, ix + 1)
         case c =>
           val nsb =
             // SP and VCHAR (RFC 9110, section 5.5). DEL (0x7F) is a control character like the ones below SP and is
@@ -711,7 +692,7 @@ private[http] object HttpHeaderParser {
                   sb
               }
             }
-          scanHeaderValue(hhp, input, start, limit, log, mode, recordTabs)(nsb, ix + 1, tabs)
+          scanHeaderValue(hhp, input, start, limit, log, mode)(nsb, ix + 1)
       }
     else fail(s"HTTP header value exceeds the configured limit of ${limit - start - 2} characters",
       StatusCodes.RequestHeaderFieldsTooLarge)

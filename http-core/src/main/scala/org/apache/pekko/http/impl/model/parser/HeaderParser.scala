@@ -13,8 +13,6 @@
 
 package org.apache.pekko.http.impl.model.parser
 
-import java.util.{ BitSet => JBitSet }
-
 import scala.collection.mutable.LongMap
 import scala.util.control.NonFatal
 
@@ -104,23 +102,14 @@ private[http] class HeaderParser(
       // A quote is only a cheap hint to record candidate runs; the modeled grammar knows their role.
       // Do not restore obsolete folds, which retain their existing normalization.
       if (fieldValueHasQuote && end == linearWhitespaceEnd && (end > start + 1 || input.charAt(start) != SP)) {
-        val spans = fieldWhitespace match {
-          case existing: HeaderParser.CapturedFieldWhitespace => existing
-          case _                                              =>
-            val captured = new HeaderParser.CapturedFieldWhitespace(input)
-            fieldWhitespace = captured
-            captured
-        }
-        spans.add(sb.length(), start, end)
+        if (fieldWhitespace eq null) fieldWhitespace = new HeaderParser.FieldWhitespace(input)
+        fieldWhitespace.add(sb.length(), start, end)
       }
       sb.append(SP)
     }
   }
 
   protected override def hasCapturedFieldWhitespace: Boolean = fieldWhitespace ne null
-
-  protected override def hasWireContentTypeTabs: Boolean =
-    fieldWhitespace.isInstanceOf[HeaderParser.WireContentTypeTabs]
 
   protected override def appendQuotedFieldChar(allowTabs: Boolean): Rule0 = rule {
     run(appendPreparedFieldChar(lastChar, allowTabs))
@@ -189,16 +178,6 @@ private[http] object HeaderParser {
       parseFullValue(headerName, value, settings, markTimeDependent, null)
     }
 
-  // The wire path retains the normalized input for parsing diagnostics and raw fallback. Only the
-  // quoted-string grammar can see the recorded tab positions.
-  private[http] def parseContentTypeWithWireTabs(
-      value: String,
-      settings: Settings,
-      markTimeDependent: () => Unit,
-      positions: JBitSet,
-      trimStart: Int): Result =
-    parseFullValue("content-type", value, settings, markTimeDependent, new WireContentTypeTabs(positions, trimStart))
-
   private def parseFullValue(
       headerName: String,
       value: String,
@@ -225,19 +204,7 @@ private[http] object HeaderParser {
 
   private final class WhitespaceRun(val start: Int, val end: Int)
 
-  private sealed trait FieldWhitespace {
-    def appendAt(offset: Int, allowTabs: Boolean, destination: java.lang.StringBuilder): Boolean
-  }
-
-  private final class WireContentTypeTabs(positions: JBitSet, trimStart: Int) extends FieldWhitespace {
-    def appendAt(offset: Int, allowTabs: Boolean, destination: java.lang.StringBuilder): Boolean = {
-      val restore = allowTabs && positions.get(offset + trimStart)
-      if (restore) destination.append(CharacterClasses.HTAB)
-      restore
-    }
-  }
-
-  private final class CapturedFieldWhitespace(input: ParserInput) extends FieldWhitespace {
+  private final class FieldWhitespace(input: ParserInput) {
     private val runs = new LongMap[WhitespaceRun](4)
 
     def add(offset: Int, start: Int, end: Int): Unit =
