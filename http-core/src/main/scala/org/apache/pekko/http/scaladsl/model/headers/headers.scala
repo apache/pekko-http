@@ -294,34 +294,12 @@ object `Accept-Query` extends ModeledCompanion[`Accept-Query`] {
   /** INTERNAL API */
   @InternalApi
   private[http] def combinedMediaRangesJava(
-      headers: java.lang.Iterable[? <: jm.HttpHeader]): java.util.Optional[java.util.List[jm.MediaRange]] = {
-    val result = new java.util.ArrayList[jm.MediaRange]()
-    var found = false
-    val iter = headers.iterator()
-    while (iter.hasNext) {
-      iter.next() match {
-        case null =>
-          throw new NullPointerException("header must not be null")
-        case aq: `Accept-Query` =>
-          found = true
-          aq.mediaRanges.foreach(result.add)
-        case aq: jm.headers.AcceptQuery =>
-          found = true
-          val rangeIter = aq.getMediaRanges.iterator()
-          while (rangeIter.hasNext) result.add(rangeIter.next())
-        case header if header.is("accept-query") =>
-          parseFromValueString(header.value) match {
-            case Right(aq) =>
-              found = true
-              aq.mediaRanges.foreach(result.add)
-            case Left(_) =>
-              return java.util.Optional.empty()
-          }
-        case _ =>
-      }
-    }
-    if (found) java.util.Optional.of(java.util.Collections.unmodifiableList(result))
-    else java.util.Optional.empty()
+      headers: Iterable[? <: jm.HttpHeader]): util.Optional[util.List[jm.MediaRange]] = {
+    import scala.jdk.javaapi.{ CollectionConverters, OptionConverters }
+    val scalaHeaders =
+      CollectionConverters.asScala(headers).iterator.map(header => JavaMapping.toScala(header: jm.HttpHeader)).toVector
+    OptionConverters.toJava(combinedMediaRanges(scalaHeaders)
+      .map(ranges => CollectionConverters.asJava(ranges: Seq[jm.MediaRange])))
   }
 
   private val sfTokenChar: CharPredicate = CharacterClasses.tchar ++ ":/"
