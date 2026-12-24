@@ -798,6 +798,31 @@ class HttpServerSpec extends PekkoSpec(
       closeNetworkInput()
     })
 
+    "delimit a known-empty chunked response with a custom status code that does not allow an entity" in
+    assertAllStagesStopped(new TestSetup {
+      val entity = Chunked(ContentTypes.`application/octet-stream`, Source.empty)
+      try
+        // the last one is not the predefined 205
+        for (code <- List(299, 499, 205)) {
+          val status = StatusCodes.custom(code, "Custom", "", isSuccess = code < 300, allowsEntity = false)
+          // on one connection, which only works if the client can tell where each response ends
+          for (headers <- List(Nil, List(`Transfer-Encoding`(TransferEncodings.gzip)))) {
+            send("GET / HTTP/1.1\nHost: example.com\n\n")
+            expectRequest().method shouldBe GET
+            responses.sendNext(HttpResponse(status, headers = headers, entity = entity))
+            expectResponseWithWipedDate(
+              s"""HTTP/1.1 $code Custom
+                 |Server: pekko-http/test
+                 |Date: XXXX
+                 |Content-Type: application/octet-stream
+                 |Content-Length: 0
+                 |
+                 |""")
+          }
+        }
+      finally shutdownBlueprint()
+    })
+
     "respect the custom method's length policy for a known-empty chunked 205" in {
       val sized = HttpMethod.custom("RESET", safe = false, idempotent = true,
         requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = true)
