@@ -64,8 +64,7 @@ private[http] object BodyPartRenderer {
           override def logOverride: LoggingAdapter = _log
 
           override def onPush(): Unit = {
-            val r =
-              new ByteStringRendering(partHeadersSizeHint, logDiscardedHeader = _ => (), isMultipartHeaderBlock = true)
+            val r = new ByteStringRendering(partHeadersSizeHint)
 
             def bodyPartChunks(data: Source[ByteString, Any]): Source[ChunkStreamPart, Any] = {
               val entityChunks = data.map[ChunkStreamPart](Chunk(_))
@@ -120,7 +119,7 @@ private[http] object BodyPartRenderer {
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter, filenameEncoding: FilenameEncoding): ByteString = {
-    val r = new ByteStringRendering(partHeadersSizeHint, logDiscardedHeader = _ => (), isMultipartHeaderBlock = true)
+    val r = new ByteStringRendering(partHeadersSizeHint)
     if (parts.nonEmpty) {
       var first = true
       for (part <- parts) {
@@ -139,8 +138,9 @@ private[http] object BodyPartRenderer {
     if (encoding == ExtendedFilename || !part.isInstanceOf[Multipart.FormData.BodyPart]) part.headers
     else part.headers.map {
       case header: `Content-Disposition`
-          if header.dispositionType == ContentDispositionTypes.`form-data` && header.params.contains("filename") =>
-        val params = header.params - "filename*"
+          if header.dispositionType == ContentDispositionTypes.`form-data` &&
+          header.canonicalParams.contains("filename") =>
+        val params = header.canonicalParams - "filename*"
         val renderedParams = params.get("filename").fold(params) { filename =>
           val r = new StringRendering
           if (encoding == AsciiFilename)

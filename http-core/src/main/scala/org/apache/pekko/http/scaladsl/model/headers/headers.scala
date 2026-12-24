@@ -518,95 +518,57 @@ final case class `Content-Location`(uri: Uri) extends jm.headers.ContentLocation
  * `ext-value` syntax described in https://www.rfc-editor.org/rfc/rfc8187.html#section-3.2.1.
  *
  * Note: Pekko HTTP uses "filename" key to store filename and handles encoding/decoding automatically.
- * To output customized ASCII fallback version of filename provide "filename*" for Unicode and "filename" for ASCII.
- * These parameter names are matched case-insensitively when rendering an HTTP header, without changing the parameter map.
- * Multipart body parts retain their existing filename rendering.
+ * To output customized ASCII fallback version of filename provide "filename*" for unicode and "filename" for ASCII.
+ * Both keys are matched case-insensitively when the header is rendered. If the map contains several spellings of the
+ * same key, only one of them is rendered: the lower-case one if there is one, otherwise the first one in map order.
  */
 object `Content-Disposition` extends ModeledCompanion[`Content-Disposition`]
 final case class `Content-Disposition`(dispositionType: ContentDispositionType, params: Map[String, String] = Map.empty)
     extends jm.headers.ContentDisposition with RequestResponseHeader {
-
   def renderValue[R <: Rendering](r: R): r.type = {
     import Rendering.{ contentDispositionFilenameSafeChars => safeChars }
     r ~~ dispositionType
-    if (params.isEmpty) return r
-
-    // Inspect stored entries directly so caller-defined map orderings (e.g. case-insensitive or
-    // length-based TreeMaps) cannot equate unrelated keys or require rebuilding an intermediate map.
-    val multipart = r.isMultipartHeaderBlock
-    var exactFilename: String = null
-    var hasExactExtendedFilename = false
-    var matchedFilename: String = null
-    var matchedFilenameCount = 0
-    var matchedExtFilenameCount = 0
-    var canonicalizeFilename = false
-    var canonicalizeExtFilename = false
-
-    val scan = params.iterator
-    while (scan.hasNext) {
-      val (k, v) = scan.next()
-      if (k == "filename") {
-        exactFilename = v
-        matchedFilename = v
-        matchedFilenameCount += 1
-      } else if (k == "filename*") {
-        hasExactExtendedFilename = true
-        matchedExtFilenameCount += 1
-      } else if (!multipart && (k ne null) && CharUtils.equalsAsciiCaseInsensitive(k, "filename")) {
-        matchedFilename = v
-        matchedFilenameCount += 1
-        canonicalizeFilename = true
-      } else if (!multipart && (k ne null) && CharUtils.equalsAsciiCaseInsensitive(k, "filename*")) {
-        matchedExtFilenameCount += 1
-        canonicalizeExtFilename = true
-      }
-    }
-
-    val ambiguousFilename = matchedFilenameCount > 1
-    val ambiguousExtFilename = matchedExtFilenameCount > 1
-    val useCanonicalFilename = !multipart && !ambiguousFilename && canonicalizeFilename
-    val useCanonicalExtFilename = !multipart && !ambiguousExtFilename && canonicalizeExtFilename
-    val filename = if (multipart || ambiguousFilename) exactFilename else matchedFilename
-    // Never synthesize another filename* when any extended filename spelling is already present.
-    val hasExtendedFilename = if (multipart) hasExactExtendedFilename else matchedExtFilenameCount > 0
-    val addExtendedFilename = !hasExtendedFilename && (filename ne null) && !safeChars.matchesAll(filename)
-
-    def canonicalKey(k: String): String =
-      if (useCanonicalFilename && k != "filename" && (k ne null) &&
-        CharUtils.equalsAsciiCaseInsensitive(k, "filename")) "filename"
-      else if (useCanonicalExtFilename && k != "filename*" && (k ne null) &&
-        CharUtils.equalsAsciiCaseInsensitive(k, "filename*")) "filename*"
-      else k
-
-    def renderEntry(k: String, v: String): Unit =
-      if (k == "filename") {
+    val params = canonicalParams
+    val renderExtFilename =
+      params.get("filename").exists(!safeChars.matchesAll(_))
+    val withExtParams =
+      if (renderExtFilename && !params.contains("filename*"))
+        params + ("filename*" -> params("filename"))
+      else params
+    // it is advised that "filename" should occur first - https://tools.ietf.org/html/rfc6266#appendix-D
+    val withExtParamsSorted =
+      if (withExtParams.contains("filename") && withExtParams.contains("filename*"))
+        TreeMap[String, String]() ++ withExtParams
+      else withExtParams
+    withExtParamsSorted.foreach {
+      case (k, v) if k == "filename" =>
         r ~~ "; " ~~ k ~~ '=' ~~ '"'
         r.putReplaced(v, keep = safeChars, placeholder = '?') ~~ '"'
-      } else if ((k ne null) && k.endsWith('*')) {
+      case (k, v) if k.endsWith('*') =>
         r ~~ "; " ~~ k ~~ '=' ~~ "UTF-8''"
         UriRendering.encode(r, v, UTF8, keep = `attr-char`, replaceSpaces = false)
-      } else {
-        r ~~ "; " ~~ k ~~ '=' ~~#! v
-      }
-
-    // it is advised that "filename" should occur first - https://tools.ietf.org/html/rfc6266#appendix-D
-    if ((filename ne null) && (hasExtendedFilename || addExtendedFilename)) {
-      val sorted = TreeMap.newBuilder[String, String](Ordering.String)
-      val entries = params.iterator
-      while (entries.hasNext) {
-        val (k, v) = entries.next()
-        sorted += (canonicalKey(k) -> v)
-      }
-      if (addExtendedFilename) sorted += ("filename*" -> filename)
-      sorted.result().foreach { case (k, v) => renderEntry(k, v) }
-    } else {
-      val entries = params.iterator
-      while (entries.hasNext) {
-        val (k, v) = entries.next()
-        renderEntry(canonicalKey(k), v)
-      }
+      case (k, v) => r ~~ "; " ~~ k ~~ '=' ~~#! v
     }
     r
+  }
+
+  /**
+   * The params with `filename` and `filename*` in lower case. Parameter names are case-insensitive (RFC 9110 section
+   * 5.6.6) and must not be repeated (RFC 6266 section 4.1), so of several spellings only one is kept.
+   * The parser creates lower-case names, only applications can use other ones.
+   */
+  private[http] def canonicalParams: Map[String, String] = {
+    def canonicalName(name: String): String =
+      if (CharUtils.equalsAsciiCaseInsensitive(name, "filename")) "filename"
+      else if (CharUtils.equalsAsciiCaseInsensitive(name, "filename*")) "filename*"
+      else name
+
+    if (params.keysIterator.forall(name => name == canonicalName(name))) params
+    else
+      params.foldLeft(Map.empty[String, String]) { case (result, (name, value)) =>
+        val canonical = canonicalName(name)
+        if (name == canonical || !result.contains(canonical)) result.updated(canonical, value) else result
+      }
   }
 
   protected def companion = `Content-Disposition`

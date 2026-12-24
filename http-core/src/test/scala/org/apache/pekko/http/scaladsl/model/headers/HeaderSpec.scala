@@ -21,6 +21,8 @@ import pekko.http.scaladsl.model.{ headers, Trailer => _, _ }
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.collection.immutable.ListMap
+
 class HeaderSpec extends AnyFreeSpec with Matchers {
   "Java RangeUnit factory should" - {
     import pekko.http.javadsl.model.headers.{
@@ -513,6 +515,50 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
   }
+  "Content-Disposition should" - {
+    import pekko.http.javadsl.model.headers.{
+      ContentDisposition => JavaContentDisposition,
+      ContentDispositionTypes => JavaDispositionTypes
+    }
+
+    "render the filename parameters of an application-built map independently of their case" in {
+      val extended = """attachment; filename="? rates.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt"""
+      val cases = Seq(
+        Map("FileName" -> "€ rates.txt") -> extended,
+        // without canonical names the low byte of U+010D, a CR, would discard the header
+        Map("FILENAME" -> "\u010d.txt") -> """attachment; filename="?.txt"; filename*=UTF-8''%C4%8D.txt""",
+        Map("FileName*" -> "€ rates.txt", "FileName" -> "euro-rates.txt") ->
+        """attachment; filename="euro-rates.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt""",
+        Map("filename" -> "euro-rates.txt", "FILENAME*" -> "€ rates.txt") ->
+        """attachment; filename="euro-rates.txt"; filename*=UTF-8''%E2%82%AC%20rates.txt""",
+        // other parameters keep their spelling
+        Map("FileName" -> "report.txt", "Size" -> "12") -> """attachment; filename="report.txt"; Size="12"""")
+      for ((params, rendered) <- cases) {
+        val header = `Content-Disposition`(ContentDispositionTypes.attachment, params)
+        header.value shouldEqual rendered
+        header.params shouldEqual params
+
+        val javaParams = new java.util.LinkedHashMap[String, String]
+        params.foreach { case (k, v) => javaParams.put(k, v) }
+        JavaContentDisposition.create(JavaDispositionTypes.ATTACHMENT, javaParams).value shouldEqual rendered
+      }
+    }
+
+    "render each filename parameter only once" in {
+      // RFC 6266 section 4.1: a header with multiple instances of the same parameter name is invalid
+      def render(params: (String, String)*) =
+        `Content-Disposition`(ContentDispositionTypes.attachment, ListMap(params: _*)).value
+
+      render("FILENAME" -> "other.txt", "filename" -> "report.txt") shouldEqual """attachment; filename="report.txt""""
+      render("filename" -> "report.txt", "FILENAME" -> "other.txt") shouldEqual """attachment; filename="report.txt""""
+      render("FileName" -> "first.txt", "FILENAME" -> "second.txt") shouldEqual """attachment; filename="first.txt""""
+      render("filename" -> "€.txt", "FILENAME" -> "other.txt", "FileName*" -> "café.txt") shouldEqual
+      """attachment; filename="?.txt"; filename*=UTF-8''caf%C3%A9.txt"""
+      render("FileName*" -> "other.txt", "filename*" -> "café.txt") shouldEqual
+      "attachment; filename*=UTF-8''caf%C3%A9.txt"
+    }
+  }
+
   "Raw-Request-URI should" - {
     "accept any request target made of visible ASCII" in {
       `Raw-Request-URI`("/def%80%fe%ff").uri shouldEqual "/def%80%fe%ff"
