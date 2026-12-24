@@ -19,7 +19,7 @@ package org.apache.pekko.http
 
 import java.util.Objects
 
-import org.apache.pekko.annotation.InternalApi
+import org.apache.pekko.annotation.{ ApiMayChange, InternalApi }
 import org.apache.pekko.http.javadsl.{ model => jm }
 import org.apache.pekko.http.scaladsl.model.headers.Expect
 import org.apache.pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpProtocol, HttpProtocols, HttpRequest }
@@ -36,12 +36,14 @@ import org.apache.pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpProt
  *
  * @since 2.1.0
  */
+@ApiMayChange
 @FunctionalInterface
 trait ExpectContinuePolicy {
   def shouldRetry(context: ExpectContinueRetryContext): Boolean
 }
 
 /** @since 2.1.0 */
+@ApiMayChange
 object ExpectContinuePolicy {
 
   /** Preserve ordinary client behavior; do not retry on a 417. */

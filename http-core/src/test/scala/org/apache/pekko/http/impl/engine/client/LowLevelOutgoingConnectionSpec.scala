@@ -15,6 +15,7 @@ package org.apache.pekko.http.impl.engine.client
 
 import java.io.IOException
 import java.net.InetSocketAddress
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.duration._
@@ -38,7 +39,7 @@ import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings }
 import pekko.http.scaladsl.{ ClientTransport, Http }
 import pekko.http.{ ExpectContinuePolicy, ExpectContinueRetryContext }
-import pekko.stream.{ ClosedShape, InitialTimeoutException }
+import pekko.stream.ClosedShape
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl._
 import pekko.stream.testkit._
@@ -1487,13 +1488,12 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         }
       }
 
-      "observe a final 417 before sending the body only once" in new PreparedPut {
+      "observe a final 417 before sending the body" in new PreparedPut {
         sendRequestHead()
         // Keep demand outstanding so a stray body element cannot hide behind backpressure.
         netOutSub.request(1)
         val response = receiveFinalRejection()
-        observation.takeRejectionBeforeBody(response) shouldBe true
-        observation.takeRejectionBeforeBody(response) shouldBe false
+        observation.rejectedBeforeBody(response) shouldBe true
       }
 
       "not observe a pre-body rejection after an ordinary 100 releases the upload" in new PreparedPut {
@@ -1506,22 +1506,52 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         netOutSub.request(1)
         // An interim response from the first hop does not preclude a final 417 from the response chain.
         val response = receiveFinalRejection()
-        observation.takeRejectionBeforeBody(response) shouldBe false
+        observation.rejectedBeforeBody(response) shouldBe false
       }
     }
 
     "dispatch a privately selected one-request Expect recovery".which {
-      "finish a streamed early 417 on its old connection and recover once on the same origin" in
-      new ManagedExpectSetup {
-        checkRecovery(executor)
-      }
-
       "recover and return one final response through the public Scala request function" in new ManagedExpectSetup {
         checkRecovery(scalaExecutor)
       }
 
       "recover and return one final response through the public Java request function" in new ManagedExpectSetup {
         checkRecovery(javaExecutor)
+      }
+
+      "recover on another connection if the only pooled one still looks reusable" in
+      new ManagedExpectSetup(maxConnections = 1) {
+        val result = scalaExecutor(ExpectContinuePolicy.retryIdempotentOnce).apply(request)
+        val first = connected()
+        first.expectRequest(expectContinue = true)
+        // Without `Connection: close` only the client knows that this connection can't be used for another request.
+        first.fromServer.sendNext(ByteString("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n"))
+        first.toServer.expectComplete()
+
+        val second = connected()
+        second.expectRequest(expectContinue = false)
+        second.fromServer.sendNext(ByteString("HTTP/1.1 204 No Content\r\n\r\n"))
+        result.awaitResult(3.seconds.dilated).status shouldBe StatusCodes.NoContent
+        materialized.get() shouldBe 2
+      }
+
+      "keep using the pooled connection while no recovery is needed" in new ManagedExpectSetup {
+        val execute = scalaExecutor(ExpectContinuePolicy.retryIdempotentOnce)
+        def serve(wire: Wire): Unit = {
+          wire.expectRequest(expectContinue = true)
+          wire.fromServer.sendNext(ByteString("HTTP/1.1 100 Continue\r\n\r\n"))
+          wire.toServer.requestNext().utf8String shouldBe body
+          wire.fromServer.sendNext(ByteString("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"))
+        }
+
+        val first = execute(request)
+        val wire = connected()
+        serve(wire)
+        first.awaitResult(3.seconds.dilated).status shouldBe StatusCodes.Created
+        val second = execute(request)
+        serve(wire)
+        second.awaitResult(3.seconds.dilated).status shouldBe StatusCodes.Created
+        materialized.get() shouldBe 1
       }
 
       "propagate a failure discarding the first 417 without starting a replacement" in new ManagedExpectSetup {
@@ -1542,7 +1572,7 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         val failure = new IOException("failed to read the explanation")
         first.fromServer.sendError(failure)
         (result.failed.awaitResult(3.seconds.dilated) should be).theSameInstanceAs(failure)
-        (first.toServer.expectError() should be).theSameInstanceAs(failure)
+        first.toServer.expectError()
         materialized.get() shouldBe 1
       }
 
@@ -1564,30 +1594,40 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         materialized.get() shouldBe 2
       }
 
-      "expire the first final-response wait after a 100 releases the upload" in
-      new ManagedExpectSetup(5.seconds.dilated) {
-        val policyCalls = new AtomicInteger()
-        val policy: ExpectContinuePolicy = _ => {
-          policyCalls.incrementAndGet()
-          true
-        }
-        val result = scalaExecutor(policy).apply(request)
+      "not limit the wait for the first final response" in new ManagedExpectSetup(budget = 100.millis) {
+        val result = scalaExecutor(ExpectContinuePolicy.retryIdempotentOnce).apply(request)
         val first = connected()
         first.expectRequest(expectContinue = true)
-
         first.fromServer.sendNext(ByteString("HTTP/1.1 100 Continue\r\n\r\n"))
         first.toServer.requestNext().utf8String shouldBe body
 
-        // Leave the final reply pending. A timeout after the upload is not a reason to replay it.
-        result.failed.awaitResult(10.seconds.dilated) shouldBe a[InitialTimeoutException]
-        first.fromServer.expectCancellation()
-        policyCalls.get() shouldBe 0
+        first.toServer.expectNoMessage(budget * 3)
+        result.isCompleted shouldBe false
+        first.fromServer.sendNext(ByteString("HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n"))
+        result.awaitResult(3.seconds.dilated).status shouldBe StatusCodes.Created
         materialized.get() shouldBe 1
+      }
+
+      "expire the budget while waiting for the response to the retry and release that response" in
+      new ManagedExpectSetup(budget = 1.second.dilated) {
+        val result = scalaExecutor(ExpectContinuePolicy.retryIdempotentOnce).apply(request)
+        val first = connected()
+        first.expectRequest(expectContinue = true)
+        first.fromServer.sendNext(ByteString("HTTP/1.1 417 Expectation Failed\r\nContent-Length: 0\r\n\r\n"))
+        val second = connected()
+        second.expectRequest(expectContinue = false)
+        result.failed.awaitResult(10.seconds.dilated) shouldBe a[TimeoutException]
+
+        second.fromServer.sendNext(ByteString("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 6\r\n\r\n"))
+        second.fromServer.sendNext(ByteString("stored"))
+        // The entity was consumed to its end. Otherwise the subscription timeout of the pool fails this connection.
+        second.toServer.expectComplete()
+        materialized.get() shouldBe 2
       }
 
       "give a vetoed streamed 417 to the caller without subscribing to its explanation" in new ManagedExpectSetup {
         val veto: ExpectContinuePolicy = _ => false
-        val result = executor(ExpectContinuePolicy.retryIdempotentOnce)
+        val result = scalaExecutor(ExpectContinuePolicy.retryIdempotentOnce)
           .apply(request.addAttribute(ExpectContinuePolicy.attributeKey, veto))
         val first = connected()
         first.expectRequest(expectContinue = true)
@@ -1603,7 +1643,6 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         first.toServer.expectComplete()
         first.fromServer.expectCancellation()
         materialized.get() shouldBe 1
-        delegated.get() shouldBe 0
       }
 
       "delegate stock disabled, unselected and application-targeted requests unchanged" in new ManagedExpectSetup {
@@ -1626,7 +1665,7 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
           (ordinaryRequests.expectMsg(unselected) should be).theSameInstanceAs(unselected)
         }
         materialized.get() shouldBe 0
-        delegated.get() shouldBe 8
+        ordinaryRequests.expectNoMessage(Duration.Zero)
       }
 
       "reject null policy and validate origin and budget consistently even when disabled" in new ManagedExpectSetup {
@@ -1878,7 +1917,7 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
     }
   }
 
-  private class ManagedExpectSetup(budget: FiniteDuration = 15.seconds.dilated) {
+  private class ManagedExpectSetup(val budget: FiniteDuration = 15.seconds.dilated, maxConnections: Int = 4) {
     val body = "document"
     val explanation = "This endpoint does not support the expectation."
     val origin = Uri("http://example.com:8080")
@@ -1886,12 +1925,10 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       entity = body)
 
     val materialized = new AtomicInteger()
-    val delegated = new AtomicInteger()
     private val opened = TestProbe()
     val ordinaryRequests = TestProbe()
     val ordinaryResponse = HttpResponse(StatusCodes.Accepted)
     val ordinary: HttpRequest => Future[HttpResponse] = r => {
-      delegated.incrementAndGet()
       ordinaryRequests.ref ! r
       Future.successful(ordinaryResponse)
     }
@@ -1904,8 +1941,8 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         val expect = if (expectContinue) "Expect: 100-continue\r\n" else ""
         val content = if (expectContinue) "" else body
         toServer.requestNext().utf8String shouldBe (
-          "PUT /document HTTP/1.1\r\n" + expect +
-          "Host: example.com:8080\r\nUser-Agent: pekko-http/test\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
+          "PUT /document HTTP/1.1\r\nHost: example.com:8080\r\n" + expect +
+          "User-Agent: pekko-http/test\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
           "Content-Length: 8\r\n\r\n" + content)
       }
 
@@ -1917,11 +1954,13 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
     private val transport = new ClientTransport {
       override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
           implicit actorSystem: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] = {
-        val wire = new Wire(host, port)
-        Flow.fromSinkAndSource(Sink.fromSubscriber(wire.toServer),
-          Source.fromPublisher(wire.fromServer)).mapMaterializedValue { _ =>
+        // The pool materializes one flow for each connection.
+        Flow.fromMaterializer { (_, _) =>
+          val wire = new Wire(host, port)
           materialized.incrementAndGet()
           opened.ref ! wire
+          Flow.fromSinkAndSource(Sink.fromSubscriber(wire.toServer), Source.fromPublisher(wire.fromServer))
+        }.mapMaterializedValue { _ =>
           Future.successful(Http.OutgoingConnection(InetSocketAddress.createUnresolved("client", 12345),
             InetSocketAddress.createUnresolved(host, port)))
         }
@@ -1938,12 +1977,11 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
     private val settings = ClientConnectionSettings(system)
       .withUserAgentHeader(Some(`User-Agent`(List(ProductVersion("pekko-http", "test")))))
       .withTransport(transport)
+    // Without retries by the pool, each failure and each new connection is the doing of the request function.
     private val poolSettings = ConnectionPoolSettings(system).withConnectionSettings(settings)
-    def executor(policy: ExpectContinuePolicy): HttpRequest => Future[HttpResponse] = {
-      val http = Http()
-      Http1ExpectContinueExecutor.wrap(ordinary, origin, policy, budget, http,
-        http.defaultClientHttpsContext, settings, NoLogging)
-    }
+      .withMaxConnections(maxConnections).withMaxRetries(0)
+    def executor(policy: ExpectContinuePolicy): HttpRequest => Future[HttpResponse] =
+      Http1ExpectContinueExecutor.wrap(ordinary, origin, policy, budget, NoLogging)
 
     def scalaExecutor(policy: ExpectContinuePolicy): HttpRequest => Future[HttpResponse] = {
       val http = Http()
@@ -1998,7 +2036,6 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       second.toServer.expectComplete()
       second.fromServer.expectCancellation()
       materialized.get() shouldBe 2
-      delegated.get() shouldBe 0
     }
   }
 

@@ -17,6 +17,7 @@
 
 package org.apache.pekko.http;
 
+import org.apache.pekko.annotation.ApiMayChange;
 import org.apache.pekko.http.javadsl.model.HttpMethod;
 import org.apache.pekko.http.javadsl.model.HttpProtocol;
 import org.apache.pekko.http.javadsl.model.Uri;
@@ -27,6 +28,7 @@ import org.apache.pekko.http.javadsl.model.Uri;
  *
  * @since 2.1.0
  */
+@ApiMayChange
 public final class ExpectContinueRetryContext {
   private final HttpMethod method;
   private final Uri requestUri;
