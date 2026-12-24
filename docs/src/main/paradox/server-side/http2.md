@@ -195,6 +195,11 @@ This batches `WINDOW_UPDATE` frames under a slow consumer or discarded DATA fram
 still guaranteeing refills whenever at most `N` streams are paused. Pekko HTTP evaluates the connection and
 stream windows separately.
 
+The difference matters at the default sizes too. With the default policy the connection window is no longer refilled
+once received but unread data reaches half of the 10 MB connection buffer, for example when ten paused streams retain
+512 kB each. Once the credit already advertised is used up, every other stream on that connection waits for one of the
+paused streams, although almost half of the buffer is free. The opt-in policy still grants that free space.
+
 [RFC 9113 section 6.9.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2) defines a default initial
 stream window of 65,535 bytes. Endpoints can advertise a different initial stream window using
 `SETTINGS_INITIAL_WINDOW_SIZE`. Pekko HTTP starts receiving streams with the default and requires the effective

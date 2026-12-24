@@ -18,6 +18,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import org.apache.pekko
+import pekko.http.scaladsl.settings.{ Http2CommonSettings, Http2ServerSettings }
 import pekko.util.ByteString
 
 import org.scalatest.matchers.should.Matchers
@@ -111,6 +112,22 @@ class IncomingFlowControllerSpec extends AnyWordSpec with Matchers {
   }
 
   "Isolated incoming flow control" should {
+    "keep refilling the default connection window while paused streams retain half of the connection buffer" in {
+      val defaults = Http2ServerSettings("")
+      val connectionBudget = defaults.incomingConnectionLevelBufferSize
+      val isolatedSettings = defaults.withIncomingFlowControlIsolatedStreams(1)
+      // Ten streams that each retain a full stream buffer are far below the default concurrency limit.
+      val buffered = 10 * defaults.incomingStreamLevelBufferSize
+      buffered should be >= connectionBudget / 2
+      buffered should be < connectionBudget
+      Http2CommonSettings.isolatedReceiveStreamBudget(isolatedSettings) shouldBe defaults.incomingStreamLevelBufferSize
+
+      // An independent stream has used up the connection window, so only a refill lets it continue.
+      IncomingFlowController(defaults).onConnectionDataReceived(0, buffered) shouldBe 0
+      IncomingFlowController(isolatedSettings).onConnectionDataReceived(0, buffered) shouldBe
+      connectionBudget - buffered
+    }
+
     "never advertise credit for bytes already buffered or credited and batch small refills" in {
       val budget = Int.MaxValue
       val minBatch = Http2Protocol.InitialWindowSize / 2
