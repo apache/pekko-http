@@ -251,3 +251,8 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   HTTP client with an absolute URI and a different explicit `Host` header. See
   @ref[HTTP/2](../server-side/http2.md)
   ([PR1535](https://github.com/apache/pekko-http/pull/1535)).
+
+* A `DateTime` created from a millisecond timestamp before 1970 is now rounded down to the full second, as documented.
+  Before, it was rounded towards 1970, so `DateTime(-1L)` was `1970-01-01T00:00:00` and not `1969-12-31T23:59:59`.
+  The same applies to the results of `plus` and `minus`. Timestamps from 1970 on are unchanged
+  ([#2449](https://github.com/apache/pekko-http/issues/2449)).
