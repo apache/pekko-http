@@ -25,7 +25,7 @@ import pekko.http.scaladsl.common.StrictForm
 import pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.MediaTypes._
-import pekko.http.scaladsl.unmarshalling.FromEntityUnmarshaller
+import pekko.http.scaladsl.unmarshalling.{ FromEntityUnmarshaller, Unmarshaller }
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.HexInt
 import pekko.stream.scaladsl.Source
 import pekko.util.ByteString
@@ -126,6 +126,22 @@ class FormFieldDirectivesSpec extends RoutingSpec {
         }
       } ~> check {
         responseAs[String] shouldEqual "Mike<int>42</int>Nonetrue"
+      }
+    }
+    "extract typed multipart fields whose Content-Type has no charset" in {
+      // as sent by a client that adds a bare `Content-Type: text/plain` or `application/octet-stream` line to the part
+      for (contentType <- Seq[ContentType](`text/plain`.withMissingCharset, ContentTypes.`application/octet-stream`)) {
+        val form = Multipart.FormData(
+          Multipart.FormData.BodyPart.Strict("age", HttpEntity(contentType, ByteString("42"))),
+          Multipart.FormData.BodyPart.Strict("VIPBoolean", HttpEntity(contentType, ByteString("true"))),
+          Multipart.FormData.BodyPart.Strict("name", HttpEntity(contentType, ByteString("caf\u00e9"))))
+        val upperCase = Unmarshaller.strict[String, String](_.toUpperCase(java.util.Locale.ROOT))
+
+        Post("/", form) ~> {
+          formFields("age".as[Int], "VIPBoolean".withDefault(false), "name".as(upperCase)) { (age, vip, name) =>
+            complete(s"$age $vip $name")
+          }
+        } ~> check { responseAs[String] shouldEqual "42 true CAF\u00c9" }
       }
     }
     "work even if only a FromStringUnmarshaller is available for a multipart field with custom Content-Type" in {

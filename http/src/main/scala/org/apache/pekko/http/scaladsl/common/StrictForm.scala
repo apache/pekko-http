@@ -74,7 +74,7 @@ object StrictForm {
         implicit mat => {
           case FromString(value) => fsu(value)
           case FromPart(value)   =>
-            val charsetName = value.entity.contentType.asInstanceOf[ContentType.NonBinary].charset.nioCharset.name
+            val charsetName = Unmarshaller.bestUnmarshallingCharsetFor(value.entity).nioCharset.name
             fsu(value.entity.data.decodeString(charsetName))
         })
 
@@ -110,7 +110,7 @@ object StrictForm {
           def unmarshalString(value: String)(implicit ec: ExecutionContext, mat: Materializer) = fsu(value)
           def unmarshalPart(value: Multipart.FormData.BodyPart.Strict)(implicit ec: ExecutionContext,
               mat: Materializer) = {
-            val charsetName = value.entity.contentType.asInstanceOf[ContentType.NonBinary].charset.nioCharset.name
+            val charsetName = Unmarshaller.bestUnmarshallingCharsetFor(value.entity).nioCharset.name
             fsu(value.entity.data.decodeString(charsetName))
           }
         }
