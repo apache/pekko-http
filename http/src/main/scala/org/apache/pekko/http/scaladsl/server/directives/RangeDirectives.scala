@@ -87,26 +87,26 @@ trait RangeDirectives {
       def multipartRanges(ranges: Seq[ByteRange], entity: UniversalEntity): Multipart.ByteRanges = {
         val length = entity.contentLength
         val coalescedRanges = coalesceRanges(ranges.map(indexRange(length)))
-        if (settings.preserveRangeRequestOrder && coalescedRanges.lengthCompare(1) > 0)
-          entity match {
-            case strict: HttpEntity.Strict =>
-              return Multipart.ByteRanges(Source(coalescedRanges).map { range =>
-                Multipart.ByteRanges.BodyPart(
-                  range.contentRange(length),
-                  HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
-              })
-            case _ =>
-          }
+        entity match {
+          case strict: HttpEntity.Strict if settings.preserveRangeRequestOrder =>
+            Multipart.ByteRanges(Source(coalescedRanges).map { range =>
+              Multipart.ByteRanges.BodyPart(range.contentRange(length),
+                HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
+            })
+          case _ => singlePassRanges(coalescedRanges.sortBy(_.start), entity)
+        }
+      }
 
-        // It's only possible to run once over the input entity data stream because it's not known if the
-        // source is reusable.
-        // Therefore, ranges need to be sorted to prevent that some selected ranges already start to accumulate data
-        // but cannot be sent out because another range is blocking the queue.
-        val sortedRanges = coalescedRanges.sortBy(_.start)
-        val source = sortedRanges.size match {
+      // It's only possible to run once over the input entity data stream because it's not known if the
+      // source is reusable.
+      // Therefore, ranges need to be sorted to prevent that some selected ranges already start to accumulate data
+      // but cannot be sent out because another range is blocking the queue.
+      def singlePassRanges(coalescedRanges: Seq[IndexRange], entity: UniversalEntity): Multipart.ByteRanges = {
+        val length = entity.contentLength
+        val source = coalescedRanges.size match {
           case 0 => Source.empty
           case 1 =>
-            val range = sortedRanges.head
+            val range = coalescedRanges.head
             val flow = StreamUtils.sliceBytesTransformer(range.start, range.length)
             val bytes = entity.dataBytes.via(flow)
             val part = Multipart.ByteRanges.BodyPart(range.contentRange(length),
@@ -117,7 +117,7 @@ trait RangeDirectives {
               import GraphDSL.Implicits._
               val bcast = b.add(Broadcast[ByteString](n))
               val merge = b.add(Concat[Multipart.ByteRanges.BodyPart](n))
-              for (range <- sortedRanges) {
+              for (range <- coalescedRanges) {
                 val flow = StreamUtils.sliceBytesTransformer(range.start, range.length)
                 bcast ~> flow.buffer(16, OverflowStrategy.backpressure).prefixAndTail(0).map {
                   case (_, bytes) =>

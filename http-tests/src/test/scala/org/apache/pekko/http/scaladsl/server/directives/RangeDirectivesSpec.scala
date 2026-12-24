@@ -438,6 +438,18 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
         ContentRange(2, 4, 16) -> "234")
     }
 
+    "still coalesce overlapping strict ranges and limit their number when request order is configured" in {
+      val entity = HttpEntity("0123456789abcdef")
+      val wholeEntity = Range(Vector.fill(10)(ByteRange(0, 15)))
+
+      checkMultipartRanges(requestOrder, wholeEntity, entity)(ContentRange(0, 15, 16) -> "0123456789abcdef")
+
+      val tooMany = Range(Vector.fill(11)(ByteRange(0, 15)))
+      Get() ~> addHeader(tooMany) ~> requestOrder(complete(entity)) ~> check {
+        rejection shouldEqual TooManyRangesRejection(10)
+      }
+    }
+
     "keep streamed multipart ranges in byte-offset order and materialize the entity once even when configured" in {
       val materializations = new AtomicInteger()
       val data = Source(List(ByteString("01234567"), ByteString("89abcdef"))).mapMaterializedValue { _ =>

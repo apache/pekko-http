@@ -15,5 +15,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# RoutingSettingsImpl is @InternalApi private[http]; adding the preserveRangeRequestOrder field updates its synthetic case-class unapply generic signature (#1808)
+# RoutingSettingsImpl is @InternalApi private[http]. The preserveRangeRequestOrder field changes the signatures of
+# its constructor and of its generated copy, apply and unapply methods (#1808).
+ProblemFilters.exclude[DirectMissingMethodProblem]("org.apache.pekko.http.impl.settings.RoutingSettingsImpl.this(Boolean,Boolean,Boolean,Int,Long,Int,Long,Boolean,Boolean)Unit")
+ProblemFilters.exclude[DirectMissingMethodProblem]("org.apache.pekko.http.impl.settings.RoutingSettingsImpl.copy(Boolean,Boolean,Boolean,Int,Long,Int,Long,Boolean,Boolean)org.apache.pekko.http.impl.settings.RoutingSettingsImpl")
+ProblemFilters.exclude[DirectMissingMethodProblem]("org.apache.pekko.http.impl.settings.RoutingSettingsImpl.apply(Boolean,Boolean,Boolean,Int,Long,Int,Long,Boolean,Boolean)org.apache.pekko.http.impl.settings.RoutingSettingsImpl")
 ProblemFilters.exclude[IncompatibleSignatureProblem]("org.apache.pekko.http.impl.settings.RoutingSettingsImpl.unapply(org.apache.pekko.http.impl.settings.RoutingSettingsImpl)scala.Option")
