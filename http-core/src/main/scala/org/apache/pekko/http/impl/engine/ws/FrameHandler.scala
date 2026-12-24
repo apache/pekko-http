@@ -83,6 +83,7 @@ private[http] object FrameHandler {
         private abstract class MessageHandler(expectedOpcode: Opcode) extends ControlFrameStartHandler {
           var expectFirstHeader = true
           var finSeen = false
+          private var lastPartSeen = false
           def createMessagePart(data: ByteString, last: Boolean): MessageDataPart
 
           override def handleRegularFrameStart(start: FrameStart): Unit = {
@@ -97,9 +98,17 @@ private[http] object FrameHandler {
 
           override def handleFrameData(data: FrameData): Unit = publish(data)
 
+          // The transport was closed without the rest of the message. Completing here would complete the message for the
+          // user handler as if it had been received in full.
+          override def onUpstreamFinish(): Unit =
+            if (lastPartSeen) super.onUpstreamFinish() // only waiting for demand to publish the last part
+            else failStage(
+              new ProtocolException("Truncated message, peer closed connection in the middle of message."))
+
           def publish(part: FrameEvent): Unit =
             try {
-              publishMessagePart(createMessagePart(part.data, last = finSeen && part.lastPart))
+              lastPartSeen = finSeen && part.lastPart
+              publishMessagePart(createMessagePart(part.data, last = lastPartSeen))
             } catch {
               case NonFatal(e) => closeWithCode(Protocol.CloseCodes.InconsistentData)
             }
@@ -135,6 +144,9 @@ private[http] object FrameHandler {
 
           override def handleFrameStart(start: FrameStart): Unit =
             throw new IllegalStateException("Expected FrameData")
+
+          // the control frame may be in the middle of a message
+          override def onUpstreamFinish(): Unit = nextHandler.onUpstreamFinish()
         }
 
         private trait FrameHandler extends InHandler {

@@ -152,6 +152,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
             }
           case _ => pull(in) // ignore
         }
+
+      // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
+      override protected def onProtocolException(): Unit = completeStage()
     }
 
     /**
@@ -190,11 +193,14 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
     /** We handle [[ProtocolException]] in a special way (by terminating with a ProtocolError) */
     private trait ProcotolExceptionHandling extends InHandler {
+      protected def onProtocolException(): Unit = {
+        becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(Protocol.CloseCodes.ProtocolError))
+        absorbTermination()
+      }
+
       @tailrec override final def onUpstreamFailure(cause: Throwable): Unit =
         cause match {
-          case p: ProtocolException =>
-            becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(Protocol.CloseCodes.ProtocolError))
-            absorbTermination()
+          case p: ProtocolException    => onProtocolException()
           case x if x.getCause ne null => onUpstreamFailure(x.getCause)
           case _                       =>
             super.onUpstreamFailure(cause)
