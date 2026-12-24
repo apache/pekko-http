@@ -206,7 +206,7 @@ object DateTime {
       "DateTime value must be >= " + DateTime.MinValue + " and <= " + DateTime.MaxValue)
 
     // based on a fast RFC1123 implementation (C) 2000 by Tim Kientzle <kientzle@acm.org>
-    val c = clicks - clicks % 1000
+    val c = clicks - Math.floorMod(clicks, 1000L) // rounds down, also before the epoch
 
     // compute day number, seconds since beginning of day
     var s = c

@@ -16,6 +16,7 @@ package org.apache.pekko.http.scaladsl.model
 import java.time.{ YearMonth, ZoneOffset }
 import java.util.TimeZone
 import scala.util.Random
+import org.apache.pekko
 import org.scalatest.matchers.{ MatchResult, Matcher }
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -114,6 +115,39 @@ class DateTimeSpec extends AnyWordSpec with Matchers {
       DateTime.fromIsoDateTimeString("2011-07-12T14:08:12.1Z") shouldBe None
       DateTime.fromIsoDateTimeString("2011-07-12T14:08:12.12Z") shouldBe None
       DateTime.fromIsoDateTimeString("2011-07-12T14:08:12.1234Z") shouldBe None
+    }
+  }
+
+  "DateTime.apply(clicks)" should {
+    "round down to full seconds on both sides of the epoch" in {
+      val cases = Seq(
+        (1001L, 1000L, "1970-01-01T00:00:01"),
+        (999L, 0L, "1970-01-01T00:00:00"),
+        (0L, 0L, "1970-01-01T00:00:00"),
+        (-1L, -1000L, "1969-12-31T23:59:59"),
+        (-999L, -1000L, "1969-12-31T23:59:59"),
+        (-1000L, -1000L, "1969-12-31T23:59:59"),
+        (-1001L, -2000L, "1969-12-31T23:59:58"))
+      cases.foreach { case (clicks, expectedClicks, expectedString) =>
+        withClue(s"$clicks: ") {
+          val date = DateTime(clicks)
+          date.clicks shouldEqual expectedClicks
+          date.toIsoDateTimeString shouldEqual expectedString
+          pekko.http.javadsl.model.DateTime.create(clicks) shouldEqual date
+        }
+      }
+    }
+    "agree with fromIsoDateTimeString for an instant before the epoch" in {
+      DateTime.fromIsoDateTimeString("1969-12-31T23:59:59.999Z") shouldBe Some(DateTime(-1L))
+    }
+    "round down the result of plus and minus" in {
+      DateTime(0L) - 1 shouldEqual DateTime(1969, 12, 31, 23, 59, 59)
+      DateTime(-1000L) + 999 shouldEqual DateTime(1969, 12, 31, 23, 59, 59)
+      DateTime(-1000L) + 1000 shouldEqual DateTime(1970, 1, 1)
+    }
+    "accept the smallest supported value and reject the one before it" in {
+      DateTime(DateTime.MinValue.clicks + 1) shouldEqual DateTime.MinValue
+      an[IllegalArgumentException] should be thrownBy DateTime(DateTime.MinValue.clicks - 1)
     }
   }
 
