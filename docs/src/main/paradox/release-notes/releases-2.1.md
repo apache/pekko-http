@@ -233,6 +233,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
   value follows it. A `type` hint in the last position renders as before.
 
+* `ServerSentEvent` now allows a `retry` of zero, which the
+  [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
+  permits. Before, `retry: 0` in a received event stream failed the stream. The parser now also ignores a `retry` value
+  that has anything but ASCII digits, such as `+512`.
 * The SSE event stream parser now preserves empty `data:` and bare `data` fields during event assembly
   and counts them toward `pekko.http.sse.max-event-size`, per the
   [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation).

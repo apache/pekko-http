@@ -56,7 +56,7 @@ object ServerSentEvent {
    * Creates a `ServerSentEvent`.
    *
    * @param data data, may span multiple lines
-   * @param retry reconnection delay in milliseconds
+   * @param retry reconnection delay in milliseconds, must not be negative
    */
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
@@ -84,7 +84,7 @@ object ServerSentEvent {
  * @param data data, may span multiple lines
  * @param eventType optional type, must not contain \n or \r
  * @param id optional id, must not contain \n or \r
- * @param retry optional reconnection delay in milliseconds
+ * @param retry optional reconnection delay in milliseconds, must not be negative
  */
 final case class ServerSentEvent(
     data: String,
@@ -96,7 +96,7 @@ final case class ServerSentEvent(
 
   require(eventType.forall(noNewLine), "eventType must not contain \\n or \\r!")
   require(id.forall(noNewLine), "id must not contain \\n or \\r!")
-  require(retry.forall(_ > 0), "retry must be a positive number!")
+  require(retry.forall(_ >= 0), "retry must not be negative!")
 
   private[scaladsl] def encode = {
     def s = { // Performance fun fact: change this to val and get an ~30% performance penalty!!!

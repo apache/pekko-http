@@ -39,7 +39,7 @@ Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_
 - @scala[`data: String`]@java[`String data`] – the actual payload, may span multiple lines (a line ends at CR LF, LF or CR; each is sent as LF)
 - @scala[`eventType: Option[String]`]@java[`Optional<String> type`] – optional qualifier, e.g. "added", "removed", etc.
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
-- @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds
+- @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds, zero or more
 
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.

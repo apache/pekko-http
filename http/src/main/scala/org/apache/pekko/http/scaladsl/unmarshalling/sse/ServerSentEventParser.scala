@@ -28,10 +28,14 @@ import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
 @InternalApi
 private object ServerSentEventParser {
 
-  object PosInt {
+  object Digits {
+    // A `retry` value that has anything but ASCII digits is to be ignored. `toInt` alone also takes a sign and
+    // non-ASCII digits.
     def unapply(s: String): Option[Int] =
-      try { Some(s.trim.toInt) }
-      catch { case _: NumberFormatException => None }
+      if (s.nonEmpty && s.forall(c => c >= '0' && c <= '9'))
+        try Some(s.toInt)
+        catch { case _: NumberFormatException => None } // too large
+      else None
   }
 
   final class Builder {
@@ -178,13 +182,13 @@ private final class ServerSentEventParser(
           builder.reset()
         } else { // Size is under limit. keep building event
           line match {
-            case Id                                    => builder.setId("")
-            case Data                                  => builder.appendData("", Data.length)
-            case Field(Data, data)                     => builder.appendData(data)
-            case Field(EventType, t) if t.nonEmpty     => builder.setType(t)
-            case Field(Id, id)                         => builder.setId(id)
-            case Field(Retry, s @ PosInt(r)) if r >= 0 => builder.setRetry(r, s.length)
-            case _                                     => // ignore according to spec
+            case Id                                => builder.setId("")
+            case Data                              => builder.appendData("", Data.length)
+            case Field(Data, data)                 => builder.appendData(data)
+            case Field(EventType, t) if t.nonEmpty => builder.setType(t)
+            case Field(Id, id)                     => builder.setId(id)
+            case Field(Retry, s @ Digits(r))       => builder.setRetry(r, s.length)
+            case _                                 => // ignore according to spec
           }
           pull(in)
         }
