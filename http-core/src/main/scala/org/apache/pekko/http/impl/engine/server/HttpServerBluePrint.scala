@@ -527,8 +527,13 @@ private[http] object HttpServerBluePrint {
                 if (response0.entity.isStrict) response0 // response stream cannot fail
                 else if (!response0.status.allowsEntity) {
                   // HttpResponse requires a known-empty entity here. Wrapping Source.empty would lose that marker.
-                  // Unlike 204 and 304, a 205 still needs framing. Close if a custom method forbids a length.
-                  if ((response0.status eq StatusCodes.ResetContent) && response0.entity.isChunked) {
+                  // Only 1xx, 204 and 304 responses end with their header section (RFC 9112, section 6.3). A 205, or a
+                  // custom status code that does not allow an entity, still needs framing: a client cannot tell where
+                  // the response ends otherwise. Close if a custom method forbids a length.
+                  val code = response0.status.intValue
+                  val endsWithHeaders =
+                    code < 200 || code == StatusCodes.NoContent.intValue || code == StatusCodes.NotModified.intValue
+                  if (!endsWithHeaders && response0.entity.isChunked) {
                     val contentType = response0.entity.contentType
                     val method = requestStart.method
                     val empty =
