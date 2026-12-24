@@ -26,6 +26,7 @@ import scala.util.Try
 
 import org.apache.pekko
 import pekko.actor.{ ActorSystem, ClassicActorSystemProvider, ExtendedActorSystem, ExtensionId, ExtensionIdProvider }
+import pekko.annotation.ApiMayChange
 import pekko.event.LoggingAdapter
 import pekko.http._
 import pekko.http.impl.util.JavaMapping
@@ -536,13 +537,12 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
 
   /**
    * Creates a reusable request function with optional HTTP/1.1 recovery from an early 417,
-   * using the default TLS context and connection pool settings. Only eligible idempotent
-   * requests to the fixed origin use dedicated connections; other requests use `singleRequest`.
-   * Dedicated attempts bypass the pool's limits, retries and subscription timeout. Bound
-   * concurrency at the caller and consume or discard each returned entity promptly.
+   * using the default TLS context and connection pool settings. Every request and the retry
+   * use `singleRequest`. The caller must consume or discard each returned entity.
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def singleRequestWithExpectContinueRetry(
       retryOrigin: Uri,
       policy: ExpectContinuePolicy,
@@ -561,15 +561,14 @@ class Http(system: ExtendedActorSystem) extends pekko.actor.Extension {
    * policy is consulted only if the original attempt receives a final 417 before releasing
    * the body. A request policy may only narrow this decision.
    *
-   * The positive budget bounds the dedicated attempts and disposal of the replaced response.
-   * It does not bound consumption of the response entity returned to the caller.
-   *
-   * Dedicated attempts use the effective connection settings for the origin but bypass the
-   * pool's connection and open-request limits, automatic retries, and response-entity subscription
-   * timeout. Bound concurrency at the caller and consume or discard each returned entity promptly.
+   * Every request and the retry use `singleRequest`, with its connection pool, settings and
+   * instrumentation. The positive budget starts when recovery is selected. It bounds disposal of
+   * the replaced response and the wait for the response to the retry. It does not bound the wait
+   * for the first response or consumption of the returned response entity.
    *
    * @since 2.1.0
    */
+  @ApiMayChange
   def singleRequestWithExpectContinueRetry(
       retryOrigin: Uri,
       policy: ExpectContinuePolicy,

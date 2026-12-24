@@ -20,7 +20,7 @@ from a background with non-"streaming first" HTTP Clients.
 @@@
 
 @@@ note
-The default request-level API is implemented on top of a connection pool that is shared inside the actor system. A consequence of
+The request-level API is implemented on top of a connection pool that is shared inside the actor system. A consequence of
 using a pool is that long-running requests block a connection while running and starve other requests. Make sure not to use
 the request-level API for long-running requests like long-polling GET requests. Use the @ref[Connection-Level Client-Side API](connection-level.md)
 or an extra pool just for the long-running connection instead.
@@ -52,32 +52,25 @@ Use `singleRequestWithExpectContinueRetry` to create a reusable request function
 retry origin (scheme, host and effective port). This does not modify `singleRequest`, other
 request functions or connection-level flows.
 
-The function uses dedicated connections for eligible idempotent requests with a nonempty strict
-entity and exactly one modeled `Expect: 100-continue` field. It does not add that field. If the
-request's first attempt receives a final `417 Expectation Failed` before releasing the entity
-and the configured policy permits retrying, the function consumes the first response and can
-retry once on a fresh connection to the same origin without the Expect field. A request can
-veto the retry, for example if a request signature covers the Expect field.
+An idempotent request with a nonempty strict entity and exactly one modeled `Expect: 100-continue`
+field is eligible. The function does not add that field. If an eligible request receives a final
+`417 Expectation Failed` before its entity was released and the configured policy permits retrying,
+the function consumes that response and sends the request once more without the Expect field. A
+request can veto the retry, for example if a request signature covers the Expect field.
 
 Recovery is not used for other origins, streamed request entities, non-idempotent methods,
-or requests that supply their own Host or raw request target. They follow the usual
-`singleRequest` path. A request may also take that path when it uses another spelling of the
-same IPv6 address: the origin check compares the host values stored in the two URIs. When a
-retry is not selected, the original response is returned without consuming its entity. The
-positive retry budget bounds the wait for the first dedicated attempt's
-final response to become available, even if no retry is attempted. If a retry is selected, the
-remaining budget also covers disposal of the first response and the wait for the second attempt's
-final response to become available. The budget does not limit consumption of the response entity
-returned to the caller. If disposal or the second attempt fails, the request function fails
-instead of returning a partially consumed response or issuing another attempt. As with
-`singleRequest`, the caller must consume or discard the returned entity.
+or requests that supply their own Host or raw request target. It is also not used if the request
+uses another spelling of the same IPv6 address: the origin check compares the host values stored in
+the two URIs. When a retry is not selected, the original response is returned without consuming its
+entity.
 
-Dedicated attempts still use the effective client connection settings for the origin. They bypass
-the pool's `max-connections`, `max-open-requests`, `max-retries` and
-`response-entity-subscription-timeout`. Instrumentation attached to `singleRequest` or pooled
-request dispatch does not observe the dedicated attempts. Limit the number of concurrent requests
-at the caller and consume or discard each returned entity promptly. Requests delegated to
-`singleRequest` still use the usual pool settings and instrumentation.
+Every request and the retry use `singleRequest`, with its connection pool, settings and
+instrumentation. Pekko HTTP closes the connection of the rejected request, so the retry uses
+another one. The positive retry budget starts when a retry is selected. It covers disposal of the
+first response and the wait for the response to the retry. It limits neither the wait for the first
+response nor consumption of the response entity returned to the caller. If disposal or the retry
+fails, the request function fails instead of returning a partially consumed response or retrying
+again. As with `singleRequest`, the caller must consume or discard the returned entity.
 
 Scala
 :   @@snip [HttpClientExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/HttpClientExampleSpec.scala) { #expect-continue-retry-example }
@@ -106,7 +99,7 @@ if you don't care about the response entity.
 
 Read the @ref[Implications of the streaming nature of Request/Response Entities](../implications-of-streaming-http-entity.md) section for more details.
 
-For pooled responses, if the application doesn't subscribe to the response entity within
+If the application doesn't subscribe to the response entity within 
 `pekko.http.host-connection-pool.response-entity-subscription-timeout`, the stream will fail with a 
 `TimeoutException: Response entity was not subscribed after ...`.
 @@@
