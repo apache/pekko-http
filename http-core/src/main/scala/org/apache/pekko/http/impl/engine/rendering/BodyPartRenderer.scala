@@ -79,12 +79,9 @@ private[http] object BodyPartRenderer {
                 case IndefiniteLength(_, data) => bodyPartChunks(data)
               }
 
-            renderBoundary(r, boundary, suppressInitialCrLf = !firstBoundaryRendered)
-            firstBoundaryRendered = true
-
             val bodyPart = grab(in)
-            renderEntityContentType(r, bodyPart.entity)
-            renderHeaders(r, partHeaders(bodyPart, filenameEncoding), log)
+            renderPartHead(r, boundary, first = !firstBoundaryRendered, bodyPart, filenameEncoding, log)
+            firstBoundaryRendered = true
 
             push(out, completePartRendering(bodyPart.entity))
           }
@@ -111,23 +108,16 @@ private[http] object BodyPartRenderer {
 
     }
 
-  // Render a part's metadata without materializing its bytes. Ordered file ranges keep the metadata and the
-  // payload in a single stream so that they can share one file handle for the whole response.
-  def byteRangePartHeader(
-      boundary: String,
-      first: Boolean,
-      representation: HttpEntity,
-      range: ContentRange.Default,
-      log: LoggingAdapter): ByteString = {
+  // `partHead` and `closingBoundary` are for sources that supply the data of all parts themselves, for example to
+  // read them through one file handle. Such a source emits a head, the data of the part, the next head and so on.
+  def partHead(boundary: String, first: Boolean, part: Multipart.BodyPart, log: LoggingAdapter): ByteString = {
     val r = new ByteStringRendering(128)
-    renderBoundary(r, boundary, suppressInitialCrLf = first)
-    renderEntityContentType(r, representation)
-    renderHeaders(r, `Content-Range`(RangeUnits.Bytes, range) :: Nil, log)
+    renderPartHead(r, boundary, first, part, ExtendedFilename, log)
     r.get
   }
 
   def closingBoundary(boundary: String): ByteString = {
-    val r = new ByteStringRendering(boundary.length + 4)
+    val r = new ByteStringRendering(boundary.length + 6)
     renderFinalBoundary(r, boundary)
     r.get
   }
@@ -142,10 +132,8 @@ private[http] object BodyPartRenderer {
     if (parts.nonEmpty) {
       var first = true
       for (part <- parts) {
-        renderBoundary(r, boundary, suppressInitialCrLf = first)
+        renderPartHead(r, boundary, first, part, filenameEncoding, log)
         first = false
-        renderEntityContentType(r, part.entity)
-        renderHeaders(r, partHeaders(part, filenameEncoding), log)
         r ~~ part.entity.data
       }
     }
@@ -185,6 +173,13 @@ private[http] object BodyPartRenderer {
         }
       case header => header
     }
+
+  private def renderPartHead(r: Rendering, boundary: String, first: Boolean, part: Multipart.BodyPart,
+      filenameEncoding: FilenameEncoding, log: LoggingAdapter): Unit = {
+    renderBoundary(r, boundary, suppressInitialCrLf = first)
+    renderEntityContentType(r, part.entity)
+    renderHeaders(r, partHeaders(part, filenameEncoding), log)
+  }
 
   private def renderBoundary(r: Rendering, boundary: String, suppressInitialCrLf: Boolean): Unit = {
     if (!suppressInitialCrLf) r ~~ CrLf

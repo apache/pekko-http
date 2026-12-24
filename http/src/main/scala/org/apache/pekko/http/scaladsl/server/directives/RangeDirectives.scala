@@ -262,9 +262,9 @@ object RangeDirectives extends RangeDirectives {
               val range = rangeIter.next()
               position = range.first
               remaining = range.last - range.first + 1L
-              val header = BodyPartRenderer.byteRangePartHeader(boundary, first, representation, range, log)
+              val part = Multipart.ByteRanges.BodyPart(range, representation)
+              push(out, HttpEntity.Chunk(BodyPartRenderer.partHead(boundary, first, part, log)))
               first = false
-              push(out, HttpEntity.Chunk(header))
             } else {
               push(out, HttpEntity.Chunk(BodyPartRenderer.closingBoundary(boundary)))
               completeStage()

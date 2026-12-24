@@ -684,17 +684,20 @@ object Multipart {
         override def toString = s"ByteRanges($parts)"
       }
 
-    /** INTERNAL API */
-    // Internal hook so single-handle ranged sources still marshal through MultipartMarshallers
-    // and render through BodyPartRenderer.streamed using the marshaller-selected boundary.
+    /**
+     * INTERNAL API
+     *
+     * For sources that have to emit the bytes of all parts themselves, for example to read them through one file
+     * handle. The marshaller still negotiates the media type and selects the boundary. There is no stream of parts.
+     */
     @InternalApi
     private[http] def fromEntity(renderEntity: (String, LoggingAdapter) => MessageEntity): Multipart.ByteRanges =
       new Multipart.ByteRanges {
         def parts: Source[Multipart.ByteRanges.BodyPart, Any] =
-          throw new UnsupportedOperationException("Scoped ByteRanges must be rendered via toEntity")
+          throw new UnsupportedOperationException("These ByteRanges can only be rendered with toEntity")
         override def toEntity(boundary: String, log: LoggingAdapter): MessageEntity =
           renderEntity(boundary, log)
-        override def toString = "ByteRanges(<scoped>)"
+        override def toString = "ByteRanges(<entity>)"
       }
 
     /**

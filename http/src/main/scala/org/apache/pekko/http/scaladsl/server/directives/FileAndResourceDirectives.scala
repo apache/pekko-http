@@ -77,19 +77,10 @@ trait FileAndResourceDirectives {
         val lastModified = file.lastModified
         conditionalFor(length, lastModified) {
           if (length > 0) {
-            extractSettings { settings =>
-              val path = file.toPath
-              val entity = HttpEntity.Default(contentType, length, FileIO.fromPath(path))
-              if (settings.preserveRangeRequestOrder) {
-                (RangeDirectives.withFileRangeSupport(entity, path) &
-                CodingDirectives.withPrecompressedMediaTypeSupport) {
-                  complete(entity)
-                }
-              } else {
-                withRangeSupportAndPrecompressedMediaTypeSupport {
-                  complete(entity)
-                }
-              }
+            val path = file.toPath
+            val entity = HttpEntity.Default(contentType, length, FileIO.fromPath(path))
+            (RangeDirectives.withFileRangeSupport(entity, path) & CodingDirectives.withPrecompressedMediaTypeSupport) {
+              complete(entity)
             }
           } else complete(HttpEntity.Empty)
         }
