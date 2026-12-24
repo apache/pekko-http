@@ -349,18 +349,27 @@ private[http] object WebSocket {
 
       override def onPush(): Unit = {
         grab(outputIn) match {
-          case b: BypassEvent with MessagePart => emit(bypassOut, b, () => emit(messageOut, b, pullIn))
+          case b: BypassEvent with MessagePart => emit(bypassOut, b, () => emitMessage(b))
           case b: BypassEvent                  => emit(bypassOut, b, pullIn)
-          case m: MessagePart                  => emit(messageOut, m, pullIn)
+          case m: MessagePart                  => emitMessage(m)
         }
       }
 
-      val pullIn = () => tryPull(outputIn)
+      // Drop messages after the user handler cancelled its input, but go on reading to handle control frames.
+      private def emitMessage(part: MessagePart): Unit =
+        if (isClosed(messageOut)) pullIn() else emit(messageOut, part, pullIn)
+
+      val pullIn = () => if (!hasBeenPulled(outputIn)) tryPull(outputIn)
 
       setHandler(outputIn, this)
 
       setHandler(bypassOut, eagerTerminateOutput)
-      setHandler(messageOut, ignoreTerminateOutput)
+      setHandler(messageOut,
+        new OutHandler {
+          override def onPull(): Unit = ()
+          // a part that waits for demand here is never going to be delivered
+          override def onDownstreamFinish(cause: Throwable): Unit = pullIn()
+        })
 
       override def preStart(): Unit = tryPull(outputIn)
     }

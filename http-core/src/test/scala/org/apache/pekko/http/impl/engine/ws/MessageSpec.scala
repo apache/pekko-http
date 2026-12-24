@@ -1349,6 +1349,28 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           netIn.expectCancellation()
         }
       }
+      for (pendingMessage <- Seq(false, true))
+        s"handle control frames after the user handler cancelled its input${
+            if (pendingMessage) " with a message waiting for demand" else ""
+          }" in new ClientTestSetup {
+          def pushText(text: String): Unit = pushInput(frame(Opcode.Text, ByteString(text), fin = true, mask = false))
+          def expectPong(payload: ByteString): Unit = {
+            pushInput(frame(Opcode.Ping, payload, fin = true, mask = false))
+            expectMaskedFrameOnNetwork(Opcode.Pong, payload, fin = true)
+          }
+
+          if (pendingMessage) (1 to 5).foreach(i => pushText(s"unread $i")) else expectPong(ByteString("before"))
+          messageIn.cancel()
+          pushText("ignored 1")
+          pushText("ignored 2")
+          expectPong(ByteString("after"))
+
+          pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+          messageOut.sendComplete()
+          expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+          netIn.sendComplete()
+          netOut.expectComplete()
+        }
       "timeout if user handler closes and peer doesn't send a close frame" in new ServerTestSetup {
         override protected def closeTimeout: FiniteDuration = 100.millis.dilated
 
