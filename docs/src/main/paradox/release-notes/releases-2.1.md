@@ -275,3 +275,7 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   Before, it was rounded towards 1970, so `DateTime(-1L)` was `1970-01-01T00:00:00` and not `1969-12-31T23:59:59`.
   The same applies to the results of `plus` and `minus`. Timestamps from 1970 on are unchanged
   ([#2449](https://github.com/apache/pekko-http/issues/2449)).
+
+* The HTTP/1 server now rejects a request with `400 Bad Request` if any of its `Host` headers has a value that cannot
+  be parsed, as required by [RFC 9112 §3.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2). Before, such a
+  header was passed on as a `RawHeader` if the request also had a valid `Host` header or used HTTP/1.0.
