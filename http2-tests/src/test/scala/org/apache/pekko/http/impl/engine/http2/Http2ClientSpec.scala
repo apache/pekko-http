@@ -983,7 +983,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(6)))
           val response = user.expectResponse()
           network.sendDATA(1, endStream = true, ByteString.empty)
-          network.pollForWindowUpdates(10.millis)
+          // the first DATA frame always raises the connection-level window, and the ended stream gets no update
+          network.expectWindowUpdate()
           response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
           connectionShouldStillBeUsable()
         })
