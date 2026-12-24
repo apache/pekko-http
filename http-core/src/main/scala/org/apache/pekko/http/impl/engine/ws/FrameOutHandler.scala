@@ -96,9 +96,6 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
               if (serverSide) inheritedAttributes.get[FrameOutHandler.CompletionClose].map(_.frame)
               else inheritedAttributes.get[ClientCompletionClose].map(_.frame)
             push(out, frame.getOrElse(FrameEvent.closeFrame(Protocol.CloseCodes.Regular)))
-          case UserHandlerErredOut(_: FramePayloadLimitExceeded) =>
-            push(out, FrameEvent.closeFrame(Protocol.CloseCodes.TooBig))
-            completeStage()
           case UserHandlerErredOut(e) =>
             log.error(e, "Websocket handler failed with {}", e.getMessage)
             setHandler(in, new WaitingForPeerCloseFrame)
@@ -136,14 +133,6 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
       override def onUpstreamFinish(): Unit =
         fail(out, new IllegalStateException("Mustn't complete before user has completed"))
-
-      override def onUpstreamFailure(cause: Throwable): Unit = cause match {
-        case _: FramePayloadLimitExceeded =>
-          // The peer has already initiated the close; keep its pending reply.
-          becomeSendOutCloseFrameAndComplete(closeFrame)
-          absorbTermination()
-        case _ => super.onUpstreamFailure(cause)
-      }
     }
 
     /**

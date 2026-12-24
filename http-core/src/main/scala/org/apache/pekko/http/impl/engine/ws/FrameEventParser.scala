@@ -55,6 +55,7 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
 
   override def createLogic(attr: Attributes) = new ParsingLogic {
     private val maxPayloadLength = FrameEventParserStage.maxPayloadLength(attr)
+    private var closeReceived = false
 
     startWith(ReadFrameHeader)
 
@@ -88,14 +89,17 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
           if (maskBit) Some(reader.readIntBE())
           else None
 
-        if ((op & 0x8) != 0 && length > 125)
-          throw new ProtocolException(s"Control frame payload length $length exceeds 125 bytes")
-        if (length > maxPayloadLength) throw new FramePayloadLimitExceeded(length, maxPayloadLength)
+        val opcode = Opcode.forCode(op.toByte)
+        // The limit is for data frames. The FrameHandler rejects a control frame of more than 125 bytes as a protocol
+        // error, and discards all that the peer sends after its Close.
+        if (opcode == Opcode.Close) closeReceived = true
+        else if (length > maxPayloadLength && !opcode.isControl && !closeReceived)
+          throw new FramePayloadLimitExceeded(length, maxPayloadLength)
 
         def isFlagSet(mask: Int): Boolean = (flags & mask) != 0
         val header =
           FrameHeader(
-            Opcode.forCode(op.toByte),
+            opcode,
             mask,
             length,
             fin = isFlagSet(FIN_MASK),

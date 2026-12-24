@@ -219,19 +219,13 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
         val stack = WebSocket.framing(limit)
           .atop(WebSocket.stack(serverSide = true, settings, system.log))
           .join(Flow[Message])
-        val frames = Source.single(pingBytes)
+        val closeFrame = Source.single(pingBytes)
           .concat(Source.maybe[ByteString])
           .via(stack)
           .via(FrameEventParser)
-          .runWith(Sink.seq)
+          .runWith(Sink.head)
           .futureValue
-        frames.size shouldBe 1
-        frames.head match {
-          case FrameStart(header, data) =>
-            header.opcode shouldBe Protocol.Opcode.Close
-            FrameEventParser.parseCloseCode(data) shouldBe Some((Protocol.CloseCodes.ProtocolError, ""))
-          case other => fail(s"Expected Close FrameStart, got $other")
-        }
+        closeCode(closeFrame) shouldBe Some((Protocol.CloseCodes.ProtocolError, ""))
       }
     }
 
@@ -268,39 +262,39 @@ class WebSocketFramePayloadLimitSpec extends PekkoSpecWithMaterializer() with In
       }
     }
 
-    "preserve a peer close reply when an oversized frame arrives on the wire after peer close" in {
-      val peerCloseBytes = renderFrames(
-        FrameEvent.closeFrame(Protocol.CloseCodes.GoingAway, "peer leaving", mask = Some(0)))
-      val oversizedFrameBytes = renderFrames(
-        FrameEvent.fullFrame(Protocol.Opcode.Binary, Some(0), ByteString("a" * (receiverLimit.toInt + 1)), fin = true))
-      val peerCloseObserved = Promise[Done]()
-      val handler = Flow.fromSinkAndSource(
-        Sink.ignore.mapMaterializedValue { done =>
-          val _ = peerCloseObserved.completeWith(done)
-          pekko.NotUsed
-        },
-        Source.maybe[Message])
-      val settings = ServerSettings(system).websocketSettings.withMaxInboundFramePayloadLength(receiverLimit)
-      val stack = WebSocket.framing(receiverLimit)
-        .atop(WebSocket.stack(serverSide = true, settings, system.log))
-        .join(handler)
-      val (netIn, framesFuture) = TestSource[ByteString]()
-        .via(stack)
-        .via(FrameEventParser)
-        .toMat(Sink.seq)(Keep.both)
-        .run()
-      netIn.sendNext(peerCloseBytes)
-      peerCloseObserved.future.futureValue shouldBe Done
-      netIn.sendNext(oversizedFrameBytes)
-      val frames = framesFuture.futureValue
-      frames.size shouldBe 1
-      frames.head match {
-        case FrameStart(header, data) =>
-          header.opcode shouldBe Protocol.Opcode.Close
-          FrameEventParser.parseCloseCode(data) shouldBe Some((Protocol.CloseCodes.GoingAway, "peer leaving"))
-        case other => fail(s"Expected Close FrameStart, got $other")
+    for ((frameType, opcode) <- Seq("data" -> Protocol.Opcode.Binary, "control" -> Protocol.Opcode.Ping))
+      s"ignore an oversized $frameType frame that the peer sends after its close" in {
+        val peerClose = FrameEvent.closeFrame(Protocol.CloseCodes.GoingAway, "peer leaving", mask = Some(0))
+        val oversized =
+          FrameEvent.fullFrame(opcode, Some(0), ByteString("a" * (receiverLimit.toInt + 1)), fin = true)
+        val settings = ServerSettings(system).websocketSettings.withMaxInboundFramePayloadLength(receiverLimit)
+        val ((netIn, (received, messageOut)), netOut) = TestSource[ByteString]()
+          .viaMat(WebSocket.framing(receiverLimit)
+            .atop(WebSocket.stack(serverSide = true, settings, system.log))
+            .joinMat(Flow.fromSinkAndSourceMat(Sink.ignore, TestSource[Message]())(Keep.both))(Keep.right))(Keep.both)
+          .via(FrameEventParser)
+          .toMat(TestSink[FrameEvent]())(Keep.both)
+          .run()
+
+        netOut.request(3)
+        netIn.sendNext(renderFrames(peerClose))
+        received.futureValue shouldBe Done
+        netIn.sendNext(renderFrames(oversized))
+
+        // the handler can still finish what it has to send, and the close is answered then
+        messageOut.sendNext(BinaryMessage(ByteString("last")))
+        netOut.expectNext().data shouldBe ByteString("last")
+        messageOut.sendComplete()
+        closeCode(netOut.expectNext()) shouldBe Some((Protocol.CloseCodes.GoingAway, "peer leaving"))
+        netOut.expectComplete()
       }
-    }
+  }
+
+  private def closeCode(event: FrameEvent): Option[(Int, String)] = event match {
+    case FrameStart(header, data) =>
+      header.opcode shouldBe Protocol.Opcode.Close
+      FrameEventParser.parseCloseCode(data)
+    case other => fail(s"Expected Close FrameStart, got $other")
   }
 
   private def renderFrames(frames: FrameStart*): ByteString =

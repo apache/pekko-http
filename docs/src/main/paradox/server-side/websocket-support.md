@@ -19,11 +19,11 @@ This guide describes the [HTTP/1.1 opening handshake](https://www.rfc-editor.org
 ## Incoming frame payload limit
 
 Set `pekko.http.server.websocket.max-inbound-frame-payload-length` to limit the payload of each
-frame received by the server. It defaults to `infinite`; a finite value must be at least 125 bytes.
+data frame received by the server. It defaults to `infinite`; a finite value must be at least 125 bytes.
 The limit counts payload bytes before decompression and excludes the frame header and masking key.
 It is independent of the server's decompressed message limit, `websocket.compression.max-allocation`,
 and does not change how the server sends frames.
-Pekko HTTP closes the WebSocket if the configured limit is exceeded.
+Pekko HTTP closes the WebSocket with status 1009 (message too big) if the configured limit is exceeded.
 
 ## Model
 
