@@ -32,6 +32,7 @@ trait Decoder {
    * Decodes a message explicitly with this decoder. Built-in decoders remove only a matching
    * outermost content coding from a request or response. If it does not match, the message is unchanged.
    * Decoding removes any explicit Content-Length header because it describes the encoded entity.
+   * Responses whose status code forbids an entity are returned unchanged, including their Content-Encoding headers.
    */
   def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeLegacyMessage(this, message)
@@ -65,8 +66,15 @@ object Decoder {
 
   private val isContentLengthHeader: HttpHeader => Boolean = _.is(`Content-Length`.lowercaseName)
 
+  // When the status forbids content there is nothing to decode. Preserve Content-Encoding because
+  // it can describe the cached representation in a 304 response (RFC 9110 §§8.4 and 15.4.5).
+  private val allowsDecoding: HttpMessage => Boolean = {
+    case response: HttpResponse => response.status.allowsEntity
+    case _                      => true
+  }
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
-    if (message.headers.exists(Encoder.isContentEncodingHeader))
+    if (message.headers.exists(Encoder.isContentEncodingHeader) && allowsDecoding(message))
       message
         .transformEntityDataBytes(decoder.decoderFlow)
         .withHeaders(message.headers.filterNot(h => Encoder.isContentEncodingHeader(h) || isContentLengthHeader(h)))
@@ -87,7 +95,7 @@ object Decoder {
     val headers = message.headers
     // List-valued fields preserve their order across field lines (RFC 9110 sections 5.3 and 8.4).
     val index = headers.lastIndexWhere(Encoder.isContentEncodingHeader)
-    if (index < 0) message.self
+    if (index < 0 || !allowsDecoding(message)) message.self
     else {
       val encodings: Seq[HttpEncoding] = headers(index) match {
         case ce: `Content-Encoding` => ce.encodings
