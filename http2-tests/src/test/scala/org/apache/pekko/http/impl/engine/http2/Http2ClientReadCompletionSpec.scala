@@ -889,6 +889,163 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       expectBodyAndTrailer(response)
     }
 
+    "let an accepted response outlast the completion timeout on a direct connection" in assertAllStagesStopped {
+      val client = new Setup
+      val id = client.sendRequest("/slow")
+      client.peer.sendNext(retire(id))
+      client.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = client.responses.expectNext().entity.dataBytes.runWith(TestSink[ByteString]())
+      body.request(2)
+      client.peer.sendNext(DataFrame(id, endStream = false, ByteString("first")))
+      body.expectNext(ByteString("first"))
+      client.wire.expectNext() shouldBe a[WindowUpdateFrame]
+
+      advanceTime(drainTimeout * 2)
+
+      client.peer.sendNext(DataFrame(id, endStream = true, ByteString("last")))
+      body.expectNext(ByteString("last"))
+      body.expectComplete()
+      client.responses.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.requests.expectCancellation()
+    }
+
+    "let an accepted response outlast the completion timeout on a managed connection" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+
+      responses.request(2)
+      requests.sendNext(request("/slow"))
+      val first = connections.expectMsgType[Transport]
+      val id = first.startForRequest("/slow")
+      first.peer.sendNext(retire(id))
+      first.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = responses.expectNext().entity.dataBytes.runWith(TestSink[ByteString]())
+      body.request(2)
+      first.peer.sendNext(DataFrame(id, endStream = false, ByteString("first")))
+      body.expectNext(ByteString("first"))
+      first.wire.expectNext() shouldBe a[WindowUpdateFrame]
+      requests.sendNext(request("/fresh"))
+
+      advanceTime(drainTimeout * 2)
+
+      first.peer.sendNext(DataFrame(id, endStream = true, ByteString("last")))
+      body.expectNext(ByteString("last"))
+      body.expectComplete()
+      expectReciprocalGoAwayBeforeClose(first.wire)
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      second.wire.expectComplete()
+    }
+
+    "bound an unread response body by the completion timeout from the end of the last accepted response" in
+    assertAllStagesStopped {
+      val client = new Setup(oneByteEntityChunks = true)
+      val id = client.sendRequest("/unread")
+      client.peer.sendNext(retire(id))
+      client.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val response = client.responses.expectNext()
+
+      advanceTime(drainTimeout * 2)
+
+      client.peer.sendNext(DataFrame(id, endStream = true, ByteString("body")))
+      client.responses.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      val chunks = readFirstRetainedByte(response)
+      advanceToDrainDeadline()
+      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      client.requests.expectCancellation()
+    }
+
+    "bound an unfinished upload by the completion timeout from the end of the last accepted response" in
+    assertAllStagesStopped {
+      val client = new Setup
+      val upload = TestPublisher.probe[HttpEntity.ChunkStreamPart]()
+      val uploadId = client.sendRequest(
+        request("/upload").withMethod(HttpMethods.POST).withEntity(
+          HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))),
+        endStream = false)
+      val slowId = client.sendRequest("/slow")
+      client.peer.sendNext(retire(slowId))
+      client.peer.sendNext(headers(uploadId, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+
+      // The response of the sibling is still to come, so the upload can continue as well.
+      advanceTime(drainTimeout * 2)
+      upload.sendNext(HttpEntity.Chunk(ByteString("part")))
+      client.wire.expectNext() shouldBe DataFrame(uploadId, endStream = false, ByteString("part"))
+
+      client.peer.sendNext(headers(slowId, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+      client.responses.expectComplete()
+      advanceToDrainDeadline()
+      upload.expectCancellation()
+      client.wire.expectComplete()
+      client.peer.expectCancellation()
+      client.requests.expectCancellation()
+    }
+
+    "bound a blocked upload when the application cancels the last response that is still arriving" in
+    assertAllStagesStopped {
+      val client = new Setup
+      val window = List(Setting(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 2 * Http2Protocol.InitialWindowSize))
+      client.peer.sendNext(SettingsFrame(window))
+      client.wire.expectNext() shouldBe SettingsAckFrame(window)
+      // The connection window runs out before the upload does. The writer then waits for the peer and never
+      // reports that it has flushed all data.
+      val payload = ByteString(Array.fill(Http2Protocol.InitialWindowSize + 1)('u'.toByte))
+      val uploadId = client.sendRequest(
+        request("/blocked").withMethod(HttpMethods.POST).withEntity(
+          HttpEntity(ContentTypes.`application/octet-stream`, payload)),
+        endStream = false)
+      var sent = 0
+      while (sent < Http2Protocol.InitialWindowSize)
+        sent += client.wire.expectNext().asInstanceOf[DataFrame].payload.size
+
+      val slowId = client.sendRequest("/slow")
+      client.peer.sendNext(retire(slowId))
+      client.peer.sendNext(headers(uploadId, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+      client.peer.sendNext(headers(slowId, endStream = false, ":status" -> "200"))
+      client.responses.expectNext().entity.dataBytes.runWith(TestSink[ByteString]()).cancel()
+      client.wire.expectNext() shouldBe FrameEvent.RstStreamFrame(slowId, Http2Protocol.ErrorCode.CANCEL)
+
+      client.responses.expectComplete()
+      advanceToDrainDeadline()
+      client.wire.expectComplete()
+      client.peer.expectCancellation()
+      client.requests.expectCancellation()
+    }
+
+    "bound a response that is still arriving by the completion timeout once the managed client is closed" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+
+      responses.request(2)
+      requests.sendNext(request("/endless"))
+      val first = connections.expectMsgType[Transport]
+      val id = first.startForRequest("/endless")
+      first.peer.sendNext(retire(id))
+      first.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = responses.expectNext().entity.dataBytes.runWith(Sink.ignore)
+      requests.sendComplete()
+
+      // The deadline starts when the connection sees the end of the requests, which cannot be observed from here.
+      connections.awaitAssert {
+        advanceTime(drainTimeout)
+        body.value.map(_.isFailure) shouldBe Some(true)
+      }
+      responses.expectComplete()
+      first.wire.expectComplete()
+      first.peer.expectCancellation()
+    }
+
     "ignore the reserved highest bit in GOAWAY last-stream-id" in assertAllStagesStopped {
       val connections = TestProbe()
       val (requests, responses) = TestSource[HttpRequest]()

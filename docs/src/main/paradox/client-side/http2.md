@@ -132,12 +132,18 @@ The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams th
 or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
 See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
 
-After the old connection's response side drains, the managed client can send new requests on a replacement
-connection, even while an upload on a stream within that bound finishes on the old connection. It does not replay requests
-already dispatched on the old one: a request left without a response receives the usual
-`502 Bad Gateway`. You can still consume a fully received response body after the old connection closes,
-until the drain deadline: the client's `completion-timeout`, counted from the first graceful `GOAWAY` (not from
-the close), unless an earlier connection completion deadline applies. A body that is still being read then fails.
+Responses on streams within that bound can take as long as they need. The `GOAWAY` itself does not start a deadline,
+so it does not cut off a long download or a gRPC server stream. The connection's `idle-timeout` still applies. Once
+all of these responses have been received completely, the client's `completion-timeout` bounds what is left on the old
+connection: response bodies that have not been read yet, even after the connection has closed, and uploads that are
+still in progress. Whatever is not finished when it expires fails. Completing the request source starts
+`completion-timeout` right away, as it does without a `GOAWAY`.
+
+The managed client sends new requests on a replacement connection after it has received these responses, even while an
+upload on a stream within that bound finishes on the old connection. Until then new requests are backpressured, so a
+long response also delays the requests that follow it. The managed client does not replay requests already dispatched
+on the old connection: a request left without a response receives the usual `502 Bad Gateway` after the accepted
+responses have been received.
 
 On a stream at or below the peer's `Last-Stream-ID`, a complete response does not by itself stop an ongoing upload.
 The server can follow the response with `RST_STREAM(NO_ERROR)` to stop the upload without invalidating

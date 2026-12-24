@@ -184,6 +184,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called when all streams in StreamHandling buffers are closed and the stage is completing. */
   def onAllStreamsClosed(): Unit
 
+  /** Called when a stream of a connection that the peer is retiring is closed while other streams are still active. */
+  def onRetiringStreamClosed(): Unit = ()
+
   private def streamFor(streamId: Int): StreamState =
     streamStates.getOrNull(streamId) match {
       case null =>
@@ -437,6 +440,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
+    else if (isPeerRetiring) onRetiringStreamClosed()
     tryPullSubStreams()
   }
 

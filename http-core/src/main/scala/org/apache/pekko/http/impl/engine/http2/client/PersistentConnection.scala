@@ -364,7 +364,8 @@ private[http2] object PersistentConnection {
             setHandler(requestIn,
               new InHandler {
                 override def onPush(): Unit = () // keep at most one next request in the inlet slot for reconnection
-                override def onUpstreamFinish(): Unit = ()
+                // Closing the client bounds the old connection by `completion-timeout`, as without a retirement.
+                override def onUpstreamFinish(): Unit = if (!requestOut.isClosed) requestOut.complete()
                 override def onUpstreamFailure(ex: Throwable): Unit = {
                   responseIn.cancel()
                   failStage(ex)

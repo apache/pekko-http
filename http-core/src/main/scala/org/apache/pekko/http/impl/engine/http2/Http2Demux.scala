@@ -639,7 +639,6 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
               // Keep error GOAWAY handling unchanged; this path only retires graceful connections.
               case GoAwayFrame(lastStreamId, ErrorCode.NO_ERROR, _) if !isServer =>
                 val firstGoAway = !isPeerRetiring
-                if (firstGoAway) scheduleForcedCloseIfEarlier(completionTimeout)
                 val boundary = if (firstGoAway) lastStreamId else math.min(peerLastStreamId, lastStreamId)
                 peerLastStreamId = boundary
                 setKeepGoing(true)
@@ -666,7 +665,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 debug(s"Got unhandled event $e")
               // ignore unknown frames
             }
-            if (isPeerRetiring) completeIfDone()
+            // The drain only advances once every accepted response has ended, so skip the check for all other frames.
+            if (isPeerRetiring && clientResponsesFinished) completeIfDone()
             closeOnConnectionError()
             pullFrameIn()
           }
@@ -775,6 +775,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       // -----------------------------------------------------------------
       override def onAllStreamsClosed(): Unit = completeIfDone()
+      override def onRetiringStreamClosed(): Unit = if (!clientReadClosed) completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
       private def beginClientReadDrain(): Unit = if (!clientReadClosed) {
@@ -826,6 +827,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private val checkPeerDrain = getAsyncCallback[Unit] { _ =>
         peerDrainCheckPending = false
         if (!clientReadClosed && clientResponsesFinished) {
+          // The server decides how long the responses it accepted take, so there is no deadline before this point.
+          // What is left depends on the application or on the peer's flow control: responses that wait for demand,
+          // entities that are not read yet and unfinished uploads.
+          scheduleForcedCloseIfEarlier(completionTimeout)
           finishClientResponses()
           // Finish the writer without canceling the transport's read side while a retained
           // response entity still needs this stage. Actual read EOF may arrive during this drain.
