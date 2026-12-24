@@ -1304,6 +1304,27 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         expectProtocolErrorOnNetwork()
         netOut.expectComplete()
       }
+      for (opcode <- Seq(Opcode.Ping, Opcode.Pong, Opcode.Close))
+        s"after peer closes connection in the middle of a $opcode frame between messages" in new ServerTestSetup {
+          val mask = Random.nextInt()
+          pushInput(frameHeader(opcode, 5, fin = true, mask = Some(mask)) ++ maskedBytes(ByteString("pi"), mask)._1)
+          netIn.sendComplete()
+          expectError(messageIn) shouldBe a[ProtocolException]
+
+          expectProtocolErrorOnNetwork()
+          netOut.expectComplete()
+        }
+      "without a second close frame if server closes connection in the middle of a frame after both close frames (client)" in
+      new ClientTestSetup {
+        messageOut.sendComplete()
+        expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+        pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+        expectComplete(messageIn)
+
+        pushInput(frameHeader(Opcode.Text, 5, fin = true).take(1))
+        netIn.sendComplete()
+        netOut.expectComplete()
+      }
       "after server closes connection in the middle of a fragmented message (client)" in new ClientTestSetup {
         pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = false))
         val text = TestSubscriber.probe[String]()

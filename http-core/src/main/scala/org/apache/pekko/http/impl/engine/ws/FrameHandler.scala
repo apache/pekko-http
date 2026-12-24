@@ -145,8 +145,10 @@ private[http] object FrameHandler {
           override def handleFrameStart(start: FrameStart): Unit =
             throw new IllegalStateException("Expected FrameData")
 
-          // the control frame may be in the middle of a message
-          override def onUpstreamFinish(): Unit = nextHandler.onUpstreamFinish()
+          // This handler is only active until the last part of the control frame has been received.
+          override def onUpstreamFinish(): Unit =
+            failStage(
+              new ProtocolException("Truncated frame, peer closed connection in the middle of a control frame."))
         }
 
         private trait FrameHandler extends InHandler {

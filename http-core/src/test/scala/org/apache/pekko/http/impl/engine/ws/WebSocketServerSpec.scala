@@ -1363,7 +1363,8 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         Source(List[FrameEventOrError](incompleteInboundFrame))
           .via(inflaterFlow(tracking))
           .runWith(Sink.ignore)
-          .futureValue
+          .failed
+          .futureValue shouldBe a[ProtocolException]
         Source(List[FrameEvent](incompleteOutboundMessage))
           .via(deflaterFlow(tracking))
           .runWith(Sink.ignore)
@@ -1481,6 +1482,37 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+
+      for (fin <- Seq(true, false))
+        s"fail when the connection is closed in the middle of the first compressed frame of a message (fin=$fin)" in
+        Utils.assertAllStagesStopped {
+          new TestSetup {
+            sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
+
+            val request = expectRequest()
+            val upgrade = request.attribute(webSocketUpgrade)
+            val response = upgrade.get.handleMessages(Flow[Message])
+            responses.sendNext(response)
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+              |Upgrade: websocket
+              |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+              |Sec-WebSocket-Extensions: permessage-deflate
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: upgrade
+              |
+              |""")
+
+            val mask = 0x01020304
+            send(WSTestUtils.frameHeader(Protocol.Opcode.Text, CompressedHello.length, fin = fin, mask = Some(mask),
+              rsv1 = true) ++ WSTestUtils.maskedBytes(CompressedHello.take(3), mask)._1)
+            closeNetworkInput()
+            expectWSCloseFrame(Protocol.CloseCodes.ProtocolError)
+            expectNetworkClose()
+          }
+        }
 
       "fail non-continuation frames during fragmented compressed messages with a protocol error" in
       Utils.assertAllStagesStopped {

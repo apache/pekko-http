@@ -167,6 +167,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
         grab(in)
         pull(in)
       }
+
+      // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
+      override protected def onProtocolException(): Unit = completeStage()
     }
 
     /** If upstream has already failed we just wait to be able to deliver our close frame and complete */
