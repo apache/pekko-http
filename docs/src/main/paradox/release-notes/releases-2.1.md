@@ -67,6 +67,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
   the stream counted towards the server's limit of concurrent streams until the connection closed.
 
+* The HTTP/2 server now closes a connection gracefully when the client sends a `GOAWAY` frame: it sends its own
+  `GOAWAY`, refuses streams that the client opens afterwards, and closes the connection once the requests in flight
+  have completed. Before, the frame was ignored and new streams were still served. See the
+  @ref[HTTP/2 server documentation](../server-side/http2.md)
+  ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
+
 * The HTTP/1 client now reads the content of a non-2xx response to a `CONNECT` request as its `Content-Length` or
   `Transfer-Encoding` says, and delivers it as the entity of that response. Before, every response to `CONNECT` was
   taken to end after its header section. A 2xx response still does
