@@ -45,6 +45,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
   private var contextForCurrentResponse: Option[ResponseContext] = None
   private var statusCode: StatusCode = StatusCodes.OK
   private var pendingResetContentResponse: Option[ResponseStart] = None
+  private var expectationRejected = false
 
   final override val isResponseParser = true
 
@@ -83,6 +84,11 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
         cursor = parseStatus(input, cursor + 1)
         parseHeaderLines(input, cursor)
       } else onBadProtocol(input.drop(cursor))
+    } else if (expectationRejected) {
+      // The head of the request has announced an entity that was withheld. The server can take whatever follows on this
+      // connection for that entity (RFC 9110 section 10.1.1), so do not ask for another request.
+      setCompletionHandling(CompletionOk)
+      terminate()
     } else {
       emit(NeedNextRequestMethod)
       continue(input, offset)(startNewMessage)
@@ -182,6 +188,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
             closeAfterResponseCompletion
           case Some(trigger) =>
             trigger.tryFailure(OneHundredContinueError)
+            expectationRejected = true
             true
         }
       val start = ResponseStart(statusCode, protocol, attributes, headers, createEntity, close)

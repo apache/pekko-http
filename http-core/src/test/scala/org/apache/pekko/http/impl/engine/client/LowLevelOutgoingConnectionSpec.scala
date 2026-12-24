@@ -1407,6 +1407,38 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         netInSub.sendComplete()
         responses.expectComplete()
       }
+
+      for (explanation <- Seq("", "sorry"))
+        s"not send another request after an error response with ${explanation.length} bytes" in new TestSetup {
+          requestsSub.sendNext(HttpRequest(PUT, "/first", headers = List(Expect.`100-continue`), entity = "ABCDEF"))
+          // The server can take the start of this request for the entity that the first one has announced.
+          requestsSub.sendNext(HttpRequest(uri = "/second"))
+          expectWireData(
+            """PUT /first HTTP/1.1
+              |Expect: 100-continue
+              |Host: example.com
+              |User-Agent: pekko-http/test
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 6
+              |
+              |""")
+          netOutSub.request(2)
+
+          sendWireData(
+            s"""HTTP/1.1 417 Expectation Failed
+               |Content-Length: ${explanation.length}
+               |
+               |""")
+          val response = expectResponse()
+          response.status shouldEqual StatusCodes.ExpectationFailed
+          val received = response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _)
+          if (explanation.nonEmpty) sendWireData(explanation)
+          received.awaitResult(3.seconds.dilated).utf8String shouldEqual explanation
+
+          netOut.expectComplete()
+          netInSub.expectCancellation()
+          responses.expectComplete()
+        }
     }
 
     "ignore interim 1xx responses" in new TestSetup {
