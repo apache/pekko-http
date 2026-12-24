@@ -127,6 +127,14 @@ private[pool] object SlotState {
       case h                     => h.is("connection") && h.value.split(',').exists(_.trim.equalsIgnoreCase("close"))
     }
 
+  /**
+   * Whether the connection layer closes the connection after this response, because a request with
+   * `Expect: 100-continue` was rejected and its entity may never have been sent. This has to match the condition in
+   * `HttpResponseParser`. The pool must not reuse such a connection before it has seen it close.
+   */
+  private def closesAfterRejectedExpectation(request: HttpRequest, response: HttpResponse): Boolean =
+    !response.status.isSuccess && request.headers.contains(headers.Expect.`100-continue`)
+
   sealed private[pool] /* to avoid warnings */ abstract class ConnectedState extends SlotState {
     def isConnected: Boolean = true
 
@@ -375,7 +383,7 @@ private[pool] object SlotState {
         if (serverRejectsRequestEntity(ongoingResponse) || ctx.isConnectionClosed) ToBeClosed
         else WaitingForEndOfRequestEntity
       } else if (ctx.willCloseAfter(ongoingResponse) || requestClosesConnection(ongoingRequest.request) ||
-        ctx.isConnectionClosed)
+        closesAfterRejectedExpectation(ongoingRequest.request, ongoingResponse) || ctx.isConnectionClosed)
         ToBeClosed // when would ctx.isConnectionClose be true? what that mean that the connection has already failed before? do we need that state at all?
       else
         idle(ctx)
