@@ -67,7 +67,7 @@ abstract class FormFieldDirectives extends FileUploadDirectives {
   def formFieldList[T](t: Unmarshaller[String, T], name: String, inner: JFunction[java.util.List[T], Route]): Route = {
     import t.asScala
     RouteAdapter(
-      D.formField(name.as[T].optional) { values =>
+      D.formField(name.as[T].repeated) { values =>
         inner.apply(values.toSeq.asJava).delegate
       })
   }
