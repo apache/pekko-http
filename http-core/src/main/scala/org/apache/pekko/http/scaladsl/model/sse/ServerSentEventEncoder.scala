@@ -17,10 +17,10 @@
 
 package org.apache.pekko.http.scaladsl.model.sse
 
-import java.nio.charset.StandardCharsets.UTF_8
 import java.util.Objects
 
 import org.apache.pekko.annotation.InternalApi
+import org.apache.pekko.http.impl.util.ByteStringOutputStream
 import org.apache.pekko.http.javadsl.model.sse.{ ServerSentEvent => JavaServerSentEvent }
 import org.apache.pekko.util.ByteString
 
@@ -43,39 +43,26 @@ object ServerSentEventEncoder {
 /** INTERNAL API */
 @InternalApi
 private[http] object ServerSentEventCommentEncoding {
-  private val emptyCommentLines = ByteString(":\n")
-  private val emptyCommentRecord = ByteString(":\n\n")
+  // A comment is a field line with an empty name.
+  private val CommentField = new ServerSentEvent.Field(":")
 
   def encodeComment(comment: String): ByteString = {
     Objects.requireNonNull(comment, "comment must not be null")
-    if (comment.isEmpty) emptyCommentRecord else commentBytes(comment, endOfRecord = true)
+    commentBytes(comment, endOfRecord = true)
   }
 
   def encode(event: JavaServerSentEvent, comment: String): ByteString = {
     Objects.requireNonNull(event, "event must not be null")
     Objects.requireNonNull(comment, "comment must not be null")
-    val prefix = if (comment.isEmpty) emptyCommentLines else commentBytes(comment, endOfRecord = false)
     // Compose each independently owned ByteString without flattening the already encoded event.
-    prefix ++ event.encode()
+    commentBytes(comment, endOfRecord = false) ++ event.encode()
   }
 
   private def commentBytes(comment: String, endOfRecord: Boolean): ByteString = {
-    val sizeHint = math.min(comment.length.toLong + (if (endOfRecord) 3 else 2), Int.MaxValue.toLong)
-    val builder = new java.lang.StringBuilder(sizeHint.toInt)
-    // CRLF is one line ending. Prefix every comment line, including a trailing empty one.
-    var start = 0
-    var i = 0
-    while (i < comment.length) {
-      val ch = comment.charAt(i)
-      if (ch == '\r' || ch == '\n') {
-        builder.append(':').append(comment, start, i).append('\n')
-        if (ch == '\r' && i + 1 < comment.length && comment.charAt(i + 1) == '\n') i += 1
-        start = i + 1
-      }
-      i += 1
-    }
-    builder.append(':').append(comment, start, comment.length).append('\n')
-    if (endOfRecord) builder.append('\n')
-    ByteString(builder.toString, UTF_8)
+    val sizeHint = math.min(comment.length.toLong + 3, Int.MaxValue.toLong)
+    val out = new ByteStringOutputStream(sizeHint.toInt)
+    CommentField.writeLines(out, comment)
+    if (endOfRecord) out.write('\n')
+    out.takeByteString()
   }
 }

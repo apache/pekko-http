@@ -61,13 +61,33 @@ object ServerSentEvent {
   def apply(data: String, retry: Int): ServerSentEvent =
     new ServerSentEvent(data, retry = Some(retry))
 
-  private final class Field(name: String) {
+  private[sse] final class Field(name: String) {
     private val prefix = name.getBytes(UTF_8)
 
-    def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
+    private def write(out: ByteStringOutputStream, bytes: Array[Byte], start: Int, end: Int): Unit = {
       out.write(prefix)
       out.write(bytes, start, end - start)
       out.write('\n')
+    }
+
+    /** Writes one field line for each line of the value, including a trailing empty one. */
+    def writeLines(out: ByteStringOutputStream, value: String): Unit = {
+      // In UTF-8 the ASCII field delimiters cannot occur inside a multibyte character.
+      // Encode the complete value once and reuse its slices without allocating a String per line.
+      val bytes = value.getBytes(UTF_8)
+      var start = 0
+      var i = 0
+      while (i < bytes.length) {
+        val b = bytes(i)
+        // A receiver ends a line at CR LF, LF or CR, so each of them starts a new field line.
+        if (b == '\n' || b == '\r') {
+          write(out, bytes, start, i)
+          if (b == '\r' && i + 1 < bytes.length && bytes(i + 1) == '\n') i += 1
+          start = i + 1
+        }
+        i += 1
+      }
+      write(out, bytes, start, bytes.length)
     }
 
     def write(out: ByteStringOutputStream, value: String): Unit = {
@@ -123,26 +143,7 @@ final case class ServerSentEvent(
         8L + data.length + fieldFraming + eventType.fold(0)(_.length) + id.fold(0)(_.length) + retry.fold(0)(_ => 17)
       val out = new ByteStringOutputStream(math.min(sizeHint, Int.MaxValue.toLong).toInt)
 
-      // In UTF-8 the ASCII field delimiters cannot occur inside a multibyte character.
-      // Encode the complete data once and reuse its slices without allocating a String per line.
-      val bytes = data.getBytes(UTF_8)
-      var start = 0
-      var i = 0
-      while (i < bytes.length) {
-        val b = bytes(i)
-        // A receiver ends a line at CR LF, LF or CR, so each of them starts a new data line.
-        if (b == '\n' || b == '\r') {
-          DataField.write(out, bytes, start, i)
-          start = i + 1
-          if (b == '\r' && i + 1 < bytes.length && bytes(i + 1) == '\n') {
-            i += 1
-            start = i + 1
-          }
-        }
-        i += 1
-      }
-      DataField.write(out, bytes, start, bytes.length)
-
+      DataField.writeLines(out, data)
       if (eventType.isDefined && eventType.get.nonEmpty) EventField.write(out, eventType.get)
       if (id.isDefined) IdField.write(out, id.get)
       if (retry.isDefined) RetryField.write(out, retry.get.toString)
