@@ -26,8 +26,6 @@ import org.apache.pekko.util.Helpers;
  */
 public abstract class ModeledCustomHeaderFactory<H extends ModeledCustomHeader> {
 
-  private final Class<?> modeledType = resolveModeledType(getClass());
-
   private static Class<?> resolveModeledType(Class<?> current) {
     while (current != null && current != ModeledCustomHeaderFactory.class) {
       final Type genericSuper = current.getGenericSuperclass();
@@ -93,9 +91,13 @@ public abstract class ModeledCustomHeaderFactory<H extends ModeledCustomHeader> 
     final Optional<HttpHeader> header = message.getHeader(lowercaseName());
     if (!header.isPresent()) return Optional.empty();
     final HttpHeader found = header.get();
-    // Already modeled as this factory's concrete type: return the instance without reparsing.
-    if (modeledType != null && modeledType.isInstance(found)) {
-      return Optional.of((H) found);
+    // Already modeled as this factory's concrete type: return the instance without reparsing. The
+    // type is resolved only here, so raw fields and factories that never call this are unaffected.
+    if (found instanceof ModeledCustomHeader) {
+      final Class<?> modeledType = resolveModeledType(getClass());
+      if (modeledType != null && modeledType.isInstance(found)) {
+        return Optional.of((H) found);
+      }
     }
     return Optional.of(parse(found.value()));
   }
