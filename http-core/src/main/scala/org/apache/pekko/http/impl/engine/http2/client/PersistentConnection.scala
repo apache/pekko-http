@@ -346,8 +346,10 @@ private[http2] object PersistentConnection {
             }
           }
 
+          // Also applies to a connection that the server is already retiring. Completing the requests starts
+          // `completion-timeout`, so that a response that never ends cannot hold back new requests forever.
           def retire(): Unit =
-            if (!retiring) {
+            if (!requestOut.isClosed) {
               log.debug("Persistent HTTP/2 connection reached its configured maximum age, retiring it")
               stopAcceptingRequests()
               requestOut.complete()
@@ -360,7 +362,6 @@ private[http2] object PersistentConnection {
 
           private def stopAcceptingRequests(): Unit = if (!retiring) {
             retiring = true
-            cancelTimer(MaxConnectionAgeReached)
             setHandler(requestIn,
               new InHandler {
                 override def onPush(): Unit = () // keep at most one next request in the inlet slot for reconnection

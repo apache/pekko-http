@@ -137,7 +137,8 @@ so it does not cut off a long download or a gRPC server stream. The connection's
 all of these responses have been received completely, the client's `completion-timeout` bounds what is left on the old
 connection: response bodies that have not been read yet, even after the connection has closed, and uploads that are
 still in progress. Whatever is not finished when it expires fails. Completing the request source starts
-`completion-timeout` right away, as it does without a `GOAWAY`.
+`completion-timeout` right away, as it does without a `GOAWAY`. So does reaching the
+`persistent-connection-max-age` of a managed connection, if one is configured.
 
 The managed client sends new requests on a replacement connection after it has received these responses, even while an
 upload on a stream within that bound finishes on the old connection. Until then new requests are backpressured, so a

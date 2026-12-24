@@ -1046,6 +1046,44 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       first.peer.expectCancellation()
     }
 
+    "apply the maximum connection age to a managed connection that the server is retiring" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val received = TestProbe()
+      val aged = settings.mapHttp2Settings(
+        _.withPersistentConnectionMaxAge(drainTimeout * 4).withPersistentConnectionMaxAgeJitter(0.0))
+      val (requests, responses) = managedClient(connections, clientSettings = aged)
+
+      responses.request(2)
+      requests.sendNext(request("/endless"))
+      val first = connections.expectMsgType[Transport]
+      val id = first.startForRequest("/endless")
+      first.peer.sendNext(retire(id))
+      first.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = responses.expectNext().entity.dataBytes.runForeach(received.ref ! _)
+      requests.sendNext(request("/fresh"))
+
+      // Before the maximum age the response may outlast the completion timeout.
+      advanceTime(drainTimeout * 2)
+      first.peer.sendNext(DataFrame(id, endStream = false, ByteString("part")))
+      received.expectMsg(ByteString("part"))
+      body.isCompleted shouldBe false
+
+      // The completion timeout starts when the connection sees the end of the requests, which cannot be observed here.
+      connections.awaitAssert {
+        advanceTime(drainTimeout)
+        body.value.map(_.isFailure) shouldBe Some(true)
+      }
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      second.wire.expectComplete()
+    }
+
     "ignore the reserved highest bit in GOAWAY last-stream-id" in assertAllStagesStopped {
       val connections = TestProbe()
       val (requests, responses) = TestSource[HttpRequest]()
