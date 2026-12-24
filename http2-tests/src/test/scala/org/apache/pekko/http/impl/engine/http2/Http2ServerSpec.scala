@@ -4167,31 +4167,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectDecodedHEADERS(1)
           expectGracefulCompletion()
         })
-      "close when the grace period expires after a client GOAWAY despite an infinite connection age"
-        .inAssertAllStagesStopped(
-          new TestSetup with RequestResponseProbes {
-            override def settings: ServerSettings = {
-              val default = super.settings
-              default.withHttp2Settings(
-                default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(300.millis))
-            }
-
-            network.sendRequest(1, HttpRequest())
-            user.expectRequest()
-
-            network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
-            network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
-
-            // the in-flight request never completes, so the connection is closed at the grace deadline
-            network.expectNoBytes(100.millis)
-            network.expectComplete()
-          })
-      "ignore a repeated client GOAWAY without sending a second GOAWAY".inAssertAllStagesStopped(
+      "not apply max-connection-age-grace to requests in flight after a client GOAWAY".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings = {
             val default = super.settings
             default.withHttp2Settings(
-              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(600.millis))
+              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(100.millis))
           }
 
           network.sendRequest(1, HttpRequest())
@@ -4199,30 +4180,68 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
           network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
           network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
-          network.expectNoBytes(150.millis)
 
-          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
-          // no second server GOAWAY is emitted for the repeated client GOAWAY
-          network.expectNoBytes(150.millis)
-          network.expectComplete()
+          // well past the grace period, the request in flight can still be answered
+          network.expectNoBytes(400.millis)
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
         })
-      "not postpone an in-progress termination deadline when a client GOAWAY arrives".inAssertAllStagesStopped(
+      "still apply max-connection-age and its grace period after a client GOAWAY".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           override def settings: ServerSettings = {
             val default = super.settings
             default.withHttp2Settings(
-              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(1.minute))
+              default.http2Settings.withMaxConnectionAge(1.second).withMaxConnectionAgeGrace(100.millis))
           }
 
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // the request is never answered, so the connection is closed without a second GOAWAY
+          network.expectComplete()
+        })
+      "apply the deadline of a termination that follows a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // the request is never answered, so the connection is closed at the deadline without a second GOAWAY
+          val terminated = serverTerminator.terminate(100.millis)
+          network.expectComplete()
+          terminated.futureValue
+        })
+      "ignore a repeated client GOAWAY without sending a second GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectNoBytes(100.millis)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
+        })
+      "keep the deadline of a termination in progress when a client GOAWAY arrives".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
           network.sendRequest(1, HttpRequest())
           user.expectRequest()
 
           val terminated = serverTerminator.terminate(300.millis)
           network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
 
-          // A 1-minute grace period would exceed expectComplete's default timeout if client GOAWAY postponed it
+          // the request is never answered, so only the deadline of the termination closes the connection
           network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
-          network.expectNoBytes(100.millis)
           network.expectComplete()
           terminated.futureValue
         })

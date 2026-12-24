@@ -607,7 +607,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 // The client's last stream ID covers server-initiated streams (push is not supported).
                 // Start draining on any client GOAWAY (matching Go's HTTP/2 server): our own GOAWAY
                 // reports the highest incoming stream ID recorded so far without implying acceptance.
-                if (!terminating) triggerTermination(maxConnectionAgeGrace)
+                // Streams that are already open may finish (RFC 9113, section 6.8), so there is no deadline.
+                if (!terminating) triggerTermination(Duration.Inf)
 
               case PingFrame(true, data) =>
                 if (data != ConfigurablePing.Ping.data) {
@@ -881,8 +882,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           }
         case MaxConnectionAge =>
           // the max-connection-age and its grace period must not shorten the deadline of a termination
-          // that is already in progress
-          if (terminating)
+          // that is already in progress. A drain that a client GOAWAY started has no deadline of its own, so
+          // the grace period applies to it.
+          if (terminating && forcedCloseDeadline.isDefined)
             debug(
               "Connection reached the configured max-connection-age while a termination is already in progress, nothing to do")
           else {

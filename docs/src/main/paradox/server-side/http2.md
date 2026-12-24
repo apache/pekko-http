@@ -212,7 +212,8 @@ If a client sends an HTTP/2 `GOAWAY` while the server is not already draining, t
 and sends its own `GOAWAY` with the highest incoming client stream ID recorded by that connection. This is an
 upper bound on the streams the server might have processed, not confirmation of application acceptance.
 Requests already accepted can finish their uploads and receive their complete responses before the connection closes.
-The same `max-connection-age-grace` bounds this drain, even when `max-connection-age` is disabled.
+This drain has no time limit of its own. If `max-connection-age` is configured, the age and its grace period still
+apply to the connection, as does the deadline when the server binding is terminated.
 A client `GOAWAY` received during a drain neither triggers another `GOAWAY` nor restarts the drain.
 
 ## Trailing headers
