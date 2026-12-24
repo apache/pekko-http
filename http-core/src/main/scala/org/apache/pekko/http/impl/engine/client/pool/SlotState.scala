@@ -25,7 +25,7 @@ import pekko.annotation.InternalApi
 import pekko.http.impl.engine.client.PoolFlow.RequestContext
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpResponse, headers }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, headers }
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
 import pekko.macros.LogHelper
 
@@ -116,6 +116,16 @@ private[pool] object SlotState {
    */
   private def serverRejectsRequestEntity(response: HttpResponse): Boolean =
     response.status.isFailure || response.header[headers.Connection].exists(_.hasClose)
+
+  /**
+   * Whether the request told the server that the connection is closed after the response. The client must not send
+   * another request on the connection then, whatever the response says (RFC 9112, section 9.6).
+   */
+  private def requestClosesConnection(request: HttpRequest): Boolean =
+    request.headers.exists {
+      case c: headers.Connection => c.hasClose
+      case h                     => h.is("connection") && h.value.split(',').exists(_.trim.equalsIgnoreCase("close"))
+    }
 
   sealed private[pool] /* to avoid warnings */ abstract class ConnectedState extends SlotState {
     def isConnected: Boolean = true
@@ -364,7 +374,8 @@ private[pool] object SlotState {
         // Otherwise, the server may still be reading the request entity, so finish sending it before closing.
         if (serverRejectsRequestEntity(ongoingResponse) || ctx.isConnectionClosed) ToBeClosed
         else WaitingForEndOfRequestEntity
-      } else if (ctx.willCloseAfter(ongoingResponse) || ctx.isConnectionClosed)
+      } else if (ctx.willCloseAfter(ongoingResponse) || requestClosesConnection(ongoingRequest.request) ||
+        ctx.isConnectionClosed)
         ToBeClosed // when would ctx.isConnectionClose be true? what that mean that the connection has already failed before? do we need that state at all?
       else
         idle(ctx)
