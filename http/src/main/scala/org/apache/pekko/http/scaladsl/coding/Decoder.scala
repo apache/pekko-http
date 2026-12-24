@@ -33,6 +33,9 @@ trait Decoder {
    * outermost content coding from a request or response. If it does not match, the message is unchanged.
    * Decoding removes any explicit Content-Length header because it describes the encoded entity.
    * Responses whose status code forbids an entity are returned unchanged, including their Content-Encoding headers.
+   * The decoded length is not known up front, and HTTP/1.0 does not support chunked entities. A decoded HTTP/1.0
+   * request with a known entity length therefore becomes an HTTP/1.1 request, and such a response becomes
+   * close-delimited.
    */
   def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeLegacyMessage(this, message)
@@ -73,10 +76,26 @@ object Decoder {
     case _                      => true
   }
 
+  /**
+   * INTERNAL API: transforms the entity of a message, whose length is not known afterwards. HTTP/1.0 messages cannot
+   * have a chunked entity, so a response becomes close-delimited instead. There is no such entity for requests, which
+   * become HTTP/1.1 requests. The server renders its response for the protocol that was received, not for this one.
+   */
+  @InternalApi
+  private[scaladsl] def transformEntityDataBytes(
+      message: HttpMessage, flow: Flow[ByteString, ByteString, Any]): message.Self =
+    if (message.protocol == HttpProtocols.`HTTP/1.0` && message.entity.contentLengthOption.isDefined) {
+      val transformed = message match {
+        case request: HttpRequest   => request.withProtocol(HttpProtocols.`HTTP/1.1`).transformEntityDataBytes(flow)
+        case response: HttpResponse =>
+          response.mapEntity(e => HttpEntity.CloseDelimited(e.contentType, e.dataBytes.via(flow)))
+      }
+      transformed.asInstanceOf[message.Self]
+    } else message.transformEntityDataBytes(flow)
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader) && allowsDecoding(message))
-      message
-        .transformEntityDataBytes(decoder.decoderFlow)
+      transformEntityDataBytes(message, decoder.decoderFlow)
         .withHeaders(message.headers.filterNot(h => Encoder.isContentEncodingHeader(h) || isContentLengthHeader(h)))
     else message.self
 
@@ -108,8 +127,7 @@ object Decoder {
         }) {
         val remaining = encodings.dropRight(1)
         val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
-        message
-          .transformEntityDataBytes(decoder.decoderFlow)
+        transformEntityDataBytes(message, decoder.decoderFlow)
           .withHeaders(headers.patch(index, replacement, 1).filterNot(isContentLengthHeader))
       } else message.self
     }

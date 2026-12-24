@@ -68,3 +68,6 @@ If the chosen coder does not match, the response is returned unchanged.
 When a built-in or flow-based decoder decodes a request or response, it removes any explicitly supplied
 `Content-Length` header because that length describes the encoded entity. The decoded length may be unknown
 until the stream completes.
+
+HTTP/1.0 does not support chunked entities, so decoding an HTTP/1.0 message that has a known length changes how it is
+represented: a decoded request becomes an HTTP/1.1 request, and a decoded response becomes close-delimited.
