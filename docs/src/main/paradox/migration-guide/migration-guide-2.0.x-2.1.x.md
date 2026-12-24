@@ -46,6 +46,12 @@ so a 2.0.x release later than 2.0.1 may already include them; the
   list of ranges, rather than into a `RawHeader` ([PR1736](https://github.com/apache/pekko-http/pull/1736)).
 * Creating an `HttpCookie` or `HttpCookiePair` with an empty name, or a `DateTime` from a day that does not
   exist in its month, now throws `IllegalArgumentException` ([PR1677](https://github.com/apache/pekko-http/pull/1677), [PR1640](https://github.com/apache/pekko-http/pull/1640)).
+* `Uri.addPathSegment` in Java and `Uri.Path.?/` in Scala always add one literal segment. Code that passes an encoded
+  segment, or several segments at once, to a path that ends with a slash has to pass them decoded and one at a time
+  ([PR2451](https://github.com/apache/pekko-http/pull/2451)).
+* A `DateTime` created from a timestamp before 1970 that is not a full second is one second earlier than before
+  ([PR2450](https://github.com/apache/pekko-http/pull/2450)).
+* `ServerSentEvent.retry` can now be zero ([PR2456](https://github.com/apache/pekko-http/pull/2456)).
 
 ## Behavior changes
 
@@ -104,6 +110,15 @@ so a 2.0.x release later than 2.0.1 may already include them; the
   checked ([PR2391](https://github.com/apache/pekko-http/pull/2391)).
 * A carriage return in the `data` of a `ServerSentEvent` now ends a line when the event is sent
   ([PR2384](https://github.com/apache/pekko-http/pull/2384)).
+* `max-content-length` (`8m` by default) now applies to HTTP/2 requests that declare a `content-length`. If your
+  application takes larger uploads over HTTP/2, raise the limit or use `withSizeLimit` or `withoutSizeLimit`
+  ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
+* When a client sends a `GOAWAY`, the HTTP/2 server refuses new streams on that connection and closes it after the
+  requests in flight ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
+* The Java `formFieldList` directive with an unmarshaller extracts all the values of a repeated field, not only the
+  first one, and rejects the request if any of them is malformed ([PR2455](https://github.com/apache/pekko-http/pull/2455)).
+* XML entities without a charset in their `Content-Type` are decoded according to their byte order mark or XML
+  declaration instead of always as UTF-8 ([PR2452](https://github.com/apache/pekko-http/pull/2452)).
 
 ### Java route testkit
 
@@ -157,6 +172,11 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
 * After an HTTP/2 connection error the connection is closed, on the server and on the client, and client requests
   in flight fail with the protocol exception. Before, most connection errors only sent a `GOAWAY`
   ([PR2097](https://github.com/apache/pekko-http/pull/2097)).
+* The HTTP/2 client completes a request whose stream is reset before the response headers with a generated `503`
+  (`REFUSED_STREAM`) or `502` response. Before, the connection failed or the request never completed
+  ([PR2440](https://github.com/apache/pekko-http/pull/2440)).
+* A client `max-content-length`, if one is configured, now also applies to HTTP/2 responses that declare a
+  `content-length` ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
 
 ## Configuration changes
 

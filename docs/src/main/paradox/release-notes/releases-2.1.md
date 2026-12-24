@@ -169,6 +169,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2: the names of trailer fields supplied through the trailer attribute are now sent in lowercase
   ([PR1661](https://github.com/apache/pekko-http/pull/1661)).
 
+* The HTTP/2 server now closes a connection gracefully when the client sends a `GOAWAY` frame: it sends its own
+  `GOAWAY`, refuses streams that the client opens afterwards, and closes the connection once the requests in flight
+  have completed. Before, the frame was ignored and new streams were still served. See the
+  @ref[HTTP/2 server documentation](../server-side/http2.md)
+  ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
+
 * HTTP/2: a response to a `HEAD` request no longer gets a synthesized `content-length: 0`, which matches
   HTTP/1.1. A known positive length is still sent ([PR1737](https://github.com/apache/pekko-http/pull/1737)).
 
@@ -182,6 +188,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2 client: a request with a known-empty entity only gets an automatic `content-length: 0` when its method
   expects content, as the HTTP/1.1 renderer already does. Empty `GET`, `HEAD` and `DELETE` requests are sent
   without `content-length`; an empty `POST` still carries it ([PR1888](https://github.com/apache/pekko-http/pull/1888)).
+
+* The configured `max-content-length` now applies to an HTTP/2 request or response entity that declares a
+  `content-length`, as it does for HTTP/1.1. Before, HTTP/2 entities were not limited. A request whose declared length
+  is over the limit fails its entity with an `EntityStreamSizeException` when the entity is first read, and the
+  server can still send the `413 Content Too Large` response, after which the stream is reset with `NO_ERROR`. An
+  HTTP/2 entity without a `content-length`, like a gRPC stream, is not limited unless the application calls
+  `withSizeLimit`; `withoutSizeLimit` lifts the limit
+  ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
 
 * `pekko.http.server.parsing.max-uri-length` now also applies to the `:path` pseudo-header of an HTTP/2 request.
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
@@ -213,6 +227,16 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   while the request body was still arriving, so the body did not reach the handler and could be read as HTTP/2
   frames. Requests without a body are upgraded as before
   ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
+
+* The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
+  generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
+  Before, such a reset closed the whole connection if the request had been sent completely, and otherwise the request
+  never completed. See the @ref[HTTP/2 client documentation](../client-side/http2.md)
+  ([#2282](https://github.com/apache/pekko-http/issues/2282), [PR2440](https://github.com/apache/pekko-http/pull/2440)).
+
+* The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
+  the stream counted towards the server's limit of concurrent streams until the connection closed
+  ([PR2440](https://github.com/apache/pekko-http/pull/2440)).
 
 #### WebSocket changes
 
@@ -333,6 +357,17 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
   `Retry-After` handling are unchanged ([PR2011](https://github.com/apache/pekko-http/pull/2011)).
 
+* A `DateTime` created from a millisecond timestamp before 1970 is now rounded down to the full second, as documented.
+  Before, it was rounded towards 1970, so `DateTime(-1L)` was `1970-01-01T00:00:00` and not `1969-12-31T23:59:59`.
+  The same applies to the results of `plus` and `minus`. Timestamps from 1970 on are unchanged
+  ([#2449](https://github.com/apache/pekko-http/issues/2449), [PR2450](https://github.com/apache/pekko-http/pull/2450)).
+
+* `Uri.addPathSegment` in Java and `Uri.Path.?/` in Scala now always take the string as one literal path segment.
+  Before, if the path ended with a slash, the string was parsed as an encoded path, so `a/b` added two segments and
+  `100%` failed with an `IllegalUriException`. Pass the segment decoded, and call the method once per segment. In
+  Scala, `Path.+` still appends an encoded path
+  ([#2448](https://github.com/apache/pekko-http/issues/2448), [PR2451](https://github.com/apache/pekko-http/pull/2451)).
+
 #### Routing and coding changes
 
 * CORS responses that depend on the request origin now carry `Vary: Origin` ([PR1429](https://github.com/apache/pekko-http/pull/1429)).
@@ -431,6 +466,15 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   than once, for instance because two route alternatives require the same query parameter, now has to expect it once
   ([PR2439](https://github.com/apache/pekko-http/pull/2439)).
 
+* The Java `formFieldList` directive with an unmarshaller now extracts all the values of a repeated form field, as
+  `parameterList` does. Before, it only extracted the first one. A request is now rejected if any of the values is
+  malformed, or is empty and the unmarshaller does not accept an empty value ([PR2455](https://github.com/apache/pekko-http/pull/2455)).
+
+* `ServerSentEvent` now allows a `retry` of zero, which the
+  [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
+  permits. Before, `retry: 0` in a received event stream failed the stream. The parser now also ignores a `retry` value
+  that has anything but ASCII digits, such as `+512` ([PR2456](https://github.com/apache/pekko-http/pull/2456)).
+
 ### Additions
 
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with
@@ -466,7 +510,7 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   with `WebSocketSettings.withClientCompletionClose`. The default stays `1000` without a reason ([PR1830](https://github.com/apache/pekko-http/pull/1830)).
 * HTTP/2 client: `http2WithResult()` and `http2WithPriorKnowledgeAndResult()` on `OutgoingConnectionBuilder`
   give a direct connection a result per request, paired with a caller-defined context. A stream reset or
-  upload failure before the response headers fails only that request instead of the connection. These
+  upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
 
@@ -502,6 +546,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([PR2333](https://github.com/apache/pekko-http/pull/2333)).
 * Apply the check for CR, LF and NUL to the `Content-Type` line of an entity, as for the other rendered
   headers ([PR2381](https://github.com/apache/pekko-http/pull/2381)).
+* Server: send `Content-Length: 0` for a response with a custom status code that does not allow an entity and an
+  empty chunked entity. It was sent without any framing on a connection that stayed open, so that the client
+  could not tell where it ended ([PR2454](https://github.com/apache/pekko-http/pull/2454)).
+* Client: do not reuse a pooled connection after a request with `Connection: close`, also when the server's
+  response does not have that header ([PR2460](https://github.com/apache/pekko-http/pull/2460)).
+* Client: do not send another request on a connection after an error response to a request with
+  `Expect: 100-continue`. The server could take its first bytes for the entity that was announced and not sent
+  ([PR2462](https://github.com/apache/pekko-http/pull/2462)).
 
 #### HTTP/2
 
@@ -604,6 +656,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Multipart: read all parts of an entity in which a boundary line directly follows the headers of a part, without an
   empty line in between. Depending on how the content was split into reads, the parser failed with an
   `IllegalStateException` or the parts after it did not arrive ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
+* Multipart: render a streamed message without any parts with only the closing boundary, as a strict one. The entity
+  was empty, or never completed ([PR2457](https://github.com/apache/pekko-http/pull/2457)).
 
 #### Routing and coding
 
@@ -630,6 +684,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   unless the renderer also implemented the Scala interface ([PR2208](https://github.com/apache/pekko-http/pull/2208)).
 * `EncodingNegotiator.pickEncoding` returns `identity` when it is the only coding on offer and the request
   accepts it, also when `Accept-Encoding` names other codings only ([PR2220](https://github.com/apache/pekko-http/pull/2220)).
+* XML unmarshalling: detect the encoding from the byte order mark or the XML declaration when the `Content-Type`
+  has no charset. Such an entity was always decoded as UTF-8. Bytes that are invalid in the detected encoding now
+  fail the unmarshalling instead of being replaced ([PR2452](https://github.com/apache/pekko-http/pull/2452)).
+* Accept a typed form field in a multipart part whose `Content-Type` has no charset, such as a plain `text/plain`.
+  The request was rejected with `400 Bad Request` ([PR2459](https://github.com/apache/pekko-http/pull/2459)).
 
 #### Build
 
@@ -653,9 +712,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   their start on every read ([PR2412](https://github.com/apache/pekko-http/pull/2412)).
 * Parse a long HTTP/1.1 request target, header line or trailer line, and the preamble and part headers of multipart
   content, without starting again at their beginning on every read ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
+* Multipart: encode the boundary once when detecting the line end in use, and search for it as a byte array
+  ([PR2442](https://github.com/apache/pekko-http/pull/2442)).
 
 ### Dependency Changes
 
-* zstd-jni 1.6.0-2 (optional dependency, only needed for `Coders.Zstd`)
+* zstd-jni 1.6.0-3 (optional dependency, only needed for `Coders.Zstd`)
 * jackson-databind 2.23.1
 * jackson-databind 3.3.1 (`pekko-http-jackson3`)
