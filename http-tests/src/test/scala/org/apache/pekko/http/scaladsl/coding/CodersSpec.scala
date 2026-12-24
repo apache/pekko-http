@@ -99,6 +99,31 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
         encoded.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated) shouldEqual entity
       }
     }
+
+    val gzip = Coders.Gzip
+    val flowBasedGzip = Coders.fromFlows(HttpEncodings.gzip, gzip.encoderFlow, _ => gzip.decoderFlow)
+    val length = smallText.length.toLong
+    val other = RawHeader("X-Other", "kept")
+    for {
+      (kind, encoder) <- Seq("built-in" -> gzip, "flow-based" -> flowBasedGzip)
+      header <- Seq(`Content-Length`(length), RawHeader("cOnTeNt-LeNgTh", length.toString))
+    } s"remove the header [$header] of the original entity when a $kind encoder encodes the message" in {
+      val headers = List(header, other)
+      val expected = List(`Content-Encoding`(HttpEncodings.gzip), other)
+
+      val request = encoder.encodeMessage(HttpRequest(HttpMethods.POST, headers = headers, entity = smallText))
+      request.headers shouldEqual expected
+
+      val response = encoder.encodeMessage(HttpResponse(headers = headers, entity = smallText))
+      response.headers shouldEqual expected
+      body(encoder.decodeMessage(response)) shouldEqual smallText
+    }
+
+    "preserve an explicit Content-Length when the message is not encoded" in {
+      val image = HttpEntity(ContentType(MediaTypes.`image/png`), ByteString("abc"))
+      val notCompressible = HttpResponse(headers = List(`Content-Length`(3L)), entity = image)
+      (Coders.Gzip.encodeMessage(notCompressible) should be).theSameInstanceAs(notCompressible)
+    }
   }
 
   "Decoder.decodeMessage" should {

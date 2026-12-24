@@ -19,7 +19,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings, `Content-Encoding`, `Content-Length` }
+import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings, `Content-Encoding` }
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.stage.GraphStage
 import pekko.stream.{ FlowShape, Materializer }
@@ -67,8 +67,6 @@ object Decoder {
       case _                                     => decoder.decodeMessage(request)
     }
 
-  private val isContentLengthHeader: HttpHeader => Boolean = _.is(`Content-Length`.lowercaseName)
-
   // When the status forbids content there is nothing to decode. Preserve Content-Encoding because
   // it can describe the cached representation in a 304 response (RFC 9110 §§8.4 and 15.4.5).
   private val allowsDecoding: HttpMessage => Boolean = {
@@ -96,7 +94,8 @@ object Decoder {
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
     if (message.headers.exists(Encoder.isContentEncodingHeader) && allowsDecoding(message))
       transformEntityDataBytes(message, decoder.decoderFlow)
-        .withHeaders(message.headers.filterNot(h => Encoder.isContentEncodingHeader(h) || isContentLengthHeader(h)))
+        .withHeaders(message.headers.filterNot(h =>
+          Encoder.isContentEncodingHeader(h) || Encoder.isContentLengthHeader(h)))
     else message.self
 
   // RFC 9110 §8.4.1.3: the legacy name identifies the same coding as gzip.
@@ -128,7 +127,7 @@ object Decoder {
         val remaining = encodings.dropRight(1)
         val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
         transformEntityDataBytes(message, decoder.decoderFlow)
-          .withHeaders(headers.patch(index, replacement, 1).filterNot(isContentLengthHeader))
+          .withHeaders(headers.patch(index, replacement, 1).filterNot(Encoder.isContentLengthHeader))
       } else message.self
     }
   }
