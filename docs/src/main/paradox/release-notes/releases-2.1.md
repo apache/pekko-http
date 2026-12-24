@@ -76,6 +76,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.
 
+* `Uri.addPathSegment` in Java and `Uri.Path.?/` in Scala now always take the string as one literal path segment.
+  Before, if the path ended with a slash, the string was parsed as an encoded path, so `a/b` added two segments and
+  `100%` failed with an `IllegalUriException`. Pass the segment decoded, and call the method once per segment. In
+  Scala, `Path.+` still appends an encoded path
+  ([#2448](https://github.com/apache/pekko-http/issues/2448)).
+
 * A carriage return in the `data` of a `ServerSentEvent` now ends a data line when the event is sent, like a line
   feed does, and a carriage return followed by a line feed ends one line. Before, a lone carriage return was sent as it
   is, and the receiver took the text after it for a new line of the event

@@ -588,14 +588,17 @@ object Uri {
     def /(segment: String): Path = this ++ Path.Slash(segment :: Path.Empty)
 
     /**
-     * Appends two path segments while avoiding a double slash between them
+     * Appends a path segment while avoiding a double slash before it.
+     * The segment is taken literally: it is not split at slashes and not percent-decoded.
      * Example:
      * - Path("abc") ?/ "def" returns Path("abc/def")
      * - Path("abc/") ?/ "def" returns Path("abc/def")
-     * @param segment The path segment to be appended
+     * - Path("abc/") ?/ "d/e" returns Path("abc/d%2Fe")
+     * @param segment The (decoded) path segment to be appended
      * @return The final concatenated path segment
      */
-    def ?/(segment: String): Path = if (this.endsWithSlash) this + segment else this / segment
+    def ?/(segment: String): Path =
+      if (this.endsWithSlash) this ++ (segment :: Path.Empty) else this / segment
 
     def startsWith(that: Path): Boolean
     def dropChars(count: Int): Path

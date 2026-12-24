@@ -82,7 +82,10 @@ public abstract class Uri {
   /** Returns a copy of this instance with a new path. */
   public abstract Uri path(String path);
 
-  /** Returns a copy of this instance with a path segment added at the end. */
+  /**
+   * Returns a copy of this instance with a path segment added at the end. The segment is taken
+   * literally: it is not split at slashes and not percent-decoded.
+   */
   public abstract Uri addPathSegment(String segment);
 
   /**

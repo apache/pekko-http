@@ -84,13 +84,7 @@ private[http] case class JavaUri(uri: sm.Uri) extends jm.Uri {
 
   def query(query: jm.Query): jm.Uri = t(_.withQuery(query.asScala))
 
-  def addPathSegment(segment: String): jm.Uri = t { u =>
-    val newPath =
-      if (u.path.endsWithSlash) u.path ++ sm.Uri.Path(segment)
-      else u.path ++ sm.Uri.Path./(segment)
-
-    u.withPath(newPath)
-  }
+  def addPathSegment(segment: String): jm.Uri = t(u => u.withPath(u.path ?/ segment))
 
   def fragment(fragment: Optional[String]): jm.Uri = t(_.copy(fragment = fragment.asScala))
   def fragment(fragment: String): jm.Uri = t(_.withFragment(fragment))

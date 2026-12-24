@@ -313,6 +313,20 @@ class UriSpec extends AnyWordSpec with Matchers {
       Path("abc") ?/ "def" shouldEqual Path("abc/def")
       Path("abc/") ?/ "def" shouldEqual Path("abc/def")
     }
+    "append a literal segment with `?/` whether or not the path ends with a slash" in {
+      for (segment <- Seq("a/b", "/a", "a/", "100%", "a%2Fb", "a b", "\u00e4"))
+        withClue(s"'$segment': ") {
+          val expected = "abc" :: Path.Slash(segment :: Empty)
+          Path("abc") ?/ segment shouldEqual expected
+          Path("abc/") ?/ segment shouldEqual expected
+          Path./ ?/ segment shouldEqual Path.Slash(segment :: Empty)
+          Empty ?/ segment shouldEqual Path.Slash(segment :: Empty)
+        }
+      (Path("/abc/") ?/ "a/b").toString shouldEqual "/abc/a%2Fb"
+      (Path("/abc/") ?/ "100%").toString shouldEqual "/abc/100%25"
+      Path("/abc") ?/ "" shouldEqual Path("/abc/")
+      Path("/abc/") ?/ "" shouldEqual Path("/abc/")
+    }
     "support the `dropChars` modifier" in {
       Path./.dropChars(0) shouldEqual Path./
       Path./.dropChars(1) shouldEqual Empty
