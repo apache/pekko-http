@@ -155,6 +155,19 @@ final class ServerSentEventParserSpec extends AsyncWordSpec with Matchers with B
             ServerSentEvent("event 3", None, Some("")),
             ServerSentEvent("event 4")))
     }
+    "ignore a retry field whose value has anything but digits, or is too large" in {
+      val ignored = List("+512", "+0", "-1", " 512", "512 ", "5 12", "", "2147483648", "\u0665\u0661\u0662")
+      val input = ignored.zipWithIndex.flatMap { case (retry, ix) => List(s"data: $ix", s"retry: $retry", "") } ++
+        List("data: valid", "retry: 0512", "", "data: zero", "retry: 512", "retry: 0", "", "data: kept", "retry: 512",
+          "retry: -1", "")
+      Source(input)
+        .via(new ServerSentEventParser(1048576, emitEmptyEvents = false))
+        .runWith(Sink.seq)
+        .map(
+          _ shouldBe
+          ignored.indices.map(ix => ServerSentEvent(ix.toString)) ++
+          Vector(ServerSentEvent("valid", 512), ServerSentEvent("zero", 0), ServerSentEvent("kept", 512)))
+    }
     "preserve leading, internal, and trailing empty data fields while ignoring comment-only events" in {
       val input = Vector(
         ": comment only",
