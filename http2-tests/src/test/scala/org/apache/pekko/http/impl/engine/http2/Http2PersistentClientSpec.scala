@@ -70,6 +70,8 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends PekkoSpecWithMate
   """) with ScalaFutures {
   override def failOnSevereMessages: Boolean = true
   private val notSevere = Set("ChannelReadable", "WriteAck",
+    // the delayed ack write of a coalesced write can reach a TCP connection actor that is already stopping
+    "WriteDelayAck",
     // previous test case shutting stuff down race condition
     // https://github.com/akka/akka-http/issues/4244
     "Unexpected termination of TLS actor")
