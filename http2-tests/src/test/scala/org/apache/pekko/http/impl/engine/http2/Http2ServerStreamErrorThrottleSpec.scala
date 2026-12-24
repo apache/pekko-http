@@ -88,6 +88,7 @@ class Http2ServerStreamErrorThrottleSpec extends Http2SpecWithMaterializer("""
 
         sendMalformedTrailer(1)
         network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+        network.expectWindowUpdate() // of the connection, as for a request with a wrong content-length
         sendMalformedTrailer(3)
         network.expectRST_STREAM(3, ErrorCode.PROTOCOL_ERROR)
         sendMalformedTrailer(5)
@@ -200,6 +201,13 @@ class Http2ServerStreamErrorThrottleSpec extends Http2SpecWithMaterializer("""
     StreamError("a request with more data than its content-length", ErrorCode.PROTOCOL_ERROR) { (setup, streamId) =>
       setup.network.sendRequestHEADERS(streamId, upload, endStream = false)
       setup.network.sendDATA(streamId, endStream = false, ByteString("abcd"))
+    },
+    StreamError("a malformed trailer section of a request that is being streamed", ErrorCode.PROTOCOL_ERROR) {
+      (setup, streamId) =>
+        setup.network.sendRequestHEADERS(streamId, request, endStream = false)
+        // RFC 9113, section 8.1: a trailer section must not contain pseudo-header fields
+        setup.network.sendHEADERS(streamId, endStream = true, endHeaders = true,
+          setup.network.encodeHeaderPairs(Seq(":path" -> "/")))
     },
     StreamError("DATA that exceeds the window of the stream", ErrorCode.FLOW_CONTROL_ERROR) { (setup, streamId) =>
       setup.network.sendRequestHEADERS(streamId, request, endStream = false)
