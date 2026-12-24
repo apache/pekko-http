@@ -232,14 +232,14 @@ private[http2] object Http2SubStream {
   }
 
   def apply(entity: HttpEntity, headers: ParsedHeadersFrame, trailingHeaders: OptionVal[ParsedHeadersFrame],
-      correlationAttributes: Map[AttributeKey[?], ?] = Map.empty): Http2SubStream = {
+      correlationAttributes: Map[AttributeKey[?], ?]): Http2SubStream = {
     val data =
       entity match {
         case HttpEntity.Chunked(_, chunks) => Right(chunks)
         case HttpEntity.Strict(_, data)    => Left(data)
         case x                             => Right(x.dataBytes)
       }
-    Http2SubStream(headers, trailingHeaders, data, correlationAttributes, OptionVal.None)
+    Http2SubStream(headers, trailingHeaders, data, correlationAttributes)
   }
 }
 
@@ -284,7 +284,8 @@ private[http2] final class IncomingRequestTrailers extends AtomicReference[Seq[(
   private def exposeAsRequestTrailer(name: String): Boolean = name match {
     case "content-length" | "content-type" | "content-encoding" | "content-range" | "content-location"   => false
     case "te" | "trailer" | "host" | "forwarded" | "max-forwards" | "expect" | "range"                   => false
-    case "x-forwarded-for" | "x-real-ip" | "authorization" | "proxy-authorization" | "cookie" | "origin" => false
+    case "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto" | "x-forwarded-port" | "x-real-ip" => false
+    case "authorization" | "proxy-authorization" | "cookie" | "origin"                                   => false
     case "accept" | "accept-charset" | "accept-encoding" | "accept-language"                             => false
     case "cache-control" | "pragma"                                                                      => false
     case "if-match" | "if-none-match" | "if-modified-since" | "if-unmodified-since" | "if-range"         => false

@@ -130,12 +130,15 @@ class Http2BlueprintSpec extends AnyWordSpec with Matchers {
       Http2Blueprint.frameCost(throttled, emptyDataFrame(endStream = true)) shouldEqual 1
     }
 
-    "project Content-Digest but not initial-only Content-Encoding from decoded request trailer metadata" in {
+    "project Content-Digest but not initial-only fields from decoded request trailer metadata" in {
       val trailers = new IncomingRequestTrailers
       // SHA-256 of the literal bytes "hello".
       val digest = RawHeader("Content-Digest", "sha-256=:LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=:")
       val encoding = `Content-Encoding`(HttpEncodings.gzip)
-      trailers.record(Seq("content-digest" -> digest, "content-encoding" -> encoding))
+      // RFC 9110 section 6.5.1: framing, routing, request modifiers and authentication.
+      val initialOnly = Seq("content-length", "host", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto",
+        "authorization", "cookie", "if-match").map(name => name -> RawHeader(name, "value"))
+      trailers.record(("content-digest" -> digest) +: ("content-encoding" -> encoding) +: initialOnly)
       trailers.publish()
       trailers.takeLastChunk() shouldBe OptionVal.Some(HttpEntity.LastChunk(trailer = Seq(digest)))
     }

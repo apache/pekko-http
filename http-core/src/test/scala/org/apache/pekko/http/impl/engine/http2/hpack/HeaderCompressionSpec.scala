@@ -141,7 +141,7 @@ class HeaderCompressionSpec extends PekkoSpec {
       val parseRequest = RequestParsing.parseRequest(HttpHeaderParser(settings, system.log), serverSettings,
         Attributes.none)
       val parsed = decoded.map { frame =>
-        parseRequest(Http2SubStream(frame, OptionVal.None, Left(ByteString.empty), Map.empty, OptionVal.None))
+        parseRequest(Http2SubStream(frame, OptionVal.None, Left(ByteString.empty), Map.empty))
       }
       parsed shouldBe Seq(
         RequestParsing.MethodNotImplemented(1, HttpEntity.Empty),

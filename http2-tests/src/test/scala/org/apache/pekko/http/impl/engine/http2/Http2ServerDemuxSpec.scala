@@ -156,8 +156,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
             frameProducer.sendNext(followUp)
             requestConsumer.expectNext().initialHeaders shouldBe followUp
             val response = ParsedHeadersFrame(3, endStream = true, Seq(":status" -> "200"), None, None)
-            responseProducer.sendNext(
-              Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty, OptionVal.None))
+            responseProducer.sendNext(Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty))
             frameConsumer.expectNext() shouldBe response
           } finally streamedChunks.foreach(_.cancel())
         } finally {
@@ -194,8 +193,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
         response,
         OptionVal.None,
         Left(ByteString.empty),
-        Map.empty,
-        OptionVal.None))
+        Map.empty))
 
       frameConsumer.expectNext() shouldBe an[SettingsFrame]
       // The client could send an 'ack' here, but doesn't need to
@@ -229,8 +227,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
         request.initialHeaders shouldBe requestHeaders
 
         val response = ParsedHeadersFrame(1, endStream = true, Seq(":status" -> "200"), None, None)
-        responseProducer.sendNext(
-          Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty, OptionVal.None))
+        responseProducer.sendNext(Http2SubStream(response, OptionVal.None, Left(ByteString.empty), Map.empty))
         frameConsumer.expectNext() shouldBe response
 
         frameProducer.sendNext(FrameEvent.DataFrame(1, endStream = false, ByteString("ab")))
@@ -448,7 +445,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           // the 400 that `RequestErrorFlow` generates for a malformed request
           val response = ParsedHeadersFrame(1, endStream = responseData.isEmpty, Seq(":status" -> "400"), None, None)
           responses.sendNext(Http2SubStream(response, OptionVal.None, Left(responseData),
-            Map(RequestErrorFlow.MalformedRequestKey -> RequestErrorFlow.MalformedRequest), OptionVal.None))
+            Map(RequestErrorFlow.MalformedRequestKey -> RequestErrorFlow.MalformedRequest)))
           outgoing.expectNext() shouldBe response
           if (responseData.nonEmpty) outgoing.expectNext() shouldBe DataFrame(1, endStream = true, responseData)
           // the stream is reset only if the peer has not ended the request, and only after the response
@@ -504,7 +501,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           requests.expectNext().initialHeaders shouldBe request
 
           val response = ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "200"), None, None)
-          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(data), Map.empty, OptionVal.None))
+          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(data), Map.empty))
           outgoingFrames.expectNext() shouldBe response
           outgoingFrames.expectNext() shouldBe DataFrame(streamId, endStream = false, data.take(initialCredit))
         }
@@ -559,7 +556,7 @@ class Http2ServerDemuxSpec extends PekkoSpecWithMaterializer("""
           requests.expectNext().initialHeaders shouldBe request
 
           val response = ParsedHeadersFrame(streamId, endStream = false, Seq(":status" -> "200"), None, None)
-          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(body), Map.empty, OptionVal.None))
+          responses.sendNext(Http2SubStream(response, OptionVal.None, Left(body), Map.empty))
           response
         }
 

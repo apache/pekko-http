@@ -126,7 +126,7 @@ private[http2] class Http2ServerDemux(
     upgraded: Boolean,
     requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
     extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true) {
-  // Request trailers are projected from separate metadata only for a modeled chunk stream.
+  // Request trailers do not go through the entity's outlet, see `IncomingStreamBuffer.requestTrailers`.
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
   override def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = requestParser match {
@@ -145,7 +145,7 @@ private[http2] class Http2ServerDemux(
         } && {
           // A placeholder with unknown length also exercises the request model's entity checks.
           // It is never materialized; the normal parser still constructs the real entity.
-          val head = Http2SubStream(frame, OptionVal.None, Right(Source.maybe[Any]), Map.empty, OptionVal.None)
+          val head = Http2SubStream(frame, OptionVal.None, Right(Source.maybe[Any]), Map.empty)
           try parse(head).isInstanceOf[RequestParsing.OkRequest]
           catch {
             // Preserve the normal request parser's existing error path.
@@ -739,18 +739,16 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
           correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(
-          Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes, OptionVal.None))
-
-      override def dispatchSubstream(subStream: Http2SubStream): Unit =
-        bufferedSubStreamOutput.push(subStream)
+        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
         if (!isServer)
           bufferedSubStreamOutput.push(new Http2ClientResponseSubStream(
             initialHeaders, Right(source), correlationAttributes, buffer.clientResponseBodyRecipient))
-        else super.dispatchStreamingSubstream(initialHeaders, source, correlationAttributes, buffer)
+        else
+          bufferedSubStreamOutput.push(Http2SubStream(
+            initialHeaders, OptionVal.None, Right(source), correlationAttributes, buffer.requestTrailers))
 
       override def dispatchClientStreamFailure(frame: RstStreamFrame,
           correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
