@@ -1180,6 +1180,36 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           ErrorInfo("HTTP message must not contain more than one Host header"))
       }
 
+      "a valid Host header followed by one that cannot be parsed" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.example.com
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a Host header that cannot be parsed followed by a valid one" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.example.com:80000
+          |Host: api.example.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a single Host header that cannot be parsed" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a Host header that cannot be parsed in an HTTP/1.0 request" in new Test {
+        """GET / HTTP/1.0
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
       "a too-long URI" in new Test {
         "GET /2345678901234567890123456789012345678901 HTTP/1.1" should parseToError(
           UriTooLong,

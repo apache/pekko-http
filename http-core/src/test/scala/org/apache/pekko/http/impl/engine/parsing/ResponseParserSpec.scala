@@ -69,6 +69,15 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         }
       }
 
+      "a response with a Host header that cannot be parsed" in new Test {
+        // Host has no meaning in a response, so the check of the request parser does not apply
+        val input = s"HTTP/1.1 200 OK${newLine}Host: api.exa mple.com${newLine}Content-Length: 0${newLine}${newLine}"
+        collectBlocking(rawParse(GET, input)) match {
+          case Seq(Right(response)) => response.headers shouldBe List(RawHeader("host", "api.exa mple.com"))
+          case other                => fail(s"Expected one parsed response, got $other")
+        }
+      }
+
       "status reason: normalize standard status reasons containing non-line-ending controls" in new Test {
         val controls = (0 to 31).filterNot(Set(9, 10, 13)) :+ 127
         controls.foreach { code =>
