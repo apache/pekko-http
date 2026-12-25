@@ -1191,7 +1191,24 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "If-Modified-Since: Tue, 9 May 2017 18:49:57 GMT" =!=> "Tue, 09 May 2017 18:49:57 GMT"
       "If-Modified-Since: Tue, 9 May 17 18:49:57 GMT" =!=> "Tue, 09 May 2017 18:49:57 GMT"
       "If-Modified-Since: Sat, 09 May 70 18:49:57 GMT" =!=> "Sat, 09 May 1970 18:49:57 GMT"
-      "If-Modified-Since: 0" =!= `If-Modified-Since`(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+    }
+
+    "only Expires gives `0` a meaning as a date" in {
+      // RFC 9110 sections 13.1.3 and 13.1.4: a conditional date that is not a valid HTTP-date is ignored
+      for (name <- Seq("If-Modified-Since", "If-Unmodified-Since", "Last-Modified", "Date"); value <- Seq("0", " 0 "))
+        HttpHeader.parse(name, value) match {
+          case HttpHeader.ParsingResult.Ok(RawHeader(`name`, "0"), errors) => errors should not be empty
+          case other                                                       => fail(s"Expected an unmodeled $name: 0 with errors, got $other")
+        }
+      // RFC 9111 section 5.3: an invalid Expires date, "especially the value 0", means already expired
+      "Expires: 0" =!= Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Expires: 0 GMT" =!= Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Set-Cookie: sid=value; Expires=0; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime.MinValue), path = Some("/")))
+          .renderedTo("sid=value; Expires=Wed, 01 Jan 1800 00:00:00 GMT; Path=/")
+      // a validator that cannot match: the Range is ignored, as before
+      "If-Range: 0" =!= `If-Range`(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Retry-After: 0" =!= `Retry-After`(0)
     }
 
     "If-None-Match" in {

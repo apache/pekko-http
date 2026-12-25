@@ -190,7 +190,9 @@ private[parser] trait SimpleHeaders {
   }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5
-  def `if-range` = rule { (`entity-tag` ~> (Left(_)) | `HTTP-date` ~> (Right(_))) ~ EOI ~> (`If-Range`(_)) }
+  def `if-range` = rule {
+    (`entity-tag` ~> (Left(_)) | (`HTTP-date` | zeroAsMinDate ~ OWS) ~> (Right(_))) ~ EOI ~> (`If-Range`(_))
+  }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4
   def `if-unmodified-since` = rule { `HTTP-date` ~ EOI ~> (`If-Unmodified-Since`(_)) }

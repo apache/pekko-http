@@ -128,9 +128,14 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, leapSecondPolicy: LeapSecondPolicy)
       : Rule1[DateTime] =
     rule {
-      `IMF-fixdate`(leapSecondPolicy) | parseAsctimeDate(allowNormalizedAsctimeDay, leapSecondPolicy) |
-      '0' ~ push(DateTime.MinValue)
+      `IMF-fixdate`(leapSecondPolicy) | parseAsctimeDate(allowNormalizedAsctimeDay, leapSecondPolicy)
     }
+
+  // `0` is not an HTTP-date. Only Expires gives it a meaning: already expired (RFC 9111 §5.3), which `expires-date`
+  // covers with its fallback. A conditional date that is not an HTTP-date has to be ignored (RFC 9110 §13.1.3 and
+  // §13.1.4), so the shared rules must not model it. The two other users keep their existing result:
+  // a cookie that is expired, and an If-Range validator that cannot match.
+  def zeroAsMinDate: Rule1[DateTime] = rule { '0' ~ push(DateTime.MinValue) }
 
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
   // the date shape changes.
@@ -361,7 +366,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // Keep this separate from HTTP-date: this only extends the existing date shapes, not the full token algorithm.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
     (`cookie-IMF-fixdate` | `cookie-asctime-date` |
-    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) |
+    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) | zeroAsMinDate |
     cookieImfDate(true) | cookieAsctimeDate(true) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
   }
 
