@@ -1282,6 +1282,19 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         errors shouldEqual Seq((BadRequest, "Illegal request-target"))
       }
 
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4
+      "an asterisk-form request target and a method other than OPTIONS" in new Test {
+        for (method <- Seq("GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "CONNECT", "QUERY"))
+          rejectRawRequestLine(s"$method * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+        illegalRequestContextOf("GET * HTTP/1.1\r\nHost: x\r\n\r\n") should be((Some(GET), Some("*"), None))
+      }
+
+      "an asterisk-form request target and a custom method" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withCustomMethods(HttpMethod.custom("PURGE"))
+        rejectRawRequestLine("PURGE * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+      }
+
       // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
       // line ends in both line-ending variants.
       "a bare LF line end in the request line or header section when `strict-line-parsing = on`" in new Test {

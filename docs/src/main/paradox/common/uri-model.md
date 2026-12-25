@@ -116,6 +116,9 @@ use the HTTP/2 attribute or, for HTTP/1.x with raw target capture enabled, check
 OPTIONS and the modeled `Raw-Request-URI` is `*`. The HTTP/2 attribute is independent of
 `raw-request-uri-header`, is not rendered on the wire, and does not override an outbound request URI.
 
+With a method other than OPTIONS, the request target `*` is rejected: with `400 Bad Request` over HTTP/1.x and as a
+malformed request over HTTP/2 ([RFC 9112, Section 3.2.4](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4)).
+
 ### Query string in URI
 
 Although any part of URI can have special characters, it is more common for the query string in URI to have special characters,

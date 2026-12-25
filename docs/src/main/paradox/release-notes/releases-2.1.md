@@ -243,6 +243,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   rather than as raw headers. Scala and Java constructors also accept empty lists. Response selection is
   unchanged: an empty field continues to use the same negotiation defaults as an absent field.
 
+* The HTTP/1 server now rejects a request whose request target is `*` and whose method is not `OPTIONS` with
+  `400 Bad Request`, as the HTTP/2 server already does. Before, the asterisk was read as an authority, and the request
+  was dispatched with the URI `//*`. The asterisk-form is only used for a server-wide `OPTIONS` request
+  ([RFC 9112 §3.2.4](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4),
+  [#2331](https://github.com/apache/pekko-http/issues/2331)).
+
 * The `Basic` and `Bearer` schemes of a received `Authorization` or `Proxy-Authorization` header are now matched as
   whole scheme names that are followed by whitespace, as the `credentials` grammar of
   [RFC 9110 §11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4) requires. `BearerX` is now modeled as
