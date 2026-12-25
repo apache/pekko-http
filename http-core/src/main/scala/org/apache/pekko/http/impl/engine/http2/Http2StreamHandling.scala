@@ -210,7 +210,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   /** Called by Http2ServerDemux to let the state machine handle StreamFrameEvents */
   def handleStreamEvent(e: StreamFrameEvent): Unit =
-    updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
+    if (e.streamId > largestIncomingStreamId && e.isInstanceOf[ParsedHeadersFrame] && !peerMayOpenStream(e.streamId))
+      // RFC 9113, section 5.1.1: an unexpected stream identifier is a connection error of type PROTOCOL_ERROR.
+      // Rejected before the stream enters the state machine, so that the GOAWAY does not report it as processed.
+      pushGOAWAY(ErrorCode.PROTOCOL_ERROR,
+        s"Received HEADERS frame for stream ${e.streamId}, which " +
+        (if (isServer) "is not a client-initiated stream" else "this client has not opened"))
+    else
+      updateState(e.streamId, _.handle(e), "handleStreamEvent", e.frameTypeName)
+
+  /**
+   * Whether the peer may open the idle stream `streamId` with a HEADERS frame. RFC 9113, section 5.1.1: streams
+   * initiated by a client have odd identifiers. A server can only open a stream by promising it with PUSH_PROMISE,
+   * which is not supported (a client disables it with SETTINGS_ENABLE_PUSH), so a client expects HEADERS only on
+   * streams it has opened itself.
+   */
+  private def peerMayOpenStream(streamId: Int): Boolean =
+    isServer && Http2Compliance.isClientInitiatedStreamId(streamId)
 
   /** Whether `data` is more than the peer may send, which `handleDiscardedData` turns into a connection error. */
   def exceedsConnectionWindow(data: DataFrameEvent): Boolean = data.sizeInWindow > outstandingConnectionLevelWindow

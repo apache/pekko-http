@@ -640,6 +640,38 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.toNet.expectComplete()
         })
 
+      // RFC 9113, section 5.1.1: a server cannot open a stream with a HEADERS frame. Odd identifiers belong to streams
+      // the client opens, and an even one would have to be promised with PUSH_PROMISE first, which the client disables.
+      Seq(
+        ("an odd stream the client has not opened", 3),
+        ("an even stream that was not promised", 2)).foreach {
+        case (name, unexpectedStreamId) =>
+          s"GOAWAY when the server sends HEADERS on $name".inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(Get("/"))
+            network.expectDecodedHEADERS(streamId = 1, endStream = true)
+
+            network.sendHEADERS(unexpectedStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+
+            val goAwayFrame = network.expect[GoAwayFrame]()
+            goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+            goAwayFrame.debug.utf8String should ===(
+              s"Received HEADERS frame for stream $unexpectedStreamId, which this client has not opened")
+            network.toNet.expectComplete()
+            // the unsolicited HEADERS must not be taken for the response to the request on stream 1
+            user.responseIn.request(1)
+            user.responseIn.expectError()
+          })
+      }
+
+      "GOAWAY when the server sends HEADERS before the client has opened a stream".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+
+          val goAwayFrame = network.expect[GoAwayFrame]()
+          goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.toNet.expectComplete()
+        })
+
       "GOAWAY when the response has headers mid stream".inAssertAllStagesStopped(new TestSetup with NetProbes {
         val streamId = 0x1
         user.emitRequest(Get("/"))
