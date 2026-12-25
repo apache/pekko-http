@@ -117,4 +117,71 @@ class RejectionSpec extends RoutingSpec {
       }
     }
   }
+
+  "RejectionHandler.default, for an unsupported request Content-Type," should {
+    import pekko.http.scaladsl.model._
+    import pekko.http.scaladsl.model.headers.`Accept-Patch`
+    import pekko.http.scaladsl.unmarshalling.{ FromRequestUnmarshaller, Unmarshaller }
+
+    val jsonPatch = MediaTypes.`application/json-patch+json`
+    val mergePatch = MediaTypes.`application/merge-patch+json`
+    def document(supported: ContentTypeRange*): FromRequestUnmarshaller[String] =
+      Unmarshaller.messageUnmarshallerFromEntityUnmarshaller(
+        Unmarshaller.stringUnmarshaller.forContentTypes(supported: _*))
+
+    val route =
+      Route.seal(
+        path("document") {
+          (patch | post) {
+            entity(document(jsonPatch)) { _ => complete("json-patch") } ~
+            entity(document(mergePatch, jsonPatch)) { _ => complete("merge-patch") }
+          }
+        } ~
+        path("rejected") {
+          parameter("supported") { supported =>
+            val ranges = supported match {
+              case "none"    => Set.empty[ContentTypeRange]
+              case "ranges"  => Set[ContentTypeRange](MediaRanges.`application/*`, MediaRanges.`*/*`)
+              case "mixed"   => Set[ContentTypeRange](MediaRanges.`application/*`, jsonPatch)
+              case "charset" => Set[ContentTypeRange](ContentType(MediaTypes.`text/plain`, HttpCharsets.`UTF-8`))
+            }
+            reject(UnsupportedRequestContentTypeRejection(ranges, None))
+          }
+        })
+
+    val xmlDocument = HttpEntity(ContentTypes.`text/xml(UTF-8)`, "<patch/>")
+
+    "list the supported media types in Accept-Patch when the request method is PATCH" in {
+      Patch("/document", xmlDocument) ~> route ~> check {
+        status should ===(StatusCodes.UnsupportedMediaType)
+        response.headers should ===(List(`Accept-Patch`(jsonPatch, mergePatch)))
+        responseAs[String] should startWith("The request's Content-Type [text/xml; charset=UTF-8] is not supported.")
+      }
+    }
+    "send no Accept-Patch when the request method is not PATCH" in {
+      Post("/document", xmlDocument) ~> route ~> check {
+        status should ===(StatusCodes.UnsupportedMediaType)
+        response.headers should ===(Nil)
+      }
+    }
+    "send no Accept-Patch when no supported media type is known" in {
+      for (supported <- Seq("none", "ranges"))
+        Patch(s"/rejected?supported=$supported") ~> route ~> check {
+          status should ===(StatusCodes.UnsupportedMediaType)
+          response.headers should ===(Nil)
+        }
+    }
+    "leave media ranges out of Accept-Patch" in {
+      Patch("/rejected?supported=mixed") ~> route ~> check {
+        status should ===(StatusCodes.UnsupportedMediaType)
+        response.headers should ===(List(`Accept-Patch`(jsonPatch)))
+      }
+    }
+    "name the charset in Accept-Patch when only one is supported" in {
+      Patch("/rejected?supported=charset") ~> route ~> check {
+        status should ===(StatusCodes.UnsupportedMediaType)
+        response.headers.map(_.toString) should ===(List("Accept-Patch: text/plain; charset=UTF-8"))
+      }
+    }
+  }
 }

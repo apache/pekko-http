@@ -47,6 +47,10 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * A `Link` header with an extension attribute such as `as=style` is now parsed into the `Link` model instead
   of a `RawHeader`. Scala code that matches exhaustively on the `LinkParam` variants also has to handle
   `LinkParams.Extension` ([PR1728](https://github.com/apache/pekko-http/pull/1728)).
+* A valid `Accept-Patch` header is now parsed into the Scala `Accept-Patch` or Java `AcceptPatch` model and no longer
+  a `RawHeader`. Tests that expect a `415` response of the default rejection handler to a `PATCH` request without
+  headers have to be changed, because it can now have an `Accept-Patch` header
+  ([PR2534](https://github.com/apache/pekko-http/pull/2534)).
 * Empty `Accept-Charset` and `Accept-Language` headers are now parsed into their typed models with an empty
   list of ranges, rather than into a `RawHeader` ([PR1736](https://github.com/apache/pekko-http/pull/1736)).
 * Creating an `HttpCookie` or `HttpCookiePair` with an empty name, or a `DateTime` from a day that does not

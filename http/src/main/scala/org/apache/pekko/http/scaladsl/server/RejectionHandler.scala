@@ -159,6 +159,17 @@ object RejectionHandler {
 
   import Directives._
 
+  // Accept-Patch lists media types, so media ranges such as `application/*` are left out.
+  private def acceptPatch(rejections: Seq[UnsupportedRequestContentTypeRejection]): List[HttpHeader] = {
+    val mediaTypes = rejections.flatMap(_.supported).collect {
+      case ContentTypeRange(MediaRange.One(mediaType: MediaType.WithOpenCharset, _),
+            HttpCharsetRange.One(charset, _)) =>
+        mediaType.withParams(mediaType.params.updated("charset", charset.value))
+      case ContentTypeRange(MediaRange.One(mediaType, _), _) => mediaType
+    }.distinct
+    if (mediaTypes.isEmpty) Nil else List(`Accept-Patch`(mediaTypes))
+  }
+
   private def rejectRequestEntityAndComplete(m: => ToResponseMarshallable) = {
     extractRequest { request =>
       extractMaterializer { implicit mat =>
@@ -326,8 +337,12 @@ object RejectionHandler {
           if (supported.isEmpty) ""
           else " Expected:\n" + supported
 
-        rejectRequestEntityAndComplete((UnsupportedMediaType,
-          s"The request's Content-Type$unsupported is not supported.$expected"))
+        extractMethod { method =>
+          // RFC 5789, Section 2.2: a 415 response to PATCH should list the supported patch formats in Accept-Patch.
+          val headers = if (method == HttpMethods.PATCH) acceptPatch(rejections) else Nil
+          rejectRequestEntityAndComplete((UnsupportedMediaType, headers,
+            s"The request's Content-Type$unsupported is not supported.$expected"))
+        }
       }
       .handleAll[UnsupportedRequestEncodingRejection] { rejections =>
         val supported = rejections.map(_.supported)
