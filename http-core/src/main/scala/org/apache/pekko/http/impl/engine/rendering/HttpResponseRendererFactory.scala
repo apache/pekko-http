@@ -303,6 +303,17 @@ private[http] class HttpResponseRendererFactory(
               r ~~ ContentLengthBytes ~~ contentLength ~~ CrLf
             else r
 
+          // A method can forbid Content-Length for a response that still has a body section (RFC 9112 section 6.3),
+          // which is every response but the ones to HEAD, a 2xx to CONNECT and those with a 1xx, 204 or 304 status
+          // code. Without a length the body, even an empty one, ends where the connection ends, so the connection
+          // has to be closed after it.
+          def closeInsteadOfContentLength: Boolean =
+            !ctx.requestMethod.contentLengthAllowed(status) && ctx.requestMethod != HttpMethods.HEAD && {
+              val code = status.intValue
+              code >= 200 && code != StatusCodes.NoContent.intValue && code != StatusCodes.NotModified.intValue &&
+              !(code < 300 && ctx.requestMethod == HttpMethods.CONNECT)
+            }
+
           def headersAndEntity(entityBytes: => Source[ByteString, Any]): StrictOrStreamed =
             if (noEntity) {
               entityBytes.runWith(Sink.cancelled)(subFusingMaterializer)
@@ -323,7 +334,7 @@ private[http] class HttpResponseRendererFactory(
                       case _                         => headers
                     }
                   else headers
-                renderHeaders(headersToRender)
+                renderHeaders(headersToRender, alwaysClose = closeInsteadOfContentLength)
                 renderEntityContentType(r, entity)
                 renderContentLengthHeader(data.length) ~~ CrLf
 
@@ -344,7 +355,7 @@ private[http] class HttpResponseRendererFactory(
                 }
 
               case HttpEntity.Default(_, contentLength, data) =>
-                renderHeaders(headers)
+                renderHeaders(headers, alwaysClose = closeInsteadOfContentLength)
                 renderEntityContentType(r, entity)
                 renderContentLengthHeader(contentLength) ~~ CrLf
                 headersAndEntity(data.via(CheckContentLengthTransformer.flow(contentLength)))

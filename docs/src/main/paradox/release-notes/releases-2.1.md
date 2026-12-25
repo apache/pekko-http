@@ -213,6 +213,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
   still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
 
+* The HTTP/1 server now closes the connection after a response with a strict or default entity when the request's
+  custom method does not allow `Content-Length` for the response status, and renders `Connection: close` on it.
+  Before, such a response, for example a 205 to a method created with the deprecated `HttpMethod.custom` overload,
+  was sent without `Content-Length`, `Transfer-Encoding` or `Connection: close` on a connection that stayed open, so
+  the client could not tell where it ended
+  ([#2355](https://github.com/apache/pekko-http/issues/2355)).
+
 * When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
