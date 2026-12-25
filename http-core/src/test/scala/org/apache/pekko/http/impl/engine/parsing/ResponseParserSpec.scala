@@ -318,6 +318,16 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a response with an empty header name, when illegal header names are ignored" in new Test {
+        override def parserSettings: ParserSettings =
+          super.parserSettings.withIllegalResponseHeaderNameProcessingMode(
+            ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
+
+        s"HTTP/1.1 200 OK${newLine}: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(
+          HttpResponse(headers = List(RawHeader("", "bar"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "a response at the default reason phrase limit" in new DefaultReasonLimitTest {
         val reason = "r" * 512
         s"HTTP/1.1 299 $reason\nContent-Length: 0\n\n" should parseTo(
@@ -683,6 +693,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       "an illegal status code" in new Test {
         Seq("HTTP/1", ".1 2000 Something") should generalMultiParseTo(Left(MessageStartError(
           400: StatusCode, ErrorInfo("Illegal response status code"))))
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-5
+      "a header with an empty name" in new Test {
+        s"HTTP/1.1 200 OK${newLine}: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseToError(
+          MessageStartError(BadRequest, ErrorInfo("Illegal empty header name")))
       }
 
       "a too-long response status reason" in new Test {

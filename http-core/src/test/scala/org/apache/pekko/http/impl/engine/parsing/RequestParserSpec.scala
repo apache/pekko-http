@@ -1134,6 +1134,16 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a header with an empty name in the trailer" in new Test {
+        Seq(
+          prep(start),
+          crlf("""0
+            |""") + prep(": pip")) should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal empty header name"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "an illegal header in the trailer" in new Test {
         Seq(
           prep(start),
@@ -1301,6 +1311,16 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "with an illegal char in a header name" in new Test {
         """GET / HTTP/1.1
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-5
+      "with an empty header name" in new Test {
+        for (line <- Seq(": curl/7.19.7", ":", ":curl/7.19.7"))
+          s"""GET / HTTP/1.1
+             |Host: x
+             |$line
+             |
+             |""" should parseToError(BadRequest, ErrorInfo("Illegal empty header name"))
       }
 
       "with DEL in a header value" in new Test {

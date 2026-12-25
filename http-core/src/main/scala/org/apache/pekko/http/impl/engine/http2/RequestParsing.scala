@@ -299,7 +299,7 @@ private[http2] object RequestParsing {
     // came out as "cafÃ©".
     val concHeaderLine = name + ": " + value + "\r\nx"
     try {
-      httpHeaderParser.parseHeaderLine(ByteString(concHeaderLine, StandardCharsets.ISO_8859_1))()
+      httpHeaderParser.parseHttp2HeaderLine(ByteString(concHeaderLine, StandardCharsets.ISO_8859_1))
       httpHeaderParser.resultHeader
     } catch {
       // the HTTP/1.1 parser reports a malformed field with its own, internal exception type, which nothing on the
