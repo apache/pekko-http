@@ -99,6 +99,11 @@ whose settings have valid values
 ([RFC 9113, Section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2)),
 for example a `SETTINGS_MAX_FRAME_SIZE` between 16384 and 16777215.
 
+The same applies to a request whose `Connection` header fields do not list both
+the `Upgrade` and the `HTTP2-Settings` connection option, which
+[RFC 7540, Section 3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1)
+requires the client to send: it is handled as a regular HTTP/1.1 request.
+
 #### Cleartext HTTP/2 with Prior Knowledge
 
 The other option is to connect and start communicating in HTTP/2 immediately.

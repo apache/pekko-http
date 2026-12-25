@@ -433,6 +433,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The Java `formFieldList` directive with an unmarshaller now extracts all the values of a repeated form field, as
   `parameterList` does. Before, it only extracted the first one. A request is now rejected if any of the values is
   malformed, or is empty and the unmarshaller does not accept an empty value.
+
+* The server no longer performs the legacy `h2c` Upgrade for a request whose `Connection` header fields do not list
+  both the `Upgrade` and the `HTTP2-Settings` connection option, which
+  [RFC 7540 §3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1) requires the client to send. Such a
+  request is handled as a regular HTTP/1.1 request. Before, the `Connection` header was not looked at
+  ([#2418](https://github.com/apache/pekko-http/issues/2418)).
 * The `conditional` directive no longer adds default `ETag` or `Last-Modified` headers to successful
   (`2xx`) `PUT` responses. Headers supplied explicitly by the route are still preserved. Send validators only
   when the submitted representation data was saved unchanged and the validators describe the new representation,
