@@ -296,14 +296,19 @@ object Multipart {
         def create(nameKey: String, name: String): Try[T] =
           Success(f(name, params - nameKey, headers.filterNot(_.is("content-disposition"))))
 
-        params.get("name") match {
-          case Some(name) => create("name", name)
-          case None       =>
-            params.iterator.collectFirst {
-              case (key, name) if "name".equalsIgnoreCase(key) && key.forall(_ <= 0x7F) => create(key, name)
-            }.getOrElse(Failure(IllegalHeaderException(
-              "multipart/form-data part must contain `Content-Disposition` header with `name` parameter")))
-        }
+        // RFC 7578, section 4.2: the disposition type of each part must be "form-data"
+        if (dispositionType.exists(tpe => !"form-data".equalsIgnoreCase(tpe.name)))
+          Failure(IllegalHeaderException(
+            "multipart/form-data part must contain `Content-Disposition` header with `form-data` disposition type"))
+        else
+          params.get("name") match {
+            case Some(name) => create("name", name)
+            case None       =>
+              params.iterator.collectFirst {
+                case (key, name) if "name".equalsIgnoreCase(key) && key.forall(_ <= 0x7F) => create(key, name)
+              }.getOrElse(Failure(IllegalHeaderException(
+                "multipart/form-data part must contain `Content-Disposition` header with `name` parameter")))
+          }
       }
       private[BodyPart] def tryCreateByteRangesBodyPart[T](
           f: (ContentRange, RangeUnit, Seq[HttpHeader]) => T): Try[T] =

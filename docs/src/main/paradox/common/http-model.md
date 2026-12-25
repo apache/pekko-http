@@ -332,6 +332,11 @@ Choose a value that does not occur as a delimiter within any of the parts.
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`
 case-insensitively. The parameter value is the form field name and retains its original case.
 
+The disposition type of the part must be `form-data`, as
+[RFC 7578, section 4.2](https://www.rfc-editor.org/rfc/rfc7578.html#section-4.2) requires. A part with another
+disposition type, such as `attachment`, is not accepted as a form-data body part, even if it has a `name`
+parameter. Unmarshalling a `multipart/form-data` entity that contains such a part fails.
+
 ### Link extension attributes
 
 A modeled `Link` preserves extension attributes such as `as=style` on a preload link. Standard attributes

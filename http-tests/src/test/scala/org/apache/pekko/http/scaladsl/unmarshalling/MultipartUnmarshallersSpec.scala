@@ -820,6 +820,24 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
               RawHeader("Content-Additional-1", "anything"),
               RawHeader("Content-Additional-2", "really-anything")))) // verifies order of headers is preserved
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"reject a part whose Content-Disposition type is not form-data ($entityName)" in {
+          for (dispositionType <- Seq("attachment", "custom")) {
+            val entity = buildEntity(
+              `multipart/form-data`.withBoundary("XYZABC"),
+              ByteString(s"""--XYZABC
+                            |content-disposition: $dispositionType; name="email"
+                            |
+                            |test@there.com
+                            |--XYZABC--""".stripMarginWithNewline(lineFeed)))
+
+            Await.result(
+              Unmarshal(entity).to[Multipart.FormData].flatMap(_.toStrict(1.second.dilated)).failed,
+              1.second.dilated) shouldEqual IllegalHeaderException(
+              "multipart/form-data part must contain `Content-Disposition` header with `form-data` disposition type")
+          }
+        }
+      }
       // TODO: reactivate after multipart/form-data unmarshalling integrity verification is implemented
       // see https://github.com/akka/akka/issues/18908
       //

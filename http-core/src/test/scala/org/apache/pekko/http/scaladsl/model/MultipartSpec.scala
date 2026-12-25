@@ -23,6 +23,7 @@ import pekko.util.ByteString
 
 import scala.concurrent.Await
 import scala.concurrent.duration._
+import scala.util.Failure
 
 class MultipartSpec extends PekkoSpecWithMaterializer {
   "Multipart.General" should {
@@ -66,6 +67,30 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
         part.toFormDataBodyPart.get shouldEqual
         Multipart.FormData.BodyPart.Strict("FieldName", entity, Map("x-meta" -> "kept"), List(extraHeader))
       }
+    }
+
+    "only convert a part whose Content-Disposition type is form-data" in {
+      // RFC 7578, section 4.2: the disposition type of each part must be "form-data"
+      val entity = HttpEntity("hello")
+      val params = Map("name" -> "field")
+      def parts(dispositionType: ContentDispositionType) = {
+        val headers = List(`Content-Disposition`(dispositionType, params))
+        Seq[Multipart.General.BodyPart](
+          Multipart.General.BodyPart.Strict(entity, headers),
+          Multipart.General.BodyPart(entity, headers))
+      }
+
+      for (part <- parts(ContentDispositionTypes.`form-data`) ++ parts(ContentDispositionTypes.Ext("Form-Data")))
+        part.toFormDataBodyPart.get.name shouldEqual "field"
+
+      for {
+        dispositionType <- Seq(
+          ContentDispositionTypes.attachment,
+          ContentDispositionTypes.inline,
+          ContentDispositionTypes.Ext("custom"))
+        part <- parts(dispositionType)
+      } part.toFormDataBodyPart shouldEqual Failure(IllegalHeaderException(
+        "multipart/form-data part must contain `Content-Disposition` header with `form-data` disposition type"))
     }
 
     "render explicit filename strategies identically for strict and streamed parts" in {

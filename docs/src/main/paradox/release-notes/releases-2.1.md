@@ -617,6 +617,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   that a recipient cannot parse. Other values now throw an `IllegalArgumentException`
   ([#2338](https://github.com/apache/pekko-http/issues/2338), [PR2544](https://github.com/apache/pekko-http/pull/2544)).
 
+* A multipart part is now only converted to a form-data body part if the type of its `Content-Disposition` header is
+  `form-data`, the type that [RFC 7578 §4.2](https://www.rfc-editor.org/rfc/rfc7578.html#section-4.2) defines for
+  the parts of `multipart/form-data`. Before, a part with another disposition type and a `name` parameter, such as
+  `attachment; name="field"`, was accepted as a form field. Unmarshalling a `multipart/form-data` entity with such a
+  part now fails
+  ([#2341](https://github.com/apache/pekko-http/issues/2341), [PR2545](https://github.com/apache/pekko-http/pull/2545)).
+
 * A received `Link` header with a link-value that has no parameters, such as `Link: <http://example.com/>`, is now
   modeled, as the grammar of [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3) allows. Before,
   the whole header was kept as a `RawHeader`, including its other link-values. The model could already create and
