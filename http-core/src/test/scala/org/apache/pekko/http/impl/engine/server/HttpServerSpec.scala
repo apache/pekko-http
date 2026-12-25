@@ -852,6 +852,31 @@ class HttpServerSpec extends PekkoSpec(
       })
     }
 
+    "close after a strict 205 or a strict entity when the custom method allows no Content-Length" in {
+      val unsized = HttpMethod.custom("CLEAR", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = false)
+      val cases = List(
+        HttpResponse(StatusCodes.ResetContent) ->
+        "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n\n",
+        HttpResponse(entity = "done") ->
+        ("HTTP/1.1 200 OK\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n" +
+        "Content-Type: text/plain; charset=UTF-8\n\ndone"))
+      for ((response, rendered) <- cases)
+        assertAllStagesStopped(new TestSetup {
+          override def settings = {
+            val s = super.settings
+            s.withParserSettings(s.parserSettings.withCustomMethods(unsized))
+          }
+
+          send("CLEAR / HTTP/1.1\nHost: example.com\n\n")
+          expectRequest().method shouldBe unsized
+          responses.sendNext(response)
+          expectResponseWithWipedDate(rendered)
+          expectNetworkClose()
+          closeNetworkInput()
+        })
+    }
+
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
     assertAllStagesStopped(
       new TestSetup {

@@ -355,6 +355,40 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             |""", close = false)
       }
 
+      "close after a 205 response to a custom method that allows no Content-Length for it" in new TestSetup() {
+        // the deprecated overload allows Content-Length only for a status code that allows an entity
+        val legacy = HttpMethod.custom("BOLT", safe = false, idempotent = false, RequestEntityAcceptance.Expected)
+        val unsized = HttpMethod.custom("BOLT", safe = false, idempotent = false, RequestEntityAcceptance.Expected,
+          contentLengthAllowed = false)
+
+        for (method <- List(legacy, unsized)) {
+          ResponseRenderingContext(HttpResponse(StatusCodes.ResetContent), requestMethod = method) should renderTo(
+            """HTTP/1.1 205 Reset Content
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Connection: close
+              |
+              |""", close = true)
+
+          // these end with their header section
+          for (status <- List(StatusCodes.NoContent, StatusCodes.NotModified))
+            ResponseRenderingContext(HttpResponse(status), requestMethod = method) should renderTo(
+              s"""HTTP/1.1 ${status.value}
+                 |Server: pekko-http/1.0.0
+                 |Date: Thu, 25 Aug 2011 09:10:29 GMT
+                 |
+                 |""", close = false)
+        }
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.OK), requestMethod = legacy) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Length: 0
+            |
+            |""", close = false)
+      }
+
       "no Content-Length on CONNECT method" in new TestSetup() {
         ResponseRenderingContext(
           requestMethod = HttpMethods.CONNECT,
@@ -547,6 +581,31 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
               |All good"""
         }
       }
+
+      "status 200 to a custom method that allows no Content-Length (delimited by closing)" in new TestSetup() {
+        val unsized = HttpMethod.custom("BOLT", safe = false, idempotent = false, RequestEntityAcceptance.Expected,
+          contentLengthAllowed = false)
+
+        ResponseRenderingContext(HttpResponse(entity = "hello"), requestMethod = unsized) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |hello""", close = true)
+
+        // an application cannot keep the connection open either
+        ResponseRenderingContext(HttpResponse(headers = List(Connection("Keep-Alive")), entity = "hello"),
+          requestMethod = unsized) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |hello""", close = true)
+      }
     }
     "a response with a Default (streamed with explicit content-length body," - {
       "status 400 and a few headers" in new TestSetup() {
@@ -580,6 +639,22 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
               source(ByteString("body123")))) should renderTo("")
         } should have).message(
           "HTTP message had declared Content-Length 5 but entity data stream amounts to more bytes")
+      }
+
+      "status 200 to a custom method that allows no Content-Length (delimited by closing)" in new TestSetup() {
+        val unsized = HttpMethod.custom("BOLT", safe = false, idempotent = false, RequestEntityAcceptance.Expected,
+          contentLengthAllowed = false)
+
+        ResponseRenderingContext(
+          HttpResponse(entity = Default(ContentTypes.`text/plain(UTF-8)`, 5, source(ByteString("hello")))),
+          requestMethod = unsized) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |hello""", close = true)
       }
 
     }
