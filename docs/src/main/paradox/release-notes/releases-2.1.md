@@ -48,6 +48,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   line or the header section ends. Set `pekko.http.parsing.strict-line-parsing = off` to restore the previous
   behavior ([PR2371](https://github.com/apache/pekko-http/pull/2371)).
 
+* An HTTP/2 request or response with a `Keep-Alive`, `Proxy-Connection` or `Upgrade` header is now treated as
+  malformed, as [RFC 9113 §8.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2) requires for
+  connection-specific header fields: the server answers such a request with `400 Bad Request` on its stream, and the
+  client fails the connection with a `GOAWAY` frame of type `PROTOCOL_ERROR`, as it does for other malformed response
+  header fields. Before, only `Connection`, `Transfer-Encoding` and a `TE` other than `trailers` were rejected
+  ([#2233](https://github.com/apache/pekko-http/issues/2233)).
+
 * The HTTP/1 renderers now also leave out a header whose rendered name or value contains a control character other
   than HTAB, or DEL, and a `RawHeader` or custom header whose name is empty or not a token. Before, only CR, LF and NUL
   were checked. A warning is logged as for those. A chunk extension with such a character is left out as well

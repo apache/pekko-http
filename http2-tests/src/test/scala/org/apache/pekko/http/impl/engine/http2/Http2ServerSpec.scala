@@ -84,6 +84,10 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       "for a value containing CR LF".inAssertAllStagesStopped(new MalformedHeaderSetup {
         badRequestThenStillUsable(1, request("x-a" -> "foo\r\nx-b: bar"))
       })
+      for (field <- Seq("keep-alive" -> "timeout=5", "proxy-connection" -> "keep-alive", "upgrade" -> "websocket"))
+        s"for the connection-specific field ${field._1}".inAssertAllStagesStopped(new MalformedHeaderSetup {
+          badRequestThenStillUsable(1, request(field))
+        })
       "for a value containing NUL".inAssertAllStagesStopped(new MalformedHeaderSetup {
         // before the fix this failed the decompression stage and took the whole connection down
         badRequestThenStillUsable(1, request("x-a" -> "foo\u0000bar"))

@@ -382,6 +382,13 @@ private[http2] object RequestParsing {
       protocolError("Header 'Connection' must not be used with HTTP/2")
     case "transfer-encoding" =>
       protocolError("Header 'Transfer-Encoding' must not be used with HTTP/2")
+    // The other connection-specific fields of section 8.2.2 make the message malformed as well. They are reported
+    // as a malformed field of the one stream, like the field checks in `HeaderDecompression`, which also decodes
+    // responses and trailers: the message does not say "request", and a trailer section is still a stream error.
+    case name @ ("keep-alive" | "proxy-connection" | "upgrade") =>
+      throw new ParsingException(
+        ErrorInfo(s"header field '$name' is connection-specific and must not be used with HTTP/2")
+          .withErrorHeaderName(name)) with NoStackTrace
     case "te" =>
       if (httpHeader.value.compareToIgnoreCase("trailers") != 0)
         protocolError(s"Header 'TE' must not contain value other than 'trailers', value was '${httpHeader.value}")

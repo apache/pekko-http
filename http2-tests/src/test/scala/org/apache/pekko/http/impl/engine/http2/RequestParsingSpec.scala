@@ -450,6 +450,18 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           "foo" -> "bar"))
       }
 
+      "treat a request with Keep-Alive, Proxy-Connection or Upgrade as malformed" in {
+        for (field <- Seq("keep-alive" -> "timeout=5", "proxy-connection" -> "keep-alive", "upgrade" -> "websocket")) {
+          val info = parseExpectError(Vector(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":authority" -> "example.com",
+            ":path" -> "/",
+            field))
+          info.summary shouldBe s"header field '${field._1}' is connection-specific and must not be used with HTTP/2"
+        }
+      }
+
       "not accept TE with other values than 'trailers'" in {
 
         // The only exception to this is the TE header field, which MAY be
