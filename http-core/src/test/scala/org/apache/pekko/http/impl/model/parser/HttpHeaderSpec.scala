@@ -1604,6 +1604,24 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "TE: someextension" =!= TE(TransferEncodings.Extension("someextension"))
     }
 
+    "TE models a coding that only starts with the name of a known coding as an extension" in {
+      "TE: gzipx" =!= TE(TransferEncodings.Extension("gzipx"))
+      "TE: chunkedx, trailersx" =!= TE(TransferEncodings.Extension("chunkedx"),
+        TransferEncodings.Extension("trailersx"))
+      "TE: gzipx;q=0.5" =!= TE(TransferEncodings.Extension("gzipx", Map("q" -> "0.5"))).renderedTo("gzipx; q=0.5")
+      "TE: deflatex; q=0.5, gzip;q=0.5, trailers" =!= TE(
+        TransferEncodings.Extension("deflatex", Map("q" -> "0.5")),
+        TransferEncodings.Extension("gzip", Map("q" -> "0.5")),
+        TransferEncodings.trailers).renderedTo("deflatex; q=0.5, gzip; q=0.5, trailers")
+    }
+
+    "TE keeps the parameters of a known coding" in {
+      "TE: gzip;x=1" =!= TE(TransferEncodings.Extension("gzip", Map("x" -> "1"))).renderedTo("gzip; x=1")
+      "TE: gzip;x=1;q=0.5, trailers" =!= TE(
+        TransferEncodings.Extension("gzip", Map("x" -> "1", "q" -> "0.5")), TransferEncodings.trailers)
+        .renderedTo("gzip; q=0.5; x=1, trailers")
+    }
+
     "TE preserves modeled weights for built-in transfer codings" in {
       val gzip = TransferEncodings.Extension("gzip", Map("q" -> "0"))
       val deflate = TransferEncodings.Extension("deflate", Map("q" -> "0.125"))
@@ -1631,6 +1649,35 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Transfer-Encoding: gzip" =!= `Transfer-Encoding`(TransferEncodings.gzip)
       "Transfer-Encoding: trailers" =!= `Transfer-Encoding`(TransferEncodings.trailers)
       "Transfer-Encoding: someextension" =!= `Transfer-Encoding`(TransferEncodings.Extension("someextension"))
+    }
+
+    "Transfer-Encoding models a coding that only starts with the name of a known coding as an extension" in {
+      "Transfer-Encoding: gzipx" =!= `Transfer-Encoding`(TransferEncodings.Extension("gzipx"))
+      "Transfer-Encoding: chunkedx" =!= `Transfer-Encoding`(TransferEncodings.Extension("chunkedx"))
+      "Transfer-Encoding: deflatex, compress-2, trailers.x" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("deflatex"),
+        TransferEncodings.Extension("compress-2"),
+        TransferEncodings.Extension("trailers.x"))
+      "Transfer-Encoding: CHUNKEDx, gzip, chunked" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("CHUNKEDx"), TransferEncodings.gzip, TransferEncodings.chunked)
+
+      val HttpHeader.ParsingResult.Ok(header: `Transfer-Encoding`, Nil) =
+        HttpHeader.parse("Transfer-Encoding", "chunkedx"): @unchecked
+      header.isChunked shouldEqual false
+    }
+
+    "Transfer-Encoding keeps the parameters of a known coding" in {
+      "Transfer-Encoding: gzip;x=1" =!=
+        `Transfer-Encoding`(TransferEncodings.Extension("gzip", Map("x" -> "1"))).renderedTo("gzip; x=1")
+      "Transfer-Encoding: deflate ; level=\"9\", chunked" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("deflate", Map("level" -> "9")), TransferEncodings.chunked)
+        .renderedTo("deflate; level=9, chunked")
+
+      // a coding with parameters is not the plain coding
+      val HttpHeader.ParsingResult.Ok(header: `Transfer-Encoding`, Nil) =
+        HttpHeader.parse("Transfer-Encoding", "chunked;x=1"): @unchecked
+      header shouldEqual `Transfer-Encoding`(TransferEncodings.Extension("chunked", Map("x" -> "1")))
+      header.isChunked shouldEqual false
     }
 
     "Range" in {

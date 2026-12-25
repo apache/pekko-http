@@ -266,8 +266,9 @@ private[parser] trait SimpleHeaders {
     }
 
     rule {
-      // Keep the existing unweighted path. Only TE interprets a following weight on a built-in coding.
-      listStart ~ oneOrMore(`transfer-coding` ~ !';' | weightedCompressionCoding).separatedBy(listSep) ~
+      // Only TE interprets a following weight on a built-in coding. It comes first, because `transfer-coding` would
+      // take the weight of a built-in coding as the parameter of an extension coding.
+      listStart ~ oneOrMore(weightedCompressionCoding ~ !';' | `transfer-coding` ~ !';').separatedBy(listSep) ~
       listEnd ~ EOI ~> (TE(_))
     }
   }

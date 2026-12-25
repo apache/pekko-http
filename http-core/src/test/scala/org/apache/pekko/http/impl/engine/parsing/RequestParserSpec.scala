@@ -1379,6 +1379,32 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |abc""" should parseToError(BadRequest, ErrorInfo("Illegal `Transfer-Encoding` header value"))
       }
 
+      "with a Transfer-Encoding that only starts with the name of a known coding or adds parameters to it" in
+      new Test {
+        // modelled as an extension coding, which is not supported: never read as chunked or framed by Content-Length
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: chunkedx
+          |Content-Length: 3
+          |
+          |abc""" should parseToError(BadRequest, ErrorInfo("Unsupported Transfer-Encoding 'chunkedx'"))
+
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: chunked;x=1
+          |Content-Length: 3
+          |
+          |abc""" should parseToError(BadRequest, ErrorInfo("Unsupported Transfer-Encoding 'chunked'"))
+
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: gzipx, chunked
+          |
+          |0
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Multiple Transfer-Encoding entries not supported"))
+      }
+
       "with an invalid Content-Length header value" in new Test {
         """GET / HTTP/1.0
           |Content-Length: 1.5
