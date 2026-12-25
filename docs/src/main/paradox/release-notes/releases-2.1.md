@@ -308,6 +308,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   [RFC 9112 §6.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1)
   ([#2336](https://github.com/apache/pekko-http/issues/2336)).
 
+* The `conditional` directive no longer evaluates `If-Unmodified-Since` for a request with `If-Match: *` when it is
+  given a `lastModified` but no `eTag`, per
+  [RFC 9110 §13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4). Before, such a request could be
+  answered with `412 Precondition Failed` because of the date. A concrete `If-Match` tag list without an `eTag` is
+  handled as before ([#2348](https://github.com/apache/pekko-http/issues/2348)).
+
 * HTTP/2 servers now answer otherwise valid requests whose `:method` is a valid HTTP token that is neither
   built in nor registered in the server's parser settings with `501 Not Implemented` instead of
   `400 Bad Request`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).
