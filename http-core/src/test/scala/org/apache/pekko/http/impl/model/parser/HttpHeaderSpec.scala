@@ -165,6 +165,54 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     HeaderParser.Success(`Retry-After`(DateTime(2017, 1, 1)))
   }
 
+  "match day names, month names and GMT in HTTP-dates case-insensitively" in {
+    val dayNames = Seq("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+    val monthNames = Seq("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    def parseAt2026(name: String, value: String): HeaderParser.Result =
+      HeaderParser.dispatch(new HeaderParser(value + org.parboiled2.EOI) {
+          override protected def rfc850Now: Instant = Instant.parse("2026-01-01T00:00:00Z")
+        }, name)
+
+    // one date per month, which also covers every day of the week
+    for (month <- 1 to 12) {
+      val instant = DateTime(2026, month, 10 + month, 8, 12, 31)
+      val dayName = dayNames(instant.weekday)
+      val monthName = monthNames(month - 1)
+      val imfFixdate = s"${dayName.take(3)}, ${instant.day} $monthName 2026 08:12:31 GMT"
+      val rfc850 = s"$dayName, ${instant.day}-$monthName-26 08:12:31 GMT"
+      val asctime = s"${dayName.take(3)} $monthName ${instant.day} 08:12:31 2026"
+      imfFixdate shouldEqual instant.toRfc1123DateTimeString
+      for {
+        canonical <- Seq(imfFixdate, rfc850, asctime)
+        value <-
+          Seq(canonical, canonical.toLowerCase(java.util.Locale.ROOT), canonical.toUpperCase(java.util.Locale.ROOT))
+        expected <- Seq[HttpHeader](Date(instant), Expires(instant), `Last-Modified`(instant),
+          `If-Modified-Since`(instant), `If-Unmodified-Since`(instant), `If-Range`(instant), `Retry-After`(instant))
+      } withClue(s"${expected.name}: $value: ") {
+        parseAt2026(expected.lowercaseName, value) shouldEqual HeaderParser.Success(expected)
+      }
+    }
+
+    HttpHeader.parse("Date", "wEd, 13 jUL 2011 08:12:31 gMt") shouldEqual
+    HttpHeader.ParsingResult.Ok(Date(DateTime(2011, 7, 13, 8, 12, 31)), Nil)
+    HttpHeader.parse("Date", "wed, 13 jul 2011 08:12:31 utc") shouldEqual
+    HttpHeader.ParsingResult.Ok(Date(DateTime(2011, 7, 13, 8, 12, 31)), Nil)
+    // a future expiry in lower case must not be read as already expired
+    HttpHeader.parse("Expires", "thu, 01 jan 2099 00:00:00 gmt") shouldEqual
+    HttpHeader.ParsingResult.Ok(Expires(DateTime(2099, 1, 1)), Nil)
+    HttpHeader.parse("Set-Cookie", "sid=value; Expires=thu, 01 jan 2099 00:00:00 gmt; Path=/") shouldEqual
+    HttpHeader.ParsingResult.Ok(
+      `Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime(2099, 1, 1)), path = Some("/"))), Nil)
+
+    // only ASCII letters are matched: U+0130 and U+212A have `i` and `k` as their lower case
+    for (value <- Seq("Fr\u0130, 15 Jul 2011 08:12:31 GMT", "Fr\u0130day, 15-Jul-11 08:12:31 GMT",
+        "Fr\u0130 Jul 15 08:12:31 2011", "Wed, 13 Jul 2011 08:12:31 GM", "Wed, 13 July 2011 08:12:31 GMT"))
+      HttpHeader.parse("Date", value) match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected an unmodeled Date: $value with errors, got $other")
+      }
+  }
+
   "parse a standard space-padded asctime day in date response headers" in {
     val instant = DateTime(2026, 1, 5, 12, 34, 56)
     val value = "Mon Jan  5 12:34:56 2026"

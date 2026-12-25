@@ -71,6 +71,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   were checked. A warning is logged as for those. A chunk extension with such a character is left out as well
   ([PR2391](https://github.com/apache/pekko-http/pull/2391)).
 
+* The names of days and months and the `GMT` zone in a received HTTP-date are now matched without regard to ASCII
+  case, as [RFC 9111 §4.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2) recommends for cache recipients.
+  Before, `Date: wed, 13 jul 2011 08:12:31 gmt` was kept as a `RawHeader`, and the same value in `Expires` was modeled
+  as already expired. Rendered dates are unchanged ([#2238](https://github.com/apache/pekko-http/issues/2238)).
+
 * HTTP/1 and HTTP/2 servers now reject `QUERY` requests without a usable `Content-Type` with `400 Bad Request`.
   This happens before routing and does not require a directive or setting. Client request construction is unchanged;
   supply an entity with the media type of the query instead of using an untyped request. See the

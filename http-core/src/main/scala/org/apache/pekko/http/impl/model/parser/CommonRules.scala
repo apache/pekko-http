@@ -140,28 +140,33 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
   // the date shape changes.
   private def `IMF-fixdate`(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
-    (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ ("GMT" | "UTC") ~> {
+    (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ `GMT-or-UTC` ~> {
       (wkday, day, month, year, hour, min, sec) =>
         createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
     }
   }
 
+  // RFC 9111 §4.2: all date formats are specified to be case-sensitive, but a recipient should match the field
+  // value case-insensitively. That covers the names of days and months and the time zone.
+  // `ignoreCase` alone also takes U+0130 and U+212A for `i` and `k`: only ASCII letters make up a name.
+  private def dateName(lowerCaseName: String): Rule0 = rule {
+    ignoreCase(lowerCaseName) ~ test(matchedIsAscii(lowerCaseName.length))
+  }
+
+  private def `GMT-or-UTC`: Rule0 = rule { dateName("gmt") | dateName("utc") }
+
   def `day-name` = rule(
-    "Sun" ~ push(0) | "Mon" ~ push(1) | "Tue" ~ push(2) | "Wed" ~ push(3) | "Thu" ~ push(4) |
-    "Fri" ~
-    push(
-      5) | "Sat" ~ push(6))
+    dateName("sun") ~ push(0) | dateName("mon") ~ push(1) | dateName("tue") ~ push(2) | dateName("wed") ~ push(3) |
+    dateName("thu") ~ push(4) | dateName("fri") ~ push(5) | dateName("sat") ~ push(6))
 
   def date1 = rule { day ~ `date-sep` ~ month ~ `date-sep` ~ year }
 
   def day = rule { digit2 | digit }
 
   def month = rule(
-    "Jan" ~ push(1) | "Feb" ~ push(2) | "Mar" ~ push(3) | "Apr" ~ push(4) | "May" ~ push(5) |
-    "Jun" ~
-    push(
-      6) | "Jul" ~ push(7) |
-    "Aug" ~ push(8) | "Sep" ~ push(9) | "Oct" ~ push(10) | "Nov" ~ push(11) | "Dec" ~ push(12))
+    dateName("jan") ~ push(1) | dateName("feb") ~ push(2) | dateName("mar") ~ push(3) | dateName("apr") ~ push(4) |
+    dateName("may") ~ push(5) | dateName("jun") ~ push(6) | dateName("jul") ~ push(7) | dateName("aug") ~ push(8) |
+    dateName("sep") ~ push(9) | dateName("oct") ~ push(10) | dateName("nov") ~ push(11) | dateName("dec") ~ push(12))
 
   def year = rule { digit4 | digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900) }
 
@@ -171,7 +176,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def second = rule { digit2 }
 
   private def `rfc850-date`(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
-    `day-name-l` ~ ", " ~ digit2 ~ '-' ~ month ~ '-' ~ digit2 ~ ' ' ~ `time-of-day` ~ " GMT" ~> {
+    `day-name-l` ~ ", " ~ digit2 ~ '-' ~ month ~ '-' ~ digit2 ~ ' ' ~ `time-of-day` ~ ' ' ~ dateName("gmt") ~> {
       (wkday: Int, day: Int, month: Int, twoDigitYear: Int, hour: Int, min: Int, sec: Int) =>
         markTimeDependentDate()
         val cutoff = LocalDateTime.ofInstant(rfc850Now, ZoneOffset.UTC).plusYears(50)
@@ -190,8 +195,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def date2 = rule { day ~ '-' ~ month ~ '-' ~ (digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900)) }
 
   def `day-name-l` = rule(
-    "Sunday" ~ push(0) | "Monday" ~ push(1) | "Tuesday" ~ push(2) | "Wednesday" ~ push(3) | "Thursday" ~ push(4) |
-    "Friday" ~ push(5) | "Saturday" ~ push(6))
+    dateName("sunday") ~ push(0) | dateName("monday") ~ push(1) | dateName("tuesday") ~ push(2) |
+    dateName("wednesday") ~ push(3) | dateName("thursday") ~ push(4) | dateName("friday") ~ push(5) |
+    dateName("saturday") ~ push(6))
 
   private def parseAsctimeDate(allowNormalizedDay: Boolean, leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] =
     rule {
@@ -421,7 +427,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def cookieImfDate(extended: Boolean) = rule {
     (`day-name-l` | `day-name`) ~ ", " ~
     (`cookie-date1`(extended) | `cookie-date2`(extended)) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
-    ("GMT" | "UTC" | "-0000") ~ cookieExpiryBoundary(extended) ~> {
+    (`GMT-or-UTC` | "-0000") ~ cookieExpiryBoundary(extended) ~> {
       (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
@@ -665,6 +671,16 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
         DateTime(year + 1, 1, 1)
       }
     } else dt
+  }
+
+  // Whether the `length` characters before the cursor are all ASCII, e.g. after an `ignoreCase` match.
+  protected def matchedIsAscii(length: Int): Boolean = {
+    var offset = -length
+    while (offset < 0) {
+      if (charAt(offset) >= 0x80) return false
+      offset += 1
+    }
+    true
   }
 
   def httpMethodDef = rule {
