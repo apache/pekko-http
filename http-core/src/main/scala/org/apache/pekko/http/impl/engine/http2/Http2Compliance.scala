@@ -54,6 +54,28 @@ private[http2] object Http2Compliance {
   }
 
   /**
+   * Validate the values of the settings a client sends in the `HTTP2-Settings` field of an h2c upgrade request.
+   *
+   * RFC 9113, section 6.5.2 defines the valid values. In a SETTINGS frame any other value is a connection error. The
+   * upgrade request is checked before the connection is switched, so that it can be declined instead.
+   */
+  def validateUpgradeSettings(settings: Seq[FrameEvent.Setting]): Unit = {
+    import Http2Protocol.SettingIdentifier._
+    settings.foreach {
+      case FrameEvent.Setting(SETTINGS_ENABLE_PUSH, value) =>
+        if (value != 0 && value != 1)
+          throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, s"Invalid value for SETTINGS_ENABLE_PUSH: $value")
+      case FrameEvent.Setting(SETTINGS_INITIAL_WINDOW_SIZE, value) =>
+        // the value is unsigned on the wire: a negative one is above the maximum window size of 2^31-1
+        if (value < 0)
+          throw new Http2ProtocolException(ErrorCode.FLOW_CONTROL_ERROR,
+            s"Invalid value for SETTINGS_INITIAL_WINDOW_SIZE: $value")
+      case FrameEvent.Setting(SETTINGS_MAX_FRAME_SIZE, value) => validateMaxFrameSize(value)
+      case _                                                  => // every value is valid
+    }
+  }
+
+  /**
    * @param lastStreamId the last-stream-id reported in the GOAWAY frame that `Http2Blueprint.errorHandling` sends when
    *                     this exception fails the connection
    */

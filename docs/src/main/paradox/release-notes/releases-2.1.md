@@ -191,6 +191,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   with `400 Bad Request`; only the error text differs
   ([#2356](https://github.com/apache/pekko-http/issues/2356)).
 
+* The server no longer performs the legacy `h2c` Upgrade for a request whose `HTTP2-Settings` header field has a
+  setting with a value outside the range that
+  [RFC 9113 §6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2) allows, such as
+  `SETTINGS_ENABLE_PUSH = 2` or `SETTINGS_MAX_FRAME_SIZE = 100`. Such a request is handled as a regular HTTP/1.1
+  request. Before, it was answered with `101 Switching Protocols`
+  ([#2284](https://github.com/apache/pekko-http/issues/2284)).
+
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
   `HttpCookie.partitioned` field instead of the generic `extension` field. If your code detects
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`

@@ -93,6 +93,12 @@ request. A client therefore has to start with a request without a body (for
 example, an empty `OPTIONS` request) to switch to HTTP/2 before sending a
 request with a body, at the cost of a roundtrip.
 
+A request is not upgraded either, and is handled as a regular HTTP/1.1 request,
+unless it has exactly one `HTTP2-Settings` header field that can be decoded and
+whose settings have valid values
+([RFC 9113, Section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2)),
+for example a `SETTINGS_MAX_FRAME_SIZE` between 16384 and 16777215.
+
 #### Cleartext HTTP/2 with Prior Knowledge
 
 The other option is to connect and start communicating in HTTP/2 immediately.

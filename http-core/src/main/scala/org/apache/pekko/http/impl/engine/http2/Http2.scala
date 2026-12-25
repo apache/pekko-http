@@ -204,7 +204,12 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         // https://http2.github.io/http2-spec/#Http2SettingsHeader 3.2.1 HTTP2-Settings Header Field
         val upgradeSettings = req.headers.collect {
           case raw: RawHeader if raw.lowercaseName == Http2SettingsHeader.name =>
-            Http2SettingsHeader.parse(raw.value, log)
+            // A value that is not valid for a setting fails here, like a field that cannot be parsed. After the 101 it
+            // could only be reported as a connection error, as for a SETTINGS frame, and the request would be lost.
+            Http2SettingsHeader.parse(raw.value, log).map { settings =>
+              Http2Compliance.validateUpgradeSettings(settings)
+              settings
+            }
         }
 
         upgradeSettings match {
@@ -231,7 +236,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                   UpgradeHeader,
                   UpgradeToOtherProtocolResponseHeader(serverLayer))))
           case Seq(Failure(e)) =>
-            log.warning("Failed to parse http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
+            log.warning("Invalid http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
             handler(req)
           // A server MUST NOT upgrade the connection to HTTP/2 if this header field
           // is not present or if more than one is present

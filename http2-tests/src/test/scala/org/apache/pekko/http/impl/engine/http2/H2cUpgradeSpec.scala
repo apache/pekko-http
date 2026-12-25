@@ -88,6 +88,47 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       } finally bindingMaterializer.shutdown()
     }
 
+    "respond with HTTP 101 for initial settings at the bounds of their valid ranges" in {
+      testWith(encode(Seq(
+        (SETTINGS_ENABLE_PUSH, 1),
+        (SETTINGS_INITIAL_WINDOW_SIZE, Int.MaxValue),
+        (SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MinFrameSize))))
+      testWith(encode(Seq(
+        (SETTINGS_INITIAL_WINDOW_SIZE, 0),
+        (SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MaxFrameSize))))
+    }
+
+    // RFC 9113, section 6.5.2 defines the valid values, any other is a connection error in a SETTINGS frame. The
+    // connection is not switched to HTTP/2 with such a value, so that the request is still answered.
+    for ((name, setting) <- Seq[(String, (SettingIdentifier, Int))](
+        "SETTINGS_ENABLE_PUSH = 2" -> (SETTINGS_ENABLE_PUSH -> 2),
+        "SETTINGS_ENABLE_PUSH = 2^32-1" -> (SETTINGS_ENABLE_PUSH -> -1),
+        "SETTINGS_MAX_FRAME_SIZE = 100" -> (SETTINGS_MAX_FRAME_SIZE -> 100),
+        "SETTINGS_MAX_FRAME_SIZE = 2^14-1" -> (SETTINGS_MAX_FRAME_SIZE -> (Http2Protocol.MinFrameSize - 1)),
+        "SETTINGS_MAX_FRAME_SIZE = 2^24" -> (SETTINGS_MAX_FRAME_SIZE -> (Http2Protocol.MaxFrameSize + 1)),
+        "SETTINGS_INITIAL_WINDOW_SIZE = 2^31" -> (SETTINGS_INITIAL_WINDOW_SIZE -> Int.MinValue))) {
+      s"not upgrade a request with $name in HTTP2-Settings, and handle it as HTTP/1.1" in {
+        // a valid setting before and after the invalid one
+        val settings =
+          encode(Seq(SETTINGS_MAX_CONCURRENT_STREAMS -> 100, setting, SETTINGS_HEADER_TABLE_SIZE -> 4096))
+        val request = Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+          s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
+        val frameProbe = Http2FrameProbe()
+
+        Source.single(ByteString(request)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 418 ")
+          (headers should not).include("Upgrade: h2c")
+          // nothing follows the HTTP/1.1 response: no SETTINGS or GOAWAY frame and no response on stream 1
+          frameProbe.plainDataProbe.expectNoBytes(100.millis)
+        } finally frameProbe.plainDataProbe.cancel()
+      }
+    }
+
     for ((name, connectionFields) <- Seq(
         "a combined field" -> Seq("Connection: Upgrade, HTTP2-Settings"),
         "separate fields" -> Seq("Connection: Upgrade", "Connection: HTTP2-Settings"))) {
@@ -342,6 +383,7 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
           (value >> 8).toByte,
           value.toByte)
     }
-    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String
+    // base64url, RFC 4648 section 5: `-` and `_` in place of `+` and `/`
+    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String.replace('+', '-').replace('/', '_')
   }
 }
