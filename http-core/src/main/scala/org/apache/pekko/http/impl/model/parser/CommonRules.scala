@@ -436,10 +436,17 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     }
   }
 
+  // RFC 6265 §5.2.2: the value is an optional `-` followed by digits. Zero or less means that the cookie has already
+  // expired. Any other value is not an error: the attribute is ignored and the other attributes still count.
   def `max-age-av` = rule {
-    ignoreCase("max-age=") ~ OWS ~ longNumberCappedAtIntMaxValue ~> { (c: HttpCookie, seconds: Long) =>
-      c.withMaxAge(seconds)
-    }
+    ignoreCase("max-age=") ~ OWS ~
+    (`cookie-max-age` ~ &(anyOf(";") | EOI) ~> { (c: HttpCookie, seconds: Long) => c.withMaxAge(seconds) }
+    | zeroOrMore(`av-octet`) ~ OWS          ~> { (c: HttpCookie) => c })
+  }
+
+  // Like the positive values, the negative ones are capped: their magnitude makes no difference.
+  private def `cookie-max-age`: Rule1[Long] = rule {
+    longNumberCappedAtIntMaxValue | '-' ~ longNumberCappedAtIntMaxValue ~> ((seconds: Long) => -seconds)
   }
 
   def `domain-av` = rule {

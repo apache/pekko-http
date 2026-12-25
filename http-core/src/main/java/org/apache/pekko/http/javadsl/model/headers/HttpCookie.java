@@ -108,7 +108,10 @@ public abstract class HttpCookie {
   /** Returns a copy of this HttpCookie instance with the given expiration set. */
   public abstract HttpCookie withExpires(DateTime dateTime);
 
-  /** Returns a copy of this HttpCookie instance with the given max age set. */
+  /**
+   * Returns a copy of this HttpCookie instance with the given max age set. A value of zero or less
+   * means that the cookie has already expired (RFC 6265 section 5.2.2).
+   */
   public abstract HttpCookie withMaxAge(long maxAge);
 
   /** Returns a copy of this HttpCookie instance with the given domain set. */
