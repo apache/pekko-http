@@ -355,6 +355,80 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           withClue(s"split at $ix: ")(unmarshal(List(bytes.take(ix), bytes.drop(ix))) should expected)
         withClue("split everywhere: ")(unmarshal(bytes.grouped(1).toList) should expected)
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"transport padding after the first and the closing boundary ($entityName)" in {
+          // RFC 2046, section 5.1.1: spaces and tabs may follow the boundary of a delimiter line
+          val bytes = ByteString(
+            """--XYZABC<SP>
+              |Age: 12
+              |
+              |first
+              |--XYZABC--<SP>
+              |""".stripMarginWithNewline(lineFeed).replace("<SP>", " "))
+          Unmarshal(buildEntity(`multipart/mixed`.withBoundary("XYZABC"), bytes)).to[Multipart.General] should
+          haveParts(
+            Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"), List(Age(12))))
+        }
+      }
+      "transport padding after boundaries, in content that is split at any position" in {
+        val longestPadding = " \t" * 39
+        val bytes = ByteString(
+          """preamble
+            |--XYZABC<TAB>with more preamble
+            |--XYZABC<SP><TAB>
+            |Age: 12
+            |
+            |first
+            |--XYZABC<TAB>
+            |--XYZABC<SP><SP>
+            |Age: 13
+            |--XYZABC<LONGEST>
+            |
+            |fourth
+            |--XYZABC and more
+            |--XYZABC<LONGEST><SP>
+            |--XYZABC<SP>--
+            |--XYZABC--<SP><TAB>
+            |epilogue""".stripMarginWithNewline(lineFeed)
+            .replace("<SP>", " ").replace("<TAB>", "\t").replace("<LONGEST>", longestPadding))
+        val expected = haveParts[Multipart.General](
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"), List(Age(12))),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)),
+          Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`), List(Age(13))),
+          // a boundary is content when something else than padding follows it, or more padding than is accepted
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`,
+            Seq("fourth", "--XYZABC and more", s"--XYZABC$longestPadding ", "--XYZABC --").mkString(lineFeed))))
+        def unmarshal(entity: RequestEntity) = Unmarshal(entity).to[Multipart.General]
+        def streamed(parts: List[ByteString]) =
+          unmarshal(HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), bytes.length, Source(parts)))
+
+        withClue("strict: ")(unmarshal(HttpEntity(`multipart/mixed`.withBoundary("XYZABC"), bytes)) should expected)
+        for (ix <- 1 until bytes.length)
+          withClue(s"split at $ix: ")(streamed(List(bytes.take(ix), bytes.drop(ix))) should expected)
+        withClue("split everywhere: ")(streamed(bytes.grouped(1).toList) should expected)
+      }
+      "a preamble that contains the boundary with padding in lines with another line end, split at any position" in {
+        // only a boundary line tells the line end in use, also when spaces or tabs follow the boundary
+        val otherLineFeed = if (lineFeed == "\n") "\r\n" else "\n"
+        val bytes = ByteString(
+          Seq("the boundary is XYZABC ", "the boundary line is --XYZABC \t", "").mkString(otherLineFeed) +
+          """more preamble
+            |--XYZABC<SP><TAB>
+            |Age: 12
+            |
+            |first
+            |--XYZABC--<SP>""".stripMarginWithNewline(lineFeed).replace("<SP>", " ").replace("<TAB>", "\t"))
+        val expected = haveParts[Multipart.General](
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"), List(Age(12))))
+        def unmarshal(entity: RequestEntity) = Unmarshal(entity).to[Multipart.General]
+        def streamed(parts: List[ByteString]) =
+          unmarshal(HttpEntity.Default(`multipart/mixed`.withBoundary("XYZABC"), bytes.length, Source(parts)))
+
+        withClue("strict: ")(unmarshal(HttpEntity(`multipart/mixed`.withBoundary("XYZABC"), bytes)) should expected)
+        for (ix <- 1 until bytes.length)
+          withClue(s"split at $ix: ")(streamed(List(bytes.take(ix), bytes.drop(ix))) should expected)
+        withClue("split everywhere: ")(streamed(bytes.grouped(1).toList) should expected)
+      }
       "a preamble in which the closing boundary comes before the first part" in {
         // which line end is in use is only known from the first boundary line, the closing boundary is found after that
         val bytes = ByteString(
@@ -471,6 +545,14 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
                        |--ABCContent-type: application/json
                        |content-disposition: form-data; name="email"
                        |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed,
+          1.second.dilated).getMessage shouldEqual "Illegal multipart boundary in message content"
+      }
+      "more transport padding than is accepted after the boundary that ends the headers of a part" in {
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/mixed`.withBoundary("ABC"),
+            ByteString(s"--ABC${lineFeed}Age: 12$lineFeed--ABC${" " * 79}$lineFeed--ABC--")))
             .to[Multipart.General].failed,
           1.second.dilated).getMessage shouldEqual "Illegal multipart boundary in message content"
       }
