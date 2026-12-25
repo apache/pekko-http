@@ -15,12 +15,11 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
-import pekko.http.scaladsl.model._
+import pekko.http.scaladsl.model.{ SelectedRepresentationDecision => Decision, _ }
 import pekko.http.scaladsl.model.DateTime
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
-import pekko.http.scaladsl.model.headers.EntityTag._
 
 /**
  * @groupname cachecondition Cache condition directives
@@ -101,119 +100,22 @@ trait CacheConditionDirectives {
     def complete412(): Route = _.complete(PreconditionFailed)
 
     extractRequest.flatMap { request =>
-      import request._
       mapInnerRoute { route =>
-        def innerRouteWithRangeHeaderFilteredOut: Route =
-          (mapRequest(_.mapHeaders(_.filterNot(_.isInstanceOf[Range]))) &
-          addResponseHeaders)(route)
-
-        def isGetOrHead = method == HEAD || method == GET
-        def unmodified(ifModifiedSince: DateTime) =
-          lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
-
-        // The first modeled field was already compared. Only combine additional concrete tag lists.
-        def matchesAdditionalTagRanges(name: String, tag: EntityTag, weakComparison: Boolean): Boolean = {
-          val fields = request.headers.iterator
-          var seenFirst = false
-          var matched = false
-          while (fields.hasNext) {
-            val field = fields.next()
-            if (field.is(name)) {
-              val range = field match {
-                case `If-Match`(range: EntityTagRange.Default)      => range
-                case `If-None-Match`(range: EntityTagRange.Default) => range
-                case _                                              => return false
-              }
-              if (!seenFirst) seenFirst = true
-              else if (!matched) matched = matchesRange(tag, range, weakComparison)
-            }
-          }
-          matched
-        }
-
-        // Repeated field lines form a list (RFC 9110 section 5.2), which is not a single date.
-        def isRepeated(lowercaseName: String): Boolean = {
-          val fields = request.headers.iterator
-          var seen = false
-          while (fields.hasNext)
-            if (fields.next().is(lowercaseName)) {
-              if (seen) return true
-              seen = true
-            }
-          false
-        }
-
-        def step1(): Route =
-          header[`If-Match`] match {
-            case Some(`If-Match`(im)) if eTag.isDefined =>
-              val tag = eTag.get
-              val matched = matchesRange(tag, im, weakComparison = false) ||
-                matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
-              if (matched) step3() else complete412()
-            case Some(`If-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
-              // The wildcard matches any current representation, which the modification date shows to exist,
-              // and If-Match takes precedence over If-Unmodified-Since.
-              step3()
-            case _ => step2()
-          }
-        def step2(): Route =
-          header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius))
-                if lastModified.isDefined && lastModified.get > ius && !isRepeated("if-unmodified-since") =>
-              complete412()
-            case _ => step3()
-          }
-        def step3(): Route =
-          header[`If-None-Match`] match {
-            case Some(`If-None-Match`(inm)) if eTag.isDefined =>
-              val tag = eTag.get
-              val matched = matchesRange(tag, inm, weakComparison = true) ||
-                matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
-              if (!matched) step5()
-              else if (isGetOrHead) complete304()
-              else complete412()
-            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
-              // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
-              step5()
-            case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
-              // The wildcard matches any current representation, which the modification date shows to exist,
-              // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetOrHead) complete304() else complete412()
-            case _ => step4()
-          }
-        def step4(): Route =
-          if (isGetOrHead) {
-            header[`If-Modified-Since`] match {
-              case Some(`If-Modified-Since`(ims))
-                  if lastModified.isDefined && unmodified(ims) && !isRepeated("if-modified-since") =>
-                complete304()
-              case _ => step5()
-            }
-          } else step5()
-        def step5(): Route =
-          if (method == GET && header[Range].isDefined)
-            header[`If-Range`] match {
-              case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
-                innerRouteWithRangeHeaderFilteredOut
-              case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
-                // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.
-                if (lastModified.contains(date) && date.clicks < System.currentTimeMillis()) step6()
-                else innerRouteWithRangeHeaderFilteredOut
-              case _ => step6()
-            }
-          else step6()
-        def step6(): Route =
-          if (method == PUT)
+        SelectedRepresentationConditions.evaluate(request.method, request.headers, eTag, lastModified) match {
+          case Decision.NotModified        => complete304()
+          case Decision.PreconditionFailed => complete412()
+          case Decision.IgnoreRange        =>
+            (mapRequest(_.mapHeaders(_.filterNot(_.isInstanceOf[Range]))) &
+            addResponseHeaders)(route)
+          case Decision.Proceed if request.method == PUT =>
             mapResponse { response =>
               val code = response.status.intValue
               // On success, only the route can attest to an unchanged saved representation (RFC 9110 section 9.3.4).
               if (code >= 200 && code < 300) response
               else addDefaultValidators(response)
             }(route)
-          else addResponseHeaders(route)
-
-        if (method == OPTIONS || method == TRACE) step6()
-        else step1()
+          case Decision.Proceed => addResponseHeaders(route)
+        }
       }
     }
   }
