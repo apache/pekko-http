@@ -386,6 +386,56 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "echo a frame that was written together with the opening handshake over TCP" in Utils.assertAllStagesStopped {
+      val timeout = 3.seconds.dilated
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bindSync {
+          _.attribute(webSocketUpgrade).get.handleMessages(Flow[Message])
+        }, timeout)
+
+      try {
+        // the bytes behind the handshake must not be read as an HTTP request as well
+        EventFilter.warning(start = "Illegal request", occurrences = 0).intercept {
+          Using.resource(new Socket) { peer =>
+            peer.connect(binding.localAddress, timeout.toMillis.toInt)
+            peer.setSoTimeout(timeout.toMillis.toInt)
+            val input = new BufferedInputStream(peer.getInputStream)
+            val opening =
+              s"""GET /echo HTTP/1.1
+                 |Host: 127.0.0.1:${binding.localAddress.getPort}
+                 |Upgrade: websocket
+                 |Connection: Upgrade
+                 |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+                 |Sec-WebSocket-Version: 13
+                 |
+                 |""".stripMargin.replace("\n", "\r\n")
+            val frame = WSTestUtils.frame(Protocol.Opcode.Text, ByteString("echo"), fin = true, mask = true)
+            // one write, so that the frame is in the network chunk of the handshake
+            peer.getOutputStream.write((ByteString(opening.getBytes(US_ASCII)) ++ frame).toArray)
+
+            val headers = new StringBuilder
+            val endOfHeaders = "\r\n\r\n"
+            while (!headers.endsWith(endOfHeaders) && headers.length < 4096) {
+              val next = input.read()
+              withClue("reading the opening handshake: ") { next should be >= 0 }
+              headers.append(next.toChar)
+            }
+            headers.result() should startWith("HTTP/1.1 101 ")
+
+            // Unmasked final Text frame.
+            val echo = ByteString(0x81, 0x04) ++ ByteString("echo")
+            ByteString(input.readNBytes(echo.length)) shouldBe echo
+
+            peer.getOutputStream.write(WSTestUtils.closeFrame(Protocol.CloseCodes.Regular, mask = true).toArray)
+            val close = ByteString(0x88, 0x02, 0x03, 0xE8)
+            ByteString(input.readNBytes(close.length)) shouldBe close
+            input.read() shouldBe -1
+          }
+        }
+      } finally {
+        val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
     "deliver the final text and finish a peer-initiated Going Away close over TCP" in Utils.assertAllStagesStopped {
       val timeout = 5.seconds.dilated
       val settings = ServerSettings(system).mapWebsocketSettings(_.withCloseTimeout(1.hour))

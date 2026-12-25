@@ -54,6 +54,11 @@ private[http] object ParserOutput {
       closeRequested: Boolean) extends MessageStart with RequestOutput {
     // Set by the parser before emitting. The server validates the original instance before calling copy.
     private[http] var rawRequestTarget: Option[ByteString] = None
+
+    // Set by the parser before emitting: the bytes that followed a WebSocket upgrade request in its network chunk.
+    // The parser has not read them as HTTP. They belong to the WebSocket connection if the upgrade is accepted.
+    // `copy` does not carry this over.
+    private[http] var unreadAfterUpgradeRequest: ByteString = ByteString.empty
   }
 
   final case class ResponseStart(

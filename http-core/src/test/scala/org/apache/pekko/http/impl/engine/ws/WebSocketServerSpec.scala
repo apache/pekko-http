@@ -24,7 +24,7 @@ import java.util.zip.Inflater
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, TextMessage => JavaTextMessage }
-import pekko.http.scaladsl.model.{ HttpHeader, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpHeader, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.{
   Connection,
   `Sec-WebSocket-Extensions`,
@@ -365,6 +365,126 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+      "and deliver a frame that arrived in the network chunk of the upgrade request" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequestFollowedBy(maskedTextFrame("hello"))
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+            expectSwitchingProtocolsResponse()
+
+            expectWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            // what follows in later chunks comes after the bytes of the first chunk
+            send(maskedTextFrame("world"))
+            expectWSFrame(Protocol.Opcode.Text, ByteString("world"), fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "and deliver a frame that arrived in the network chunk of an upgrade request with a body" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequestFollowedBy(ByteString("abcd") ++ maskedTextFrame("hello"), "Content-Length: 4\n")
+            val request = expectRequest()
+            request.entity shouldEqual HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("abcd"))
+            responses.sendNext(request.attribute(webSocketUpgrade).get.handleMessages(Flow[Message]))
+            expectSwitchingProtocolsResponse()
+            expectWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "and deliver a frame that started in the network chunk of the upgrade request" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            val (start, rest) = (maskedTextFrame("hello") ++ maskedTextFrame("world")).splitAt(3)
+            sendWebSocketRequestFollowedBy(start)
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+            expectSwitchingProtocolsResponse()
+
+            send(rest)
+            expectWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            expectWSFrame(Protocol.Opcode.Text, ByteString("world"), fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "and deliver a frame that arrived before the upgrade was accepted, with a pipelining limit above 1" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          override def settings = super.settings.withPipeliningLimit(4)
+          try {
+            sendWebSocketRequestFollowedBy(maskedTextFrame("hello"))
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            // the application could take further requests, but what follows is not read as HTTP
+            requests.request(1)
+            send(maskedTextFrame("world"))
+            requests.expectNoMessage(100.millis)
+            netOut.expectNoBytes(100.millis)
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+            expectSwitchingProtocolsResponse()
+
+            expectWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+            expectWSFrame(Protocol.Opcode.Text, ByteString("world"), fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "after the response to a request that was pipelined in front of the upgrade request" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            send(ByteString("GET /first HTTP/1.1\r\nHost: server.example.com\r\n\r\n"))
+            expectRequest().uri.path.toString shouldEqual "/first"
+            sendWebSocketRequestFollowedBy(maskedTextFrame("hello"))
+            responses.sendNext(HttpResponse())
+            expectResponseWithWipedDate(
+              """HTTP/1.1 200 OK
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Content-Length: 0
+                |
+                |""")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+            expectSwitchingProtocolsResponse()
+            expectWSFrame(Protocol.Opcode.Text, ByteString("hello"), fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
       "for an absolute request target" in Utils.assertAllStagesStopped {
         new TestSetup {
           try {
@@ -401,6 +521,120 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
             responses.sendComplete()
             netOut.cancel()
           }
+        }
+      }
+    }
+    "handle what follows a WebSocket upgrade request as HTTP when the upgrade is declined" should {
+      val nextRequest = ByteString("GET /next HTTP/1.1\r\nHost: server.example.com\r\n\r\n")
+      def expectForbidden(setup: TestSetup): Unit =
+        setup.expectResponseWithWipedDate(
+          """HTTP/1.1 403 Forbidden
+            |Server: pekko-http/test
+            |Date: XXXX
+            |Content-Length: 0
+            |
+            |""")
+      def expectOk(setup: TestSetup): Unit =
+        setup.expectResponseWithWipedDate(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/test
+            |Date: XXXX
+            |Content-Length: 0
+            |
+            |""")
+
+      "for a request in the network chunk of the upgrade request" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          override def settings = super.settings.withPipeliningLimit(4)
+          sendWebSocketRequestFollowedBy(nextRequest)
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          // not read as HTTP while the application has not decided
+          requests.request(1)
+          requests.expectNoMessage(100.millis)
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+          expectForbidden(this)
+
+          requests.expectNext().uri.path.toString shouldEqual "/next"
+          responses.sendNext(HttpResponse())
+          expectOk(this)
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
+      "for a request in the network chunk of the upgrade request when the peer has closed its side" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequestFollowedBy(nextRequest)
+          closeNetworkInput()
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          requests.request(1)
+          requests.expectNoMessage(100.millis)
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+          expectForbidden(this)
+
+          requests.expectNext().uri.path.toString shouldEqual "/next"
+          responses.sendNext(HttpResponse())
+          netOut.expectUtf8EncodedString("HTTP/1.1 200 OK\r\n")
+          netOut.cancel()
+          responses.sendComplete()
+        }
+      }
+      "for a request that is completed by a later network chunk" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          val (start, rest) = nextRequest.splitAt(7)
+          sendWebSocketRequestFollowedBy(start)
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          requests.request(1)
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+          expectForbidden(this)
+
+          send(rest)
+          requests.expectNext().uri.path.toString shouldEqual "/next"
+          responses.sendNext(HttpResponse())
+          expectOk(this)
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
+      "for an incomplete request in the network chunk of the upgrade request when the peer has closed its side" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequestFollowedBy(nextRequest.take(7))
+          closeNetworkInput()
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          requests.request(1)
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+          expectForbidden(this)
+
+          netOut.expectUtf8EncodedString("HTTP/1.1 400 Bad Request\r\n")
+          netOut.cancel()
+          responses.sendComplete()
+        }
+      }
+    }
+    // The answer to an HTTP/1.0 request never switches the protocol, so the connection stays an HTTP connection.
+    "go on reading requests behind an HTTP/1.0 request with the WebSocket handshake fields" in
+    Utils.assertAllStagesStopped {
+      new TestSetup {
+        try {
+          send(ByteString(
+            "GET /chat HTTP/1.0\r\nHost: server.example.com\r\nUpgrade: websocket\r\n" +
+            "Connection: Upgrade, keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+            "Sec-WebSocket-Version: 13\r\n\r\n"))
+          // answered like an application that accepts every upgrade it is offered
+          responses.sendNext(expectRequest().attribute(webSocketUpgrade) match {
+            case Some(upgrade) => upgrade.handleMessages(Flow[Message])
+            case None          => HttpResponse(StatusCodes.BadRequest)
+          })
+
+          send(ByteString("GET /next HTTP/1.1\r\nHost: server.example.com\r\n\r\n"))
+          expectRequest().uri.path.toString shouldEqual "/next"
+        } finally {
+          closeNetworkInput()
+          responses.sendComplete()
+          netOut.cancel()
         }
       }
     }
@@ -2557,16 +2791,39 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
     def expectBytes(bytes: ByteString): Unit = netOut.expectBytes(bytes)
 
     def sendWebSocketRequest(extraHeader: String, connection: String = "Upgrade"): Unit =
-      send(
-        s"""GET /chat HTTP/1.1
-           |Host: server.example.com
-           |Upgrade: websocket
-           |Connection: $connection
-           |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
-           |Origin: http://example.com
-           |Sec-WebSocket-Version: 13
-           |$extraHeader
-           |""".stripMargin)
+      send(webSocketRequest(extraHeader, connection))
+
+    def expectSwitchingProtocolsResponse(): Unit =
+      expectResponseWithWipedDate(
+        """HTTP/1.1 101 Switching Protocols
+          |Upgrade: websocket
+          |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: upgrade
+          |
+          |""")
+
+    /** Sends the upgrade request and `more` in one network chunk. */
+    def sendWebSocketRequestFollowedBy(more: ByteString, extraHeader: String = ""): Unit =
+      send(ByteString(webSocketRequest(extraHeader, "Upgrade").replace("\n", "\r\n"), "UTF8") ++ more)
+
+    private def webSocketRequest(extraHeader: String, connection: String): String =
+      s"""GET /chat HTTP/1.1
+         |Host: server.example.com
+         |Upgrade: websocket
+         |Connection: $connection
+         |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+         |Origin: http://example.com
+         |Sec-WebSocket-Version: 13
+         |$extraHeader
+         |""".stripMargin
+
+    def maskedTextFrame(text: String): ByteString = {
+      val mask = 0x12345678
+      val data = WSTestUtils.maskedASCII(text, mask)._1
+      WSTestUtils.frameHeader(Protocol.Opcode.Text, data.length, fin = true, mask = Some(mask)) ++ data
+    }
 
     def sendWSFrameInTwoNetworkChunks(
         opcode: Protocol.Opcode,

@@ -429,6 +429,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalArgumentException` when the keep-alive frame is due. Before, the over-long Ping or Pong frame was sent
   ([PR2546](https://github.com/apache/pekko-http/pull/2546)).
 
+* The server now hands bytes that arrived behind a WebSocket upgrade request, before the upgrade was answered, to the
+  WebSocket handler when the upgrade is accepted. Before, they were read as an HTTP request and lost. While a WebSocket
+  upgrade request is unanswered the server reads no further requests from the connection, also with
+  `pekko.http.server.pipelining-limit` above 1. If the upgrade is declined, the bytes are handled as HTTP as before
+  ([PR2559](https://github.com/apache/pekko-http/pull/2559)).
+
 #### Header and model changes
 
 * A two-digit year in an RFC 850 date is now interpreted relative to the current year, as required by

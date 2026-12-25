@@ -108,6 +108,13 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     parseBytes(input.bytes)
   }
   final def parseBytes(input: ByteString): Output = {
+    if (result ne null) throw new IllegalStateException("Unexpected `onPush`")
+    parseBytesWithoutPull(input)
+    doPull()
+  }
+
+  /** Parses `input` like `parseBytes`, but adds the output to what has not been pulled yet. */
+  protected final def parseBytesWithoutPull(input: ByteString): Unit = {
     @tailrec def run(next: ByteString => StateResult): StateResult =
       (try next(input)
       catch {
@@ -122,9 +129,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         case x             => x
       }
 
-    if (result ne null) throw new IllegalStateException("Unexpected `onPush`")
     run(state)
-    doPull()
   }
 
   protected final def doPull(): Output =

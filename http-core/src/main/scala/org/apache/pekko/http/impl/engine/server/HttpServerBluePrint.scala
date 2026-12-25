@@ -277,7 +277,10 @@ private[http] object HttpServerBluePrint {
       case start: RequestStart =>
         try {
           val effectiveUri = HttpRequest.effectiveUri(start.uri, start.headers, isSecureConnection, defaultHostHeader)
-          start.copy(uri = effectiveUri)
+          val absolute = start.copy(uri = effectiveUri)
+          // not a constructor parameter, the controller needs it
+          absolute.unreadAfterUpgradeRequest = start.unreadAfterUpgradeRequest
+          absolute
         } catch {
           case e: IllegalUriException =>
             MessageStartError(StatusCodes.BadRequest, e.info, contextOf(start))
@@ -468,6 +471,10 @@ private[http] object HttpServerBluePrint {
         var oneHundredContinueResponsePending = false
         var pullSuppressed = false
         var messageEndPending = false
+        // A WebSocket upgrade request that is not answered yet, or whose upgrade was accepted. What follows it on the
+        // connection is HTTP only if the upgrade is declined, so nothing more is read from the parser before the
+        // answer, and nothing at all after the upgrade was accepted.
+        var unansweredUpgradeRequest: RequestStart = null
 
         setHandler(requestParsingIn,
           new InHandler {
@@ -476,6 +483,11 @@ private[http] object HttpServerBluePrint {
                 case r: RequestStart =>
                   openRequests = openRequests.enqueue(r)
                   messageEndPending = r.createEntity.isInstanceOf[StreamedEntityCreator[?, ?]]
+                  // The answer to an HTTP/1.0 request does not switch the protocol, see the response renderer. Such
+                  // a connection goes on as HTTP whatever the application answers.
+                  if (!messageEndPending && r.protocol == HttpProtocols.`HTTP/1.1` &&
+                    r.attributes.contains(AttributeKeys.webSocketUpgrade))
+                    unansweredUpgradeRequest = r
                   val rs = if (r.expect100Continue) {
                     r.createEntity match {
                       case StrictEntityCreator(HttpEntity.Strict(_, _)) =>
@@ -508,7 +520,7 @@ private[http] object HttpServerBluePrint {
         setHandler(requestPrepOut,
           new OutHandler {
             def onPull(): Unit =
-              if (oneHundredContinueResponsePending) pullSuppressed = true
+              if (oneHundredContinueResponsePending || (unansweredUpgradeRequest ne null)) pullSuppressed = true
               else if (!hasBeenPulled(requestParsingIn)) pull(requestParsingIn)
             override def onDownstreamFinish(cause: Throwable): Unit =
               if (openRequests.isEmpty) completeStage()
@@ -522,7 +534,7 @@ private[http] object HttpServerBluePrint {
               val requestStart = openRequests.head
               openRequests = openRequests.tail
 
-              val response0 = grab(httpResponseIn)
+              val response0 = answerToUpgradeRequest(requestStart, grab(httpResponseIn))
               val response =
                 if (response0.entity.isStrict) response0 // response stream cannot fail
                 else if (!response0.status.allowsEntity) {
@@ -636,8 +648,33 @@ private[http] object HttpServerBluePrint {
           emit(responseCtxOut, ResponseRenderingContext(response, closeRequested = CloseRequested.ForceClose),
             () => completeStage())
 
+        /**
+         * Ends the wait for the answer to a WebSocket upgrade request. If the answer switches the protocol, the
+         * handler of the new protocol gets the bytes that the parser had already taken from the connection after
+         * the upgrade request. Otherwise these bytes are the next HTTP message, and the parser goes on with them.
+         */
+        def answerToUpgradeRequest(requestStart: RequestStart, response: HttpResponse): HttpResponse =
+          if (requestStart ne unansweredUpgradeRequest) response
+          else {
+            val switchesProtocol = response.status == StatusCodes.SwitchingProtocols &&
+              response.headers.exists(_.isInstanceOf[ProtocolSwitchResponseHeader])
+            if (!switchesProtocol) {
+              unansweredUpgradeRequest = null
+              if (!isClosed(requestParsingIn)) maybePullRequestParsingIn()
+              response
+            } // `unansweredUpgradeRequest` stays set from here on: nothing behind this request is HTTP, so the parser
+            // is not asked again. It would read the held bytes as a request otherwise.
+            else if (requestStart.unreadAfterUpgradeRequest.isEmpty) response
+            else
+              response.mapHeaders(_.map {
+                case switch: ProtocolSwitchResponseHeader =>
+                  switch.withInputPrefix(requestStart.unreadAfterUpgradeRequest)
+                case other => other
+              })
+          }
+
         def maybePullRequestParsingIn(): Unit =
-          if (pullSuppressed) {
+          if (pullSuppressed && (unansweredUpgradeRequest eq null)) {
             pullSuppressed = false
             pull(requestParsingIn)
           }

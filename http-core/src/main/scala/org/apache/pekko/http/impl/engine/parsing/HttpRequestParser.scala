@@ -78,18 +78,35 @@ private[http] final class HttpRequestParser(
 
       override protected def onExplicitHttp10Close(): Unit = explicitHttp10Close = true
 
+      // What followed a WebSocket upgrade request in its network chunk. These bytes are HTTP only if the upgrade is
+      // declined, so they are not parsed before the next message is asked for. The server asks for it after it
+      // declined the upgrade. If it accepts the upgrade, it takes the same bytes from the `RequestStart`.
+      private var unreadAfterUpgradeRequest = ByteString.empty
+
       override def onPush(): Unit = handleParserOutput(parseSessionBytes(grab(in)))
       override def onPull(): Unit = handleParserOutput(doPull())
 
-      override def onUpstreamFinish(): Unit =
+      override def onUpstreamFinish(): Unit = {
+        // The end of the input: nothing is added to these bytes any more, so they can be parsed like on a connection
+        // without an upgrade request. They may hold another upgrade request, hence the loop.
+        while (unreadAfterUpgradeRequest.nonEmpty) {
+          val unread = unreadAfterUpgradeRequest
+          unreadAfterUpgradeRequest = ByteString.empty
+          parseBytesWithoutPull(unread)
+        }
         if (super.shouldComplete()) completeStage()
         else if (isAvailable(out)) handleParserOutput(doPull())
+      }
 
       setHandlers(in, out, this)
 
       private def handleParserOutput(output: RequestOutput): Unit = {
         output match {
-          case StreamEnd    => completeStage()
+          case StreamEnd                                          => completeStage()
+          case NeedMoreData if unreadAfterUpgradeRequest.nonEmpty =>
+            val unread = unreadAfterUpgradeRequest
+            unreadAfterUpgradeRequest = ByteString.empty
+            handleParserOutput(parseBytes(unread))
           case NeedMoreData => pull(in)
           case x            => push(out, x)
         }
@@ -310,7 +327,17 @@ private[http] final class HttpRequestParser(
 
             requestStart.rawRequestTarget = Some(uriBytes)
             emit(requestStart)
+            requestStart
           }
+
+          /** Goes on behind a request that is complete in `input`, where `offset` is the end of that request. */
+          def startMessageAfter(requestStart: RequestStart, offset: Int): StateResult =
+            if (offset < input.length && requestStart.attributes.contains(AttributeKeys.webSocketUpgrade)) {
+              val unread = input.drop(offset)
+              requestStart.unreadAfterUpgradeRequest = unread
+              unreadAfterUpgradeRequest = unread
+              continue(startNewMessage)
+            } else startNextMessage(input, offset)
 
           if (!isChunked) {
             val contentLength = clh match {
@@ -318,16 +345,16 @@ private[http] final class HttpRequestParser(
               case None                        => 0
             }
             if (contentLength == 0) {
-              emitRequestStart(emptyEntity(cth))
+              val requestStart = emitRequestStart(emptyEntity(cth))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNextMessage(input, bodyStart)
+              startMessageAfter(requestStart, bodyStart)
             } else if (!method.isEntityAccepted) {
               failMessageStart(UnprocessableContent, s"${method.name} requests must not have an entity")
             } else if (contentLength <= input.size - bodyStart) {
               val cl = contentLength.toInt
-              emitRequestStart(strictEntity(cth, input, bodyStart, cl))
+              val requestStart = emitRequestStart(strictEntity(cth, input, bodyStart, cl))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNextMessage(input, bodyStart + cl)
+              startMessageAfter(requestStart, bodyStart + cl)
             } else {
               emitRequestStart(defaultEntity(cth, contentLength))
               parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)
