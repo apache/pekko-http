@@ -465,11 +465,17 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   def `secure-av` = rule {
-    ignoreCase("secure") ~ OWS ~> { (cookie: HttpCookie) => cookie.withSecure(true) }
+    ignoreCase("secure") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withSecure(true) }
   }
 
   def `httponly-av` = rule {
-    ignoreCase("httponly") ~ OWS ~> { (cookie: HttpCookie) => cookie.withHttpOnly(true) }
+    ignoreCase("httponly") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withHttpOnly(true) }
+  }
+
+  // RFC 6265 §5.2.5 and §5.2.6: the flag is set when the whole attribute name matches, whatever the value is.
+  // A longer name that only starts with the name of a flag is left to `extension-av`.
+  private def flagAttributeEnd: Rule0 = rule {
+    OWS ~ optional('=' ~ zeroOrMore(`av-octet`)) ~ &(anyOf(";") | EOI)
   }
 
   def `partitioned-av` = rule {
@@ -482,9 +488,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     | ignoreCase("max-age=")
     | ignoreCase("domain=")
     | ignoreCase("path=")
-    | ignoreCase("samesite=")
-    | ignoreCase("secure")
-    | ignoreCase("httponly")) ~
+    | ignoreCase("samesite=")) ~
     capture(zeroOrMore(`av-octet`)) ~ OWS ~> { (c: HttpCookie, s: String) => c.withExtension(s) }
   }
 
