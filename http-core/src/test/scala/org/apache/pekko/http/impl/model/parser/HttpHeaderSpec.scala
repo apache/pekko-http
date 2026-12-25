@@ -1413,6 +1413,19 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       """Link: </>; rev=http://example.net/foo""" =!=> """</>; rev="http://example.net/foo""""
     }
 
+    "Link accepts a link-value without parameters" in {
+      // RFC 8288 section 3: link-value = "<" URI-Reference ">" *( OWS ";" OWS link-param )
+      "Link: <http://example.com/>" =!= Link(Seq(LinkValue(Uri("http://example.com/"), Nil)))
+      "Link: <http://a/>, <http://b/>" =!=
+        Link(Seq(LinkValue(Uri("http://a/"), Nil), LinkValue(Uri("http://b/"), Nil)))
+      "Link: </a> , </b>; rel=next,</c>" =!=
+        Link(Seq(LinkValue(Uri("/a"), Nil), LinkValue(Uri("/b"), LinkParams.next), LinkValue(Uri("/c"), Nil)))
+          .renderedTo("</a>, </b>; rel=next, </c>")
+      // a parameter separator still needs a parameter
+      Link.parseFromValueString("</a>;").isLeft shouldEqual true
+      Link.parseFromValueString("</a>; , </b>").isLeft shouldEqual true
+    }
+
     "Link extension attributes" in {
       val expected = Link(Uri("/site.css"), LinkParams.rel("preload"), LinkParams.extension("as", "style"),
         LinkParams.extension("x-enabled"), LinkParams.title("Styles"), LinkParams.extension("x-empty", ""),
