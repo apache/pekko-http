@@ -844,6 +844,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
+* HTTP/2 client: after a graceful `GOAWAY`, the flows with per-request results above fail each request that is left
+  without a response on its own. `GoAwayExcludedStreamException` means that the server has not processed the
+  request, `GoAwayUncertainStreamException` that it may have. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md)
+  ([PR2076](https://github.com/apache/pekko-http/pull/2076)).
 
 ### Bug Fixes
 

@@ -104,7 +104,13 @@ trait OutgoingConnectionBuilder {
    * Results can arrive out of order. Once the client opens a stream, a local or peer stream reset or an upload
    * failure before final response headers produces a failure with that request's context. An upload failure retains
    * the source's original exception. A request waiting for an available stream has not yet been admitted.
-   * Requests are not automatically retried.
+   *
+   * After a graceful `GOAWAY`, a request that the peer has not processed fails with a
+   * [[pekko.http.scaladsl.model.http2.GoAwayExcludedStreamException]]. This includes a request that the connection has
+   * pulled but not yet admitted. An admitted request that the peer may have processed fails with a
+   * [[pekko.http.scaladsl.model.http2.GoAwayUncertainStreamException]] if the peer closes the connection before the
+   * response. Requests are not automatically retried.
+   *
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
    * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.

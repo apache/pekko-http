@@ -312,10 +312,24 @@ the original context. An upload-source failure retains the original exception. I
 settle the request. While the connection and result outlet remain open, each admitted request that reaches one
 of these outcomes or a final response has one result, delivered on demand. Cancelling the outlet stops delivery.
 
-An actual HTTP response, including a non-success status such as `429`, is still a response result.
+An actual HTTP response, including a non-success status such as `429` or `502`, is still a response result.
+
+A graceful `GOAWAY` from the server does not turn into a synthetic response either. A request that is left without
+a response fails with its original context:
+
+ * `GoAwayExcludedStreamException`: the server has not processed the request. Its stream is above the
+   `Last-Stream-ID`, or the connection had already pulled the request but had not opened a stream for it.
+ * `GoAwayUncertainStreamException`: the stream is within the `Last-Stream-ID`, but the server closed the connection
+   before the response could be delivered. The server may have processed the request.
+
+Results for accepted streams are still delivered, as described in
+[Peer-initiated connection retirement](#peer-initiated-connection-retirement). Requests that the connection has not
+pulled get no result. The result stream completes after the last result. A request source that is not coupled to it is
+cancelled shortly afterwards, held back only by `stream-cancellation-delay`.
 
 After a final response, the client does not emit a second result for that request. Read the response entity
-separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
+separately to observe body completion or failure. A connection-level failure can still fail the flow itself. This
+includes a server that closes the connection without a `GOAWAY` while a request has no response.
 
 These methods do not retry requests. A caller that implements retries must decide whether a request can be
 safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
