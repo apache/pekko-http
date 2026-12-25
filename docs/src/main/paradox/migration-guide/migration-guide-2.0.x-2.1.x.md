@@ -25,6 +25,11 @@ The comparison is with Pekko HTTP 2.0.1. Some of these changes have also been ba
 so a 2.0.x release later than 2.0.1 may already include them; the
 @ref:[2.0 release notes](../release-notes/releases-2.0.md) say which.
 
+## Dependencies
+
+Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekko HTTP
+([PR2445](https://github.com/apache/pekko-http/pull/2445)).
+
 ## API changes
 
 * The built-in `bytes` range unit is now named `bytes` rather than `Bytes` (Java `name()`, Scala `name`), and
@@ -52,6 +57,13 @@ so a 2.0.x release later than 2.0.1 may already include them; the
 * A `DateTime` created from a timestamp before 1970 that is not a full second is one second earlier than before
   ([PR2450](https://github.com/apache/pekko-http/pull/2450)).
 * `ServerSentEvent.retry` can now be zero ([PR2456](https://github.com/apache/pekko-http/pull/2456)).
+* Some received header values are modeled differently. An `Authorization` or `Proxy-Authorization` value whose scheme
+  only starts with `Basic` or `Bearer`, such as `BearerX`, is `GenericHttpCredentials` and no longer Basic or Bearer
+  credentials. `0` in `If-Modified-Since`, `If-Unmodified-Since`, `Last-Modified` and `Date` gives a `RawHeader` and
+  no longer a date. A `Set-Cookie` header with `Secure=true` or an attribute like `Secure-Foo`, and a
+  `Strict-Transport-Security` header with a directive like `includeSubDomainsX`, are modeled and no longer a
+  `RawHeader` ([PR2505](https://github.com/apache/pekko-http/pull/2505), [PR2483](https://github.com/apache/pekko-http/pull/2483),
+  [PR2488](https://github.com/apache/pekko-http/pull/2488), [PR2506](https://github.com/apache/pekko-http/pull/2506)).
 
 ## Behavior changes
 
@@ -119,6 +131,20 @@ so a 2.0.x release later than 2.0.1 may already include them; the
   first one, and rejects the request if any of them is malformed ([PR2455](https://github.com/apache/pekko-http/pull/2455)).
 * XML entities without a charset in their `Content-Type` are decoded according to their byte order mark or XML
   declaration instead of always as UTF-8 ([PR2452](https://github.com/apache/pekko-http/pull/2452)).
+* The handler of an HTTP/2 server binding runs on the dispatcher of the materializer that the binding was made with,
+  as an HTTP/1.1 handler does, and no longer on the default dispatcher. This matters if the binding uses a
+  materializer with its own dispatcher or if `pekko.stream.materializer.dispatcher` is set
+  ([PR2470](https://github.com/apache/pekko-http/pull/2470)).
+* Trailer fields named `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Keep-Alive`, `Proxy-Connection`,
+  `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` or `Content-Range` are no longer sent. They are left
+  out with a warning ([PR2500](https://github.com/apache/pekko-http/pull/2500)).
+* A WebSocket message that is cut short because the peer closes the connection without a close frame now fails, on
+  the server and on the client. Before, it was completed as if it had been received in full
+  ([PR2461](https://github.com/apache/pekko-http/pull/2461)).
+* An HTTP/2 request without `:authority` gets the authority of its URI from the `Host` header. Before, the
+  authority was empty ([PR2499](https://github.com/apache/pekko-http/pull/2499)).
+* `decodeRequest` and `decodeRequestWith` pass a decoded HTTP/1.0 request on as an HTTP/1.1 request. Before, such a
+  request was answered with `500 Internal Server Error` ([PR2465](https://github.com/apache/pekko-http/pull/2465)).
 
 ### Java route testkit
 
@@ -153,6 +179,15 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   ([PR1535](https://github.com/apache/pekko-http/pull/1535), [PR2304](https://github.com/apache/pekko-http/pull/2304)).
 * `deflate` encoded requests and responses whose zlib-wrapped data ends before the member is finished. The
   decoded stream fails with a `ZipException`, possibly after it has delivered decoded chunks ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
+* HTTP/1 requests with a `Host` header that cannot be parsed, also next to a valid one, and requests with an empty
+  request target. Both get a `400` ([PR2453](https://github.com/apache/pekko-http/pull/2453),
+  [PR2478](https://github.com/apache/pekko-http/pull/2478)).
+* HTTP/2 messages with a `Keep-Alive`, `Proxy-Connection` or `Upgrade` header. The server answers with a `400`, and
+  the client fails the connection ([PR2474](https://github.com/apache/pekko-http/pull/2474)).
+* HTTP/2 `HEADERS` frames that open a stream which the peer cannot open, `DATA` and `PRIORITY` frames on stream 0,
+  and frames of an unknown type in the middle of a field block. These are connection errors
+  ([PR2472](https://github.com/apache/pekko-http/pull/2472), [PR2473](https://github.com/apache/pekko-http/pull/2473),
+  [PR2497](https://github.com/apache/pekko-http/pull/2497)).
 
 ### Client
 
@@ -177,6 +212,10 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   ([PR2440](https://github.com/apache/pekko-http/pull/2440)).
 * A client `max-content-length`, if one is configured, now also applies to HTTP/2 responses that declare a
   `content-length` ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
+* The HTTP/2 client stops sending requests on a connection after a graceful `GOAWAY` from the server, or when the
+  stream identifiers of the connection run out. A managed client goes on with a new connection; a direct connection
+  ends after the responses to the requests it has sent. Before, the `GOAWAY` was ignored
+  ([PR1445](https://github.com/apache/pekko-http/pull/1445), [PR1667](https://github.com/apache/pekko-http/pull/1667)).
 
 ## Configuration changes
 
