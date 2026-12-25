@@ -126,10 +126,13 @@ private[http2] object RequestParsing {
 
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
 
-        // A `host` header must identify the same entity as `:authority`:
-        // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-        if (hostHeaders.nonEmpty && (authority ne null) && !authority.isEmpty)
-          checkHostMatchesAuthority(scheme, authority, hostHeaders)
+        val effectiveAuthority: Uri.Authority =
+          if (authority ne null) {
+            // A `host` header must identify the same entity as `:authority`:
+            // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+            if (hostHeaders.nonEmpty && !authority.isEmpty) checkHostMatchesAuthority(scheme, authority, hostHeaders)
+            authority
+          } else authorityWithoutPseudoHeader(scheme, hostHeaders)
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
@@ -143,8 +146,7 @@ private[http2] object RequestParsing {
             if (!serverSettings.http2Settings.acceptAsteriskOptions)
               parseError("Server-wide OPTIONS is disabled", ":path")
           }
-          val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
-          Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
+          Uri(scheme, effectiveAuthority, if (asterisk) Uri.Path.Empty else path, rawQueryString)
         }
 
         method match {
@@ -335,11 +337,15 @@ private[http2] object RequestParsing {
    * accept it and leaves it as a `RawHeader`, so it is compared here as a host without a port.
    */
   private[http2] def checkHostMatchesAuthority(
-      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit = {
+      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit =
+    checkHostMatches(scheme, authority, hostHeaders, "'host' header does not match the ':authority' pseudo-header")
+
+  private def checkHostMatches(
+      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader], mismatchSummary: String): Unit = {
     val authorityPort = Uri.normalizePort(authority.port, scheme)
     def matches(host: Uri.Host, port: Int): Boolean =
       host.equalsIgnoreCase(authority.host) && Uri.normalizePort(port, scheme) == authorityPort
-    def mismatch(): Nothing = parseError("'host' header does not match the ':authority' pseudo-header", "host")
+    def mismatch(): Nothing = parseError(mismatchSummary, "host")
 
     hostHeaders.foreach {
       case model.headers.Host(host, port) =>
@@ -354,6 +360,37 @@ private[http2] object RequestParsing {
       case _ => mismatch()
     }
   }
+
+  /**
+   * The authority of a request that has no `:authority` pseudo-header. A recipient must not use the `Host` header to
+   * determine the target URI if `:authority` is present (RFC 9113 section 8.3.1); without it, a `Host` header is the
+   * only authority information of the request (RFC 9110 section 7.2), as in a request that an intermediary
+   * translated from HTTP/1.1. The first `Host` header is used then, as for an HTTP/1.1 request with an origin-form
+   * target. Further `Host` headers have to name the same host and port.
+   *
+   * A request with neither `:authority` nor a non-empty `Host` header has an empty authority.
+   *
+   * @param hostHeaders the `host` headers of the request, most recent first
+   */
+  private[http2] def authorityWithoutPseudoHeader(scheme: String, hostHeaders: List[HttpHeader]): Uri.Authority =
+    if (hostHeaders.isEmpty) Uri.Authority.Empty
+    else {
+      val fromHost = hostHeaders.last match {
+        case model.headers.Host(host, port) => Uri.Authority(host, port)
+        // `host` is always modelled, so a raw header means its value did not parse. Only the empty-port form is
+        // still read (see `checkHostMatchesAuthority`).
+        case raw: model.headers.RawHeader =>
+          hostWithEmptyPort(raw.value) match {
+            case OptionVal.Some(host) => Uri.Authority(host)
+            case _                    => parseError("'host' header is not a valid host and port", "host")
+          }
+        case _ => parseError("'host' header is not a valid host and port", "host")
+      }
+
+      if (hostHeaders.tail.nonEmpty)
+        checkHostMatches(scheme, fromHost, hostHeaders, "'host' headers do not name the same host and port")
+      fromHost
+    }
 
   /** The host of a `Host` value of the form `host ":"`, which has an empty port. */
   private def hostWithEmptyPort(value: String): OptionVal[Uri.Host] =

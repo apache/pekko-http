@@ -211,6 +211,21 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         })
     }
 
+    "dispatch a request without ':authority' with the authority of its host header".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":path" -> "/no-authority?q=1",
+            "host" -> "www.example.com:8443")))
+        val request = user.expectRequest()
+        request.uri shouldBe Uri("https://www.example.com:8443/no-authority?q=1")
+        request.header[headers.Host] shouldBe Some(headers.Host("www.example.com", 8443))
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")
+      })
+
     "dispatch a request whose host header has an empty port and otherwise matches :authority".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
         // the modeled `Host` parser does not accept the empty port and logs that it keeps the header as a raw one
