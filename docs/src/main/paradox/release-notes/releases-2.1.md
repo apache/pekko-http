@@ -1020,6 +1020,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalStateException` or the parts after it did not arrive ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
 * Multipart: render a streamed message without any parts with only the closing boundary, as a strict one. The entity
   was empty, or never completed ([PR2457](https://github.com/apache/pekko-http/pull/2457)).
+* `Age` and the `max-age`, `max-stale`, `min-fresh` and `s-maxage` cache directives: render a negative number of
+  seconds, such as a computed lifetime that has already ended, as `0` and not as a value like `-1` that is not
+  allowed there. The model keeps the value that the application set
+  ([PR2526](https://github.com/apache/pekko-http/pull/2526)).
 
 #### Routing and coding
 

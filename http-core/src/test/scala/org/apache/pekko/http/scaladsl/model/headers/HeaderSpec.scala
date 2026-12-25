@@ -354,6 +354,40 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "Age and the Cache-Control directives with delta-seconds should" - {
+    import CacheDirectives._
+    import pekko.http.javadsl.model.headers.{ Age => JavaAge, CacheDirectives => JavaCacheDirectives }
+
+    "render a negative number of seconds as 0 and keep it in the model" in {
+      for (seconds <- Seq(-1L, Long.MinValue)) withClue(s"$seconds: ") {
+        Age(seconds).toString shouldEqual "Age: 0"
+        Age(seconds).deltaSeconds shouldEqual seconds
+        `Cache-Control`(`max-age`(seconds), `s-maxage`(seconds)).value shouldEqual "max-age=0, s-maxage=0"
+        `Cache-Control`(`max-age`(seconds), `max-stale`(Some(seconds)), `min-fresh`(seconds)).value shouldEqual
+        "max-age=0, max-stale=0, min-fresh=0"
+        `max-age`(seconds).deltaSeconds shouldEqual seconds
+
+        JavaAge.create(seconds).value shouldEqual "0"
+        JavaAge.create(seconds).deltaSeconds shouldEqual seconds
+        JavaCacheDirectives.MAX_AGE(seconds).value shouldEqual "max-age=0"
+        JavaCacheDirectives.S_MAXAGE(seconds).value shouldEqual "s-maxage=0"
+        JavaCacheDirectives.MAX_STALE(seconds).value shouldEqual "max-stale=0"
+        JavaCacheDirectives.MIN_FRESH(seconds).value shouldEqual "min-fresh=0"
+      }
+    }
+
+    "render zero and positive numbers of seconds as they are" in {
+      for (seconds <- Seq(0L, 1L, Long.MaxValue)) {
+        Age(seconds).value shouldEqual seconds.toString
+        `Cache-Control`(`max-age`(seconds), `s-maxage`(seconds)).value shouldEqual
+        s"max-age=$seconds, s-maxage=$seconds"
+        `Cache-Control`(`max-stale`(Some(seconds)), `min-fresh`(seconds)).value shouldEqual
+        s"max-stale=$seconds, min-fresh=$seconds"
+      }
+      `Cache-Control`(`max-stale`(None)).value shouldEqual "max-stale"
+    }
+  }
+
   "Strict-Transport-Security should" - {
     "provide parseFromValueString method" - {
       "successful parse run" in {
