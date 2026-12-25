@@ -449,6 +449,7 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
         `If-Unmodified-Since`(DateTime(2016, 2, 4, 9, 9, 0)),
         `Last-Event-ID`("123"),
         Link(Uri("http://example.com"), LinkParams.`title*`("example")),
+        `Max-Forwards`(5),
         Origin(HttpOrigin("http", Host("example.com"))),
         `Proxy-Authorization`(BasicHttpCredentials("johan", "correcthorsebatterystaple")),
         Range(RangeUnits.Bytes, Vector(ByteRange(1, 1024))),

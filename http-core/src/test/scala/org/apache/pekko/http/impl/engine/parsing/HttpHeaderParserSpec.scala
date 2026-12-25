@@ -489,6 +489,15 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       parseAndCache(s"Content-Language: mi, en${newLine}x")() shouldEqual RawHeader("Content-Language", "mi, en")
     }
 
+    "model a valid Max-Forwards field by default" in new TestSetup() {
+      parseAndCache(s"Max-Forwards: 5${newLine}x")() shouldEqual `Max-Forwards`(5)
+    }
+
+    "retain a valid Max-Forwards field as raw with modeled parsing disabled" in new TestSetup(
+      parserSettings = createParserSettings(system).withModeledHeaderParsing(false)) {
+      parseAndCache(s"Max-Forwards: 5${newLine}x")() shouldEqual RawHeader("Max-Forwards", "5")
+    }
+
     "parse most headers to RawHeader when `modeled-header-parsing = off`" in new TestSetup(
       parserSettings = createParserSettings(system).withModeledHeaderParsing(false)) {
       // Connection, Host, and Expect should still be modelled

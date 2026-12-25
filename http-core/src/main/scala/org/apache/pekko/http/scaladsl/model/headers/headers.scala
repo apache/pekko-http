@@ -812,6 +812,18 @@ final case class Location(uri: Uri) extends jm.headers.Location with ResponseHea
   def getUri: pekko.http.javadsl.model.Uri = uri.asJava
 }
 
+// https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2
+object `Max-Forwards` extends ModeledCompanion[`Max-Forwards`]
+
+/**
+ * The remaining number of times a `TRACE` or `OPTIONS` request may be forwarded.
+ */
+final case class `Max-Forwards`(count: Long) extends jm.headers.MaxForwards with RequestHeader {
+  require(count >= 0, "Max-Forwards count must not be negative")
+  def renderValue[R <: Rendering](r: R): r.type = r ~~ count
+  protected def companion = `Max-Forwards`
+}
+
 // https://tools.ietf.org/html/rfc6454#section-7
 object Origin extends ModeledCompanion[Origin] {
   def apply(firstOrigin: HttpOrigin, otherOrigins: HttpOrigin*): Origin = apply(firstOrigin +: otherOrigins)
