@@ -344,6 +344,11 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           parseExpectError(request(name -> "v")).summary should ===(
             "header field name must not contain control, whitespace, uppercase or non-ASCII characters")
       }
+      "a header name that is empty" in {
+        // RFC 9110, section 5.1: a field name is a token, which has at least one character
+        for (value <- Seq("v", ""))
+          parseExpectError(request("" -> value)).summary should ===("header field name must not be empty")
+      }
       "a header value with leading or trailing whitespace" in {
         // the HTTP/1.1 parser this is handed to trims it, so without the check the request was accepted with the
         // value silently changed

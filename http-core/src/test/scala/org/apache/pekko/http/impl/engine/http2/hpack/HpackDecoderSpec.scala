@@ -226,6 +226,31 @@ class HpackDecoderSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    "hand a literal with an empty name to the listener instead of failing the block" in {
+      // RFC 7541 does not restrict the length of a name. Whether an empty name is acceptable is for the user of
+      // the decoder to decide: for HTTP/2 it makes one message malformed, not the header block undecodable.
+      for ((representation, description) <- Seq(
+          0x00 -> "without indexing",
+          0x10 -> "never indexed",
+          0x40 -> "with incremental indexing")) withClue(description) {
+        val raw = Array[Byte](representation.toByte, 0x00, 0x01, 'v'.toByte)
+        decode(chunkedStream(raw, chunkSize = 1)) shouldEqual Seq("" -> "v")
+        // a Huffman coded name of length 0, followed by an empty value and a second field
+        val huffman = Array[Byte](representation.toByte, 0x80.toByte, 0x00, 0x82.toByte)
+        decode(new ByteArrayInputStream(huffman)) shouldEqual Seq("" -> "", ":method" -> "GET")
+      }
+    }
+
+    "keep a literal with an empty name in the dynamic table like any other field" in {
+      val decoder = new Decoder(maxHeaderSize, maxHeaderTableSize)
+      // incremental indexing of ("", "v") and then of ("x", "a")
+      val first = Array[Byte](0x40, 0x00, 0x01, 'v'.toByte, 0x40, 0x01, 'x'.toByte, 0x01, 'a'.toByte)
+      decode(decoder, new ByteArrayInputStream(first)) shouldEqual Seq("" -> "v", "x" -> "a")
+      // ("x", "a") is at index 62 and ("", "v") at 63; 0x7F 0x00 names the latter for a new value
+      val second = Array[Byte](0xBE.toByte, 0xBF.toByte, 0x7F, 0x00, 0x01, 'w'.toByte)
+      decode(decoder, new ByteArrayInputStream(second)) shouldEqual Seq("x" -> "a", "" -> "v", "" -> "w")
+    }
+
     "decode a raw string literal carrying opaque octets above 0x7F to the chars of the same value" in {
       // literal header field without indexing (0x00), new name: raw name "x-opaque", raw 128-octet value
       val name = "x-opaque".getBytes("US-ASCII")

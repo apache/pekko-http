@@ -608,7 +608,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         user.emitRequest(HttpRequest(uri = "http://www.example.com/"))
         network.expect[HeadersFrame]()
 
-        val headerBlock = hex"00 00 01 01 05 00 00 00 01 40"
+        // a literal with incremental indexing that ends after its first octet
+        val headerBlock = hex"40"
         network.sendFrame(HeadersFrame(streamId, endStream = true, endHeaders = true, headerBlock, None))
 
         val (_, error) = network.expectGOAWAY(1)
@@ -632,7 +633,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.emitRequest(HttpRequest(uri = "https://www.example.com/"))
           network.expect[HeadersFrame]()
 
-          val incorrectHeaderBlock = hex"00 00 01 01 05 00 00 00 01 40"
+          // a literal with incremental indexing that ends after its first octet
+          val incorrectHeaderBlock = hex"40"
           network.sendHEADERS(3, endStream = true, endHeaders = true, headerBlockFragment = incorrectHeaderBlock)
 
           val (_, errorCode) = network.expectGOAWAY(3)
@@ -979,6 +981,14 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
         val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
       }
+      "fail the connection with PROTOCOL_ERROR if a response has a field with an empty name"
+        .inAssertAllStagesStopped(new WaitingForResponse {
+          // `:status: 200` from the static table, then a literal without indexing with a name of length 0 and the
+          // value `v`. The header block decodes, it is the response that is malformed (RFC 9113 8.2.1).
+          network.sendHEADERS(TheStreamId, endStream = true, endHeaders = true,
+            ByteString(0x88, 0x00, 0x00, 0x01, 0x76))
+          network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+        })
       "send data frames to entity stream".inAssertAllStagesStopped(new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)

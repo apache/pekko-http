@@ -82,11 +82,13 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
     "answer a malformed header field with a 400 on its stream and keep the connection" should {
       abstract class MalformedHeaderSetup extends TestSetup with RequestResponseProbes {
-        def badRequestThenStillUsable(streamId: Int, headerPairs: Seq[(String, String)]): Unit = {
+        def badRequestThenStillUsable(streamId: Int, headerPairs: Seq[(String, String)]): Unit =
+          badRequestThenStillUsable(streamId, network.encodeHeaderPairs(headerPairs))
+        def badRequestThenStillUsable(streamId: Int, headerBlock: ByteString): Unit = {
           // the 400 is produced where the parsed request would otherwise be handed to the handler, so the handler
           // has to be asking for one
           user.requestIn.request(1)
-          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(headerPairs))
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, headerBlock)
           network.expectDecodedResponseHEADERSPairs(streamId, endStream = false).toMap should contain(
             ":status" -> "400")
           network.expectDATAFrame(streamId)
@@ -120,6 +122,16 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           s.withParserSettings(s.parserSettings.withMaxHeaderValueLength(16))
         }
         badRequestThenStillUsable(1, request("x-a" -> ("v" * 17)))
+      })
+      "for an empty name".inAssertAllStagesStopped(new MalformedHeaderSetup {
+        // RFC 9113 8.2.1 and RFC 9110 5.1: a field name has at least one character. The field is written here as
+        // a literal without indexing with a name of length 0 and the value `v`; before the fix the HPACK decoder
+        // refused it and the connection was closed with COMPRESSION_ERROR
+        badRequestThenStillUsable(1, network.encodeHeaderPairs(request()) ++ ByteString(0x00, 0x00, 0x01, 0x76))
+      })
+      "for an empty Huffman coded name".inAssertAllStagesStopped(new MalformedHeaderSetup {
+        // the name length 0 with the Huffman flag set, followed by an empty value
+        badRequestThenStillUsable(1, network.encodeHeaderPairs(request()) ++ ByteString(0x00, 0x80, 0x00))
       })
     }
 
@@ -551,7 +563,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             HttpResponse(entity = req.entity).addAttribute(Http2.streamId, req.attribute(Http2.streamId).get)
           }
 
-        val headerBlock = hex"00 00 01 01 05 00 00 00 01 40"
+        // a literal with incremental indexing that ends after its first octet, see below
+        val headerBlock = hex"40"
         network.sendHEADERS(1, endStream = false, endHeaders = true, headerBlockFragment = headerBlock)
 
         val (_, errorCode) = network.expectGOAWAY(0) // since we have not processed any stream
@@ -569,7 +582,9 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             expectedResponseHeaderBlock = HPackSpecExamples.C61FirstResponseWithHuffman)
 
           // example from: https://github.com/summerwind/h2spec/blob/master/4_3.go#L18
-          val incorrectHeaderBlock = hex"00 00 01 01 05 00 00 00 01 40"
+          // The frame sent there is `00 00 01 01 05 00 00 00 01 40`: a HEADERS frame with the one octet `40` as its
+          // header block, a literal with incremental indexing whose name and value are missing.
+          val incorrectHeaderBlock = hex"40"
           network.sendHEADERS(3, endStream = false, endHeaders = true, headerBlockFragment = incorrectHeaderBlock)
 
           val (_, errorCode) = network.expectGOAWAY(1) // since we have successfully started processing stream `1`

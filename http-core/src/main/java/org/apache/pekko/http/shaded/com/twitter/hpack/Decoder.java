@@ -230,12 +230,9 @@ public final class Decoder {
           if (index == 0x7f) {
             state = State.READ_LITERAL_HEADER_NAME_LENGTH;
           } else {
+            // An empty name is not a decoding error: RFC 7541 does not restrict the length of a
+            // name. It is decoded like any other name and left to the listener to reject.
             nameLength = index;
-
-            // Disallow empty names -- they cannot be represented in HTTP/1.x
-            if (nameLength == 0) {
-              throw DECOMPRESSION_EXCEPTION;
-            }
 
             // Check name length against max header size
             if (exceedsMaxHeaderSize(nameLength)) {
@@ -504,9 +501,6 @@ public final class Decoder {
       String value,
       Object parsedValue,
       boolean sensitive) {
-    if (name.isEmpty()) {
-      throw new AssertionError("name is empty");
-    }
     long newSize = headerSize + name.length() + value.length();
     if (newSize <= maxHeaderSize) {
       parsedValue = headerListener.addHeader(name, value, parsedValue, sensitive);

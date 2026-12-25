@@ -92,7 +92,11 @@ private[http2] final class HeaderDecompression(masterHeaderParser: HttpHeaderPar
             // The same section makes a name with control, SP, uppercase or non-ASCII characters and a value with
             // leading or trailing whitespace malformed; the HTTP/1.1 parser would otherwise match the name
             // case-insensitively and trim the value.
+            // A field name is a token (RFC 9110 5.1), so it is malformed without any character as well. The HPACK
+            // decoder hands an empty name on to be rejected here, where that costs the message and not the connection.
             // This stage decodes responses on the client too, so the messages do not say "request".
+            if (name.isEmpty)
+              throw new ParsingException(ErrorInfo("header field name must not be empty"))
             if (HeaderCompression.hasIllegalChar(name))
               throw new ParsingException(ErrorInfo("header field name must not contain CR, LF or NUL"))
             if (HeaderCompression.hasIllegalChar(value))

@@ -372,6 +372,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([#2398](https://github.com/apache/pekko-http/issues/2398), [PR2499](https://github.com/apache/pekko-http/pull/2499)).
 
+* An HTTP/2 field with an empty name is now handled like the other malformed field names: a server answers the
+  request with `400 Bad Request` on its stream and keeps the connection, and a client fails the connection with
+  `PROTOCOL_ERROR`. Before, both closed the connection with `COMPRESSION_ERROR`
+  ([#2327](https://github.com/apache/pekko-http/issues/2327), [PR2541](https://github.com/apache/pekko-http/pull/2541)).
+
 * An informational (1xx) response that a request handler returns for an HTTP/2 request is now answered with
   `500 Internal Server Error`, and an error is logged. Before, it was sent as the final `HEADERS` frame of the stream,
   which [RFC 9113 §8.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) defines as malformed. See the
