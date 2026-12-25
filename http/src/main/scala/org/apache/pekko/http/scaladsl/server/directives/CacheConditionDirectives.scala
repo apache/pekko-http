@@ -138,6 +138,10 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
               if (matched) step3() else complete412()
+            case Some(`If-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
+              // The wildcard matches any current representation, which the modification date shows to exist,
+              // and If-Match takes precedence over If-Unmodified-Since.
+              step3()
             case _ => step2()
           }
         def step2(): Route =

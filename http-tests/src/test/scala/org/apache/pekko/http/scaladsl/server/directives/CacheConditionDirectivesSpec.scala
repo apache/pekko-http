@@ -873,6 +873,34 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore If-Unmodified-Since if If-Match is `*` and no ETag was supplied" in {
+      val stale = `If-Unmodified-Since`(timestamp - 1000)
+
+      // Control: without If-Match the date decides.
+      Put() ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      Put() ~> `If-Match`.`*` ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual OK
+        headers shouldEqual Nil
+      }
+      Get() ~> `If-Match`.`*` ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual OK
+        headers should contain theSameElementsAs List(`Last-Modified`(timestamp))
+      }
+      // The later steps still run.
+      Get() ~> `If-Match`.`*` ~> stale ~> ifModifiedSince ~> timestampedOnly ~> check {
+        status shouldEqual NotModified
+      }
+      Put() ~> `If-Match`.`*` ~> stale ~> `If-None-Match`.`*` ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      // A concrete tag list cannot be evaluated without an ETag, so the date still decides.
+      Put() ~> `If-Match`(EntityTag("v1")) ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
     "not filter out a `Range` header if `If-Range` does match the timestamp" in {
       Get() ~> `If-Range`(timestamp) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }
