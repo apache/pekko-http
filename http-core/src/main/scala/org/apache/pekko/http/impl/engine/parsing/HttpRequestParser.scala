@@ -220,6 +220,12 @@ private[http] final class HttpRequestParser(
             throw new ParsingException(
               BadRequest,
               ErrorInfo("Illegal request-target", "The request-target must not be empty"))
+          // RFC 9112 section 3.2.4: the asterisk-form is only used for a server-wide OPTIONS request. The URI parser
+          // would read the asterisk as the authority-form of another method.
+          if (uriEnd - uriStart == 1 && input(uriStart) == '*' && method != HttpMethods.OPTIONS)
+            throw new ParsingException(
+              BadRequest,
+              ErrorInfo("Illegal request-target", "The asterisk-form is only allowed for OPTIONS requests"))
           uriParser.reset(new ByteStringParserInput(uriBytes))
           uri = uriParser.parseHttpRequestTarget()
         } catch {
