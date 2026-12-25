@@ -144,6 +144,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   frames. Requests without a body are upgraded as before
   ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
 
+* `withRangeSupport` now ignores a `Range` field that is sent as more than one field line and sends the full
+  response, as it does for a single line with the combined value. Before, the first field line was applied.
+  [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows a server to ignore the field
+  ([#2260](https://github.com/apache/pekko-http/issues/2260)).
+
 * The HTTP/1.1 server now sends a `100 Continue` response in front of a `101 Switching Protocols` response when the
   upgrade request carried `Expect: 100-continue` and its entity was not streamed, as RFC 9110 section 7.8 requires.
   Before, such a request was answered with the 101 response alone. A declined upgrade still gets only its final
