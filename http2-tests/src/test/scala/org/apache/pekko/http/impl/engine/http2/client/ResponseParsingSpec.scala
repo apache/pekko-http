@@ -190,6 +190,13 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
           "Malformed response: header field value must not start or end with whitespace")
     }
 
+    // RFC 9113 8.2.2: a message with a connection-specific field is malformed
+    "reject a response with Keep-Alive, Proxy-Connection or Upgrade" in {
+      for (field <- Seq("keep-alive" -> "timeout=5", "proxy-connection" -> "keep-alive", "upgrade" -> "websocket"))
+        malformedResponseMessage(Seq(":status" -> "200", field)) should ===(
+          s"Malformed response: header field '${field._1}' is connection-specific and must not be used with HTTP/2")
+    }
+
     "reject a field value containing CR, LF or NUL" in {
       malformedResponseMessage(Seq(":status" -> "200", "x-a" -> "a\r\nb")) should ===(
         "Malformed response: header field value must not contain CR, LF or NUL")

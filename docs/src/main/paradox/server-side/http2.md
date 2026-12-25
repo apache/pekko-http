@@ -106,8 +106,9 @@ For the optional response compression policy, see
 
 ## Malformed requests
 
-A request that is malformed, for example because a header field value contains a character that is not allowed or
-because it has more than one `content-length` header, is answered with a `400 Bad Request` response on its stream.
+A request that is malformed, for example because a header field value contains a character that is not allowed,
+because it has more than one `content-length` header or because it has a `Keep-Alive`, `Proxy-Connection` or
+`Upgrade` header, is answered with a `400 Bad Request` response on its stream.
 The connection and its other streams are not affected. If the client has not finished sending the request by the time
 that response has been sent, the server then resets the stream with an `RST_STREAM` frame of type `PROTOCOL_ERROR`, as
 described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1.1), so that the client
