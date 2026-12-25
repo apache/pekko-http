@@ -33,6 +33,7 @@ import pekko.http.scaladsl.model.{
   HttpHeader,
   HttpMethod,
   HttpMethods,
+  HttpProtocols,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
@@ -678,6 +679,118 @@ abstract class Http2OptionsClientSpec(
           peer.fromNet.sendComplete()
           peer.frameProbeDelegate.plainDataProbe.cancel()
         }
+      }
+    }
+  }
+}
+
+class Http2PersistentGoAwaySpec extends PekkoSpecWithMaterializer with ScalaFutures {
+  private class Network extends Http2FrameHpackSupport {
+    val fromNet = TestPublisher.probe[ByteString]()
+    val frameProbeDelegate = Http2FrameProbe()
+    def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+  }
+
+  "A managed HTTP/2 connection" should {
+    "not send client GOAWAY when the application cancels the response stream" in StreamTestKit.assertAllStagesStopped {
+      val network = new Network
+      val address = new InetSocketAddress("127.0.0.1", 12345)
+      val transport = new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+          Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
+            .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+      }
+      val settings = ClientConnectionSettings(system)
+        .mapHttp2Settings(_.withSendGoAwayOnGracefulClose(true))
+        .withTransport(transport)
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[HttpResponse]()
+      Source.fromPublisher(input)
+        .via(Http().connectionTo("example.com").withClientConnectionSettings(
+          settings).managedPersistentHttp2WithPriorKnowledge())
+        .runWith(Sink.fromSubscriber(output))
+
+      try {
+        output.request(1)
+        input.sendNext(HttpRequest(uri = "http://example.com/summary"))
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network.expectDecodedResponseHEADERSPairs(1)
+        network.sendFrame(FrameEvent.SettingsFrame(Nil))
+        network.expectSettingsAck()
+        network.sendHEADERS(1, endStream = true, Seq(headers.RawHeader(":status", "204")))
+        val response = output.expectNext()
+        response.status shouldBe StatusCodes.NoContent
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+        network.plainDataProbe.request(1)
+        output.cancel()
+        input.expectCancellation()
+        network.expectComplete()
+      } finally {
+        output.cancel()
+        network.fromNet.sendComplete()
+        network.plainDataProbe.cancel()
+      }
+    }
+
+    "not send GOAWAY when retiring a managed connection after persistent-connection-max-age" in
+    StreamTestKit.assertAllStagesStopped {
+      val firstNet = new Network
+      val secondNet = new Network
+      val connections = new java.util.concurrent.atomic.AtomicInteger(0)
+      val transport = new ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] = {
+          val address = new InetSocketAddress("127.0.0.1", port)
+          Flow.fromMaterializer { (_, _) =>
+            val net = if (connections.getAndIncrement() == 0) firstNet else secondNet
+            Flow.fromSinkAndSource(net.sink, Source.fromPublisher(net.fromNet))
+          }.mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+        }
+      }
+      val settings = ClientConnectionSettings(system)
+        .mapHttp2Settings(_
+          .withSendGoAwayOnGracefulClose(true)
+          .withPersistentConnectionMaxAge(150.millis))
+        .withTransport(transport)
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[HttpResponse]()
+      Source.fromPublisher(input)
+        .via(Http().connectionTo("example.com").withClientConnectionSettings(
+          settings).managedPersistentHttp2WithPriorKnowledge())
+        .runWith(Sink.fromSubscriber(output))
+
+      try {
+        output.request(2)
+        input.sendNext(HttpRequest(uri = "http://example.com/first"))
+        firstNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+        firstNet.expectSETTINGS()
+        firstNet.expectDecodedResponseHEADERSPairs(1)
+        firstNet.sendFrame(FrameEvent.SettingsFrame(Nil))
+        firstNet.expectSettingsAck()
+        firstNet.sendHEADERS(1, endStream = true, Seq(headers.RawHeader(":status", "204")))
+        output.expectNext().status shouldBe StatusCodes.NoContent
+
+        // The idle connection retires on max-age with EOF only (no GOAWAY frame).
+        firstNet.plainDataProbe.request(1)
+        firstNet.expectComplete()
+
+        input.sendNext(HttpRequest(uri = "http://example.com/second"))
+        secondNet.expectBytes(Http2Protocol.ClientConnectionPreface)
+        secondNet.expectSETTINGS()
+        secondNet.expectDecodedResponseHEADERSPairs(1)
+        secondNet.sendFrame(FrameEvent.SettingsFrame(Nil))
+        secondNet.expectSettingsAck()
+        secondNet.sendHEADERS(1, endStream = true, Seq(headers.RawHeader(":status", "204")))
+        output.expectNext().status shouldBe StatusCodes.NoContent
+      } finally {
+        output.cancel()
+        firstNet.fromNet.sendComplete()
+        firstNet.plainDataProbe.cancel()
+        secondNet.fromNet.sendComplete()
+        secondNet.plainDataProbe.cancel()
       }
     }
   }

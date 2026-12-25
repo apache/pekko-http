@@ -26,6 +26,9 @@ import static org.apache.pekko.http.javadsl.model.AttributeKeys.trailer;
 // #trailingHeaders
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
+// #clientGracefulClose
+import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
+// #clientGracefulClose
 import org.apache.pekko.japi.function.Function;
 
 // #bindAndHandleSecure
@@ -64,6 +67,17 @@ class Http2Test {
     // #http2ClientWithPriorKnowledge
     Http.get(system).connectionTo("127.0.0.1").toPort(8080).http2WithPriorKnowledge();
     // #http2ClientWithPriorKnowledge
+
+    // #clientGracefulClose
+    ClientConnectionSettings defaults = ClientConnectionSettings.create(system);
+    ClientConnectionSettings settings =
+        defaults.withHttp2Settings(defaults.getHttp2Settings().withSendGoAwayOnGracefulClose(true));
+    Http.get(system)
+        .connectionTo("127.0.0.1")
+        .toPort(8443)
+        .withClientConnectionSettings(settings)
+        .http2();
+    // #clientGracefulClose
 
     // #trailingHeaders
     HttpResponse.create()
