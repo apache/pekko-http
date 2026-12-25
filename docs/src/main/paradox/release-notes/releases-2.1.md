@@ -214,6 +214,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   rather than as raw headers. Scala and Java constructors also accept empty lists. Response selection is
   unchanged: an empty field continues to use the same negotiation defaults as an absent field.
 
+* The `Basic` and `Bearer` schemes of a received `Authorization` or `Proxy-Authorization` header are now matched as
+  whole scheme names that are followed by whitespace, as the `credentials` grammar of
+  [RFC 9110 §11.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.4) requires. `BearerX` is now modeled as
+  `GenericHttpCredentials` with the scheme `BearerX`; before, it was an `OAuth2BearerToken` with the token `X`. A value
+  without whitespace after `Basic` or `Bearer` is no longer modeled as Basic or Bearer credentials
+  ([#2347](https://github.com/apache/pekko-http/issues/2347)).
+
 * Built-in marshalling of open-charset media types now respects explicit `Accept-Charset` exclusions.
   A higher-quality wildcard can select an unmentioned standard charset, while a named charset wins a tie.
   If an open-charset representation has no acceptable charset, marshalling tries the other acceptable
