@@ -187,6 +187,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
 
+* The HTTP/1 response renderer now leaves a `Transfer-Encoding` header out of a 1xx response without an entity, as
+  it already does for a 204 response, and logs the usual warning for a header that the application set. See
+  [RFC 9112 §6.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1)
+  ([#2336](https://github.com/apache/pekko-http/issues/2336)).
+
 * HTTP/2 servers now answer otherwise valid requests whose `:method` is a valid HTTP token that is neither
   built in nor registered in the server's parser settings with `501 Not Implemented` instead of
   `400 Bad Request`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).

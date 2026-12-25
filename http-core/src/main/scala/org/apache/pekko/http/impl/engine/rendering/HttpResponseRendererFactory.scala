@@ -149,11 +149,12 @@ private[http] class HttpResponseRendererFactory(
           import ctx.response._
           val noEntity = entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD
 
-          // RFC 9112 section 6.1 prohibits transfer coding on 204 responses, even for HEAD.
-          // Keep this change to bodyless 204s. Simply removing the header from a custom status
-          // that allows content would leave its body framing inconsistent. Other statuses,
-          // including informational responses, are not changed by this check.
-          val omitTransferEncoding = noEntity && status.intValue == StatusCodes.NoContent.intValue
+          // RFC 9112 section 6.1 prohibits transfer coding on 1xx and 204 responses, even for HEAD.
+          // Keep this change to bodyless responses. Simply removing the header from a custom status
+          // that allows content would leave its body framing inconsistent. Other statuses are not
+          // changed by this check.
+          val omitTransferEncoding =
+            noEntity && (status.intValue < 200 || status.intValue == StatusCodes.NoContent.intValue)
 
           def renderStatusLine(): Unit =
             protocol match {
@@ -209,7 +210,7 @@ private[http] class HttpResponseRendererFactory(
                     "explicit `Content-Type` header is not allowed. Set `HttpResponse.entity.contentType` instead.")
 
                 case x: `Transfer-Encoding` if omitTransferEncoding =>
-                  suppressionWarning(log, x, "`Transfer-Encoding` is not allowed on a 204 response.")
+                  suppressionWarning(log, x, "`Transfer-Encoding` is not allowed on a 1xx or 204 response.")
 
                 case x: `Transfer-Encoding` =>
                   x.withChunkedPeeled match {
