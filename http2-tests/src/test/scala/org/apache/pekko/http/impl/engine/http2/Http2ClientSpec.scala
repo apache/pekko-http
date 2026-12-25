@@ -1202,7 +1202,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = false, data1)
           entityDataIn.expectBytes(data1)
 
-          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":grpc-status", "0")))
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
           // This '.request(1)' can be removed when we move to Akka 2.6, since that has
           // https://github.com/akka/akka/pull/28467
           entityDataIn.request(1)
@@ -2826,6 +2826,91 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         chunks.futureValue shouldBe Seq(LastChunk(trailer = Seq(headers.ETag("response-v1"))))
       })
+
+      // RFC 9113 section 8.1: trailers must not include pseudo-header fields. Sections 8.2.1 and 8.2.2: a field block
+      // with an invalid or a connection-specific field is malformed. Section 8.1.1: a malformed response is a stream
+      // error of type PROTOCOL_ERROR.
+      val malformedTrailers = Seq(
+        "the pseudo-header :status" -> (":status" -> "200"),
+        "the pseudo-header :path" -> (":path" -> "/"),
+        "the pseudo-header :method" -> (":method" -> "GET"),
+        "the pseudo-header :scheme" -> (":scheme" -> "https"),
+        "the pseudo-header :authority" -> (":authority" -> "www.example.com"),
+        "an unknown pseudo-header" -> (":grpc-status" -> "0"),
+        "keep-alive" -> ("keep-alive" -> "timeout=5"),
+        "proxy-connection" -> ("proxy-connection" -> "keep-alive"),
+        "upgrade" -> ("upgrade" -> "websocket"),
+        "te" -> ("te" -> "trailers"),
+        "an uppercase field name" -> ("X-Result" -> "ok"),
+        "a field value with leading whitespace" -> ("x-result" -> " ok"))
+
+      for ((description, field) <- malformedTrailers) {
+        s"fail the response entity for response trailers with $description".inAssertAllStagesStopped(
+          new WaitingForResponseSetup {
+            network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+            val chunks = user.expectResponse().entity.asInstanceOf[Chunked].chunks
+              .runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+            network.sendDATA(streamId, endStream = false, ByteString("abc"))
+            chunks.requestNext() shouldBe Chunk(ByteString("abc"))
+            network.pollForWindowUpdates(10.millis)
+
+            network.sendHEADERS(streamId, endStream = true, endHeaders = true,
+              network.encodeHeaderPairs(Seq("x-first" -> "1", field)))
+
+            chunks.request(1)
+            chunks.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+            // the stream is closed on both sides, so the next frame is the next request and not an RST_STREAM
+            connectionShouldStillBeUsable()
+          })
+      }
+
+      "fail the response entity for malformed response trailers when only the data is read".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+
+      "reset the stream and stop the upload for malformed response trailers".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          val upload = TestPublisher.probe[ByteString]()
+          user.emitRequest(Post("https://www.example.com/",
+            HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":path", "/")))
+          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          upload.expectCancellation()
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+
+      "not fail on content-type and content-length in response trailers".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val chunks = user.expectResponse().entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq)
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq("content-type" -> "text/plain", "content-length" -> "3", "x-result" -> "ok")))
+          val Seq(LastChunk(_, trailer)) = chunks.futureValue
+          trailer.map(header => header.lowercaseName -> header.value) shouldBe
+          Seq("content-type" -> "text/plain", "content-length" -> "3", "x-result" -> "ok")
+          connectionShouldStillBeUsable()
+        })
+
+      "still treat malformed HEADERS that do not end the stream as a connection error".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          user.expectResponse()
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+        })
 
     }
 
