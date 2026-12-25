@@ -1230,6 +1230,15 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Host: 127.0.0.1" =!= Host("127.0.0.1")
     }
 
+    "Host accepts an empty port and leading zeros in a port" in {
+      // RFC 9110 section 7.2: Host = uri-host [ ":" port ], with port = *DIGIT from RFC 3986
+      "Host: example.com:" =!= Host("example.com").renderedTo("example.com")
+      "Host: [2001:db8::1]:" =!= Host("[2001:db8::1]").renderedTo("[2001:db8::1]")
+      "Host: example.com:0008080" =!= Host("example.com", 8080).renderedTo("example.com:8080")
+      "Host: example.com:00080000" =!=
+        ErrorInfo("Illegal HTTP header 'Host': requirement failed", "Illegal port: 80000")
+    }
+
     "If-Match dispatching" in {
       // https://github.com/akka/akka-http/issues/443 Check dispatching for "if-match" does not throw "RuleNotFound"
       import scala.util._

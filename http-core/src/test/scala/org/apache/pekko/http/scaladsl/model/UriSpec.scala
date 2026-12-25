@@ -780,7 +780,7 @@ class UriSpec extends AnyWordSpec with Matchers {
       // illegal userinfo
       the[IllegalUriException] thrownBy Uri("http://user:ö@host") shouldBe {
         IllegalUriException(
-          "Illegal URI reference: Invalid input 'ö', expected userinfo-char, pct-encoded, '@' or port (line 1, column 13)",
+          "Illegal URI reference: Invalid input 'ö', expected userinfo-char, pct-encoded, '@', port, path-abempty, '?', '#' or 'EOI' (line 1, column 13)",
           "http://user:ö@host\n" +
           "            ^")
       }
@@ -1036,6 +1036,41 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri.Authority.parse("user@host").toString shouldEqual "user@host"
 
       Uri.Authority.parse("user:p%40ssword@host").userinfo shouldEqual "user:p@ssword"
+    }
+
+    "accept an empty port and leading zeros in a port" in {
+      // RFC 3986 section 3.2.3: port = *DIGIT, and an empty port is the same as no port
+      Uri("http://example.com:/foo") shouldEqual Uri("http://example.com/foo")
+      Uri("http://example.com:/foo").authority.port shouldEqual 0
+      Uri("http://example.com:/foo").toString shouldEqual "http://example.com/foo"
+      Uri("http://example.com:") shouldEqual Uri("http://example.com")
+      Uri("http://example.com:?q#f") shouldEqual Uri("http://example.com?q#f")
+      Uri("http://user@[::1]:/") shouldEqual Uri("http://user@[::1]/")
+      Uri("//example.com:/foo") shouldEqual Uri("//example.com/foo")
+
+      Uri("http://example.com:0008080/foo") shouldEqual Uri("http://example.com:8080/foo")
+      Uri("http://example.com:000080/foo") shouldEqual Uri("http://example.com/foo")
+      Uri("http://example.com:000000/foo").authority.port shouldEqual 0
+      Uri("http://example.com:" + "0" * 100 + "65535/").authority.port shouldEqual 65535
+
+      Uri.Authority.parse("example.com:") shouldEqual Uri.Authority(Uri.Host("example.com"))
+      Uri.Authority.parse("example.com:0008080") shouldEqual Uri.Authority(Uri.Host("example.com"), 8080)
+      Uri.parseAbsolute("http://example.com:/foo") shouldEqual Uri("http://example.com/foo")
+      Uri.parseHttpRequestTarget("http://example.com:0008080/foo") shouldEqual Uri("http://example.com:8080/foo")
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:") shouldEqual Uri.Authority(Uri.Host("example.com"))
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:0008080") shouldEqual
+      Uri.Authority(Uri.Host("example.com"), 8080)
+
+      // the value is still limited, with or without padding
+      for (illegal <- Seq("http://example.com:65536/", "http://example.com:00065536/", "http://example.com:100000/",
+          "http://example.com:0100000/", "http://example.com:80a/", "http://example.com:-1/",
+          "http://example.com:80:80/"))
+        withClue(illegal) { an[IllegalUriException] should be thrownBy Uri(illegal) }
+      an[IllegalUriException] should be thrownBy Uri.Authority.parse("example.com:0100000")
+      // the error points to the sixth digit after the leading zeros
+      (the[IllegalUriException] thrownBy Uri.parseHttp2AuthorityPseudoHeader(
+        "example.com:0100000")).info.summary shouldEqual
+      "Illegal http2-authority-pseudo-header: Invalid input '0', expected 'EOI' (line 1, column 19)"
     }
 
     "properly render authority" in {

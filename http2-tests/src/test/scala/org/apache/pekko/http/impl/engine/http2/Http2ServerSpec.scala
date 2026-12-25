@@ -28,7 +28,7 @@ import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
+import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, Host, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy, StreamSubscriptionTimeoutTerminationMode }
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -232,24 +232,22 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
     "dispatch a request whose host header has an empty port and otherwise matches :authority".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
-        // the modeled `Host` parser does not accept the empty port and logs that it keeps the header as a raw one
-        EventFilter.warning(pattern = "Illegal header: Illegal 'host' header:.*", occurrences = 1).intercept {
-          network.sendHEADERS(1, endStream = true, endHeaders = true,
-            network.encodeHeaderPairs(Seq(
-              ":method" -> "GET",
-              ":scheme" -> "https",
-              ":path" -> "/empty-port",
-              ":authority" -> "www.example.com",
-              "user-agent" -> "test",
-              "host" -> "www.example.com:",
-              "accept" -> "*/*")))
+        // the modeled `Host` parser reads the empty port as no port, so nothing is logged
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":path" -> "/empty-port",
+            ":authority" -> "www.example.com",
+            "user-agent" -> "test",
+            "host" -> "www.example.com:",
+            "accept" -> "*/*")))
 
-          val request = user.expectRequest()
-          request.uri shouldBe Uri("https://www.example.com/empty-port")
-          // the header is passed on as it was received, at its position
-          request.headers.map(_.lowercaseName) shouldBe Seq("user-agent", "host", "accept")
-          request.headers should contain(RawHeader("host", "www.example.com:"))
-        }
+        val request = user.expectRequest()
+        request.uri shouldBe Uri("https://www.example.com/empty-port")
+        // the header is passed on at its position
+        request.headers.map(_.lowercaseName) shouldBe Seq("user-agent", "host", "accept")
+        request.headers should contain(Host("www.example.com"))
 
         user.emitResponse(1, HttpResponse())
         network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")

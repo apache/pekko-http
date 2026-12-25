@@ -266,6 +266,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
   still be overridden as before ([PR1601](https://github.com/apache/pekko-http/pull/1601)).
 
+* An empty port and a port with leading zeros are now accepted wherever a URI authority is parsed, as the grammar of
+  [RFC 3986 §3.2.3](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.2.3) allows: `Uri("http://example.com:/")`
+  no longer throws, and `Host: example.com:` is modeled as `Host(example.com)`. An empty port means no port. Before,
+  an HTTP/1 request with such a `Host` header was rejected with `400 Bad Request`, and an HTTP/2 request passed it on
+  as a `RawHeader`. An HTTP/2 `:authority` of `:` is now handled like an empty one
+  ([#2344](https://github.com/apache/pekko-http/issues/2344)).
+
 * The HTTP/1 server now closes the connection after a response with a strict or default entity when the request's
   custom method does not allow `Content-Length` for the response status, and renders `Connection: close` on it.
   Before, such a response, for example a 205 to a method created with the deprecated `HttpMethod.custom` overload,
