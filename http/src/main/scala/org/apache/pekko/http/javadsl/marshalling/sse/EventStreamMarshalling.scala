@@ -30,9 +30,6 @@ object EventStreamMarshalling {
   /**
    * Lets a source of `ServerSentEvent`s be marshalled to a `HttpResponse`.
    */
-  val toEventStream: Marshaller[Source[ServerSentEvent, NotUsed], RequestEntity] = {
-    def asScala(eventStream: Source[ServerSentEvent, NotUsed]) =
-      eventStream.asScala.asInstanceOf[pekko.stream.scaladsl.Source[scaladsl.model.sse.ServerSentEvent, NotUsed]]
-    Marshaller.fromScala(scaladsl.marshalling.sse.EventStreamMarshalling.toEventStream.compose(asScala))
-  }
+  val toEventStream: Marshaller[Source[ServerSentEvent, NotUsed], RequestEntity] =
+    Marshaller.fromScala(scaladsl.marshalling.sse.ServerSentEventMarshaller.instance.compose(_.asScala))
 }
