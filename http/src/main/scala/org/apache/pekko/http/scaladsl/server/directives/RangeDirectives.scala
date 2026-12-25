@@ -14,28 +14,20 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
-import java.io.{ EOFException, IOException }
-import java.nio.ByteBuffer
-import java.nio.channels.FileChannel
-import java.nio.file.{ Path, StandardOpenOption }
+import java.nio.file.Path
 
-import scala.util.control.NonFatal
+import scala.concurrent.Future
 
 import org.apache.pekko
-import pekko.event.LoggingAdapter
-import pekko.http.impl.engine.rendering.BodyPartRenderer
+import pekko.http.impl.server.PositionalReads
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.server.RouteResult.Complete
-import pekko.stream.ActorAttributes
-import pekko.stream.Attributes
-import pekko.stream.Outlet
 import pekko.stream.OverflowStrategy
 import pekko.stream.SourceShape
 import pekko.stream.scaladsl._
-import pekko.stream.stage.{ GraphStage, GraphStageLogic, OutHandler }
 import pekko.util.ByteString
 
 /**
@@ -63,9 +55,12 @@ trait RangeDirectives {
    *
    * @group range
    */
-  def withRangeSupport: Directive0 = withRangeSupportFor(knownFile = None)
+  def withRangeSupport: Directive0 = withRangeSupportFor(positional = None)
 
-  private def withRangeSupportFor(knownFile: Option[(HttpEntity.Default, Path)]): Directive0 =
+  // `positional` is the entity that the inner route is known to complete with, if its bytes can also be read by
+  // position. A response with another entity, for example a transformed one, falls back to the one-pass stream.
+  private def withRangeSupportFor(positional: Option[(UniversalEntity, () => Future[PositionalReads.Reader])])
+      : Directive0 =
     extractRequestContext.flatMap { ctx =>
       val settings = ctx.settings
       implicit val log = ctx.log
@@ -102,15 +97,14 @@ trait RangeDirectives {
       def multipartRanges(ranges: Seq[ByteRange], entity: UniversalEntity): Multipart.ByteRanges = {
         val length = entity.contentLength
         val coalescedRanges = coalesceRanges(ranges.map(indexRange(length)))
-        (entity, knownFile) match {
+        (entity, positional) match {
           case (strict: HttpEntity.Strict, _) if settings.preserveRangeRequestOrder =>
             Multipart.ByteRanges(Source(coalescedRanges).map { range =>
               Multipart.ByteRanges.BodyPart(range.contentRange(length),
                 HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
             })
-          case (_, Some((fileEntity, path)))
-              if settings.preserveRangeRequestOrder && (fileEntity eq entity) && coalescedRanges.size > 1 =>
-            RangeDirectives.fileMultipart(path, fileEntity, coalescedRanges.map(_.contentRange(length)))
+          case (_, Some((`entity`, open))) if settings.preserveRangeRequestOrder =>
+            PositionalReads.multipart(entity.contentType, coalescedRanges.map(_.contentRange(length)), open)
           case _ => singlePassRanges(coalescedRanges.sortBy(_.start), entity)
         }
       }
@@ -205,87 +199,9 @@ object RangeDirectives extends RangeDirectives {
   private val respondWithAcceptByteRangesHeader: Directive0 =
     RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
 
-  // The file directive supplies the exact entity it constructed from this path. A transformed response
-  // falls back to the ordinary one-pass stream.
-  private[directives] def withFileRangeSupport(entity: HttpEntity.Default, path: Path): Directive0 =
-    (this: RangeDirectives).withRangeSupportFor(Some((entity, path)))
-
-  private[directives] def fileMultipart(
-      path: Path,
-      representation: HttpEntity.Default,
-      ranges: Seq[ContentRange.Default]): Multipart.ByteRanges =
-    Multipart.ByteRanges.fromEntity { (boundary, log) =>
-      val chunks = Source.fromGraph(new FileByteRangesStage(path, representation, ranges, boundary, log))
-      HttpEntity.Chunked(MediaTypes.`multipart/byteranges`.withBoundary(boundary), chunks)
-    }
-
-  private final class FileByteRangesStage(
-      path: Path,
-      representation: HttpEntity.Default,
-      ranges: Seq[ContentRange.Default],
-      boundary: String,
-      log: LoggingAdapter) extends GraphStage[SourceShape[HttpEntity.ChunkStreamPart]] {
-    private val out = Outlet[HttpEntity.ChunkStreamPart]("FileByteRanges.out")
-    override val shape: SourceShape[HttpEntity.ChunkStreamPart] = SourceShape(out)
-    override def initialAttributes: Attributes = Attributes(ActorAttributes.IODispatcher)
-
-    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-      new GraphStageLogic(shape) with OutHandler {
-        private var channel: FileChannel = null
-        private var buffer: ByteBuffer = null
-        private val rangeIter = ranges.iterator
-        private var position = 0L
-        private var remaining = 0L
-        private var first = true
-
-        override def onPull(): Unit =
-          try {
-            if (channel eq null) {
-              channel = FileChannel.open(path, StandardOpenOption.READ)
-              buffer = ByteBuffer.allocate(8192)
-            }
-            if (remaining > 0L) {
-              buffer.clear()
-              buffer.limit(math.min(buffer.capacity().toLong, remaining).toInt)
-              val count = channel.read(buffer, position)
-              if (count < 0)
-                failStage(new EOFException("File ended before the selected byte range was read"))
-              else if (count == 0)
-                failStage(new IOException("No progress reading the selected byte range"))
-              else {
-                position += count
-                remaining -= count
-                buffer.flip()
-                push(out, HttpEntity.Chunk(ByteString.fromByteBuffer(buffer)))
-              }
-            } else if (rangeIter.hasNext) {
-              val range = rangeIter.next()
-              position = range.first
-              remaining = range.last - range.first + 1L
-              val part = Multipart.ByteRanges.BodyPart(range, representation)
-              push(out, HttpEntity.Chunk(BodyPartRenderer.partHead(boundary, first, part, log)))
-              first = false
-            } else {
-              push(out, HttpEntity.Chunk(BodyPartRenderer.closingBoundary(boundary)))
-              completeStage()
-            }
-          } catch {
-            case NonFatal(ex) => failStage(ex)
-          }
-
-        override def postStop(): Unit = {
-          val ch = channel
-          channel = null
-          if (ch ne null)
-            try ch.close()
-            catch {
-              case NonFatal(ex) => log.debug("Failed to close range file channel: {}", ex.getMessage)
-            }
-        }
-
-        setHandler(out, this)
-      }
-  }
+  private[directives] def withFileRangeSupport(entity: UniversalEntity, path: Path): Directive0 =
+    (this: RangeDirectives).withRangeSupportFor(
+      Some((entity, () => Future.successful(new PositionalReads.FileReader(path)))))
 }
 
 private[directives] object ByteRangeEnd {

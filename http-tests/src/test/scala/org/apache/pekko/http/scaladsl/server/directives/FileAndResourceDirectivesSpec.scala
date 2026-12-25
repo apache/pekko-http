@@ -14,7 +14,7 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
-import java.io.{ ByteArrayOutputStream, File }
+import java.io.{ ByteArrayOutputStream, EOFException, File }
 import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
 import java.nio.file.{ Files, OpenOption }
@@ -23,17 +23,21 @@ import java.time.Instant
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.zip.GZIPOutputStream
 
+import scala.concurrent.Future
 import scala.concurrent.duration._
 import scala.util.Properties
 
 import org.apache.pekko
+import pekko.http.impl.server.PositionalReads
 import pekko.http.impl.util._
+import pekko.http.scaladsl.marshalling.{ Marshal, MultipartMarshallers }
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.MediaTypes._
 import pekko.http.scaladsl.model.Uri.Path
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.{ RoutingSettings, ServerSettings }
 import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.stream.scaladsl.Sink
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit._
@@ -41,15 +45,37 @@ import pekko.util.ByteString
 
 import org.scalatest.{ Inside, Inspectors }
 
-import com.typesafe.config.ConfigFactory
-
 class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Inside {
 
   private def fileRangeSettings(preserveOrder: Boolean): RoutingSettings =
-    RoutingSettings(
-      ConfigFactory.parseString(s"pekko.http.routing.preserve-range-request-order = $preserveOrder")
-        .withFallback(system.settings.config))
+    RoutingSettings(system.settings.config)
       .withRangeCoalescingThreshold(0L)
+      .withPreserveRangeRequestOrder(preserveOrder)
+
+  /** Runs the test with a real file whose `toPath` records the channels opened through it. */
+  private def withRecordedChannels(content: ByteString)(
+      test: (File, ConcurrentLinkedQueue[FileChannel]) => Any): Unit = {
+    val path = Files.createTempFile("pekkoHttpTest", ".txt")
+    val channels = new ConcurrentLinkedQueue[FileChannel]()
+    val recordingPath = new MockFileChannelPath {
+      override protected def openFileChannel(
+          options: java.util.Set[? <: OpenOption], attrs: Seq[FileAttribute[?]]): FileChannel = {
+        val channel = FileChannel.open(path, options, attrs: _*)
+        channels.add(channel)
+        channel
+      }
+    }
+    val file = new File(path.toString) {
+      override def toPath: java.nio.file.Path = recordingPath
+    }
+    try {
+      Files.write(path, content.toArray)
+      test(file, channels)
+    } finally {
+      channels.forEach(_.close())
+      Files.deleteIfExists(path)
+    }
+  }
 
   "ContentTypeResolver.Default" should {
     "resolve JavaScript filenames with the default or explicitly selected charset" in {
@@ -469,87 +495,46 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally Files.deleteIfExists(path)
     }
 
-    "close the single ordered file range channel on response cancellation" in {
-      val path = Files.createTempFile("pekkoHttpTest", ".txt")
+    "read ordered file ranges through one channel and close it on response cancellation" in {
       val stored = ByteString("ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(16384))
       val high = 65536
       val end = 393215
-      val requested = Range(ByteRange(high, end), ByteRange(0, 15))
-      val channels = new ConcurrentLinkedQueue[FileChannel]()
-      // Keep the real file and reads; observe the exact channel acquired by the route.
-      val recordingPath = new MockFileChannelPath {
-        override protected def openFileChannel(
-            options: java.util.Set[? <: OpenOption], attrs: Seq[FileAttribute[?]]): FileChannel = {
-          val channel = FileChannel.open(path, options, attrs: _*)
-          channels.add(channel)
-          channel
-        }
-      }
-      val file = new File(path.toString) {
-        override def toPath: java.nio.file.Path = recordingPath
-      }
-      val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
-      try {
-        Files.write(path, stored.toArray)
-        Get() ~> addHeader(requested) ~> route ~> check {
+      withRecordedChannels(stored) { (file, channels) =>
+        val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
+        Get() ~> addHeader(Range(ByteRange(high, end), ByteRange(0, 15))) ~> route ~> check {
           status shouldEqual StatusCodes.PartialContent
           channels.isEmpty shouldBe true
           assertAllStagesStopped {
             val out = chunksStream.map(_.data).runWith(TestSink[ByteString]())
-            try {
-              out.request(2)
-              out.expectNext().utf8String should include(s"Content-Range: bytes $high-$end/${stored.size}")
-              val firstBytes = out.expectNext()
-              firstBytes shouldEqual stored.slice(high, high + firstBytes.size)
-              channels.size() shouldBe 1
-              channels.element().isOpen shouldBe true
-            } finally out.cancel()
+            out.request(2)
+            out.expectNext().utf8String should include(s"Content-Range: bytes $high-$end/${stored.size}")
+            val firstBytes = out.expectNext()
+            firstBytes shouldEqual stored.slice(high, high + firstBytes.size)
+            channels.size() shouldBe 1
+            channels.element().isOpen shouldBe true
+            out.cancel()
           }
           channels.size() shouldBe 1
           channels.element().isOpen shouldBe false
         }
-      } finally {
-        channels.forEach(_.close())
-        Files.deleteIfExists(path)
       }
     }
 
-    "fail the stream and close the channel when an ordered file range is truncated before reading" in {
-      val path = Files.createTempFile("pekkoHttpTest", ".txt")
+    "fail the response and close the channel when the file is truncated before an ordered range is read" in {
       val stored = ByteString("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
-      val requested = Range(ByteRange(20, 35), ByteRange(0, 4))
-      val channels = new ConcurrentLinkedQueue[FileChannel]()
-      val recordingPath = new MockFileChannelPath {
-        override protected def openFileChannel(
-            options: java.util.Set[? <: OpenOption], attrs: Seq[FileAttribute[?]]): FileChannel = {
-          val channel = FileChannel.open(path, options, attrs: _*)
-          channels.add(channel)
-          channel
-        }
-      }
-      val file = new File(path.toString) {
-        override def toPath: java.nio.file.Path = recordingPath
-      }
-      val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
-      try {
-        Files.write(path, stored.toArray)
-        Get() ~> addHeader(requested) ~> route ~> check {
+      withRecordedChannels(stored) { (file, channels) =>
+        val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
+        Get() ~> addHeader(Range(ByteRange(20, 35), ByteRange(0, 4))) ~> route ~> check {
           status shouldEqual StatusCodes.PartialContent
-          channels.isEmpty shouldBe true
-          // Truncate the underlying file after the route built the response entity, before materialization.
-          Files.write(path, stored.take(25).toArray)
-          val failure = chunksStream.runWith(pekko.stream.scaladsl.Sink.ignore).failed.futureValue
-          failure shouldBe a[java.io.EOFException]
+          Files.write(new File(file.getPath).toPath, stored.take(25).toArray)
+          chunksStream.runWith(Sink.ignore).failed.futureValue shouldBe an[EOFException]
           channels.size() shouldBe 1
           channels.element().isOpen shouldBe false
         }
-      } finally {
-        channels.forEach(_.close())
-        Files.deleteIfExists(path)
       }
     }
 
-    "stay on the standard stream path when ordered file ranges coalesce into one range" in {
+    "send one part when ordered file ranges coalesce into one range" in {
       val path = Files.createTempFile("pekkoHttpTest", ".txt")
       val stored = ByteString("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
       // Distance between 10-15 and 2-9 is 0 bytes (<= coalescing threshold), so both merge into 2-15.
@@ -573,13 +558,12 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       try {
         Files.write(path, stored.toArray)
         val ranges = List(ContentRange(20, 25, stored.size), ContentRange(0, 4, stored.size))
-        val representation =
-          HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, stored.size, pekko.stream.scaladsl.Source.empty)
-        val multipart = RangeDirectives.fileMultipart(path, representation, ranges)
-        val customMarshallers = new pekko.http.scaladsl.marshalling.MultipartMarshallers {
+        val multipart = PositionalReads.multipart(ContentTypes.`text/plain(UTF-8)`, ranges,
+          () => Future.successful(new PositionalReads.FileReader(path)))
+        val customMarshallers = new MultipartMarshallers {
           override protected def randomBoundary(): String = "custom-ordered-boundary"
         }
-        val entity = pekko.http.scaladsl.marshalling.Marshal(multipart)
+        val entity = Marshal(multipart)
           .to[ResponseEntity](customMarshallers.multipartMarshaller[Multipart.ByteRanges], executor).futureValue
         entity.contentType.mediaType.params.get("boundary") shouldBe Some("custom-ordered-boundary")
         val rendered = entity.toStrict(testKitSettings.DefaultTimeout.duration).futureValue.data.utf8String

@@ -50,10 +50,8 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
   def rejectUnsafeResourceNames: Boolean
 
   /**
-   * Whether to send surviving multipart byte ranges in request order for strict in-memory entities and regular files
-   * served by `getFromFile`. For files, enabling it uses one lazily opened handle for positioned reads only when
-   * at least two ranges remain after coalescing. Disabled by default. Other streamed entities still use ascending
-   * byte-offset order.
+   * Whether to send surviving multipart byte ranges in request order for strict in-memory entities and for files
+   * served by `getFromFile`. Disabled by default. Other streamed entities still use ascending byte-offset order.
    *
    * @since 2.1.0
    */
