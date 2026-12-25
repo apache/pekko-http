@@ -298,15 +298,17 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     `basic-credential-def` | `oauth2-bearer-token` | `generic-credentials`
   }
 
+  // RFC 9110 section 11.4: the scheme is a whole token and whitespace separates it from the credentials, so a
+  // longer scheme name that only starts with `Basic` or `Bearer` is left to `generic-credentials`.
   def `basic-credential-def` = rule {
-    ignoreCase("basic") ~ OWS ~ `basic-cookie` ~> (BasicHttpCredentials(_))
+    ignoreCase("basic") ~ RWS ~ `basic-cookie` ~> (BasicHttpCredentials(_))
   }
 
   def `basic-cookie` = rule { `token68` }
 
   // http://tools.ietf.org/html/rfc6750#section-2.1
   def `oauth2-bearer-token` = rule {
-    ignoreCase("bearer") ~ OWS ~ `token68` ~> (OAuth2BearerToken(_))
+    ignoreCase("bearer") ~ RWS ~ `token68` ~> (OAuth2BearerToken(_))
   }
 
   def `generic-credentials` = rule {

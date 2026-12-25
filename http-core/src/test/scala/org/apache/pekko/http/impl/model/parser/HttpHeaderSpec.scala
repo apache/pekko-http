@@ -652,6 +652,31 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
             |                      ^""".stripMarginWithNewline("\n"))
     }
 
+    "Authorization keeps a scheme that only starts with Basic or Bearer generic" in {
+      // RFC 9110 section 11.4: credentials = auth-scheme [ 1*SP ( token68 / #auth-param ) ]
+      "Authorization: BearerX" =!= Authorization(GenericHttpCredentials("BearerX", ""))
+      "Authorization: BearerX mF_9.B5f-4.1JqM/" =!= Authorization(GenericHttpCredentials("BearerX", "mF_9.B5f-4.1JqM/"))
+      "Authorization: BasicX abc" =!= Authorization(GenericHttpCredentials("BasicX", "abc"))
+      "Authorization: Basic-v2 QWxhZGRpbjpvcGVuIHNlc2FtZQ==" =!=
+        Authorization(GenericHttpCredentials("Basic-v2", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+      "Proxy-Authorization: BearerX" =!= `Proxy-Authorization`(GenericHttpCredentials("BearerX", ""))
+      """Authorization: BearerX a=b""" =!= Authorization(GenericHttpCredentials("BearerX", Map("a" -> "b")))
+
+      // without the separator the whole token is the scheme, not `Basic` or `Bearer` credentials
+      "Authorization: BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ" =!=
+        Authorization(GenericHttpCredentials("BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ", ""))
+      Authorization.parseFromValueString("BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ==").isLeft shouldEqual true
+      Authorization.parseFromValueString("Bearer=").isLeft shouldEqual true
+
+      // the modeled schemes still need their name and the separator only
+      "Authorization: bearer mF_9.B5f-4.1JqM/" =!=
+        Authorization(OAuth2BearerToken("mF_9.B5f-4.1JqM/")).renderedTo("Bearer mF_9.B5f-4.1JqM/")
+      "Authorization: Basic   QWxhZGRpbjpvcGVuIHNlc2FtZQ==" =!=
+        Authorization(BasicHttpCredentials("Aladdin", "open sesame")).renderedTo("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+      "Authorization: Basic" =!= Authorization(GenericHttpCredentials("Basic", ""))
+      "Authorization: Bearer" =!= Authorization(GenericHttpCredentials("Bearer", ""))
+    }
+
     "Cache-Control" in {
       "Cache-Control: no-cache, max-age=0" =!=
         `Cache-Control`(`no-cache`, `max-age`(0))
