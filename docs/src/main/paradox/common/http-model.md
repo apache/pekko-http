@@ -190,6 +190,12 @@ HttpEntity.Chunked
 The content length is unknown. @scala[`chunks` has type `Source[HttpEntity.ChunkStreamPart, Any]`.]@java[`getChunks()` returns a @apidoc[Source[HttpEntity.ChunkStreamPart, Object]].]
 The stream contains zero or more @scala[non-empty `HttpEntity.Chunk` values]@java[non-empty chunks].
 It may end with @scala[an `HttpEntity.LastChunk`]@java[an empty last chunk] carrying optional trailer headers.
+Some fields cannot be processed outside the header section
+([RFC 9110 section 6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1)). Pekko HTTP does not send
+these fields as trailers: `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Keep-Alive`,
+`Proxy-Connection`, `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` and `Content-Range`. A trailer
+with one of these names is left out with a warning, for both HTTP/1.1 and HTTP/2. The other trailers of the message
+are not affected. Received trailers are passed on as they arrive.
 
 HttpEntity.CloseDelimited
 : An unchunked entity of unknown length that is implicitly delimited by closing the connection (`Connection: close`).

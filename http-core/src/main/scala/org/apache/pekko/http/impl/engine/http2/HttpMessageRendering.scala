@@ -19,6 +19,7 @@ import scala.util.control.NonFatal
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.TrailerFields
 import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.http2.hpack.HeaderCompression
@@ -265,6 +266,10 @@ private[http2] object HttpMessageRendering {
       false
     }
     header.lowercaseName match {
+      // RFC 9110 section 6.5.1: fields that cannot be processed outside the header section. The connection-specific
+      // ones among them are not allowed in any HTTP/2 field section, see below.
+      case name if isTrailer && TrailerFields.isForbidden(name) => suppress()
+
       // The modeled Content-Location field only opts into initial request headers.
       case "content-location"
           if !isServer && isTrailer && header.isInstanceOf[pekko.http.scaladsl.model.headers.`Content-Location`] =>

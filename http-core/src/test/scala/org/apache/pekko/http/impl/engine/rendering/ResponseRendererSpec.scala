@@ -850,6 +850,47 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "dropping chunk trailer fields that are not allowed in a trailer section" in new TestSetup() {
+        // RFC 9110 section 6.5.1: a sender must not generate trailer fields for message framing, routing or the
+        // content format
+        HttpResponse(entity = Chunked(
+          ContentTypes.`text/plain(UTF-8)`,
+          source(
+            Chunk(ByteString("body123")),
+            LastChunk("",
+              List(
+                RawHeader("X-Trace", "ok"),
+                RawHeader("Content-Length", "7"),
+                `Content-Length`(7),
+                RawHeader("transfer-encoding", "chunked"),
+                `Transfer-Encoding`(TransferEncodings.chunked),
+                RawHeader("Host", "example.com"),
+                Connection("close"),
+                RawHeader("Keep-Alive", "timeout=5"),
+                RawHeader("Proxy-Connection", "keep-alive"),
+                RawHeader("TE", "trailers"),
+                RawHeader("Upgrade", "websocket"),
+                headers.Trailer(Seq("X-Trace")),
+                RawHeader("Content-Type", "text/html"),
+                `Content-Encoding`(HttpEncodings.gzip),
+                RawHeader("Content-Range", "bytes 0-6/7"),
+                Age(30)))))) should renderTo {
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Transfer-Encoding: chunked
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |7
+            |body123
+            |0
+            |X-Trace: ok
+            |Age: 30
+            |
+            |"""
+        }
+      }
+
       "dropping a chunk extension whose value would inject CRLF into the chunk framing" in new TestSetup() {
         // the chunk extension is rendered raw into the chunk-size line; a CRLF in it must not corrupt the framing
         HttpResponse(entity = Chunked(

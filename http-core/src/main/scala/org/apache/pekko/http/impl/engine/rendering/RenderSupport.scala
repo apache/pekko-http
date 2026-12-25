@@ -17,7 +17,8 @@ import org.parboiled2.CharUtils
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
-import pekko.event.LoggingAdapter
+import pekko.event.{ LoggingAdapter, NoLogging }
+import pekko.http.impl.engine.TrailerFields
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.ContentTypes._
 import pekko.http.scaladsl.model._
@@ -85,10 +86,14 @@ private[http] object RenderSupport {
     val shape: FlowShape[HttpEntity.ChunkStreamPart, ByteString] = FlowShape.of(in, out)
 
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-      new GraphStageLogic(shape) with InHandler with OutHandler {
+      new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
         override def onPush(): Unit = {
           val chunk = grab(in)
-          val bytes = renderChunk(chunk)
+          val bytes = chunk match {
+            // only a trailer section can have something to report, the stage creates its logger for nothing else
+            case HttpEntity.LastChunk(_, trailer) if trailer.nonEmpty => renderChunk(chunk, log)
+            case _                                                    => renderChunk(chunk)
+          }
           push(out, bytes)
           if (chunk.isLastChunk) completeStage()
         }
@@ -144,7 +149,7 @@ private[http] object RenderSupport {
     override def toString = "CheckContentLength"
   }
 
-  private def renderChunk(chunk: HttpEntity.ChunkStreamPart): ByteString = {
+  private def renderChunk(chunk: HttpEntity.ChunkStreamPart, log: LoggingAdapter = NoLogging): ByteString = {
     import chunk._
     val renderedSize = // initial scratch space: payload fragments are appended without copying
       CharUtils.numberOfHexDigits(data.length) +
@@ -163,8 +168,13 @@ private[http] object RenderSupport {
       case HttpEntity.LastChunk(_, trailer) =>
         // render each trailer header through the `~~(HttpHeader)` overload, which scans the rendered bytes for CR/LF
         // and drops the header if it finds them; the generic sequence renderer would call `header.render` directly
-        // and let an attacker-controlled trailer value (e.g. a RawHeader) inject CRLF and split the response
-        trailer.foreach(r ~~ _)
+        // and let an attacker-controlled trailer value (e.g. a RawHeader) inject CRLF and split the response.
+        // RFC 9110 section 6.5.1: a field that cannot be processed outside the header section is not sent.
+        trailer.foreach { header =>
+          if (TrailerFields.isForbidden(header.lowercaseName))
+            suppressionWarning(log, header, "it is not allowed in a trailer section")
+          else r ~~ header
+        }
     }
     r ~~ CrLf
     r.get

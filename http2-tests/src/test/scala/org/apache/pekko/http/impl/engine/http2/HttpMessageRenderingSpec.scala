@@ -478,6 +478,36 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       }
     }
 
+    // RFC 9110 section 6.5.1: a sender must not generate trailer fields for message framing, routing or the content
+    // format
+    for (name <- List("content-length", "host", "trailer", "content-type", "content-encoding", "content-range")) {
+      s"keep $name out of streamed and attribute trailers" in {
+        val nameOfHeader = name
+        val custom = new CustomHeader {
+          override def name: String = nameOfHeader
+          override def value: String = "1"
+          override def renderInRequests: Boolean = true
+          override def renderInResponses: Boolean = true
+        }
+        for (header <- Seq(RawHeader(name, "1"), custom); isServer <- Seq(false, true)) {
+          val pairs = HttpMessageRendering.renderHeaders(Seq(header, marker), NoLogging, isServer,
+            shouldRenderAutoHeaders = false, isTrailer = true, dateHeaderRendering)
+          pairs shouldEqual Seq("x-end-to-end" -> "kept")
+        }
+        val trailer = Trailer(Seq(RawHeader(name, "1"), marker))
+        val requestRendering = new RequestRendering(
+          ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
+          "https", Uri.Authority(Uri.Host("example.com")))
+        val responseRendering = new ResponseRendering(
+          ServerSettings(ConfigFactory.load("reference.conf")), NoLogging, dateHeaderRendering)
+        val request = requestRendering(HttpRequest(uri = "/ordinary").addAttribute(AttributeKeys.trailer, trailer))
+        val response = responseRendering(HttpResponse().addAttribute(Http2.streamId, 1)
+          .addAttribute(AttributeKeys.trailer, trailer))
+        request.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+        response.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+      }
+    }
+
     "retain the modeled TE response direction filter" in {
       val pairs = responsePairs(TE(TransferEncodings.gzip), marker)
       withClue(s"Actual response fields: $pairs") {
