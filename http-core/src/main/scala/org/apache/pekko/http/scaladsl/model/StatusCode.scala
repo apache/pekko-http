@@ -54,24 +54,29 @@ object StatusCodes extends ObjectRegistry[Int, StatusCode] {
   // format: OFF
   final case class Informational private[StatusCodes] (intValue: Int)(val reason: String,
                                                                 val defaultMessage: String) extends HttpSuccess {
+    validateIntValue(intValue)
     validateReason(reason)
     def allowsEntity = false
     def isRedirection: Boolean = false
   }
   final case class Success       private[StatusCodes] (intValue: Int)(val reason: String, val defaultMessage: String,
                                                                 val allowsEntity: Boolean = true) extends HttpSuccess {
+    validateIntValue(intValue)
     validateReason(reason)
     def isRedirection: Boolean = false
   }
   final case class Redirection   private[StatusCodes] (intValue: Int)(val reason: String, val defaultMessage: String,
                                                                 val htmlTemplate: String, val allowsEntity: Boolean = true) extends HttpSuccess {
+    validateIntValue(intValue)
     validateReason(reason)
     def isRedirection: Boolean = true
   }
   final case class ClientError   private[StatusCodes] (intValue: Int)(val reason: String, val defaultMessage: String) extends HttpFailure {
+    validateIntValue(intValue)
     validateReason(reason)
   }
   final case class ServerError   private[StatusCodes] (intValue: Int)(val reason: String, val defaultMessage: String) extends HttpFailure {
+    validateIntValue(intValue)
     validateReason(reason)
   }
 
@@ -80,10 +85,17 @@ object StatusCodes extends ObjectRegistry[Int, StatusCode] {
     val defaultMessage: String,
     val isSuccess: Boolean,
     val allowsEntity: Boolean) extends StatusCode {
+    validateIntValue(intValue)
     validateReason(reason)
     def isFailure: Boolean = !isSuccess
     def isRedirection: Boolean = false
   }
+
+  // RFC 9112 section 4: status-code = 3DIGIT. Rendering writes the value as is, so one that does not have exactly
+  // three digits gives a status line that no recipient can parse. Like the reason, it is checked at construction.
+  private def validateIntValue(intValue: Int): Unit =
+    if (intValue < 100 || intValue > 999)
+      throw new IllegalArgumentException(s"Status code value must have exactly three digits (100-999), got $intValue")
 
   // Validate at construction so generated case-class apply/copy methods share the same invariant.
   private def validateReason(reason: String): Unit = {
@@ -109,8 +121,9 @@ object StatusCodes extends ObjectRegistry[Int, StatusCode] {
    * controls whether the HTTP/1 parser can expect response content. When it expects content, it uses the normal
    * message framing rules (RFC 9112 section 6.3); a chunked response does not require `Content-Length`.
    * If `allowsEntity` is false, an entity is never expected.
+   * The value must have exactly three digits (100 to 999), as the status line requires (RFC 9112 section 4).
    * The reason must contain only HTAB, printable ASCII or ISO-8859-1 characters above DEL; it may be empty.
-   * Invalid reasons are rejected with an `IllegalArgumentException`.
+   * Invalid values and reasons are rejected with an `IllegalArgumentException`.
    */
   def custom(intValue: Int, reason: String, defaultMessage: String, isSuccess: Boolean, allowsEntity: Boolean): StatusCode =
     StatusCodes.CustomStatusCode(intValue)(reason, defaultMessage, isSuccess, allowsEntity)

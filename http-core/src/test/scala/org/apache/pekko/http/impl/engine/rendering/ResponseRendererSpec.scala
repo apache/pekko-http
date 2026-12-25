@@ -83,6 +83,24 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
+      "status code: reject values that are not three digits through public factories" in {
+        val invalid = Seq(Int.MinValue, -100, -1, 0, 1, 99, 1000, 2000, Int.MaxValue)
+        invalid.foreach { code =>
+          val error = intercept[IllegalArgumentException](StatusCodes.custom(code, "Foo", "", true, true))
+          error.getMessage should include(code.toString)
+          intercept[IllegalArgumentException] {
+            pekko.http.javadsl.model.StatusCodes.custom(code, "Foo", "", true, true)
+          }
+          intercept[IllegalArgumentException](StatusCodes.custom(code, "Foo"))
+          intercept[IllegalArgumentException](pekko.http.javadsl.model.StatusCodes.custom(code, "Foo", ""))
+        }
+        Seq(100, 199, 600, 700, 999).foreach { code =>
+          val status = StatusCodes.custom(code, "Foo", "", true, true)
+          status.intValue shouldBe code
+          status.value shouldBe s"$code Foo"
+        }
+      }
+
       "status reason: preserve all legal reason bytes in the model rendering" in {
         val legal = Seq(9) ++ (32 to 126) ++ (128 to 255)
         legal.foreach { code =>

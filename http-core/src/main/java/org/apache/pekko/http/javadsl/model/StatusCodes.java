@@ -184,8 +184,9 @@ public final class StatusCodes {
       org.apache.pekko.http.scaladsl.model.StatusCodes.NetworkConnectTimeout();
 
   /**
-   * Create a custom status code. The reason may be empty and may contain HTAB, printable ASCII, or
-   * ISO-8859-1 characters above DEL. Invalid reasons cause an IllegalArgumentException.
+   * Create a custom status code. The value must have exactly three digits (100 to 999). The reason
+   * may be empty and may contain HTAB, printable ASCII, or ISO-8859-1 characters above DEL. Invalid
+   * values and reasons cause an IllegalArgumentException.
    */
   public static StatusCode custom(
       int intValue, String reason, String defaultMessage, boolean isSuccess, boolean allowsEntity) {
