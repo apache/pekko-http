@@ -235,6 +235,11 @@ Scala
 Java
 :   @@snip [WebSocketClientExampleTest.java](/docs/src/test/java/docs/http/javadsl/WebSocketClientExampleTest.java) { #half-closed-WebSocket-finite }
 
+When the server sends a Close frame first, the client answers it once the outgoing stream has completed. To bound
+that wait for an outgoing stream that does not complete, set `pekko.http.client.websocket.peer-close-handler-timeout`
+to a finite duration (the default is `infinite`). When it expires, the Close frame is answered, later outgoing messages
+are dropped, and the client waits for the server to close the connection, up to `close-timeout`.
+
 Scenarios that exist with the two streams in a WebSocket and possible ways to deal with it:
 
 |Scenario                              | Possible solution                                                                                                    |

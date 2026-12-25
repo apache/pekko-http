@@ -139,6 +139,30 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
       case _                       => throw new IllegalArgumentException("websocket close-timeout must be finite")
     }
 
+  /**
+   * Maximum time to wait for the message handler to complete after the peer has sent a Close frame.
+   * When it expires, the Close frame is answered and the WebSocket is closed without waiting for the handler.
+   * `Duration.Inf` (the default) waits until the handler completes.
+   *
+   * @since 2.1.0
+   */
+  // A concrete, non-recursive fallback preserves the existing trait ABI.
+  def peerCloseHandlerTimeout: Duration = Duration.Inf
+
+  /** Java API. @since 2.1.0 */
+  def getPeerCloseHandlerTimeout: JDuration = JavaDurationConverter.toJava(self.peerCloseHandlerTimeout)
+
+  /**
+   * Must be positive or `Duration.Inf`.
+   *
+   * @since 2.1.0
+   */
+  def withPeerCloseHandlerTimeout(newValue: Duration): WebSocketSettings = copy(peerCloseHandlerTimeout = newValue)
+
+  /** Java API. @since 2.1.0 */
+  def withPeerCloseHandlerTimeout(newValue: JDuration): WebSocketSettings =
+    withPeerCloseHandlerTimeout(JavaDurationConverter.toScala(newValue))
+
   def logFrames: Boolean
   def withLogFrames(shouldLog: Boolean): WebSocketSettings
 
