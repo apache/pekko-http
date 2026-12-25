@@ -112,6 +112,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   supplied by an application, including when a handler copies the header from the request. The renderer
   does not add this header on its own.
 
+* The HTTP/1 and HTTP/2 renderers no longer send a trailer field named `Content-Length`, `Transfer-Encoding`, `Host`,
+  `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` or
+  `Content-Range`. Such a field is left out with a warning. Before, HTTP/1 sent any trailer of a `LastChunk`, and
+  HTTP/2 sent `Host`, `Trailer`, `Content-Encoding` and `Content-Range` trailers
+  ([#2249](https://github.com/apache/pekko-http/issues/2249)).
+
 * Server `Accept` negotiation now compares media parameter names case-insensitively, per
   [RFC 9110 §5.6.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.6). Parameter values are compared as
   before, and the public `MediaRange.matches` method and inbound content-type matching are unchanged.

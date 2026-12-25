@@ -294,6 +294,39 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
         }
       }
 
+      "POST request with chunked body and trailer fields that are not allowed in a trailer section" in new TestSetup() {
+        val chunks =
+          List(
+            ChunkStreamPart("XXXX"),
+            LastChunk("",
+              List(
+                RawHeader("X-Checksum", "abc"),
+                RawHeader("Content-Length", "4"),
+                RawHeader("Transfer-Encoding", "chunked"),
+                Host("other.example.com"),
+                RawHeader("Connection", "close"),
+                RawHeader("Trailer", "X-Checksum"),
+                RawHeader("Content-Type", "text/html"))))
+
+        HttpRequest(POST, "/abc/xyz",
+          entity = Chunked(
+            ContentTypes.`text/plain(UTF-8)`,
+            Source(chunks))) should renderTo {
+          """POST /abc/xyz HTTP/1.1
+            |Host: test.com:8080
+            |User-Agent: pekko-http/1.0.0
+            |Transfer-Encoding: chunked
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |4
+            |XXXX
+            |0
+            |X-Checksum: abc
+            |
+            |"""
+        }
+      }
+
       "POST request with chunked body and extra LastChunks at the end (which should be ignored)" in new TestSetup() {
         val chunks =
           List(
