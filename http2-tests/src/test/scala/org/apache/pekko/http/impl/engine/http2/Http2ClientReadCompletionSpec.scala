@@ -274,6 +274,102 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       expectBodyAndTrailer(response)
       Await.result(terminated, 3.seconds) shouldBe Http.HttpConnectionTerminated
     }
+
+    "keep a retained entity when the request source completes during a delayed cancellation" in
+    assertAllStagesStopped {
+      val ((requests, (_, (wire, peer))), responses) = TestSource[HttpRequest]()
+        .viaMat(testConnection().addAttributes(Http.cancellationStrategyAttributeForDelay(1.minute)))(Keep.both)
+        .toMat(TestSink[HttpResponse]())(Keep.both).run()
+      val transport = new Transport(wire, peer)
+      responses.request(2)
+      transport.start()
+      requests.sendNext(request("/complete"))
+      transport.sendCompletedBody(transport.expectRequest("/complete"))
+      val response = responses.expectNext()
+      peer.sendComplete()
+      wire.expectComplete()
+      responses.expectComplete()
+      requests.sendComplete()
+      expectBodyAndTrailer(response)
+    }
+
+    // Without a cancellation delay the request source is closed when the peer closes, and the responses end at once.
+    for ((how, endRequests) <- Seq[(String, TestPublisher.Probe[Http2SubStream] => Unit)](
+        "completes" -> (_.sendComplete()),
+        "fails" -> (_.sendError(new RuntimeException("request source failed"))))) {
+      s"end the responses when the request source $how during a delayed cancellation and a response waits for demand" in
+      assertAllStagesStopped {
+        val parser = HttpHeaderParser(settings.parserSettings, system.log)
+        val transportFlow = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
+        val connection = Http2Blueprint.clientDemux(settings, parser).joinMat(transportFlow)(Keep.right)
+          .addAttributes(Http.cancellationStrategyAttributeForDelay(1.minute))
+        val ((requests, (wire, peer)), responses) = TestSource[Http2SubStream]()
+          .viaMat(connection)(Keep.both)
+          .toMat(TestSink[Http2SubStream]())(Keep.both)
+          .run()
+        val transport = new Transport(wire, peer)
+        transport.start()
+        val render = new RequestRendering(settings, system.log, "", Uri.Authority.Empty)
+        requests.sendNext(render(request("/answered")))
+        peer.sendNext(headers(transport.expectRequest("/answered"), endStream = true, ":status" -> "204"))
+        // demand for the one response only: it is delivered, and no further pull follows that could end the responses
+        responses.request(1)
+        responses.expectNext()
+
+        peer.sendComplete()
+        wire.expectComplete()
+        // the request source is still open, so an application that is coupled to the responses is not cut off yet
+        responses.expectNoMessage(100.millis)
+        endRequests(requests)
+        // neither the cancellation delay nor the drain deadline has passed: the scheduler of this spec does not advance
+        responses.expectComplete()
+      }
+    }
+
+    "keep buffered responses when the peer closes during a delayed cancellation" in assertAllStagesStopped {
+      val ((requests, (_, (wire, peer))), responses) = TestSource[HttpRequest]()
+        .viaMat(testConnection().addAttributes(Http.cancellationStrategyAttributeForDelay(1.minute)))(Keep.both)
+        .toMat(TestSink[HttpResponse]())(Keep.both).run()
+      val transport = new Transport(wire, peer)
+      transport.start()
+      val ids = (1 to 3).map { i =>
+        requests.sendNext(request("/r" + i))
+        transport.expectRequest("/r" + i)
+      }
+      requests.sendComplete()
+      ids.foreach(id => peer.sendNext(headers(id, endStream = true, ":status" -> "204")))
+      wire.expectComplete()
+      peer.sendComplete()
+      responses.request(4)
+      (1 to 3).foreach(_ => responses.expectNext().status shouldBe StatusCodes.NoContent)
+      responses.expectComplete()
+    }
+
+    "keep a retained entity of a managed connection during a delayed cancellation" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val addresses = new InetSocketAddress("127.0.0.1", 0)
+      val connection = testConnection().addAttributes(Http.cancellationStrategyAttributeForDelay(1.minute))
+        .mapMaterializedValue {
+          case (_, (wire, peer)) =>
+            connections.ref ! new Transport(wire, peer)
+            Future.successful(OutgoingConnection(addresses, addresses))
+        }
+      val (requests, responses) = TestSource[HttpRequest]()
+        .via(PersistentConnection.managedConnection(connection, settings.http2Settings))
+        .toMat(TestSink[HttpResponse]())(Keep.both)
+        .run()
+      responses.request(2)
+      requests.sendNext(request("/complete"))
+      val first = connections.expectMsgType[Transport]
+      first.sendCompletedBody(first.startForRequest("/complete"))
+      val response = responses.expectNext()
+      first.peer.sendComplete()
+      first.wire.expectComplete()
+      expectBodyAndTrailer(response)
+      requests.sendComplete()
+      responses.expectComplete()
+    }
   }
 
   "An HTTP/2 client receiving graceful GOAWAY" should {

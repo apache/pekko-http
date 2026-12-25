@@ -49,6 +49,7 @@ import pekko.stream.BidiShape
 import pekko.stream.Inlet
 import pekko.stream.Outlet
 import pekko.stream.StreamSubscriptionTimeoutTerminationMode
+import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{
@@ -786,6 +787,26 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       override def onRetiringStreamClosed(): Unit = if (!clientReadClosed) completeIfDone()
       override def onAllDataFlushed(): Unit = completeIfDone()
 
+      /**
+       * Cancels an inlet of a client connection that can still have something to deliver. A `stream-cancellation-delay`
+       * keeps the inlet open for that time, and `cancel` installs a handler that completes the stage if the upstream
+       * ends in the meantime. That would drop buffered responses and truncate retained response entities.
+       *
+       * The end of the upstream still closes the inlet. A draining connection ends its responses earlier once the
+       * request source is closed, see `finishClientResponses`, so it looks again then, as it would without a delay.
+       */
+      private def cancelInput(
+          in: Inlet[?], cause: Throwable = SubscriptionWithCancelException.NoMoreElementsNeeded): Unit =
+        if (!isClosed(in)) {
+          cancel(in, cause)
+          setHandler(in,
+            new InHandler {
+              override def onPush(): Unit = ()
+              override def onUpstreamFinish(): Unit = if (clientReadClosed) completeIfDone()
+              override def onUpstreamFailure(ex: Throwable): Unit = if (clientReadClosed) completeIfDone()
+            })
+        }
+
       private def beginClientReadDrain(): Unit = if (!clientReadClosed) {
         clientReadClosed = true
         closingClientStreams = true
@@ -796,8 +817,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         // On bare peer EOF for a direct connection, cancel request admission immediately as before.
         // Managed connections use the non-cancelling retirement signal, and retiring direct connections
         // defer cancellation until drain completes so coupled consumers are not cut off.
-        if (requestAdmissionRetirement.isEmpty && !clientRetiring && !isClosed(substreamIn))
-          cancel(substreamIn, Http2Demux.IncomingReadComplete)
+        if (requestAdmissionRetirement.isEmpty && !clientRetiring)
+          cancelInput(substreamIn, Http2Demux.IncomingReadComplete)
         discardPendingSubstream()
         // Retire the writer at the same time; retained response buffers no longer need to send frames.
         if (!isClosed(frameOut)) complete(frameOut)
@@ -886,9 +907,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           if (isServer)
             completeStage()
           else {
-            cancel(frameIn)
+            cancelInput(frameIn)
             complete(frameOut)
-            cancel(substreamIn)
+            cancelInput(substreamIn)
 
             // Using complete here (instead of a simpler `completeStage`) will make sure the buffer can be
             // drained by the user before completely shutting down the stage finally.
