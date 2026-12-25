@@ -206,6 +206,15 @@ private[parser] trait SimpleHeaders {
     uriReference ~ EOI ~> (Location(_))
   }
 
+  // https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2
+  def `max-forwards` = rule {
+    capture(oneOrMore(Digit)) ~ OWS ~ EOI ~> { (digits: String) =>
+      val count = digits.toLongOption.getOrElse(
+        throw ParsingException("`Max-Forwards` header value must not exceed 63-bit integer range"))
+      `Max-Forwards`(count)
+    }
+  }
+
   // http://tools.ietf.org/html/rfc6454#section-7
   def `origin` = rule { `origin-list-or-null` ~ EOI ~> (Origin(_)) }
 

@@ -416,6 +416,12 @@ backslashes in valid opaque entity tags. An opaque tag is not a quoted string wi
 should still avoid generating tags with backslashes for compatibility with older recipients, as recommended in
 [RFC 9110, Section 8.8.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.8.3).
 
+[Max-Forwards](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2) limits how often a `TRACE` or `OPTIONS`
+request may be forwarded. With modeled header parsing enabled, a field with a decimal count is available as
+@scala[`Max-Forwards`]@java[`MaxForwards`]; any other value stays a @apidoc[RawHeader]. Pekko HTTP only models the
+field. It does not decrement the count or answer a request whose count is zero; an application that forwards such
+requests has to do that itself.
+
 When parsing an obsolete RFC 850 HTTP date, Pekko HTTP interprets its two-digit year against the current UTC
 time: if the resolved time would be more than 50 years ahead, it uses the preceding century, as specified in
 [RFC 9110, Section 5.6.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). This does not change
