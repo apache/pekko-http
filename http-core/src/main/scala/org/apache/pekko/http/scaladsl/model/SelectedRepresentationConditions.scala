@@ -21,19 +21,25 @@ import scala.collection.immutable
 import scala.reflect.ClassTag
 
 import org.apache.pekko
-import pekko.annotation.InternalApi
+import pekko.annotation.{ ApiMayChange, InternalApi }
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.model.headers.EntityTag._
 import pekko.util.OptionVal
 
-/** INTERNAL API */
-@InternalApi
-private[http] sealed trait SelectedRepresentationDecision
+/**
+ * What to do with a request according to its preconditions, see [[SelectedRepresentationConditions]].
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+sealed trait SelectedRepresentationDecision
 
-/** INTERNAL API */
-@InternalApi
-private[http] object SelectedRepresentationDecision {
+/**
+ * @since 2.1.0
+ */
+@ApiMayChange
+object SelectedRepresentationDecision {
 
   /** Handle the request as usual, including a `Range` header. */
   case object Proceed extends SelectedRepresentationDecision
@@ -48,14 +54,27 @@ private[http] object SelectedRepresentationDecision {
   case object PreconditionFailed extends SelectedRepresentationDecision
 }
 
-/** INTERNAL API */
-@InternalApi
-private[http] object SelectedRepresentationConditions {
+/**
+ * The preconditions of https://www.rfc-editor.org/rfc/rfc9110.html#section-13, for servers that do not use the
+ * routing DSL.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+object SelectedRepresentationConditions {
   import SelectedRepresentationDecision._
 
   /**
-   * Evaluates the preconditions in the order of https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2.
-   * The `conditional` directive uses this method.
+   * Evaluates the preconditions of a request against the validators of the selected representation and the current
+   * time, in the order of https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2. The `conditional` directive
+   * uses this method.
+   *
+   * Call it only if the response would be successful without the preconditions, and with the validators of the
+   * representation that this response would contain or change. As with `conditional`, headers that are not modeled are
+   * ignored. Without an entity tag, `If-Match` is evaluated only if it is `*` and a modification date is given. The
+   * caller creates the response.
+   *
+   * @since 2.1.0
    */
   def evaluate(
       method: HttpMethod,

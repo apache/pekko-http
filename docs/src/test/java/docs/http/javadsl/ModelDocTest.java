@@ -134,6 +134,29 @@ public class ModelDocTest {
     assertEquals("joe", user.get().name);
   }
 
+  // #evaluate-preconditions
+  private final EntityTag eTag = EntityTag.create("v1", false);
+
+  private HttpResponse handle(HttpRequest request) {
+    HttpResponse response = HttpResponse.create().addHeader(ETag.create(eTag));
+    return switch (SelectedRepresentationConditions.evaluate(
+        request.method(), request.getHeaders(), Optional.of(eTag), Optional.empty())) {
+      case NOT_MODIFIED -> response.withStatus(StatusCodes.NOT_MODIFIED);
+      case PRECONDITION_FAILED -> HttpResponse.create().withStatus(StatusCodes.PRECONDITION_FAILED);
+      case PROCEED, IGNORE_RANGE -> response.withEntity("content"); // no range support
+    };
+  }
+
+  // #evaluate-preconditions
+
+  @Test
+  public void testEvaluatePreconditions() {
+    HttpRequest request = HttpRequest.create();
+    assertEquals(StatusCodes.OK, handle(request).status());
+    IfNoneMatch ifNoneMatch = IfNoneMatch.create(EntityTagRange.create(eTag));
+    assertEquals(StatusCodes.NOT_MODIFIED, handle(request.addHeader(ifNoneMatch)).status());
+  }
+
   @Test
   public void syntheticHeaderS3() {
     // #synthetic-header-s3
