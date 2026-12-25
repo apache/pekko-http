@@ -102,6 +102,10 @@ private[http] object Http2FrameParsing {
           priorityInfo)
 
       case FrameType.DATA =>
+        // RFC 9113, section 6.1: DATA frames must be associated with a stream, a stream identifier of 0x0 is a
+        // connection error of type PROTOCOL_ERROR. Without the check the frame is taken for one on a closed stream:
+        // dropped, with its length handed back to the peer as connection-level flow-control credit.
+        Http2Compliance.requireNonZeroStreamId(streamId)
         val endStream = Flags.END_STREAM.isSet(flags)
         if (Flags.PADDED.isSet(flags)) {
           val paddingLength = payload.readByte() & 0xFF
@@ -160,6 +164,9 @@ private[http] object Http2FrameParsing {
 
       case FrameType.PRIORITY =>
         Http2Compliance.requireFrameSize(payload.remainingSize, 5)
+        // RFC 9113, section 6.3: a PRIORITY frame with a stream identifier of 0x0 is a connection error of type
+        // PROTOCOL_ERROR.
+        Http2Compliance.requireNonZeroStreamId(streamId)
         val streamDependency = payload.readIntBE() // whole word
         val exclusiveFlag = (streamDependency >>> 31) == 1 // most significant bit for exclusive flag
         val dependencyId = streamDependency & 0x7FFFFFFF // remaining 31 bits for the dependency part
