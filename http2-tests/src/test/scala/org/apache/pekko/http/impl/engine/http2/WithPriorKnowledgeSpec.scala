@@ -46,7 +46,7 @@ import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings }
 import pekko.http.scaladsl.server.Directives._
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.stream.OverflowStrategy
+import pekko.stream.{ ActorAttributes, Materializer, OverflowStrategy }
 import pekko.stream.scaladsl.{ Compression, Keep, Source, Tcp }
 import pekko.stream.scaladsl.Sink
 import pekko.stream.testkit.TestPublisher
@@ -170,6 +170,22 @@ class WithPriorKnowledgeSpec extends PekkoSpecWithMaterializer("""
 
       source.complete()
       fromServer.plainDataProbe.expectComplete()
+    }
+
+    "run an HTTP/2 handler on the dispatcher of the binding's materializer" in {
+      val dispatcherId = "pekko.actor.default-blocking-io-dispatcher"
+      val bindingMaterializer = Materializer.createMaterializer(system, ActorAttributes.dispatcher(dispatcherId))
+      try {
+        val server = Http().newServerAt("127.0.0.1", 0).withMaterializer(bindingMaterializer).bind(_ =>
+          Future.successful(HttpResponse(entity = Thread.currentThread().getName))).futureValue
+        try {
+          val connection = Http().connectionTo(server.localAddress.getHostString).toPort(server.localAddress.getPort)
+            .http2WithPriorKnowledge()
+          val response = Source.single(HttpRequest(uri = "/")).via(connection).runWith(Sink.head).futureValue
+          response.protocol should be(HttpProtocols.`HTTP/2.0`)
+          response.entity.toStrict(3.seconds).futureValue.data.utf8String should include(dispatcherId)
+        } finally server.terminate(1.second).futureValue
+      } finally bindingMaterializer.shutdown()
     }
 
     "serve a new request after a PRIORITY frame on a closed stream" in {
