@@ -242,14 +242,14 @@ object AuthenticationFailedRejection {
   sealed trait Cause extends jserver.AuthenticationFailedRejection.Cause
 
   /**
-   * Signals the cause of the rejecting was that the user could not be authenticated, because the `WWW-Authenticate`
-   * header was not supplied.
+   * Signals the cause of the rejecting was that the user could not be authenticated, because no
+   * `Authorization` header with credentials for the scheme in question was supplied.
    */
   case object CredentialsMissing extends jserver.AuthenticationFailedRejection.CredentialsMissing with Cause
 
   /**
    * Signals the cause of the rejecting was that the user could not be authenticated, because the supplied credentials
-   * are invalid.
+   * are invalid. This includes an `Authorization` header that names the scheme in question without usable credentials.
    */
   case object CredentialsRejected extends jserver.AuthenticationFailedRejection.CredentialsRejected with Cause
 }

@@ -140,7 +140,10 @@ abstract class SecurityDirectives extends SchemeDirectives {
    * The given authenticator determines whether the credentials in the request are valid
    * and, if so, which user object to supply to the inner route.
    *
-   * Authentication is optional in this variant.
+   * Authentication is optional in this variant: a request without an `Authorization` header, or with credentials
+   * of another scheme, is passed on without a user. A request whose `Authorization` header names the scheme of this
+   * directive without usable credentials, or does not start with a scheme name, is rejected like a request with wrong
+   * credentials.
    */
   @CorrespondsTo("authenticateBasic")
   def authenticateBasicOptional[T](realm: String, authenticator: JFunction[Optional[ProvidedCredentials], Optional[T]],
@@ -172,7 +175,10 @@ abstract class SecurityDirectives extends SchemeDirectives {
    * The given authenticator determines whether the credentials in the request are valid
    * and, if so, which user object to supply to the inner route.
    *
-   * Authentication is optional in this variant.
+   * Authentication is optional in this variant: a request without an `Authorization` header, or with credentials
+   * of another scheme, is passed on without a user. A request whose `Authorization` header names the scheme of this
+   * directive without usable credentials, or does not start with a scheme name, is rejected like a request with wrong
+   * credentials.
    */
   @CorrespondsTo("authenticateBasicAsync")
   def authenticateBasicAsyncOptional[T](realm: String,
@@ -204,7 +210,10 @@ abstract class SecurityDirectives extends SchemeDirectives {
    * The given authenticator determines whether the credentials in the request are valid
    * and, if so, which user object to supply to the inner route.
    *
-   * Authentication is optional in this variant.
+   * Authentication is optional in this variant: a request without an `Authorization` header, or with credentials
+   * of another scheme, is passed on without a user. A request whose `Authorization` header names the scheme of this
+   * directive without usable credentials, or does not start with a scheme name, is rejected like a request with wrong
+   * credentials.
    */
   @CorrespondsTo("authenticateOAuth2")
   def authenticateOAuth2Optional[T](realm: String, authenticator: JFunction[Optional[ProvidedCredentials], Optional[T]],
@@ -236,7 +245,10 @@ abstract class SecurityDirectives extends SchemeDirectives {
    * The given authenticator determines whether the credentials in the request are valid
    * and, if so, which user object to supply to the inner route.
    *
-   * Authentication is optional in this variant.
+   * Authentication is optional in this variant: a request without an `Authorization` header, or with credentials
+   * of another scheme, is passed on without a user. A request whose `Authorization` header names the scheme of this
+   * directive without usable credentials, or does not start with a scheme name, is rejected like a request with wrong
+   * credentials.
    */
   @CorrespondsTo("authenticateOAuth2Async")
   def authenticateOAuth2AsyncOptional[T](realm: String,
