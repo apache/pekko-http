@@ -30,6 +30,7 @@ import pekko.http.impl.engine.http2.FrameEvent.{
   DataFrame,
   GoAwayFrame,
   ParsedHeadersFrame,
+  PingFrame,
   Setting,
   SettingsAckFrame,
   SettingsFrame,
@@ -1183,6 +1184,56 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       transport.peer.sendComplete()
     }
 
+    "send only one GOAWAY when the server retires a connection that the client is already closing" in
+    assertAllStagesStopped {
+      val client = new Setup(sendGoAwayOnGracefulClose = true)
+      val id = client.sendRequest("/last")
+      client.requests.sendComplete()
+      client.wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR)
+
+      client.peer.sendNext(retire(id))
+      client.sendCompletedBody(id)
+      expectBodyAndTrailer(client.responses.expectNext())
+      client.responses.expectComplete()
+      client.wire.expectComplete()
+    }
+
+    "send only one GOAWAY when the client closes a connection that the server is already retiring" in
+    assertAllStagesStopped {
+      val client = new Setup(sendGoAwayOnGracefulClose = true)
+      val id = client.sendRequest("/last")
+      client.peer.sendNext(retire(id))
+      client.awaitPeerFramesHandled()
+
+      // The client does not wait for the response here, unlike at the end of a retirement without a close.
+      client.requests.sendComplete()
+      client.wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR)
+
+      client.sendCompletedBody(id)
+      expectBodyAndTrailer(client.responses.expectNext())
+      client.responses.expectComplete()
+      client.wire.expectComplete()
+    }
+
+    "keep the completion timeout of a closing client when the server retires the connection afterwards" in
+    assertAllStagesStopped {
+      val client = new Setup(sendGoAwayOnGracefulClose = true)
+      val id = client.sendRequest("/endless")
+      client.requests.sendComplete()
+      client.wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR)
+      client.peer.sendNext(retire(id))
+      client.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = client.responses.expectNext().entity.dataBytes.runWith(TestSink[ByteString]())
+      body.request(1)
+      client.awaitPeerFramesHandled()
+
+      advanceToDrainDeadline()
+      body.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      client.wire.expectComplete()
+      client.peer.expectCancellation()
+    }
+
     "park a fresh managed request immediately after GOAWAY under the default stream-cancellation-delay" in
     assertAllStagesStopped {
       val connections = TestProbe()
@@ -1579,9 +1630,12 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       initialResponseDemand: Int = 16,
       oneByteEntityChunks: Boolean = false,
       initialWireDemand: Int = 16,
-      lastStreamId: Int = ClientStreamIds.Last) {
-    private val clientSettings =
-      if (oneByteEntityChunks) settings.mapHttp2Settings(_.withRequestEntityChunkSize(1)) else settings
+      lastStreamId: Int = ClientStreamIds.Last,
+      sendGoAwayOnGracefulClose: Boolean = false) {
+    private val clientSettings = {
+      val base = settings.mapHttp2Settings(_.withSendGoAwayOnGracefulClose(sendGoAwayOnGracefulClose))
+      if (oneByteEntityChunks) base.mapHttp2Settings(_.withRequestEntityChunkSize(1)) else base
+    }
     val ((requests, (terminator, (wire, peer))), responses) = TestSource[HttpRequest]()
       .viaMat(testConnection(clientSettings, lastStreamId))(Keep.both)
       .toMat(TestSink[HttpResponse]())(Keep.both)
@@ -1606,6 +1660,12 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       val response = responses.expectNext()
       response.status shouldBe StatusCodes.OK
       response
+    }
+
+    def awaitPeerFramesHandled(): Unit = {
+      val ping = PingFrame(ack = false, ByteString("handled?"))
+      peer.sendNext(ping)
+      wire.expectNext() shouldBe ping.copy(ack = true)
     }
 
     def terminate(deadline: FiniteDuration): Future[Http.HttpTerminated] =
