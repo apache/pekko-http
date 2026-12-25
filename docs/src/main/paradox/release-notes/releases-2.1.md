@@ -37,6 +37,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   HTTP/2 entity without a `content-length`, like a gRPC stream, is not limited unless the application calls
   `withSizeLimit`; `withoutSizeLimit` lifts the limit
   ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
+* HTTP/2 `WINDOW_UPDATE` frames that arrive for a stream before its response has started, and together take the
+  stream's flow-control window above 2^31-1, now reset the stream with `FLOW_CONTROL_ERROR` when the overflowing frame
+  arrives, see [RFC 9113 §6.9.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1). Before, the sum of two
+  large increments could wrap to a negative window, so that the response data was never sent and no error was reported
+  ([#2234](https://github.com/apache/pekko-http/issues/2234)).
 * `pekko.http.server.parsing.max-uri-length` now also applies to the `:path` pseudo-header of an HTTP/2 request.
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
   over-long request target is; before, the limit was not applied to HTTP/2

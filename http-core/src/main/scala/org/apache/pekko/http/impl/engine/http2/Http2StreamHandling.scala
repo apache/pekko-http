@@ -404,6 +404,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         "SETTINGS_INITIAL_WINDOW_SIZE would exceed maximum stream-level flow-control window size")
   }
 
+  /**
+   * Whether a WINDOW_UPDATE with `increment` takes the send window of a stream that has no outgoing side yet above
+   * the maximum. Such a stream only collects its credit in `extraInitialWindow`, on top of the initial window size its
+   * `OutStream` is going to start with. RFC 9113, section 6.9.1: a WINDOW_UPDATE that takes a flow-control window
+   * above 2^31-1 is a stream error of type FLOW_CONTROL_ERROR. Computed as a `Long`: as an `Int`, the sum of two
+   * large increments wraps to a negative value, which every later check would accept.
+   */
+  private def overflowsExtraInitialWindow(extraInitialWindow: Int, increment: Int): Boolean =
+    multiplexer.currentInitialWindow.toLong + extraInitialWindow + increment > Http2Protocol.MaxWindowSize
+
   /** Called by the multiplexer if ready to send a data frame */
   def pullNextFrame(streamId: Int, maxSize: Int): PullFrameResult =
     updateStateAndReturn(streamId, _.pullNextFrame(maxSize), "pullNextFrame")
@@ -859,7 +869,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     override protected def incrementWindow(delta: Int): StreamState =
-      copy(extraInitialWindow = extraInitialWindow + delta)
+      if (overflowsExtraInitialWindow(extraInitialWindow, delta)) {
+        // the data collected so far is dropped with the stream
+        totalBufferedData -= collectedData.length
+        val nextState = rejectStreamWindow(headers.streamId)
+        if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
+        nextState
+      } else copy(extraInitialWindow = extraInitialWindow + delta)
     // the data collected so far is dropped together with this state, so stop reserving connection-level window for it
     override protected def onRstStreamFrame(rstStreamFrame: RstStreamFrame): StreamState = {
       totalBufferedData -= collectedData.length
@@ -884,7 +900,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       buffer.responseEnded(correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey))
     override def handleOutgoingEnded(): StreamState = Closed
 
-    override def incrementWindow(delta: Int): StreamState = copy(extraInitialWindow = extraInitialWindow + delta)
+    override def incrementWindow(delta: Int): StreamState =
+      if (overflowsExtraInitialWindow(extraInitialWindow, delta)) {
+        // shuts down the buffer, which fails the request entity and drops what is buffered of it
+        val bufferedBeforeReset = totalBufferedData
+        val nextState = rejectStreamWindow(buffer.streamId)
+        if (totalBufferedData < bufferedBeforeReset) reconcileConnectionReceiveCredit()
+        nextState
+      } else copy(extraInitialWindow = extraInitialWindow + delta)
   }
   trait Sending extends StreamState { self: Product =>
     protected def outStream: OutStream
@@ -1258,8 +1281,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     // FIXME: DRY with below
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case r: RstStreamFrame    => Closed
-      case w: WindowUpdateFrame => copy(extraInitialWindow = extraInitialWindow + w.windowSizeIncrement)
-      case _                    => receivedUnexpectedFrame(event)
+      case w: WindowUpdateFrame =>
+        if (overflowsExtraInitialWindow(extraInitialWindow, w.windowSizeIncrement)) {
+          multiplexer.pushControlFrame(RstStreamFrame(w.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+          Closed
+        } else copy(extraInitialWindow = extraInitialWindow + w.windowSizeIncrement)
+      case _ => receivedUnexpectedFrame(event)
     }
 
     override def handleOutgoingCreated(
