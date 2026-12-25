@@ -1730,6 +1730,27 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Range: bytes= 0-1" =!= Range(ByteRange(0, 1)).renderedTo("bytes=0-1")
     }
 
+    "Range and Content-Range numbers keep their value behind leading zeros" in {
+      val zeros = "0" * 19 // more digits than the 18-digit cap, but the same value
+      s"Range: bytes=-${zeros}5" =!= Range(ByteRange.suffix(5)).renderedTo("bytes=-5")
+      s"Range: bytes=${zeros}1-2" =!= Range(ByteRange(1, 2)).renderedTo("bytes=1-2")
+      s"Range: bytes=1-${zeros}2" =!= Range(ByteRange(1, 2)).renderedTo("bytes=1-2")
+      s"Range: bytes=${zeros}7-" =!= Range(ByteRange.fromOffset(7)).renderedTo("bytes=7-")
+      s"Range: bytes=${zeros}0-${zeros}0" =!= Range(ByteRange(0, 0)).renderedTo("bytes=0-0")
+      s"Content-Range: bytes ${zeros}42-${zeros}1233/${zeros}1234" =!=
+        `Content-Range`(ContentRange(42, 1233, 1234)).renderedTo("bytes 42-1233/1234")
+      s"Content-Range: bytes */${zeros}1234" =!=
+        `Content-Range`(ContentRange.Unsatisfiable(1234)).renderedTo("bytes */1234")
+
+      // 18 significant digits are still exact, more are still capped
+      s"Range: bytes=-${zeros}123456789012345678" =!=
+        Range(ByteRange.suffix(123456789012345678L)).renderedTo("bytes=-123456789012345678")
+      s"Range: bytes=-${zeros}1234567890123456789" =!=
+        Range(ByteRange.suffix(999999999999999999L)).renderedTo("bytes=-999999999999999999")
+      "Range: bytes=-1234567890123456789" =!=
+        Range(ByteRange.suffix(999999999999999999L)).renderedTo("bytes=-999999999999999999")
+    }
+
     "Sec-WebSocket-Accept" in {
       "Sec-WebSocket-Accept: ZGgwOTM0Z2owcmViamRvcGcK" =!= `Sec-WebSocket-Accept`("ZGgwOTM0Z2owcmViamRvcGcK")
     }

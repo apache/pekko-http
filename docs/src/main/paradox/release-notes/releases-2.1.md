@@ -295,6 +295,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   the client could not tell where it ended
   ([#2355](https://github.com/apache/pekko-http/issues/2355)).
 
+* Leading zeros no longer change the numbers of a received `Range` or `Content-Range` header either. Before, a
+  number with more than 18 digits including the zeros, such as a suffix length of `0000000000000000000005`, was read
+  as `999999999999999999` ([#2345](https://github.com/apache/pekko-http/issues/2345)).
+
 * When an ordinary HTTP/1.1 response closes the connection and renders a typed or raw `Upgrade` advertisement,
   the renderer keeps the application's existing `upgrade` connection option alongside `close`. This
   does not switch protocols or change the existing WebSocket handshake. See [RFC 9110 §7.8](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.8).
