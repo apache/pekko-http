@@ -131,6 +131,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A received field with an ill-formed language tag still falls back to `RawHeader`, but can now log an
   illegal-header warning when `pekko.http.parsing.illegal-header-warnings` is enabled (the default).
 
+* A `Transfer-Encoding` or `TE` value with a coding that starts with the name of a built-in coding, such as `gzipx`,
+  or that adds parameters to one, such as `gzip;x=1`, is now modeled as `TransferEncodings.Extension`. Before, such a
+  value failed to parse as a modeled header. An HTTP/1 message with such a `Transfer-Encoding` is still rejected
+  with `400 Bad Request`; only the error text differs
+  ([#2356](https://github.com/apache/pekko-http/issues/2356)).
+
 * A bare `Partitioned` attribute in a parsed `Set-Cookie` header is now stored in the typed
   `HttpCookie.partitioned` field instead of the generic `extension` field. If your code detects
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`

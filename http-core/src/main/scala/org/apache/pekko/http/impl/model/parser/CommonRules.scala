@@ -575,12 +575,16 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // ******************************************************************************************
 
   def `transfer-coding` = rule(
-    ignoreCase("chunked") ~ OWS ~ push(TransferEncodings.chunked)
-    | ignoreCase("gzip") ~ OWS ~ push(TransferEncodings.gzip)
-    | ignoreCase("deflate") ~ OWS ~ push(TransferEncodings.deflate)
-    | ignoreCase("compress") ~ OWS ~ push(TransferEncodings.compress)
-    | ignoreCase("trailers") ~ OWS ~ push(TransferEncodings.trailers)
+    ignoreCase("chunked") ~ knownTransferCodingEnd ~ push(TransferEncodings.chunked)
+    | ignoreCase("gzip") ~ knownTransferCodingEnd ~ push(TransferEncodings.gzip)
+    | ignoreCase("deflate") ~ knownTransferCodingEnd ~ push(TransferEncodings.deflate)
+    | ignoreCase("compress") ~ knownTransferCodingEnd ~ push(TransferEncodings.compress)
+    | ignoreCase("trailers") ~ knownTransferCodingEnd ~ push(TransferEncodings.trailers)
     | `transfer-extension`)
+
+  // A known name is the predefined coding only when it is the whole coding. A longer token (`gzipx`) and a known
+  // name with parameters (`gzip;x=1`) are left to `transfer-extension`.
+  private def knownTransferCodingEnd: Rule0 = rule { !tchar ~ OWS ~ !';' }
 
   def `transfer-extension` = rule {
     token ~ zeroOrMore(ws(';') ~ `transfer-parameter`) ~> (p => TreeMap(p: _*)) ~> (TransferEncodings.Extension(_, _))
