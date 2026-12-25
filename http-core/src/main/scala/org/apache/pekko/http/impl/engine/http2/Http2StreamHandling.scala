@@ -179,9 +179,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   def isClientReadClosed: Boolean
+  def isPeerRetiring: Boolean
 
   /** Called when all streams in StreamHandling buffers are closed and the stage is completing. */
   def onAllStreamsClosed(): Unit
+
+  /** Called when a stream of a connection that the peer is retiring is closed while other streams are still active. */
+  def onRetiringStreamClosed(): Unit = ()
 
   private def streamFor(streamId: Int): StreamState =
     streamStates.getOrNull(streamId) match {
@@ -226,6 +230,9 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       advertiseConnectionReceiveCredit(receipt.connectionWindowIncrement)
     }
   }
+
+  /** Called before a locally failed client upload loses its pre-final-response stream state. */
+  def onClientUploadFailedBeforeFinalHeaders(cause: Throwable): Unit = ()
 
   /** Called by Http2ServerDemux when a stream comes in from the user-handler */
   def handleOutgoingCreated(outgoing: Http2SubStream): Unit = {
@@ -433,6 +440,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
+    else if (isPeerRetiring) onRetiringStreamClosed()
     tryPullSubStreams()
   }
 
@@ -467,6 +475,33 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
     result
   }
+
+  /** Remove only requests beyond the accepted boundary. Never replay their application sources. */
+  def rejectClientRequestsAfter(lastStreamId: Int): Boolean = {
+    var unanswered = false
+    streamStates.keysIterator.filter(_ > lastStreamId).toVector.foreach { id =>
+      updateState(id.toInt,
+        state => {
+          state match {
+            case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream | _: CollectingIncomingData =>
+              unanswered = true
+            case _ =>
+          }
+          state.shutdown()
+          Closed
+        }, "rejectClientRequest")
+    }
+    unanswered
+  }
+
+  /** Whether every accepted response is finished on the wire, independently of application entity consumption. */
+  def clientResponsesFinished: Boolean = streamStates.valuesIterator.forall {
+    case receiving: ReceivingDataWithBuffer => receiving.hasCompletedResponseToDrain
+    case _: HalfClosedRemoteSendingData     => true
+    case _                                  => false
+  }
+
+  def clientUploadsFinished: Boolean = !streamStates.valuesIterator.exists(_.isInstanceOf[Sending])
 
   /** Retain only complete incoming client entities and report whether a request had no final response. */
   def retainCompletedClientEntities(): Boolean = {
@@ -940,6 +975,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         receivedUnexpectedFrame(event)
     }
 
+    override def handleOutgoingFailed(cause: Throwable): StreamState = {
+      if (!isServer) onClientUploadFailedBeforeFinalHeaders(cause)
+      super.handleOutgoingFailed(cause)
+    }
+
     override def handleOutgoingEnded(): StreamState = HalfClosedLocalWaitingForPeerStream(correlationAttributes)
   }
   case class HalfClosedLocalWaitingForPeerStream(correlationAttributes: Map[AttributeKey[?], ?]) extends StreamState {
@@ -1387,6 +1427,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           if (isServer && state.isInstanceOf[HalfClosedLocal]) ErrorCode.NO_ERROR
           else ErrorCode.CANCEL
         multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
+      }
+      if (isPeerRetiring) state match {
+        case sending: Sending => sending.cancelSending()
+        case _                =>
       }
       wasClosed = true
       val hadBufferedData = buffer.nonEmpty

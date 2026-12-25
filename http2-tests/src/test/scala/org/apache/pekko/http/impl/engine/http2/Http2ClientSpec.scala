@@ -2132,17 +2132,19 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       case class UploadStopCase(
           action: String,
           cancelUnread: Boolean = false,
-          closePeerFirst: Boolean = false,
+          bareEof: Boolean = false,
+          peerGoAway: Boolean = false,
           trailer: Option[RawHeader] = None,
           finishUploadFirst: Boolean = false)
       Seq(
         UploadStopCase("read the complete response"),
         UploadStopCase("cancel the unread response", cancelUnread = true),
-        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response after peer EOF", bareEof = true),
+        UploadStopCase("read the complete response after graceful retirement", peerGoAway = true),
         UploadStopCase("read the complete response with trailing fields",
           trailer = Some(RawHeader("x-upload-result", "complete"))),
         UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
-        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
+        .foreach { case UploadStopCase(action, cancelUnread, bareEof, peerGoAway, trailer, finishUploadFirst) =>
           s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
             val frames = Http2FrameProbe()
             val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
@@ -2261,15 +2263,20 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
                   chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
               }
 
-              if (closePeerFirst) {
-                // Complete the peer's TCP write side, then observe the production client close its
-                // request/response flow and TCP write side before the entity is materialized.
-                network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+              if (bareEof || peerGoAway) {
+                if (peerGoAway) {
+                  // Keep the peer writable until the reciprocal GOAWAY arrives.
+                  network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+                  network.expect[GoAwayFrame]() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
+                }
                 finishPeerWrite()
-                requests.expectCancellation()
+                if (bareEof) requests.expectCancellation()
                 responses.expectComplete()
                 network.plainDataProbe.expectComplete()
+                // A direct client defers request cancellation during graceful retirement so that
+                // a coupled request producer cannot cut off the accepted response entity.
                 readResponse()
+                if (peerGoAway) requests.expectCancellation()
                 earlyCredit shouldBe 0
               } else {
                 if (cancelUnread) {

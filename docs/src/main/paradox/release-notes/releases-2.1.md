@@ -73,6 +73,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
 
+* The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.
+  Responses that the server still delivers can finish. A managed client sends later requests on a new connection,
+  once these responses have been received. Before, the frame was ignored. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#peer-initiated-connection-retirement)
+  ([PR1445](https://github.com/apache/pekko-http/pull/1445)).
+
 * The HTTP/1 client now reads the content of a non-2xx response to a `CONNECT` request as its `Content-Length` or
   `Transfer-Encoding` says, and delivers it as the entity of that response. Before, every response to `CONNECT` was
   taken to end after its header section. A 2xx response still does
