@@ -183,6 +183,26 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false, false)
       }
 
+      // RFC 6455 section 4.2.1: the opening handshake is "an HTTP/1.1 or higher GET request" with a Host header field
+      "and offer a WebSocket upgrade for an HTTP/1.1 handshake but not for an HTTP/1.0 one" in new Test {
+        def upgradeOffered(requestLineAndHost: String): Boolean = {
+          val handshake = "Upgrade: websocket\nConnection: Upgrade\n" +
+            "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\nSec-WebSocket-Version: 13\n\n"
+          parseAll(Seq(prep(requestLineAndHost + handshake))).headOption match {
+            case Some(start: RequestStart) =>
+              val offered = start.attributes.contains(AttributeKeys.webSocketUpgrade)
+              // the upgrade is also passed on as the first header
+              start.headers.headOption.exists(_.isInstanceOf[ws.WebSocketUpgrade]) shouldBe offered
+              offered
+            case other => fail(s"Expected one request but got $other")
+          }
+        }
+
+        upgradeOffered("GET /chat HTTP/1.1\nHost: server.example.com\n") shouldBe true
+        upgradeOffered("GET /chat HTTP/1.0\nHost: server.example.com\n") shouldBe false
+        upgradeOffered("GET /chat HTTP/1.0\n") shouldBe false
+      }
+
       if (mode == "CRLF") {
         "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
           """GET / HTTP/1.0
