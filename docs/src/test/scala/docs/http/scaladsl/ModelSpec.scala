@@ -126,6 +126,25 @@ class ModelSpec extends PekkoSpec {
     user should be(Some(User("joe")))
   }
 
+  "evaluate preconditions" in {
+    // #evaluate-preconditions
+    import SelectedRepresentationDecision._
+    import org.apache.pekko.http.scaladsl.model.headers.{ ETag, EntityTag, `If-None-Match` }
+
+    val eTag = EntityTag("v1")
+
+    def handle(request: HttpRequest): HttpResponse =
+      SelectedRepresentationConditions.evaluate(request.method, request.headers, Some(eTag), None) match {
+        case NotModified           => HttpResponse(StatusCodes.NotModified, headers = List(ETag(eTag)))
+        case PreconditionFailed    => HttpResponse(StatusCodes.PreconditionFailed)
+        case Proceed | IgnoreRange => HttpResponse(headers = List(ETag(eTag)), entity = "content") // no range support
+      }
+    // #evaluate-preconditions
+
+    handle(HttpRequest()).status shouldEqual StatusCodes.OK
+    handle(HttpRequest(headers = List(`If-None-Match`(eTag)))).status shouldEqual StatusCodes.NotModified
+  }
+
   "Synthetic-header-s3" in {
     // #synthetic-header-s3
     import org.apache.pekko.http.scaladsl.model.headers.`Raw-Request-URI`

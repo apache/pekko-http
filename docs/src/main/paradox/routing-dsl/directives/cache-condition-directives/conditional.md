@@ -124,3 +124,26 @@ standalone wildcard and unavailable-validator handling are unchanged.
 of one of them, the lines form a list, and the directive ignores that field, as it ignores a single line with a
 list of dates. See RFC 9110, Sections [13.1.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3)
 and [13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4).
+
+## Evaluating preconditions outside a route
+
+A server that does not use the routing DSL can call `SelectedRepresentationConditions.evaluate` from the
+@scala[`org.apache.pekko.http.scaladsl.model`]@java[`org.apache.pekko.http.javadsl.model`] package. `conditional` uses
+the same code, so the rules on this page apply and both give the same answer for the same method, headers and
+validators. The method only returns a decision, the application creates the response:
+
+| Decision | Response |
+|----------|----------|
+| @scala[`Proceed`]@java[`PROCEED`] | the usual response, which may be a partial one for a `Range` |
+| @scala[`IgnoreRange`]@java[`IGNORE_RANGE`] | the usual response to a request without `Range` |
+| @scala[`NotModified`]@java[`NOT_MODIFIED`] | `304 Not Modified` with the validators and other cache headers of the usual response |
+| @scala[`PreconditionFailed`]@java[`PRECONDITION_FAILED`] | `412 Precondition Failed` |
+
+Do not call it if the usual response is a redirect or an error, see
+[RFC 9110, Section 13.2.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.1).
+
+Scala
+:  @@snip [ModelSpec.scala](/docs/src/test/scala/docs/http/scaladsl/ModelSpec.scala) { #evaluate-preconditions }
+
+Java
+:  @@snip [ModelDocTest.java](/docs/src/test/java/docs/http/javadsl/ModelDocTest.java) { #evaluate-preconditions }
