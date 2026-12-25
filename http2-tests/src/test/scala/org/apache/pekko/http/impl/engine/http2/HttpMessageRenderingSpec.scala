@@ -282,6 +282,23 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       contain(":path" -> "/health")
     }
 
+    "not render an informational response as the final response of a stream" in {
+      val rendering = new ResponseRendering(ServerSettings(ConfigFactory.load("reference.conf")), NoLogging,
+        dateHeaderRendering)
+      val trailer = Trailer(RawHeader("x-checksum", "abc") :: Nil)
+      Seq[StatusCode](StatusCodes.Continue, StatusCodes.Processing, StatusCodes.EarlyHints).foreach { status =>
+        val subStream = rendering(
+          HttpResponse(status, headers = List(RawHeader("link", "</style.css>; rel=preload")))
+            .addAttribute(Http2.streamId, 5).addAttribute(AttributeKeys.trailer, trailer))
+        subStream.streamId shouldBe 5
+        subStream.initialHeaders.endStream shouldBe true
+        subStream.trailingHeaders.isDefined shouldBe false
+        val pairs = subStream.initialHeaders.keyValuePairs
+        pairs.head shouldBe (":status" -> "500")
+        pairs.map(_._1) should not contain "link"
+      }
+    }
+
     "handle empty trailer" in {
       val config = ConfigFactory.load("reference.conf")
       Try {

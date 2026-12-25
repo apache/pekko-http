@@ -58,6 +58,28 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
   override def failOnSevereMessages: Boolean = true
 
   "The Http/2 server implementation" should {
+    "answer with a 500 instead of ending the stream with an informational response from the handler"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        network.sendRequest(1, HttpRequest(uri = "https://www.example.com/index"))
+        user.expectRequest()
+        EventFilter.error(start = "HTTP/2 request handler completed a request with the informational response",
+          occurrences = 1).intercept {
+          user.emitResponse(1,
+            HttpResponse(StatusCodes.EarlyHints, headers = List(RawHeader("link", "</style.css>; rel=preload"))))
+          // a HEADERS frame with END_STREAM is the final response of the stream, so it must not carry a 1xx status
+          val pairs = network.expectDecodedResponseHEADERSPairs(1, endStream = true)
+          pairs.head shouldBe (":status" -> "500")
+          pairs.map(_._1) should not contain "link"
+        }
+
+        // the connection is still usable
+        network.sendRequest(3, HttpRequest(uri = "https://www.example.com/next"))
+        user.expectRequest().uri.path.toString shouldBe "/next"
+        user.emitResponse(3, HttpResponse(entity = "ok"))
+        network.expectDecodedResponseHEADERSPairs(3, endStream = false).head shouldBe (":status" -> "200")
+        network.expectDATA(3, endStream = true, ByteString("ok"))
+      })
+
     "answer a malformed header field with a 400 on its stream and keep the connection" should {
       abstract class MalformedHeaderSetup extends TestSetup with RequestResponseProbes {
         def badRequestThenStillUsable(streamId: Int, headerPairs: Seq[(String, String)]): Unit = {

@@ -47,6 +47,19 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
   protected override def nextStreamId(response: HttpResponse): Int =
     response.attribute(Http2.streamId).getOrElse(failBecauseOfMissingAttribute)
 
+  // The response a handler returns is the final response of its stream and is rendered with END_STREAM. An
+  // informational (1xx) response is interim (RFC 9110 section 15.2): a peer keeps waiting for the final response
+  // after it, and a 1xx HEADERS frame that ends the stream is malformed (RFC 9113 section 8.1). The handler cannot
+  // supply a second response for the same request, so such a response is a handler error and is answered like one.
+  override def apply(response: HttpResponse): Http2SubStream =
+    if (Http2ResponseStatus.isInformational(response.status.intValue)) {
+      log.error(
+        "HTTP/2 request handler completed a request with the informational response [{}], which cannot be the " +
+        "final response of a stream. Sending 500 response instead.", response.status)
+      super.apply(
+        HttpResponse(StatusCodes.InternalServerError).withAttributes(response.attributes - AttributeKeys.trailer))
+    } else super.apply(response)
+
   protected override def initialHeaderPairs(response: HttpResponse): VectorBuilder[(String, String)] = {
     val headerPairs = new VectorBuilder[(String, String)]()
     // HTTP/2 carries only the status code in :status; the protocol version is implicit.
