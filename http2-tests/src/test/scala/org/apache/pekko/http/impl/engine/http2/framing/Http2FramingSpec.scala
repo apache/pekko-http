@@ -108,6 +108,33 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "DATA and PRIORITY frames on stream 0" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, sections 6.1 and 6.3: both frames must be associated with a stream, a stream identifier of 0x0 is a
+      // connection error of type PROTOCOL_ERROR. The PRIORITY payloads depend on stream 1, so that they are not
+      // rejected as a stream that depends on itself.
+      Seq(
+        ("DATA", FrameType.DATA, Flags.NO_FLAGS, ByteString("hello")),
+        ("DATA with END_STREAM", FrameType.DATA, Flags.END_STREAM, ByteString("hello")),
+        ("empty DATA", FrameType.DATA, Flags.NO_FLAGS, ByteString.empty),
+        ("DATA with padding", FrameType.DATA, Flags.PADDED, ByteString(2, 'a', 0, 0)),
+        ("PRIORITY", FrameType.PRIORITY, Flags.NO_FLAGS, ByteString(0, 0, 0, 1, 16)),
+        ("exclusive PRIORITY", FrameType.PRIORITY, Flags.NO_FLAGS, ByteString(0x80, 0, 0, 1, 16))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, 0, payload))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
+
+      "be reported as a frame size error first when the PRIORITY frame also has the wrong length" in {
+        val failure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.PRIORITY, Flags.NO_FLAGS, 0, ByteString(0, 0, 0, 1)))
+        failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.FRAME_SIZE_ERROR
+      }
+    }
     "HEADERS and PUSH_PROMISE frames with padding" should {
       import Http2Protocol.{ Flags, FrameType }
 

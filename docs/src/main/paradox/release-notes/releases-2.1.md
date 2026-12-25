@@ -73,6 +73,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
 
+* An HTTP/2 `DATA` or `PRIORITY` frame with a stream identifier of 0 now fails the connection with a `GOAWAY` frame
+  of type `PROTOCOL_ERROR`, on the server and on the client, as [RFC 9113 §6.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.1)
+  and [§6.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.3) require. Before, such a `DATA` frame was dropped
+  and such a `PRIORITY` frame was handed to the prioritizer
+  ([#2232](https://github.com/apache/pekko-http/issues/2232)).
+
 * The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.
   Responses that the server still delivers can finish. A managed client sends later requests on a new connection,
   once these responses have been received. Before, the frame was ignored. See the

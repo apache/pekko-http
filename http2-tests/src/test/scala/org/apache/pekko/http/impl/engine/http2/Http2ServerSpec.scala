@@ -3989,6 +3989,21 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectGOAWAY()
           network.expectComplete()
         })
+      "reject DATA on stream 0 with connection-level PROTOCOL_ERROR (6.1)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          network.sendFrame(FrameType.DATA, Flags.END_STREAM, 0, ByteString("hello"))
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
+      "reject PRIORITY on stream 0 with connection-level PROTOCOL_ERROR (6.3)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          // depends on stream 1, so that the frame is not rejected as a stream that depends on itself
+          network.sendPRIORITY(0, exclusiveFlag = false, streamDependency = 1, weight = 16)
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
       "reject incoming frames on already half-closed substream" in pending
 
       "reject even-numbered client-initiated substreams" in pending /* new SimpleRequestResponseRoundtripSetup {
