@@ -49,7 +49,7 @@ import org.apache.pekko.util.ByteString;
 public class WebSocketCoreExample {
 
   // #websocket-handling
-  public static HttpResponse handleRequest(HttpRequest request) {
+  public static HttpResponse handleRequest(HttpRequest request, ActorSystem system) {
     System.out.println("Handling request to " + request.getUri());
 
     if (request.getUri().path().equals("/greeter")) {
@@ -61,11 +61,17 @@ public class WebSocketCoreExample {
                 HttpResponse response = upgrade.handleMessagesWith(greeterFlow);
                 return response;
               })
-          .orElse(
-              HttpResponse.create()
-                  .withStatus(StatusCodes.BAD_REQUEST)
-                  .withEntity("Expected WebSocket request"));
+          .orElseGet(
+              () -> {
+                // important to drain incoming HTTP Entity stream
+                request.discardEntityBytes(system);
+                return HttpResponse.create()
+                    .withStatus(StatusCodes.BAD_REQUEST)
+                    .withEntity("Expected WebSocket request");
+              });
     } else {
+      // important to drain incoming HTTP Entity stream
+      request.discardEntityBytes(system);
       return HttpResponse.create().withStatus(404);
     }
   }
@@ -76,7 +82,7 @@ public class WebSocketCoreExample {
     ActorSystem system = ActorSystem.create();
 
     try {
-      final Function<HttpRequest, HttpResponse> handler = request -> handleRequest(request);
+      final Function<HttpRequest, HttpResponse> handler = request -> handleRequest(request, system);
       CompletionStage<ServerBinding> serverBindingFuture =
           Http.get(system).newServerAt("localhost", 8080).bindSync(handler);
 
