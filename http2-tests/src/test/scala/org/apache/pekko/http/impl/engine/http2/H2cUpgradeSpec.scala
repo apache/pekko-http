@@ -23,9 +23,10 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
-import pekko.http.scaladsl.HttpConnectionContext
+import pekko.http.scaladsl.{ Http, HttpConnectionContext }
 import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
+import pekko.stream.{ ActorAttributes, Materializer }
 import pekko.stream.scaladsl.{ Source, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.util.ByteString
@@ -65,6 +66,26 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
         0, 4, 2, 0, 0, 0, // SETTINGS_INITIAL_WINDOW_SIZE = 33554432
         0, 2, 0, 0, 0, 0) // SETTINGS_ENABLE_PUSH = 0
       testWith(settings)
+    }
+
+    "run the handler of an upgraded connection on the dispatcher of the binding's materializer" in {
+      val dispatcherId = "pekko.actor.default-blocking-io-dispatcher"
+      val bindingMaterializer = Materializer.createMaterializer(system, ActorAttributes.dispatcher(dispatcherId))
+      val handlerThread = Promise[String]()
+      try {
+        val server = Http2().bindAndHandleAsync(
+          _ => {
+            handlerThread.trySuccess(Thread.currentThread().getName)
+            Future.successful(HttpResponse(status = StatusCodes.ImATeapot))
+          },
+          "127.0.0.1",
+          port = 0,
+          HttpConnectionContext())(bindingMaterializer).awaitResult(5.seconds)
+        try {
+          testWith(encode(Nil), server)
+          handlerThread.future.awaitResult(5.seconds) should include(dispatcherId)
+        } finally server.terminate(1.second).awaitResult(5.seconds)
+      } finally bindingMaterializer.shutdown()
     }
 
     for ((name, connectionFields) <- Seq(
@@ -253,13 +274,13 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       } finally binding.terminate(1.second).awaitResult(5.seconds)
     }
 
-    def testWith(settings: String) = {
+    def testWith(settings: String, server: Http.ServerBinding = binding) = {
       val upgradeRequest =
         Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
       val frameProbe = Http2FrameProbe()
 
       Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
-        .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+        .via(Tcp(system).outgoingConnection(server.localAddress.getHostName, server.localAddress.getPort))
         .runWith(frameProbe.sink)
 
       expectSwitchingProtocols(frameProbe)
