@@ -635,7 +635,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // parses a potentially long series of digits and extracts its Long value capping at 999,999,999,999,999,999 in case of overflows
+  // Leading zeros do not count toward the 18 digits: skip them without copying, but leave one digit for a zero value.
   def longNumberCapped = rule(
+    zeroOrMore('0' ~ &(DIGIT)) ~
     (capture((1 to 18).times(DIGIT)) ~ !DIGIT ~> (_.toLong)
     | oneOrMore(DIGIT) ~ push(999999999999999999L)) ~ OWS)
 
