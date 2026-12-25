@@ -635,6 +635,37 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           headerPayload shouldBe HPackSpecExamples.C61FirstResponseWithHuffman
         })
 
+      "reject an unknown extension frame in the middle of a field block (5.5)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
+          user.requestIn.request(1)
+
+          network.sendHEADERS(1, endStream = true, endHeaders = false, headerBlock.take(8))
+          // a frame of the unknown type 0xf0 on stream 1, with one octet of payload
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+          network.sendCONTINUATION(1, endHeaders = true, headerBlock.drop(8))
+
+          val (_, errorCode) = network.expectGOAWAY(0) // the request was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+          // the request is not handed to the application: the connection fails without delivering it
+          user.requestIn.expectError()
+        })
+
+      "ignore an unknown extension frame between requests (5.5)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
+
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+          network.sendHEADERS(1, endStream = true, endHeaders = false, headerBlock.take(8))
+          network.sendCONTINUATION(1, endHeaders = true, headerBlock.drop(8))
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+
+          user.expectRequest().uri shouldBe Uri("http://www.example.com/")
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        })
+
       "assemble a GET request from a padded HEADERS frame and its CONTINUATION".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           val streamId = 1
