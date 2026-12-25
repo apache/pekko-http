@@ -15,18 +15,42 @@ package docs.http.scaladsl.server.directives
 
 import org.apache.pekko
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.server.RoutingSpec
+import pekko.http.scaladsl.server.{ RangeResource, RoutingSpec }
+import pekko.stream.scaladsl.Source
+import pekko.util.ByteString
 import com.typesafe.config.{ Config, ConfigFactory }
 import docs.CompileOnlySpec
 import headers._
 
-import scala.concurrent.Await
+import scala.concurrent.{ Await, Future }
 import scala.concurrent.duration._
 
 class RangeDirectivesExamplesSpec extends RoutingSpec with CompileOnlySpec {
 
   override def testConfig: Config =
     ConfigFactory.parseString("pekko.http.routing.range-coalescing-threshold=2").withFallback(super.testConfig)
+
+  "getFromRangeResource" in {
+    // #getFromRangeResource
+    val content = ByteString("ABCDEFGH")
+
+    val resource = RangeResource(ContentTypes.`text/plain(UTF-8)`, content.size) { () =>
+      Future.successful(new RangeResource.Reader {
+        def read(offset: Long, length: Long): Source[ByteString, Any] =
+          Source.single(content.slice(offset.toInt, (offset + length).toInt))
+      })
+    }
+
+    val route = getFromRangeResource(resource)
+
+    // tests:
+    Get() ~> addHeader(Range(ByteRange(3, 4))) ~> route ~> check {
+      headers should contain(`Content-Range`(ContentRange(3, 4, 8)))
+      status shouldEqual StatusCodes.PartialContent
+      responseAs[String] shouldEqual "DE"
+    }
+    // #getFromRangeResource
+  }
 
   "withRangeSupport" in {
     // #withRangeSupport

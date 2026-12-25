@@ -19,6 +19,7 @@ import java.nio.file.Path
 import scala.concurrent.Future
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.http.impl.server.PositionalReads
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
@@ -57,9 +58,28 @@ trait RangeDirectives {
    */
   def withRangeSupport: Directive0 = withRangeSupportFor(positional = None)
 
-  // `positional` is the entity that the inner route is known to complete with, if its bytes can also be read by
+  /**
+   * Completes GET requests with the bytes of the given resource. A `Range` request reads only the selected ranges, with
+   * the same limits, coalescing, part order and rejections as `withRangeSupport`. The validators of the resource are
+   * evaluated as by `conditional`.
+   *
+   * @since 2.1.0
+   * @group range
+   */
+  @ApiMayChange
+  def getFromRangeResource(resource: RangeResource): Route =
+    (MethodDirectives.get & CacheConditionDirectives.conditional(resource.entityTag, resource.lastModified) &
+    mapRequest(RangeDirectives.ignoreRangeIfUnverified(resource))) {
+      import resource.{ contentLength, contentType, openReader }
+      val entity: UniversalEntity =
+        if (contentLength == 0L) HttpEntity.empty(contentType)
+        else HttpEntity.Default(contentType, contentLength, PositionalReads.bytes(0L, contentLength, openReader))
+      withRangeSupportFor(Some((entity, openReader)))(complete(entity))
+    }
+
+  // `positional` is the entity that the inner route is known to complete with, if its ranges are to be read by
   // position. A response with another entity, for example a transformed one, falls back to the one-pass stream.
-  private def withRangeSupportFor(positional: Option[(UniversalEntity, () => Future[PositionalReads.Reader])])
+  private def withRangeSupportFor(positional: Option[(UniversalEntity, () => Future[RangeResource.Reader])])
       : Directive0 =
     extractRequestContext.flatMap { ctx =>
       val settings = ctx.settings
@@ -103,8 +123,9 @@ trait RangeDirectives {
               Multipart.ByteRanges.BodyPart(range.contentRange(length),
                 HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
             })
-          case (_, Some((`entity`, open))) if settings.preserveRangeRequestOrder =>
-            PositionalReads.multipart(entity.contentType, coalescedRanges.map(_.contentRange(length)), open)
+          case (_, Some((`entity`, open))) =>
+            val parts = if (settings.preserveRangeRequestOrder) coalescedRanges else coalescedRanges.sortBy(_.start)
+            PositionalReads.multipart(entity.contentType, parts.map(_.contentRange(length)), open)
           case _ => singlePassRanges(coalescedRanges.sortBy(_.start), entity)
         }
       }
@@ -146,7 +167,13 @@ trait RangeDirectives {
 
       def rangeResponse(range: ByteRange, entity: UniversalEntity, length: Long, headers: Seq[HttpHeader]) = {
         val aiRange = indexRange(length)(range)
-        HttpResponse(PartialContent, `Content-Range`(aiRange.contentRange(length)) +: headers, aiRange(entity))
+        val selected = positional match {
+          case Some((`entity`, open)) =>
+            HttpEntity.Default(
+              entity.contentType, aiRange.length, PositionalReads.bytes(aiRange.start, aiRange.length, open))
+          case _ => aiRange(entity)
+        }
+        HttpResponse(PartialContent, `Content-Range`(aiRange.contentRange(length)) +: headers, selected)
       }
 
       def satisfiable(entityLength: Long)(range: ByteRange): Boolean =
@@ -200,8 +227,24 @@ object RangeDirectives extends RangeDirectives {
     RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
 
   private[directives] def withFileRangeSupport(entity: UniversalEntity, path: Path): Directive0 =
-    (this: RangeDirectives).withRangeSupportFor(
-      Some((entity, () => Future.successful(new PositionalReads.FileReader(path)))))
+    BasicDirectives.extractSettings.flatMap { settings =>
+      // One pass over the file cannot send the parts in request order.
+      if (settings.preserveRangeRequestOrder)
+        (this: RangeDirectives).withRangeSupportFor(
+          Some((entity, () => Future.successful(new PositionalReads.FileReader(path)))))
+      else withRangeSupport
+    }
+
+  // `conditional` leaves an `If-Range` alone that it cannot evaluate. The condition is not met then, so that the client
+  // has to get the full representation (RFC 9110, section 13.1.5).
+  private def ignoreRangeIfUnverified(resource: RangeResource)(request: HttpRequest): HttpRequest = {
+    val unverified = request.headers.exists {
+      case `If-Range`(Left(_))  => resource.entityTag.isEmpty
+      case `If-Range`(Right(_)) => resource.lastModified.isEmpty
+      case header               => header.is("if-range")
+    }
+    if (unverified) request.mapHeaders(_.filterNot(_.isInstanceOf[Range])) else request
+  }
 }
 
 private[directives] object ByteRangeEnd {
