@@ -595,6 +595,47 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       lateEntityMaterializations.get() shouldBe 1
     }
 
+    "let a coupled application read the last response after the wire has drained" in assertAllStagesStopped {
+      val connections = TestProbe()
+      // Cancelling the requests would also stop the consumer of the responses.
+      val application =
+        Flow.fromSinkAndSourceCoupledMat(TestSink[HttpResponse](), TestSource[HttpRequest]())(Keep.both)
+      val (responses, requests) =
+        publicHttp2Connection(connections).http2WithPriorKnowledge().joinMat(application)(Keep.right).run()
+      requests.sendNext(HttpRequest(uri = "http://example.invalid/coupled"))
+      val transport = connections.expectMsgType[Transport]
+      val streamId = transport.startForRequest("/coupled")
+      transport.peer.sendNext(retire(streamId))
+      transport.peer.sendNext(headers(streamId, endStream = true, ":status" -> "204"))
+      expectReciprocalGoAwayBeforeClose(transport.wire)
+
+      responses.requestNext().status shouldBe StatusCodes.NoContent
+      responses.expectComplete()
+      requests.expectCancellation()
+    }
+
+    for (inTime <- Seq(true, false)) {
+      val when = if (inTime) "at once" else "after the drain deadline"
+      s"complete normally when the last response is read $when" in assertAllStagesStopped {
+        val client = new Setup(initialResponseDemand = 1)
+        val firstId = client.sendRequest("/first")
+        val lastId = client.sendRequest("/last")
+        client.peer.sendNext(retire(lastId))
+        client.peer.sendNext(headers(firstId, endStream = true, ":status" -> "204"))
+        client.responses.expectNext().status shouldBe StatusCodes.NoContent
+        client.peer.sendNext(headers(lastId, endStream = true, ":status" -> "202"))
+        expectReciprocalGoAwayBeforeClose(client.wire)
+
+        if (!inTime) {
+          advanceToDrainDeadline()
+          client.requests.expectCancellation()
+        }
+        client.responses.requestNext().status shouldBe StatusCodes.Accepted
+        client.responses.expectComplete()
+        if (inTime) client.requests.expectCancellation()
+      }
+    }
+
     "keep response identity when a consumer cancels an admitted entity during retirement" in assertAllStagesStopped {
       val connections = TestProbe()
       val association = SimpleRequestResponseAttribute("streaming-headers")
@@ -1198,6 +1239,153 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  "An HTTP/2 client that has used its last stream ID" should {
+    "let accepted responses outlast the completion timeout before it closes the connection" in assertAllStagesStopped {
+      val client = new Setup(lastStreamId = 3)
+      val firstId = client.sendRequest("/first")
+      val lastId = client.sendRequest("/last")
+      lastId shouldBe 3
+      client.peer.sendNext(headers(firstId, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+
+      advanceTime(drainTimeout * 2)
+
+      client.peer.sendNext(headers(lastId, endStream = true, ":status" -> "202"))
+      client.responses.expectNext().status shouldBe StatusCodes.Accepted
+      client.responses.expectComplete()
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.requests.expectCancellation()
+    }
+
+    "send the next request of a managed client on a new connection once the accepted response has ended" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections, lastStreamId = 1)
+
+      responses.request(2)
+      requests.sendNext(request("/last"))
+      val first = connections.expectMsgType[Transport]
+      val id = first.startForRequest("/last")
+      requests.sendNext(request("/fresh"))
+
+      advanceTime(drainTimeout * 2)
+
+      first.peer.sendNext(headers(id, endStream = true, ":status" -> "202"))
+      responses.expectNext().status shouldBe StatusCodes.Accepted
+      expectReciprocalGoAwayBeforeClose(first.wire)
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      expectReciprocalGoAwayBeforeClose(second.wire)
+    }
+
+    "apply a GOAWAY that arrives while a direct connection drains" in assertAllStagesStopped {
+      val client = new Setup(lastStreamId = 3)
+      val acceptedId = client.sendRequest("/accepted")
+      client.sendRequest("/excluded")
+      client.peer.sendNext(retire(acceptedId))
+
+      advanceTime(drainTimeout * 2)
+
+      client.peer.sendNext(headers(acceptedId, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+      client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.requests.expectCancellation()
+    }
+
+    "apply a GOAWAY that arrives while a managed connection drains" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections, lastStreamId = 3)
+      val requestId = AttributeKey[SimpleRequestResponseAttribute[String]]("excluded-request-id")
+      val excluded = SimpleRequestResponseAttribute("excluded")
+
+      responses.request(3)
+      requests.sendNext(request("/accepted"))
+      val first = connections.expectMsgType[Transport]
+      val acceptedId = first.startForRequest("/accepted")
+      requests.sendNext(request("/excluded").addAttribute(requestId, excluded))
+      first.expectRequest("/excluded") shouldBe 3
+      requests.sendNext(request("/fresh"))
+      first.peer.sendNext(retire(Int.MaxValue))
+      first.peer.sendNext(retire(acceptedId))
+
+      advanceTime(drainTimeout * 2)
+
+      first.peer.sendNext(headers(acceptedId, endStream = true, ":status" -> "202"))
+      responses.expectNext().status shouldBe StatusCodes.Accepted
+      val rejected = responses.expectNext()
+      rejected.status shouldBe StatusCodes.BadGateway
+      rejected.attribute(requestId) shouldBe Some(excluded)
+      expectReciprocalGoAwayBeforeClose(first.wire)
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      second.wire.expectComplete()
+    }
+
+    "bound a response that is still arriving once the managed client is closed" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections, lastStreamId = 1)
+
+      responses.request(2)
+      requests.sendNext(request("/endless"))
+      val first = connections.expectMsgType[Transport]
+      val id = first.startForRequest("/endless")
+      first.peer.sendNext(headers(id, endStream = false, ":status" -> "200"))
+      val body = responses.expectNext().entity.dataBytes.runWith(Sink.ignore)
+      requests.sendComplete()
+
+      // The deadline starts when the connection sees the end of the requests, which cannot be observed from here.
+      connections.awaitAssert {
+        advanceTime(drainTimeout)
+        body.value.map(_.isFailure) shouldBe Some(true)
+      }
+      responses.expectComplete()
+      first.wire.expectComplete()
+      first.peer.expectCancellation()
+    }
+
+    "bound a response that is still arriving once the managed connection reaches its maximum age" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val aged = settings.mapHttp2Settings(
+        _.withPersistentConnectionMaxAge(drainTimeout * 4).withPersistentConnectionMaxAgeJitter(0.0))
+      val (requests, responses) = managedClient(connections, clientSettings = aged, lastStreamId = 1)
+
+      responses.request(2)
+      requests.sendNext(request("/endless"))
+      val first = connections.expectMsgType[Transport]
+      first.startForRequest("/endless")
+      requests.sendNext(request("/fresh"))
+
+      // Before the maximum age the response may outlast the completion timeout.
+      advanceTime(drainTimeout * 2)
+      responses.expectNoMessage(100.millis)
+
+      // The completion timeout starts when the connection sees the end of the requests, which cannot be observed here.
+      val second = connections.awaitAssert {
+        advanceTime(drainTimeout)
+        connections.expectMsgType[Transport](100.millis)
+      }
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      expectReciprocalGoAwayBeforeClose(second.wire)
+    }
+  }
+
   private def retire(lastStreamId: Int): GoAwayFrame =
     GoAwayFrame(lastStreamId, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
 
@@ -1280,13 +1468,16 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     Http().connectionTo("example.invalid").withClientConnectionSettings(clientSettings)
   }
 
-  private def testConnection(clientSettings: ClientConnectionSettings = settings) = {
+  private def testConnection(
+      clientSettings: ClientConnectionSettings = settings,
+      lastStreamId: Int = ClientStreamIds.Last) = {
     val parser = HttpHeaderParser(clientSettings.parserSettings, system.log)
     val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
     Http2Blueprint
       .httpLayerClient(parser, clientSettings, system.log)
       .atopMat(Http2Blueprint.clientDemux(clientSettings, parser))(Keep.right)
       .joinMat(transport)(Keep.both)
+      .addAttributes(Attributes(ClientStreamIds.Limit(lastStreamId)))
   }
 
   // A fused sink which never pulls keeps the completed response queued in the demux itself.
@@ -1312,9 +1503,10 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
   private def managedClient(
       connections: TestProbe,
       connect: OutgoingConnection => Future[OutgoingConnection] = c => Future.successful(c),
-      clientSettings: ClientConnectionSettings = settings) = {
+      clientSettings: ClientConnectionSettings = settings,
+      lastStreamId: Int = ClientStreamIds.Last) = {
     val addresses = new InetSocketAddress("127.0.0.1", 0)
-    val connection = testConnection(clientSettings).mapMaterializedValue {
+    val connection = testConnection(clientSettings, lastStreamId).mapMaterializedValue {
       case (_, (wire, peer)) =>
         connections.ref ! new Transport(wire, peer)
         connect(OutgoingConnection(addresses, addresses))
@@ -1386,11 +1578,12 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
   private class Setup(
       initialResponseDemand: Int = 16,
       oneByteEntityChunks: Boolean = false,
-      initialWireDemand: Int = 16) {
+      initialWireDemand: Int = 16,
+      lastStreamId: Int = ClientStreamIds.Last) {
     private val clientSettings =
       if (oneByteEntityChunks) settings.mapHttp2Settings(_.withRequestEntityChunkSize(1)) else settings
     val ((requests, (terminator, (wire, peer))), responses) = TestSource[HttpRequest]()
-      .viaMat(testConnection(clientSettings))(Keep.both)
+      .viaMat(testConnection(clientSettings, lastStreamId))(Keep.both)
       .toMat(TestSink[HttpResponse]())(Keep.both)
       .run()
     private val transport = new Transport(wire, peer)

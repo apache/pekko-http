@@ -179,12 +179,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   }
 
   def isClientReadClosed: Boolean
-  def isPeerRetiring: Boolean
+  def isClientRetiring: Boolean
 
   /** Called when all streams in StreamHandling buffers are closed and the stage is completing. */
   def onAllStreamsClosed(): Unit
 
-  /** Called when a stream of a connection that the peer is retiring is closed while other streams are still active. */
+  /** Called when a stream of a retiring client connection is closed while other streams are still active. */
   def onRetiringStreamClosed(): Unit = ()
 
   private def streamFor(streamId: Int): StreamState =
@@ -440,7 +440,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     requestEntitySubscriptionTimeoutNoLongerDue(streamId)
     remainingContentLength -= streamId
     if (streamStates.isEmpty) onAllStreamsClosed()
-    else if (isPeerRetiring) onRetiringStreamClosed()
+    else if (isClientRetiring) onRetiringStreamClosed()
     tryPullSubStreams()
   }
 
@@ -1428,7 +1428,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           else ErrorCode.CANCEL
         multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
       }
-      if (isPeerRetiring) state match {
+      if (isClientRetiring) state match {
         case sending: Sending => sending.cancelSending()
         case _                =>
       }
