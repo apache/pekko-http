@@ -305,9 +305,49 @@ After a final response, the client does not emit a second result for that reques
 separately to observe body completion or failure. A connection-level failure can still fail the flow itself.
 
 These methods do not retry requests. A caller that implements retries must decide whether a request can be
-safely sent again, including whether its entity can be replayed. The result-aware methods do not currently
-support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
-if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
+safely sent again, including whether its entity can be replayed.
+
+Result flows do not run the legacy client telemetry `BidiFlow`. Existing response-only methods and their
+telemetry support are unchanged. See [Result telemetry](#result-telemetry) for opt-in observation.
+
+## Per-request results on a managed connection
+
+Use `managedPersistentHttp2WithResult()` for TLS or `managedPersistentHttp2WithPriorKnowledgeAndResult()`
+for cleartext HTTP/2 to keep the same Scala or Java result and context types on a managed connection.
+A peer reset before final response headers affects only the matching request; it does not trigger
+reconnection or replay. Genuine responses and their entities keep the same contract as on a direct
+connection.
+
+If the connection ends, requests already assigned to it that still await their final headers receive a
+failure result. The client does not replay those requests. A response already delivered to the caller is
+not replaced with a second result. A waiting request keeps the same configured connection attempt budget
+and retry backoff until it is first dispatched, including when a connection opens and closes before dispatch.
+On exhaustion, the managed flow emits that request's failure result with its original context before failing.
+Later requests can use a replacement connection while the managed flow remains open.
+
+The same applies when the server retires the connection with a graceful `GOAWAY`, or when the connection reaches its
+maximum age. Responses that still arrive are delivered as results. Any other request assigned to that connection,
+including one that the server excluded with its `Last-Stream-ID`, receives a failure result when no further response can
+arrive on it. See @ref[Peer-initiated connection retirement](#peer-initiated-connection-retirement).
+
+The existing managed response-only methods keep their current outcomes and telemetry support.
+
+## Result telemetry
+
+With no custom telemetry provider, direct and managed result flows work without any additional observation.
+A provider configured by `pekko.http.http2-telemetry-class` can additionally implement
+`org.apache.pekko.http.telemetry.Http2ClientResultTelemetry`. Configured providers that implement
+only the legacy SPI cannot observe result flows: constructing one throws `UnsupportedOperationException`
+rather than silently skipping their instrumentation.
+
+The observer receives request metadata before transport admission. When the flow emits a result, the observer
+receives either the final response status and protocol or the cause carried by that failure result. It does not
+change requests or results, subscribe to request or response entities, or observe individual connection attempts.
+Every returned token is released with exactly one terminal callback:
+the response or failure callback when the flow emits its result, or `onFailure` with the termination cause
+(a `CancellationException` for cancellation or completion without a result) if the flow ends first. A provider
+may return a token of its own type for lightweight correlation metadata, or `null` to observe results without a
+token. Hooks run synchronously and must not block; the same provider can observe concurrent flows.
 
 ## Streams reset by the server before a response
 
@@ -315,9 +355,9 @@ A server can reset a single stream before it sends the final response headers, f
 when it has reached its limit of concurrent streams. Only that request fails: the connection stays open and other
 requests on it are not affected.
 
-`http2()`, `http2WithPriorKnowledge()` and the managed persistent variants can only emit responses, so the client
-completes the request with a response it generates itself. The response carries the request's
-`RequestResponseAssociation` attributes and its status is
+`http2()`, `http2WithPriorKnowledge()`, `managedPersistentHttp2()` and `managedPersistentHttp2WithPriorKnowledge()` can
+only emit responses, so the client completes the request with a response it generates itself. The response carries the
+request's `RequestResponseAssociation` attributes and its status is
 
 * `503 Service Unavailable` if the server reset the stream with `REFUSED_STREAM`. The server has not processed the
   request, so it is safe to send it again.
