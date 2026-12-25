@@ -205,6 +205,37 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       } finally binding.terminate(1.second).awaitResult(5.seconds)
     }
 
+    // RFC 7540, section 3.2.1: the settings of the upgrade request apply from the start, the 101 response acknowledges
+    // them. RFC 7541, section 4.2: a reduced table size has to be signalled at the start of the next header block.
+    for ((size, sizeUpdate) <- Seq(0 -> ByteString(0x20), 1024 -> ByteString(0x3F, 0xE1, 0x07))) {
+      s"apply SETTINGS_HEADER_TABLE_SIZE = $size from HTTP2-Settings to the first header block" in {
+        val outgoing = TestPublisher.probe[ByteString]()
+        val network = new Http2FrameHpackSupport {
+          override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+          override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+        }
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          // the decoder of the client already uses the size that it announced, and insists on the size update
+          network.decoder.setMaxHeaderTableSize(size)
+          val request = Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+            s"HTTP2-Settings: ${encode(Seq(SETTINGS_HEADER_TABLE_SIZE -> size))}", "", "").mkString("\r\n")
+          network.sendBytes(ByteString(request))
+          expectSwitchingProtocols(network)
+          network.expectSETTINGS()
+
+          val block = network.expectHeaderBlock(1, endStream = true)
+          block.take(sizeUpdate.length) shouldBe sizeUpdate
+          network.decodeHeaders(block) should contain(":status" -> "418")
+          network.decoder.endHeaderBlock() shouldBe false
+          network.decoder.getMaxHeaderTableSize shouldBe size
+        } finally network.plainDataProbe.cancel()
+      }
+    }
+
     "upgrade a POST request with Content-Length: 0" in {
       val receivedRequest = Promise[HttpRequest]()
       val applicationResponse = Promise[HttpResponse]()

@@ -224,7 +224,8 @@ private[http] object Http2Blueprint {
         Some((settings, masterHttpHeaderParser)))) atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings.maxHeaderListSize,
-        settings.http2Settings.hpackPolicyOptions, acceptUnregisteredRequestMethods = true)
+        settings.http2Settings.hpackPolicyOptions, acceptUnregisteredRequestMethods = true,
+        initialRemoteSettings = initialDemuxerSettings)
 
     val http2Settings = settings.http2Settings
     val frameTypesForThrottle = getFrameTypesForThrottle(http2Settings.frameTypeThrottleFrameTypes)
@@ -475,10 +476,10 @@ private[http] object Http2Blueprint {
       parserSettings: ParserSettings,
       maxHeaderListSize: Int,
       policy: Option[HpackPolicyOptions],
-      acceptUnregisteredRequestMethods: Boolean =
-        false): BidiFlow[FrameEvent, FrameEvent, FrameEvent, FrameEvent, NotUsed] =
+      acceptUnregisteredRequestMethods: Boolean = false,
+      initialRemoteSettings: Seq[Setting] = Nil): BidiFlow[FrameEvent, FrameEvent, FrameEvent, FrameEvent, NotUsed] =
     BidiFlow.fromFlows(
-      Flow[FrameEvent].via(HeaderCompression.withPolicy(policy)),
+      Flow[FrameEvent].via(HeaderCompression.withPolicy(policy, initialRemoteSettings)),
       Flow[FrameEvent].via(new HeaderDecompression(masterHttpHeaderParser, parserSettings, maxHeaderListSize,
         acceptUnregisteredRequestMethods)))
 

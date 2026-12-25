@@ -221,5 +221,25 @@ class HeaderCompressionSpec extends PekkoSpec {
       result(1) shouldEqual DataFrame(1, endStream = true, ByteString.empty)
       hex(result.last) shouldEqual "3fe1073fe10f82"
     }
+
+    "start the first header block with the table size of the initial settings of the peer" in {
+      def compressWith(initial: Seq[Setting], events: FrameEvent*): Seq[String] =
+        Await.result(
+          Source(events.toList).via(HeaderCompression.withPolicy(None, initial)).runWith(Sink.seq),
+          3.seconds.dilated).collect { case frame: HeadersFrame => hex(frame) }
+      def tableSize(size: Int) = Setting(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, size)
+      val values = Seq("k" -> "x")
+
+      // once, and nothing is added to a table without room: the field stays a literal without indexing
+      compressWith(Seq(tableSize(0)), headers(1, values), headers(3, values)) shouldEqual
+      Seq("2000016b0178", "00016b0178")
+      compressWith(Seq(tableSize(1024)), headers(1, values), headers(3, values)) shouldEqual
+      Seq("3fe10740016b0178", "be")
+      // other settings and the default size need no update
+      compressWith(Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)), headers()) shouldEqual Seq("82")
+      compressWith(Seq(tableSize(4096)), headers()) shouldEqual Seq("82")
+      // a later acknowledged SETTINGS frame still applies
+      compressWith(Seq(tableSize(0)), headers(), setting(1024), headers(3)) shouldEqual Seq("2082", "3fe10782")
+    }
   }
 }
