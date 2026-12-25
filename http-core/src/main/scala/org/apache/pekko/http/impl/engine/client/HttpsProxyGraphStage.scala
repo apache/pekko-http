@@ -22,7 +22,7 @@ import pekko.http.impl.engine.parsing.{ HttpHeaderParser, HttpResponseParser, Pa
 import pekko.http.impl.util.ByteStringRendering
 import pekko.http.impl.util.Rendering.CrLf
 import pekko.http.scaladsl.model.headers.{ HttpCredentials, `Proxy-Authorization` }
-import pekko.http.scaladsl.model.{ HttpMethods, StatusCodes, Uri }
+import pekko.http.scaladsl.model.{ HttpMethods, HttpProtocol, HttpProtocols, StatusCode, StatusCodes, Uri }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.stage._
@@ -104,9 +104,17 @@ private final class HttpsProxyGraphStage(
         val p = new HttpResponseParser(settings.parserSettings, HttpHeaderParser(settings.parserSettings, log)) {
           override def handleInformationalResponses = false
 
+          // RFC 9110 section 15.2: a client has to be able to parse 1xx responses that come before the final
+          // response, even if it does not expect one. Ignore the interim responses and their fields, and wait for
+          // the final response to CONNECT. A 101 is not interim, the stage reports it as a rejection.
+          override protected def ignoreBodylessInformationalResponse(status: StatusCode, protocol: HttpProtocol)
+              : Boolean =
+            status != StatusCodes.SwitchingProtocols && protocol == HttpProtocols.`HTTP/1.1`
+
           override protected def parseMessage(input: ByteString, offset: Int): StateResult = {
-            // hacky, we want in the first branch *all fragments* of the first response
-            if (offset == 0) {
+            // parse until the final response is complete, in however many fragments it and the interim responses
+            // before it arrive
+            if (hasPendingResponse) {
               super.parseMessage(input, offset)
             } else {
               if (input.size > offset) {

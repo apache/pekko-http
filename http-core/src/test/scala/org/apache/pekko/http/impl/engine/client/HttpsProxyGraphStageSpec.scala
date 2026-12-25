@@ -202,6 +202,113 @@ class HttpsProxyGraphStageSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    // https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2
+    for ((name, interim) <- Seq(
+        "100 Continue" -> "HTTP/1.1 100 Continue\r\n\r\n",
+        "103 Early Hints" -> "HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n",
+        "several interim responses" ->
+        "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n")) {
+      s"skip $name before the final response for CONNECT message" in new Context {
+        testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+          source.sendNext(ByteString("anything"))
+          sink.request(100)
+
+          flowInProbe.request(100)
+
+          flowInProbe.expectNext()
+          flowOutProbe.sendNext(ByteString(interim))
+          // the tunnel is not established by an interim response
+          flowInProbe.expectNoMessage(100.millis)
+          flowOutProbe.sendNext(ByteString("HTTP/1.1 200 Connection established\r\n\r\nsomething"))
+
+          sink.expectNext(ByteString("something"))
+          flowInProbe.expectNext(ByteString("anything"))
+
+          source.sendComplete()
+          flowOutProbe.sendComplete()
+          sink.expectComplete()
+        }
+      }
+
+      s"skip $name arriving together with the final response for CONNECT message" in new Context {
+        testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+          source.sendNext(ByteString("anything"))
+          sink.request(100)
+
+          flowInProbe.request(100)
+
+          flowInProbe.expectNext()
+          flowOutProbe.sendNext(ByteString(interim + "HTTP/1.1 200 Connection established\r\n\r\nsomething"))
+
+          sink.expectNext(ByteString("something"))
+          flowInProbe.expectNext(ByteString("anything"))
+
+          source.sendComplete()
+          flowOutProbe.sendComplete()
+          sink.expectComplete()
+        }
+      }
+
+      s"report the final status code if the proxy rejects CONNECT after $name" in new Context {
+        testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+          source.sendNext(ByteString("anything"))
+          sink.request(100)
+
+          flowInProbe.request(100)
+
+          flowOutProbe.sendNext(ByteString(interim))
+          flowOutProbe.sendNext(ByteString("HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n"))
+
+          sink.expectError() match {
+            case e: ProxyConnectionFailedException =>
+              e.getMessage should include("407 Proxy Authentication Required")
+            case e =>
+              fail(s"should be ProxyConnectionFailedException, caught ${e.getClass.getName} instead")
+          }
+        }
+      }
+    }
+
+    "skip a fragmented interim response before a fragmented final response for CONNECT message" in new Context {
+      testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+        source.sendNext(ByteString("anything"))
+        sink.request(100)
+
+        flowInProbe.request(100)
+
+        flowInProbe.expectNext()
+        flowOutProbe.sendNext(ByteString("HTTP/1.1 103 Early"))
+        flowOutProbe.sendNext(ByteString(" Hints\r\nLink: </x>; rel=preload\r\n\r"))
+        flowOutProbe.sendNext(ByteString("\nHTTP/1.1 200"))
+        flowOutProbe.sendNext(ByteString(" Connection established\r\n\r\n"))
+
+        flowInProbe.expectNext(ByteString("anything"))
+        flowOutProbe.sendNext(ByteString("something"))
+        sink.expectNext(ByteString("something"))
+
+        source.sendComplete()
+        flowOutProbe.sendComplete()
+        sink.expectComplete()
+      }
+    }
+
+    "fail if the proxy answers CONNECT message with 101 Switching Protocols" in new Context {
+      testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+        source.sendNext(ByteString("anything"))
+        sink.request(100)
+
+        flowInProbe.request(100)
+
+        flowOutProbe.sendNext(ByteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: foo\r\n\r\n"))
+
+        sink.expectError() match {
+          case e: ProxyConnectionFailedException => e.getMessage should include("101 Switching Protocols")
+          case e                                 =>
+            fail(s"should be ProxyConnectionFailedException, caught ${e.getClass.getName} instead")
+        }
+      }
+    }
+
     "report the rendered IPv6 authority if the proxy rejects CONNECT" in new Context {
       override val targetHostName = "2001:db8::1"
 
