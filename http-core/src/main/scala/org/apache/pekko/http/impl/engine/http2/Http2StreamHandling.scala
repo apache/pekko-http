@@ -1802,14 +1802,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           val reported = dispatchClientUploadFailure(streamId, ex, waiting.correlationAttributes)
           if (reported) cancelStream()
           reported
-        case receiving: Open
-            if isClientResultAware && (receiving.outStream eq this) && !receiving.buffer.isDone =>
+        case receiving: Open if (receiving.outStream eq this) && !receiving.buffer.isDone =>
           cancelStream()
           val buffer = receiving.buffer
-          // Final headers already created the request's result. Only its unfinished entity can fail.
-          if (!buffer.receivedEndStream) buffer.failFromLocalUpload(ex)
+          // The RST_STREAM also ends the incoming side of the stream, so whoever reads its entity has to be told.
+          // A server fails the request entity even if the request has been received completely: its response is the
+          // outcome of the exchange, and that has failed. The request data that is still buffered is released, as
+          // on the other paths where a server ends a stream early (see `retireRequestStream`).
+          if (isServer || !buffer.receivedEndStream) buffer.failFromLocalUpload(ex)
           else {
-            // An already parsed or still queued response may expose this complete entity.
+            // A complete response is an outcome that does not depend on the rest of the request (RFC 9113, section
+            // 8.1), so the application can still read a response that has already been received completely.
             updateState(streamId, _ => DrainingCompletedClientResponse(buffer), "handleOutgoingFailed")
             return
           }
