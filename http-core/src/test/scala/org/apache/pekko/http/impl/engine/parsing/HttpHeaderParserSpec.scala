@@ -358,6 +358,14 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
           "Illegal character '\\u007f' in header value")
     }
 
+    "reject DEL at either end of a header value that has surrounding whitespace" in new TestSetup() {
+      // Trimming removes the whitespace around a value, it must not remove a DEL there. The lines with a tab are
+      // assembled in a StringBuilder, the others are read directly from the input.
+      for (value <- Seq("  \u007fa  ", "  a\u007f  ", "  \u007f  ", " \t\u007fa \t", " \ta\u007f\t "))
+        (the[ParsingException] thrownBy parseLine(s"X-A:$value${newLine}x") should have).message(
+          "Illegal character '\\u007f' in header value")
+    }
+
     "accept the visible characters next to DEL in a header value" in new TestSetup() {
       parseLine(s"X-A: a~b${newLine}x")._2 shouldEqual RawHeader("X-A", "a~b")
     }
