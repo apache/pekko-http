@@ -67,6 +67,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
   the stream counted towards the server's limit of concurrent streams until the connection closed.
 
+* An HTTP/2 `HEADERS` frame that opens a stream which the peer cannot open now fails the connection with a `GOAWAY`
+  frame of type `PROTOCOL_ERROR`, as [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)
+  requires for an unexpected stream identifier. Before, the server handled a request on an even-numbered stream, and
+  the client emitted a response for a stream that it had not opened
+  ([#2231](https://github.com/apache/pekko-http/issues/2231)).
+
 * The HTTP/2 server now closes a connection gracefully when the client sends a `GOAWAY` frame: it sends its own
   `GOAWAY`, refuses streams that the client opens afterwards, and closes the connection once the requests in flight
   have completed. Before, the frame was ignored and new streams were still served. See the

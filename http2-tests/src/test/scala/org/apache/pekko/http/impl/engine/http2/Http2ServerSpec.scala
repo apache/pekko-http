@@ -3991,14 +3991,33 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         })
       "reject incoming frames on already half-closed substream" in pending
 
-      "reject even-numbered client-initiated substreams" in pending /* new SimpleRequestResponseRoundtripSetup {
-        network.sendHEADERS(2, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
-        network.expectGOAWAY()
-        // after GOAWAY we expect graceful completion after x amount of time
-        // TODO: completion logic, wait?!
-        expectGracefulCompletion()
-      }
-       */
+      "reject even-numbered client-initiated substreams with connection-level PROTOCOL_ERROR (5.1.1)"
+        .inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
+          user.requestIn.request(1)
+          network.sendHEADERS(2, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          val (_, errorCode) = network.expectGOAWAY(0) // the stream was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+          // the request is not handed to the application: the connection fails without delivering it
+          user.requestIn.expectError()
+        })
+      "reject an even-numbered substream that follows a client-initiated one (5.1.1)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          network.sendHEADERS(1, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          user.expectRequest()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+
+          network.sendHEADERS(2, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/even")))
+          val (_, errorCode) = network.expectGOAWAY(1) // stream 2 was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
 
       "reject all other frames while waiting for CONTINUATION frames" in pending
 
