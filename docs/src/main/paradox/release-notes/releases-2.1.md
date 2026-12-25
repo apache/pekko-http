@@ -79,6 +79,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 client documentation](../client-side/http2.md#peer-initiated-connection-retirement)
   ([PR1445](https://github.com/apache/pekko-http/pull/1445)).
 
+* An HTTP/2 frame of an unknown type that arrives between the frames of a field block (after a `HEADERS`,
+  `PUSH_PROMISE` or `CONTINUATION` frame without `END_HEADERS`) now fails the connection with a `GOAWAY` frame of type
+  `PROTOCOL_ERROR`, as [RFC 9113 §5.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.5) requires. Before, the
+  frame was ignored there, as it still is everywhere else
+  ([#2330](https://github.com/apache/pekko-http/issues/2330)).
+
 * The HTTP/1 client now reads the content of a non-2xx response to a `CONNECT` request as its `Content-Length` or
   `Transfer-Encoding` says, and delivers it as the entity of that response. Before, every response to `CONNECT` was
   taken to end after its header section. A 2xx response still does

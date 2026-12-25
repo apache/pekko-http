@@ -200,6 +200,8 @@ private[http2] class Http2FrameParsing(
   def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
     new ParsingLogic {
       private var expectInitialSettings = requireInitialSettings
+      // whether the last frame was a HEADERS, PUSH_PROMISE or CONTINUATION frame without the END_HEADERS flag
+      private var inFieldBlock = false
 
       startWith {
         if (shouldReadPreface) ReadPreface
@@ -243,10 +245,18 @@ private[http2] class Http2FrameParsing(
                   throw new Http2Compliance.IllegalHttp2FrameSize(length, "is too small for the fields of this frame")
               }
             case OptionVal.None =>
+              // RFC 9113, section 5.5: frames of an unknown type are ignored, but in the middle of a field block they
+              // are a connection error of type PROTOCOL_ERROR. They are dropped here, so `HeaderDecompression`, which
+              // rejects any other frame in that place, never sees them.
+              if (inFieldBlock)
+                throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR,
+                  s"Received frame of unknown type ${tpe & 0xFF} in the middle of a field block")
               log.debug("Ignoring unknown frame type {}", tpe)
               None
           }
-          // Clear only after the entire frame was parsed: incomplete payloads retry this step.
+          // Update only after the entire frame was parsed: incomplete payloads retry this step.
+          if (tpe == FrameType.HEADERS.id || tpe == FrameType.PUSH_PROMISE.id || tpe == FrameType.CONTINUATION.id)
+            inFieldBlock = !Flags.END_HEADERS.isSet(flags)
           expectInitialSettings = false
           ParseResult(maybeframe, ReadFrame, acceptUpstreamFinish = true)
         }

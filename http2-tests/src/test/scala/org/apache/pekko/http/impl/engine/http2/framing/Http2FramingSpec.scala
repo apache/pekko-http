@@ -545,6 +545,47 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
       Http2Protocol.FrameType.byId(0xA).isEmpty shouldBe true
       Http2Protocol.FrameType.byId(0xFF).isEmpty shouldBe true
     }
+    "frames of an unknown type" should {
+      // an extension frame of type 0xf0 with a payload of 3 octets
+      def unknownFrame(streamId: Int): ByteString =
+        ByteString(0, 0, 3, 0xF0, 0, 0, 0, 0, streamId) ++ ByteString("abc")
+      def headers(endHeaders: Boolean): HeadersFrame =
+        HeadersFrame(1, endStream = true, endHeaders, ByteString("ab"), None)
+      def continuation(endHeaders: Boolean): ContinuationFrame = ContinuationFrame(1, endHeaders, ByteString("cd"))
+      val ping = PingFrame(ack = false, ByteString("abcdefgh"))
+      def render(frame: FrameEvent): ByteString = FrameRenderer.render(frame)
+
+      // RFC 9113, sections 4.1 and 5.5: frames of an unknown type are ignored and discarded
+      "be ignored outside of a field block" in {
+        parseToEvents(Seq(
+          unknownFrame(0) ++ render(headers(endHeaders = true)) ++ unknownFrame(1) ++ render(ping))) shouldBe
+        Seq(headers(endHeaders = true), ping)
+      }
+      "be ignored after a field block was completed by a CONTINUATION frame" in {
+        parseToEvents(Seq(
+          render(headers(endHeaders = false)) ++ render(continuation(endHeaders = true)) ++ unknownFrame(1) ++
+          render(ping))) shouldBe Seq(headers(endHeaders = false), continuation(endHeaders = true), ping)
+      }
+
+      // RFC 9113, section 5.5: extension frames in the middle of a field block are a connection error of type
+      // PROTOCOL_ERROR
+      Seq(
+        ("after a HEADERS frame without END_HEADERS", render(headers(endHeaders = false)), 1),
+        ("on another stream than the field block", render(headers(endHeaders = false)), 3),
+        ("on stream 0", render(headers(endHeaders = false)), 0),
+        ("between CONTINUATION frames",
+          render(headers(endHeaders = false)) ++ render(continuation(endHeaders = false)), 1),
+        ("after a PUSH_PROMISE frame without END_HEADERS",
+          render(PushPromiseFrame(1, endHeaders = false, 2, ByteString("ab"))), 1)).foreach {
+        case (name, fieldBlockStart, streamId) =>
+          s"be rejected in the middle of a field block: $name" in {
+            val failure = parseFailure(
+              fieldBlockStart ++ unknownFrame(streamId) ++ render(continuation(endHeaders = true)))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
+    }
     "PRIORITY_FRAME" in {
       b"""xxxxxxxx
           xxxxxxxx
