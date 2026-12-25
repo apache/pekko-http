@@ -216,6 +216,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
   The boundary value remains case-sensitive.
 
+* The WebSocket client now rejects an upgrade response that has more than one `Sec-WebSocket-Protocol` field, or a
+  field that lists more than one subprotocol, with an `InvalidUpgradeResponse`. Before, the first subprotocol of the
+  first field was taken and the rest was ignored. See
+  [RFC 6455 §4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1) and
+  @ref[Client-Side WebSocket Support](../client-side/websocket-support.md#opening-handshake-headers)
+  ([#2325](https://github.com/apache/pekko-http/issues/2325)).
+
 * Unmarshalling a strict multipart entity that ends inside a part now always fails with
   `ParsingException: Unexpected end of multipart entity`, as a streamed entity does. Before, it failed with an
   `IllegalStateException` if the rest of the entity was longer than a boundary line
