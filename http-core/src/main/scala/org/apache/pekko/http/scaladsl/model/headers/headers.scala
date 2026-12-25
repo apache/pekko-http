@@ -690,8 +690,11 @@ final case class ETag(etag: EntityTag) extends jm.headers.ETag with ResponseHead
 // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
 object Expect extends ModeledCompanion[Expect] {
   val `100-continue` = new Expect() {}
+
+  /** INTERNAL API: `100-continue` under a name that Java code can refer to. */
+  @InternalApi private[http] def continue100: Expect = `100-continue`
 }
-sealed abstract case class Expect private () extends RequestHeader {
+sealed abstract case class Expect private () extends jm.headers.Expect with RequestHeader {
   final def renderValue[R <: Rendering](r: R): r.type = r ~~ "100-continue"
   protected def companion = Expect
 }
@@ -755,13 +758,26 @@ object `If-Range` extends ModeledCompanion[`If-Range`] {
   def apply(tag: EntityTag): `If-Range` = apply(Left(tag))
   def apply(timestamp: DateTime): `If-Range` = apply(Right(timestamp))
 }
-final case class `If-Range`(entityTagOrDateTime: Either[EntityTag, DateTime]) extends RequestHeader {
+final case class `If-Range`(entityTagOrDateTime: Either[EntityTag, DateTime]) extends jm.headers.IfRange
+    with RequestHeader {
   def renderValue[R <: Rendering](r: R): r.type =
     entityTagOrDateTime match {
       case Left(tag)       => r ~~ tag
       case Right(dateTime) => dateTime.renderRfc1123DateTimeString(r)
     }
   protected def companion = `If-Range`
+
+  /** Java API */
+  def getEntityTag: util.Optional[jm.headers.EntityTag] = entityTagOrDateTime match {
+    case Left(tag) => util.Optional.of(tag)
+    case _         => util.Optional.empty()
+  }
+
+  /** Java API */
+  def getDateTime: util.Optional[jm.DateTime] = entityTagOrDateTime match {
+    case Right(dateTime) => util.Optional.of(dateTime)
+    case _               => util.Optional.empty()
+  }
 }
 
 // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4
@@ -1223,13 +1239,16 @@ object Upgrade extends ModeledCompanion[Upgrade] {
   implicit val protocolsRenderer: Renderer[immutable.Iterable[UpgradeProtocol]] =
     Renderer.defaultSeqRenderer[UpgradeProtocol]
 }
-final case class Upgrade(protocols: Seq[UpgradeProtocol]) extends RequestResponseHeader {
+final case class Upgrade(protocols: Seq[UpgradeProtocol]) extends jm.headers.Upgrade with RequestResponseHeader {
   import Upgrade.protocolsRenderer
   protected[http] def renderValue[R <: Rendering](r: R): r.type = r ~~ protocols
 
   protected def companion = Upgrade
 
   def hasWebSocket: Boolean = protocols.exists(_.name.equalsIgnoreCase("websocket"))
+
+  /** Java API */
+  def getProtocols: Iterable[jm.headers.UpgradeProtocol] = protocols.asJava
 }
 
 // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.5
