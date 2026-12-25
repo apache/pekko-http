@@ -45,8 +45,22 @@ class BodyPartParserSpec extends AnyWordSpec with Matchers {
       }
 
       s"skip boundaries that no line end follows ($layout)" in {
-        undefined.defineOnce(bytes("XYZABC XYZABC\rXYZABC-- XYZAB XYZABC\r\n")) shouldEqual crlf
-        undefined.defineOnce(bytes("XYZABC XYZABC\rXYZABC-- XYZAB XYZABC\n")) shouldEqual lf
+        // other bytes than a line end after the boundary, a closing delimiter, and a boundary that is only a prefix
+        val skipped = "--XYZABCD\n--XYZABC x\n--XYZABC\r \n--XYZABC--\n--XYZAB\n"
+        undefined.defineOnce(bytes(skipped + "--XYZABC\r\n")) shouldEqual crlf
+        undefined.defineOnce(bytes(skipped + "--XYZABC\n")) shouldEqual lf
+      }
+
+      s"skip boundaries that do not start a line ($layout)" in {
+        // the boundary without the dashes, and after other text in the line
+        undefined.defineOnce(bytes("XYZABC\nnote --XYZABC\n--XYZABC\r\n")) shouldEqual crlf
+        undefined.defineOnce(bytes("XYZABC\r\nnote --XYZABC\r\n--XYZABC\n")) shouldEqual lf
+        undefined.defineOnce(bytes("XYZABC\r\nnote --XYZABC\r\n")) shouldEqual undefined
+      }
+
+      s"only go by a boundary at the start of the input if the entity starts there ($layout)" in {
+        undefined.defineOnce(bytes("--XYZABC\nAge: 12"), entityStart = false) shouldEqual undefined
+        undefined.defineOnce(bytes("--XYZABC\n--XYZABC\r\n"), entityStart = false) shouldEqual crlf
       }
 
       s"stay undefined while the line end is not known ($layout)" in {

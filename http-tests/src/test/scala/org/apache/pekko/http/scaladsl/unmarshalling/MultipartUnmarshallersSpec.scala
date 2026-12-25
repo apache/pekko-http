@@ -280,6 +280,28 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           Multipart.General.BodyPart.Strict(HttpEntity(`application/octet-stream`,
             ByteString("second part, explicitly typed"))))
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"a preamble that contains the boundary in lines with another line end ($entityName)" in {
+          // RFC 2046, section 5.1.1: the preamble is to be ignored, the first boundary line tells the line end in use
+          val otherLineFeed = if (lineFeed == "\n") "\r\n" else "\n"
+          for (preambleLine <- Seq("the boundary is XYZABC", "the boundary line is --XYZABC")) {
+            val bytes = ByteString(
+              preambleLine + otherLineFeed +
+              """more preamble
+                |--XYZABC
+                |Age: 12
+                |
+                |first
+                |--XYZABC--""".stripMarginWithNewline(lineFeed))
+            withClue(s"preamble line '$preambleLine': ") {
+              Unmarshal(buildEntity(`multipart/mixed`.withBoundary("XYZABC"), bytes)).to[Multipart.General] should
+              haveParts(
+                Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"),
+                  List(Age(12))))
+            }
+          }
+        }
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed`.withBoundary("simple boundary"),
