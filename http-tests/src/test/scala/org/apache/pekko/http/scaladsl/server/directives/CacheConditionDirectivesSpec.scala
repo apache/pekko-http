@@ -841,6 +841,29 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore an If-Unmodified-Since or If-Modified-Since value of `0`, which is not an HTTP-date" in {
+      // RFC 9110 sections 13.1.3 and 13.1.4: such a field is ignored. Use the header as the parser models it.
+      def parsed(name: String): HttpHeader = HttpHeader.parse(name, "0") match {
+        case HttpHeader.ParsingResult.Ok(header, _) => header
+        case other                                  => fail(s"Unexpected parsing result $other")
+      }
+      for (request <- Seq(Get(), Put())) {
+        request ~> addHeader(parsed("If-Unmodified-Since")) ~> taggedAndTimestamped ~> check {
+          status shouldEqual OK
+        }
+        request ~> addHeader(parsed("If-Unmodified-Since")) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+        }
+        request ~> addHeader(parsed("If-Modified-Since")) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+        }
+      }
+      // a valid date before the modification date still fails the precondition
+      Put() ~> `If-Unmodified-Since`(DateTime.MinValue) ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
     "ignore If-Unmodified-Since if If-Match is defined" in {
       Put() ~> `If-Match`(tag) ~> `If-Unmodified-Since`(timestamp - 1000) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
