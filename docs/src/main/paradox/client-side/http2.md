@@ -309,15 +309,38 @@ safely sent again, including whether its entity can be replayed. The result-awar
 support a custom HTTP telemetry implementation; constructing either flow throws `UnsupportedOperationException`
 if a custom implementation is loaded. The existing methods and their telemetry support are unchanged.
 
+## Per-request results on a managed connection
+
+Use `managedPersistentHttp2WithResult()` for TLS or `managedPersistentHttp2WithPriorKnowledgeAndResult()`
+for cleartext HTTP/2 to keep the same Scala or Java result and context types on a managed connection.
+A peer reset before final response headers affects only the matching request; it does not trigger
+reconnection or replay. Genuine responses and their entities keep the same contract as on a direct
+connection.
+
+If the connection ends, requests already assigned to it that still await their final headers receive a
+failure result. The client does not replay those requests. A response already delivered to the caller is
+not replaced with a second result. A waiting request keeps the same configured connection attempt budget
+and retry backoff until it is first dispatched, including when a connection opens and closes before dispatch.
+On exhaustion, the managed flow emits that request's failure result with its original context before failing.
+Later requests can use a replacement connection while the managed flow remains open.
+
+The same applies when the server retires the connection with a graceful `GOAWAY`, or when the connection reaches its
+maximum age. Responses that still arrive are delivered as results. Any other request assigned to that connection,
+including one that the server excluded with its `Last-Stream-ID`, receives a failure result when no further response can
+arrive on it. See @ref[Peer-initiated connection retirement](#peer-initiated-connection-retirement).
+
+As on a direct connection, these result-aware methods do not support a custom HTTP telemetry
+implementation. The existing managed methods keep their current outcomes and telemetry support.
+
 ## Streams reset by the server before a response
 
 A server can reset a single stream before it sends the final response headers, for example with `REFUSED_STREAM`
 when it has reached its limit of concurrent streams. Only that request fails: the connection stays open and other
 requests on it are not affected.
 
-`http2()`, `http2WithPriorKnowledge()` and the managed persistent variants can only emit responses, so the client
-completes the request with a response it generates itself. The response carries the request's
-`RequestResponseAssociation` attributes and its status is
+`http2()`, `http2WithPriorKnowledge()`, `managedPersistentHttp2()` and `managedPersistentHttp2WithPriorKnowledge()` can
+only emit responses, so the client completes the request with a response it generates itself. The response carries the
+request's `RequestResponseAssociation` attributes and its status is
 
 * `503 Service Unavailable` if the server reset the stream with `REFUSED_STREAM`. The server has not processed the
   request, so it is safe to send it again.
