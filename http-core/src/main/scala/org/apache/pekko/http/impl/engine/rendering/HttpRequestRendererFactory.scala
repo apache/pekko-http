@@ -65,8 +65,15 @@ private[http] class HttpRequestRendererFactory(
 
     def render(h: HttpHeader) = r ~~ h
 
+    // RFC 9112 section 6.2 forbids Content-Length in a message with Transfer-Encoding, and section 6.1 needs chunked
+    // as the final transfer coding of a request. So a transfer coding that the application adds to an entity with a
+    // known length takes the place of the length, and the body is framed by chunks. HTTP/1.0 requests, which have
+    // no transfer codings, and methods that have no request content are not changed here.
+    def transferCodingReplacesLength = protocol == HttpProtocols.`HTTP/1.1` && method.isEntityAccepted
+
+    // returns whether a `Transfer-Encoding` header of the application was rendered
     @tailrec def renderHeaders(remaining: List[HttpHeader], hostHeaderSeen: Boolean = false,
-        userAgentSeen: Boolean = false, transferEncodingSeen: Boolean = false): Unit =
+        userAgentSeen: Boolean = false, transferEncodingSeen: Boolean = false): Boolean =
       remaining match {
         case head :: tail => head match {
             case x: `Content-Length` =>
@@ -86,7 +93,9 @@ private[http] class HttpRequestRendererFactory(
                   renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
                 case Some(te) =>
                   // if the user applied some custom transfer-encoding we need to keep the header
-                  render(if (entity.isChunked && !entity.isKnownEmpty) te.withChunked else te)
+                  render(
+                    if ((entity.isChunked && !entity.isKnownEmpty) || transferCodingReplacesLength) te.withChunked
+                    else te)
                   renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen = true)
               }
 
@@ -130,12 +139,16 @@ private[http] class HttpRequestRendererFactory(
           if (!userAgentSeen && userAgentHeader.isDefined) r ~~ userAgentHeader.get
           if (entity.isChunked && !entity.isKnownEmpty && !transferEncodingSeen)
             r ~~ `Transfer-Encoding` ~~ ChunkedBytes ~~ CrLf
+          transferEncodingSeen
       }
 
     def renderContentLength(contentLength: Long) =
       if (method.isEntityAccepted && (contentLength > 0 || method.requestEntityAcceptance == Expected))
         r ~~ `Content-Length` ~~ contentLength ~~ CrLf
       else r
+
+    def chunked(data: Source[ByteString, Any]): Source[ByteString, Any] =
+      HttpEntity.Chunked.fromData(entity.contentType, data).chunks.via(ChunkTransformer.flow)
 
     def renderStreamed(body: Source[ByteString, Any]): RequestRenderingOutput = {
       val headerPart = Source.single(r.get)
@@ -149,8 +162,21 @@ private[http] class HttpRequestRendererFactory(
       RequestRenderingOutput.Streamed(stream)
     }
 
-    def completeRequestRendering(): RequestRenderingOutput =
+    def completeRequestRendering(chunkedReplacesLength: Boolean): RequestRenderingOutput =
       entity match {
+        case x if chunkedReplacesLength && x.isKnownEmpty =>
+          // an empty body is the last chunk alone
+          r ~~ CrLf ~~ defaultLastChunkBytes
+          RequestRenderingOutput.Strict(r.get)
+
+        case HttpEntity.Strict(_, data) if chunkedReplacesLength =>
+          r ~~ CrLf
+          renderStreamed(chunked(Source.single(data)))
+
+        case HttpEntity.Default(_, contentLength, data) if chunkedReplacesLength =>
+          r ~~ CrLf
+          renderStreamed(chunked(data.via(CheckContentLengthTransformer.flow(contentLength))))
+
         case x if x.isKnownEmpty =>
           renderContentLength(0) ~~ CrLf
           RequestRenderingOutput.Strict(r.get)
@@ -170,9 +196,9 @@ private[http] class HttpRequestRendererFactory(
       }
 
     renderRequestLine()
-    renderHeaders(headers.toList)
+    val transferCoded = renderHeaders(headers.toList)
     renderEntityContentType(r, entity)
-    completeRequestRendering()
+    completeRequestRendering(chunkedReplacesLength = transferCoded && transferCodingReplacesLength)
   }
 
   def renderStrict(ctx: RequestRenderingContext): ByteString =

@@ -185,17 +185,67 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
         }
       }
 
-      "PUT request with a custom Transfer-Encoding header" in new TestSetup() {
+      "PUT request with a custom Transfer-Encoding header (chunked instead of Content-Length)" in new TestSetup() {
         HttpRequest(PUT, "/abc/xyz", List(`Transfer-Encoding`(TransferEncodings.Extension("fancy"))))
           .withEntity("The content please!") should renderTo {
           """PUT /abc/xyz HTTP/1.1
-              |Transfer-Encoding: fancy
+              |Transfer-Encoding: fancy, chunked
               |Host: test.com:8080
               |User-Agent: pekko-http/1.0.0
               |Content-Type: text/plain; charset=UTF-8
-              |Content-Length: 19
               |
-              |The content please!"""
+              |13
+              |The content please!
+              |0
+              |
+              |"""
+        }
+      }
+
+      "PUT request with a custom Transfer-Encoding header and a Default entity" in new TestSetup() {
+        HttpRequest(PUT, "/abc/xyz", List(`Transfer-Encoding`(TransferEncodings.gzip)),
+          HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 19,
+            source(ByteString("The content"), ByteString(" please!")))) should renderTo {
+          """PUT /abc/xyz HTTP/1.1
+              |Transfer-Encoding: gzip, chunked
+              |Host: test.com:8080
+              |User-Agent: pekko-http/1.0.0
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |b
+              |The content
+              |8
+              | please!
+              |0
+              |
+              |"""
+        }
+      }
+
+      "POST request with a custom Transfer-Encoding header and no body" in new TestSetup() {
+        HttpRequest(POST, "/abc/xyz", List(`Transfer-Encoding`(TransferEncodings.Extension("fancy")))) should
+        renderTo {
+          """POST /abc/xyz HTTP/1.1
+              |Transfer-Encoding: fancy, chunked
+              |Host: test.com:8080
+              |User-Agent: pekko-http/1.0.0
+              |
+              |0
+              |
+              |"""
+        }
+      }
+
+      "HEAD request with a custom Transfer-Encoding header (no request content, so no chunked body)" in
+      new TestSetup() {
+        HttpRequest(HEAD, "/abc/xyz", List(`Transfer-Encoding`(TransferEncodings.Extension("fancy")))) should
+        renderTo {
+          """HEAD /abc/xyz HTTP/1.1
+              |Transfer-Encoding: fancy
+              |Host: test.com:8080
+              |User-Agent: pekko-http/1.0.0
+              |
+              |"""
         }
       }
 

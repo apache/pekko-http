@@ -592,18 +592,21 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
         }
       }
 
-      "status 200 and a custom Transfer-Encoding header" in new TestSetup() {
+      "status 200 and a custom Transfer-Encoding header (chunked instead of Content-Length)" in new TestSetup() {
         HttpResponse(
           headers = List(`Transfer-Encoding`(TransferEncodings.Extension("fancy"))),
           entity = "All good") should renderTo {
           """HTTP/1.1 200 OK
-              |Transfer-Encoding: fancy
+              |Transfer-Encoding: fancy, chunked
               |Server: pekko-http/1.0.0
               |Date: Thu, 25 Aug 2011 09:10:29 GMT
               |Content-Type: text/plain; charset=UTF-8
-              |Content-Length: 8
               |
-              |All good"""
+              |8
+              |All good
+              |0
+              |
+              |"""
         }
       }
 
@@ -631,6 +634,138 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             |
             |hello""", close = true)
       }
+
+      "status 200, a custom Transfer-Encoding header and no content" in new TestSetup() {
+        HttpResponse(headers = List(`Transfer-Encoding`(TransferEncodings.Extension("fancy")))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Transfer-Encoding: fancy, chunked
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |
+              |0
+              |
+              |"""
+        }
+      }
+
+      "a custom Transfer-Encoding header to a HEAD request (no Content-Length next to it)" in new TestSetup() {
+        ResponseRenderingContext(
+          requestMethod = HttpMethods.HEAD,
+          response = HttpResponse(
+            headers = List(`Transfer-Encoding`(TransferEncodings.Extension("fancy"))),
+            entity = "All good")) should renderTo(
+          """HTTP/1.1 200 OK
+              |Transfer-Encoding: fancy, chunked
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |""", close = false)
+      }
+
+      "a custom Transfer-Encoding header on a 304, which ends with its header section" in new TestSetup() {
+        val transferCoding = `Transfer-Encoding`(TransferEncodings.gzip)
+        HttpResponse(StatusCodes.NotModified, List(transferCoding)) should renderTo {
+          """HTTP/1.1 304 Not Modified
+              |Transfer-Encoding: gzip
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |
+              |"""
+        }
+
+        // a custom method can allow Content-Length for every status code
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotModified, List(transferCoding)),
+          requestMethod = HttpMethod.custom("BOLT")) should renderTo(
+          """HTTP/1.1 304 Not Modified
+              |Transfer-Encoding: gzip
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |
+              |""", close = false)
+      }
+
+      "a custom Transfer-Encoding header to a custom method that allows no Content-Length" in new TestSetup() {
+        val unsized = HttpMethod.custom("BOLT", safe = false, idempotent = false, RequestEntityAcceptance.Expected,
+          contentLengthAllowed = false)
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+
+        // the chunks delimit the body (RFC 9112 section 6.3), so the connection does not have to be closed
+        ResponseRenderingContext(HttpResponse(headers = List(fancy), entity = "hello"),
+          requestMethod = unsized) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy, chunked
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |5
+            |hello
+            |0
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.ResetContent, List(fancy)),
+          requestMethod = unsized) should renderTo(
+          """HTTP/1.1 205 Reset Content
+            |Transfer-Encoding: fancy, chunked
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |0
+            |
+            |""", close = false)
+
+        // an HTTP/1.0 client knows no chunks: the body still ends with the connection
+        ResponseRenderingContext(HttpResponse(headers = List(fancy), entity = "hello"),
+          requestMethod = unsized, requestProtocol = HttpProtocols.`HTTP/1.0`) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |hello""", close = true)
+
+        // these end with their header section: no chunk and no close
+        ResponseRenderingContext(HttpResponse(headers = List(fancy), entity = "hello"),
+          requestMethod = HttpMethods.HEAD) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy, chunked
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(headers = List(fancy)),
+          requestMethod = HttpMethods.CONNECT) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotModified, List(fancy)),
+          requestMethod = unsized) should renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Transfer-Encoding: fancy
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        // a 1xx or 204 response has no transfer coding at all
+        for (status <- List(StatusCodes.EarlyHints, StatusCodes.NoContent))
+          ResponseRenderingContext(HttpResponse(status, List(fancy)), requestMethod = unsized) should renderTo(
+            s"""HTTP/1.1 ${status.value}
+               |Server: pekko-http/1.0.0
+               |Date: Thu, 25 Aug 2011 09:10:29 GMT
+               |
+               |""", close = false)
+      }
     }
     "a response with a Default (streamed with explicit content-length body," - {
       "status 400 and a few headers" in new TestSetup() {
@@ -648,6 +783,28 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
               |Small f*ck up overhere!"""
         }
       }
+      "status 200 and a custom Transfer-Encoding header (chunked instead of Content-Length)" in new TestSetup() {
+        HttpResponse(
+          headers = List(`Transfer-Encoding`(TransferEncodings.gzip)),
+          entity = Default(ContentTypes.`text/plain(UTF-8)`, 23,
+            source(ByteString("Small f*ck up"),
+              ByteString(" overhere!")))) should renderTo {
+          """HTTP/1.1 200 OK
+              |Transfer-Encoding: gzip, chunked
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |d
+              |Small f*ck up
+              |a
+              | overhere!
+              |0
+              |
+              |"""
+        }
+      }
+
       "one chunk and incorrect (too large) Content-Length" in new TestSetup() {
         (the[RuntimeException] thrownBy {
           HttpResponse(200,
@@ -994,6 +1151,48 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
               |
               |"""
         }
+      }
+
+      "with a known-empty entity and a custom Transfer-Encoding header (the last chunk alone)" in new TestSetup() {
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+        val entity = Chunked(ContentTypes.NoContentType, Source.empty)
+        entity.isKnownEmpty shouldBe true
+
+        // a transfer coding needs chunked as the final one, or the response ends with the connection
+        ResponseRenderingContext(HttpResponse(headers = List(fancy), entity = entity)) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy, chunked
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |0
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(headers = List(fancy), entity = entity),
+          requestMethod = HttpMethods.HEAD) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy, chunked
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotModified, List(fancy), entity)) should renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Transfer-Encoding: fancy
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        // without the header nothing changes
+        ResponseRenderingContext(HttpResponse(entity = entity)) should renderTo(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
       }
     }
 
