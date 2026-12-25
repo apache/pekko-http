@@ -14,7 +14,7 @@
 package org.apache.pekko.http.caching
 
 import java.util.Random
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{ CountDownLatch, TimeUnit }
 
 import scala.concurrent.{ Await, Future, Promise }
 import scala.concurrent.duration._
@@ -172,6 +172,12 @@ class ExpiringLfuCacheSpec extends AnyWordSpec with Matchers with BeforeAndAfter
       views.transpose.foreach { (ints: Seq[Int]) =>
         ints.filter(_ != 0).reduceLeft((a, b) => if (a == b) a else 0) should not be 0
       }
+    }
+    "keep the sub-millisecond part of the time-to-live and the time-to-idle" in {
+      val cache = lfuCache[String](timeToLive = 1500.micros, timeToIdle = 500.micros)
+      val policy = cache.store.synchronous().policy()
+      policy.expireAfterWrite().get.getExpiresAfter(TimeUnit.NANOSECONDS) should be(1500000L)
+      policy.expireAfterAccess().get.getExpiresAfter(TimeUnit.NANOSECONDS) should be(500000L)
     }
     "be created with the same ttl and tti" in {
       lfuCache[Int](timeToLive = 5.seconds, timeToIdle = 5.seconds) shouldBe a[LfuCache[?, ?]]
