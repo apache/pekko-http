@@ -414,6 +414,77 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             |""", close = false)
       }
 
+      "omit Content-Length from 1xx and 304 responses to a custom method" in new TestSetup() {
+        val method = HttpMethod.custom("BOLT")
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.EarlyHints), requestMethod = method) should renderTo(
+          """HTTP/1.1 103 Early Hints
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotModified), requestMethod = method) should renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        // a status code that has content keeps its length
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotFound), requestMethod = method) should renderTo(
+          """HTTP/1.1 404 Not Found
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Length: 0
+            |
+            |""", close = false)
+      }
+
+      "omit Content-Length from 1xx and 304 responses to CONNECT" in new TestSetup() {
+        ResponseRenderingContext(HttpResponse(StatusCodes.EarlyHints), requestMethod = HttpMethods.CONNECT) should
+        renderTo(
+          """HTTP/1.1 103 Early Hints
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        ResponseRenderingContext(HttpResponse(StatusCodes.NotModified), requestMethod = HttpMethods.CONNECT) should
+        renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""", close = false)
+
+        // a failed CONNECT is an ordinary response and keeps its length
+        ResponseRenderingContext(HttpResponse(StatusCodes.Forbidden), requestMethod = HttpMethods.CONNECT) should
+        renderTo(
+          """HTTP/1.1 403 Forbidden
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Length: 0
+            |
+            |""", close = false)
+      }
+
+      "keep a declared Content-Length on a 304 response to HEAD" in new TestSetup() {
+        // only a custom status code can give a 304 an entity that declares the length of the representation
+        val notModified = StatusCodes.custom(304, "Not Modified", "", isSuccess = false, allowsEntity = true)
+
+        ResponseRenderingContext(
+          HttpResponse(notModified, entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "abc")),
+          requestMethod = HttpMethods.HEAD) should renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 3
+            |
+            |""", close = false)
+      }
+
       "no Content-Length on CONNECT method" in new TestSetup() {
         ResponseRenderingContext(
           requestMethod = HttpMethods.CONNECT,

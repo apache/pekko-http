@@ -298,8 +298,7 @@ private[http] class HttpResponseRendererFactory(
           def renderContentLengthHeader(contentLength: Long) =
             if (ctx.requestMethod.contentLengthAllowed(status) &&
               (contentLength > 0 || ctx.requestMethod != HttpMethods.HEAD) &&
-              // RFC 9110 section 8.6 forbids this field on an empty 204 even when the method allows it.
-              !(noEntity && status.intValue == StatusCodes.NoContent.intValue))
+              !omitContentLengthForStatus)
               r ~~ ContentLengthBytes ~~ contentLength ~~ CrLf
             else r
 
@@ -313,6 +312,15 @@ private[http] class HttpResponseRendererFactory(
               code >= 200 && code != StatusCodes.NoContent.intValue && code != StatusCodes.NotModified.intValue &&
               !(code < 300 && ctx.requestMethod == HttpMethods.CONNECT)
             }
+
+          // RFC 9110 section 8.6 forbids Content-Length on a 1xx or 204 response even when the method allows it. On a
+          // 304 the field states the length of the selected representation, which an empty entity does not know, so
+          // only the zero that such an entity would add is left out there.
+          def omitContentLengthForStatus: Boolean = {
+            val code = status.intValue
+            if (code == StatusCodes.NotModified.intValue) entity.isKnownEmpty
+            else noEntity && (code < 200 || code == StatusCodes.NoContent.intValue)
+          }
 
           def headersAndEntity(entityBytes: => Source[ByteString, Any]): StrictOrStreamed =
             if (noEntity) {

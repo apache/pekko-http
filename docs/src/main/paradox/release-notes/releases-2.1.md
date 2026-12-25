@@ -241,6 +241,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Explicitly decoding a request or response with a built-in coder now removes only its matching outermost content coding.
   Selecting a coder that does not match leaves the message unchanged ([#1507](https://github.com/apache/pekko-http/issues/1507)).
 
+* The HTTP/1 response renderer no longer adds `Content-Length: 0` to an empty 1xx or 304 response. This only changes
+  responses to `CONNECT` and to custom methods created without a `contentLengthAllowed` rule; for the other methods
+  these responses already had no `Content-Length`. See
+  [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
+  ([#2337](https://github.com/apache/pekko-http/issues/2337)).
+
 * The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
   zlib-wrapped member has not finished. This applies when decoding requests or responses.
   The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
