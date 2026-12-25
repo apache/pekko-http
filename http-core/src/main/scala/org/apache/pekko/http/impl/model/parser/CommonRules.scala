@@ -418,8 +418,10 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     (digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900))
   }
 
+  // The asctime day is padded with a space when it has one digit. HttpHeader.parse turns the two spaces into one
+  // before this rule sees the value, so accept the day with one space as well.
   private def `cookie-date3`(extended: Boolean) =
-    rule { `cookie-month` ~ cookieMonthSuffix(extended) ~ ' ' ~ (digit2 | ' ' ~ digit) }
+    rule { `cookie-month` ~ cookieMonthSuffix(extended) ~ ' ' ~ (digit2 | ' ' ~ digit | digit) }
 
   // Copy of `IMF-fixdate` with cookie-specific month names, time width and the `-0000` zone.
   def `cookie-IMF-fixdate`: Rule1[DateTime] = cookieImfDate(false)
