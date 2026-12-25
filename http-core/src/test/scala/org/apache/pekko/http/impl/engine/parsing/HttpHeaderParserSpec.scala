@@ -147,6 +147,17 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         123)
     }
 
+    "publish a new result only after an incomplete header value is retried successfully" in new TestSetup() {
+      val (_, previous) = parseLine(s"Connection: close${newLine}x")
+      val partial = ByteString("X-Label: spr")
+      a[NotEnoughDataException.type] should be thrownBy parseLineFromBytes(partial)
+      (parser.resultHeader should be).theSameInstanceAs(previous)
+
+      val complete = partial ++ ByteString(s"ing$newLine")
+      parseLineFromBytes(complete ++ ByteString(newLine)) shouldEqual
+      (complete.length -> RawHeader("X-Label", "spring"))
+    }
+
     "retain zero-directive Cache-Control without warning alongside ordinary fields" in {
       for ((received, rawValue) <- Seq("" -> "", " \t" -> "", "," -> ",", ", ," -> ", ,")) {
         val warnings = Vector.newBuilder[ErrorInfo]
@@ -250,8 +261,22 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     }
 
     "trim surrounding optional whitespace without collapsing spaces inside a raw field value" in new TestSetup() {
+      val plainLine = s"X-Label:  spring  menu  $newLine"
+      parseLine(plainLine + newLine) shouldEqual (plainLine.length -> RawHeader("X-Label", "spring  menu"))
+
       val fieldLine = s"X-Label: \t spring  menu \t $newLine"
       parseLine(fieldLine + newLine) shouldEqual (fieldLine.length -> RawHeader("X-Label", "spring  menu"))
+
+      val blankLine = s"X-Label:   $newLine"
+      parseLine(blankLine + newLine) shouldEqual (blankLine.length -> RawHeader("X-Label", ""))
+    }
+
+    "wait for lookahead before accepting a plain header value" in new TestSetup() {
+      val line = s"X-Label: spring  menu$newLine"
+      a[NotEnoughDataException.type] should be thrownBy parseLine(line)
+      val folded = line + s" continued$newLine"
+      parseLine(folded + newLine) shouldEqual (folded.length -> RawHeader("X-Label", "spring  menu continued"))
+      parseLine(line + newLine) shouldEqual (line.length -> RawHeader("X-Label", "spring  menu"))
     }
 
     "trim surrounding optional whitespace from modeled WebSocket handshake fields" in new TestSetup() {
@@ -281,6 +306,10 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     "parse and cache a header with UTF8 chars in the value after an incomplete line" in new TestSetup() {
       a[NotEnoughDataException.type] should be thrownBy parseLineFromBytes(
         ByteString(s"3-UTF8-Bytes: The €").dropRight(1))
+
+      val headerLine = ByteString(s"3-UTF8-Bytes: The €  $newLine")
+      parseLineFromBytes(headerLine ++ ByteString(newLine)) shouldEqual
+      (headerLine.length -> RawHeader("3-UTF8-Bytes", "The €"))
 
       parseAndCache(s"4-UTF8-Bytes: Surrogate pairs: \uD801\uDC1B\uD801\uDC04\uD801\uDC1B!${newLine}x")() shouldEqual
       RawHeader("4-UTF8-Bytes", "Surrogate pairs: \uD801\uDC1B\uD801\uDC04\uD801\uDC1B!")
