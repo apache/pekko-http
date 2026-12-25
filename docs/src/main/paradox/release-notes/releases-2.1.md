@@ -358,6 +358,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
   value follows it. A `type` hint in the last position renders as before.
 
+* The HTTPS proxy client transport now ignores interim 1xx responses, such as `103 Early Hints`, that a proxy sends
+  before its final response to `CONNECT`, as [RFC 9110 §15.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2)
+  requires of a client. Before, such a response failed the connection with a `ProxyConnectionFailedException`. A final
+  response that is not 2xx still does ([#2383](https://github.com/apache/pekko-http/issues/2383)).
+
 * The default directory listing (`listDirectoryContents`, `getFromBrowseableDirectory`) now percent-encodes file
   names and the listing path in its links. Before, they were only HTML-escaped, so the link of a file or directory
   whose name contains `#`, `?` or `%` led to another resource. The displayed names are unchanged.
