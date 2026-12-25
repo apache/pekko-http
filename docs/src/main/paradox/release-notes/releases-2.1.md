@@ -82,6 +82,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   never completed. See the @ref[HTTP/2 client documentation](../client-side/http2.md)
   ([#2282](https://github.com/apache/pekko-http/issues/2282)).
 
+* The `conditional` directive now ignores `If-Modified-Since` and `If-Unmodified-Since` when the request has more
+  than one field line of that name, as it already ignores a single line with a list of dates, per RFC 9110
+  [§13.1.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3) and
+  [§13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4). Before, the first field line decided
+  ([#2240](https://github.com/apache/pekko-http/issues/2240)).
+
 * The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
   the stream counted towards the server's limit of concurrent streams until the connection closed.
 

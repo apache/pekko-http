@@ -113,3 +113,10 @@ after any content negotiation, not the request URI alone. See
 
 The directive does not reparse raw conditional headers. For methods whose preconditions are evaluated,
 standalone wildcard and unavailable-validator handling are unchanged.
+
+### Repeated date fields
+
+`If-Modified-Since` and `If-Unmodified-Since` carry a single date. When a request has more than one field line
+of one of them, the lines form a list, and the directive ignores that field, as it ignores a single line with a
+list of dates. See RFC 9110, Sections [13.1.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3)
+and [13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4).

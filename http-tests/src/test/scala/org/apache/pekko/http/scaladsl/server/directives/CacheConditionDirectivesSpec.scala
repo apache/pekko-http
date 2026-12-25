@@ -344,6 +344,58 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       statusFor(`If-None-Match`(tag), `If-None-Match`(old), rawNoneMatch) shouldEqual NotModified
     }
 
+    "ignore If-Modified-Since and If-Unmodified-Since when the field is repeated" in {
+      def statusFor(request: HttpRequest, fields: HttpHeader*): StatusCode =
+        request.withHeaders(fields.toList) ~> taggedAndTimestamped ~> check { status }
+      val staleUnmodifiedSince = `If-Unmodified-Since`(timestamp - 1000)
+
+      // Controls: one field line decides.
+      statusFor(Get(), ifModifiedSince) shouldEqual NotModified
+      statusFor(Put(), staleUnmodifiedSince) shouldEqual PreconditionFailed
+
+      statusFor(Get(), ifModifiedSince, ifModifiedSince) shouldEqual OK
+      statusFor(Get(), ifModifiedSince, `If-Modified-Since`(timestamp - 1000)) shouldEqual OK
+      statusFor(Head(), ifModifiedSince, ifModifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, staleUnmodifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, ifUnmodifiedSince) shouldEqual OK
+      statusFor(Get(), staleUnmodifiedSince, staleUnmodifiedSince) shouldEqual OK
+
+      // A line that was not modeled still makes the field a list.
+      statusFor(Get(), ifModifiedSince, RawHeader("If-Modified-Since", "yesterday")) shouldEqual OK
+      statusFor(Get(), RawHeader("If-Modified-Since", "yesterday"), ifModifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, RawHeader("If-Unmodified-Since", "yesterday")) shouldEqual OK
+
+      // The other fields are still evaluated.
+      statusFor(Get(), ifModifiedSince, ifModifiedSince, `If-None-Match`(tag)) shouldEqual NotModified
+      statusFor(Put(), ifModifiedSince, ifModifiedSince, staleUnmodifiedSince) shouldEqual PreconditionFailed
+      statusFor(Put(), staleUnmodifiedSince, staleUnmodifiedSince, `If-Match`(EntityTag("old"))) shouldEqual
+      PreconditionFailed
+    }
+
+    "ignore repeated If-Modified-Since field lines over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val lastModified = DateTime(2024, 6, 3)
+      val date = "Mon, 03 Jun 2024 00:00:00 GMT"
+      val route = extractRequest { parsed =>
+        // Both lines are valid dates on their own, so the parser models both.
+        parsed.headers.collect { case h: `If-Modified-Since` => h.date } shouldBe List(lastModified, lastModified)
+        conditional(lastModified) { complete("Current report") }
+      }
+
+      Get("/report").withHeaders(RawHeader("If-Modified-Since", date)) ~!> conditional(lastModified) {
+        complete("Current report")
+      } ~> check {
+        status shouldEqual NotModified
+      }
+      Get("/report").withHeaders(RawHeader("If-Modified-Since", date),
+        RawHeader("If-Modified-Since", date)) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldEqual "Current report"
+      }
+    }
+
     "apply repeated modeled tag lists on GET, HEAD, and PUT" in {
       val unrelated = EntityTagRange(EntityTag("previous"), EntityTag("older"))
       val strongMatch = EntityTagRange(EntityTag("another"), tag)
