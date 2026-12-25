@@ -2023,6 +2023,27 @@ class HttpServerSpec extends PekkoSpec(
         netOut.expectComplete()
       })
 
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-3
+    "reject HTTP/1.1 requests with an empty request target" in assertAllStagesStopped(
+      new TestSetup {
+        send("GET  HTTP/1.1\r\nHost: www.example.com\r\n\r\n")
+
+        requests.request(1)
+
+        expectResponseWithWipedDate(
+          """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 22
+           |
+           |Illegal request-target""")
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
     "allow overriding the URI parsing error response" in assertAllStagesStopped(new TestSetup {
       override def settings: ServerSettings =
         super.settings.withParsingErrorHandler("org.apache.pekko.http.impl.engine.server.TestParsingErrorHandler$")

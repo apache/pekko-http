@@ -214,6 +214,12 @@ private[http] final class HttpRequestParser(
         if (separator == CR_BYTE || separator == LF_BYTE) onBadProtocol(input.drop(uriEnd))
         try {
           uriBytes = input.slice(uriStart, uriEnd)
+          // RFC 9112 section 3: every form of the request-target has at least one character. The URI parser would
+          // read an empty target as an empty authority, which the server turns into the root path.
+          if (uriEnd == uriStart)
+            throw new ParsingException(
+              BadRequest,
+              ErrorInfo("Illegal request-target", "The request-target must not be empty"))
           uriParser.reset(new ByteStringParserInput(uriBytes))
           uri = uriParser.parseHttpRequestTarget()
         } catch {
