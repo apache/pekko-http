@@ -161,6 +161,13 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
   can enable `pekko.http.server.raw-request-uri-header` and inspect the unchanged `Raw-Request-URI` value.
 
+* The HTTP/2 server now takes the URI authority of a request without an `:authority` pseudo-header from its `Host`
+  header, as a request translated from HTTP/1.1 may only have that header. Before, such a request was dispatched with
+  an empty authority, like `https:///path`. A `Host` header that cannot be parsed, or several that name different
+  hosts or ports, are answered with `400 Bad Request` in that case. See the
+  @ref[HTTP/2 server documentation](../server-side/http2.md)
+  ([#2398](https://github.com/apache/pekko-http/issues/2398)).
+
 * Valid `Content-Language` fields are now modeled as Scala `Content-Language` and Java `ContentLanguage` headers when
   modeled header parsing is enabled. Code that previously matched a `RawHeader` can instead match the new type or read
   the header by name. With modeled header parsing disabled, received fields still use `RawHeader`.

@@ -136,11 +136,21 @@ case, IP addresses by value, and an empty port (as in `example.com:`) or a port 
 is the same as no port. A `Host` header whose value cannot be parsed otherwise is rejected as well. A `Host` header
 that passes the comparison remains available to the application in the request headers, as a modeled `Host` header
 unless it has an empty port, which is passed on as a raw header; it is not replaced with the value of `:authority`.
-A request without `:authority`, or with an empty one, is not compared.
+A request with an empty `:authority` is not compared.
 
 This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute
 request URI and sends an explicit `Host` header unchanged next to it, so a request whose explicit `Host` header names
 a different host or port than its URI is now rejected.
+
+## Requests without `:authority`
+
+A request conveys its authority either in `:authority` or in a `Host` header
+([RFC 9110 section 7.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2)); a request that an intermediary
+translated from HTTP/1.1 may only have the `Host` header. For a request without `:authority`, the URI is built from the
+`Host` header, which also stays in the request headers. A `Host` value that is not a host with an optional port, or
+several `Host` headers that name different hosts or ports, are rejected with a `400 Bad Request` response.
+
+A request that has neither `:authority` nor a non-empty `Host` header is dispatched with an empty URI authority.
 
 ## Flow-control window updates
 
