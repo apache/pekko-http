@@ -216,6 +216,35 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, ByteString(0, 0, 0, 1)) should
         parseTo(WindowUpdateFrame(1, 1))
       }
+
+      // RFC 9113, section 6.9: the payload is one reserved bit followed by an unsigned 31-bit increment
+      "ignore the reserved bit before the increment" in {
+        for (streamId <- Seq(0, 1)) {
+          // The renderer never sets the reserved bit, so the frames do not render back to the same bytes.
+          FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+            ByteString(0x80, 0, 0, 1)) should parseTo(WindowUpdateFrame(streamId, 1), checkRendering = false)
+          FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+            ByteString(0xFF, 0xFF, 0xFF, 0xFF)) should
+          parseTo(WindowUpdateFrame(streamId, Int.MaxValue), checkRendering = false)
+        }
+      }
+
+      "reject an increment of 0 that has the reserved bit set" in {
+        val payload = ByteString(0x80, 0, 0, 0)
+        val connectionFailure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 0, payload))
+        connectionFailure shouldBe a[Http2Compliance.Http2ProtocolException]
+        connectionFailure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+        ErrorCode.PROTOCOL_ERROR
+        connectionFailure.getMessage shouldBe "WINDOW_UPDATE MUST be > 0, was: 0"
+
+        val streamFailure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, payload))
+        streamFailure shouldBe a[Http2Compliance.Http2ProtocolStreamException]
+        streamFailure.asInstanceOf[Http2Compliance.Http2ProtocolStreamException].errorCode shouldBe
+        ErrorCode.PROTOCOL_ERROR
+        streamFailure.getMessage shouldBe "WINDOW_UPDATE MUST be > 0, was: 0"
+      }
     }
     "HEADER frames" should {
       "without padding + priority settings" in {

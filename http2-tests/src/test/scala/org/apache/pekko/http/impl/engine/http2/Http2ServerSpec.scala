@@ -3725,6 +3725,19 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
         })
 
+      "ignore the reserved bit of a WINDOW_UPDATE increment (6.9)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          // reserved bit set, increment 1: on the connection and on a stream
+          network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 0, ByteString(0x80, 0, 0, 1))
+          network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 1, ByteString(0x80, 0, 0, 1))
+
+          // neither frame is an error: the connection and the stream still work
+          user.expectRequest()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        })
+
       "reject connection-level WINDOW_UPDATE that would overflow the flow-control window with FLOW_CONTROL_ERROR"
         .inAssertAllStagesStopped(
           new TestSetup with RequestResponseProbes {
