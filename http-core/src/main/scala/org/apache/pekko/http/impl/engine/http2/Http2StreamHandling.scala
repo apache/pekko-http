@@ -23,7 +23,14 @@ import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EntityStreamException,
+  ErrorInfo,
+  HttpEntity,
+  HttpMethods,
+  SimpleRequestResponseAttribute
+}
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -262,7 +269,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             outgoing.withoutData
           } else outgoing
         omitZeroHeadContentLength(headResponse)
-      } else outgoing
+      } else if (isServer) withNotModifiedRepresentationLength(outgoing)
+      else outgoing
 
     stream.initialHeaders.priorityInfo.foreach(multiplexer.updatePriority)
     if (streamFor(stream.streamId) != Closed) {
@@ -300,6 +308,29 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     val zeroIndex = pairs.indexWhere { case (name, value) => name == "content-length" && value == "0" }
     if (zeroIndex < 0) outgoing
     else outgoing.copy(initialHeaders = headers.copy(keyValuePairs = pairs.patch(zeroIndex, Nil, 1)))
+  }
+
+  /**
+   * Adds the representation length an application opted in to advertise to a 304 response (RFC 9110 section 8.6).
+   *
+   * This cannot be left to `ResponseRendering`: with transparent HEAD requests, only the stream handling knows that
+   * a request the application saw as a GET was a HEAD, whose response never gets here.
+   */
+  private def withNotModifiedRepresentationLength(response: Http2SubStream): Http2SubStream = {
+    val headers = response.initialHeaders
+    val pairs = headers.keyValuePairs
+    // ResponseRendering writes :status first. Every other response ends here, without an attribute lookup. The route
+    // may also have replaced the 304 after the directive ran.
+    if (!headers.endStream || pairs.isEmpty || pairs.head._2 != "304") response
+    // The request that was upgraded to HTTP/2 was received as HTTP/1.1.
+    else if (isUpgraded && response.streamId == 1) response
+    else
+      response.correlationAttributes.get(Http2.notModifiedRepresentationLength) match {
+        case Some(SimpleRequestResponseAttribute(length: Long)) =>
+          response.copy(initialHeaders = headers.copy(keyValuePairs =
+            pairs.filterNot(_._1 == "content-length") :+ ("content-length" -> length.toString)))
+        case _ => response
+      }
   }
 
   // Called by the outgoing stream multiplexer when that side of the stream is ended.
