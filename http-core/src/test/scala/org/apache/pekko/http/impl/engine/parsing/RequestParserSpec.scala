@@ -1266,6 +1266,22 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           rejectRawRequestLine(s"GET /$control HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
       }
 
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-3
+      "an empty request target" in new Test {
+        for {
+          method <- Seq("GET", "POST", "OPTIONS", "CONNECT")
+          separator <- Seq(" ", "\t")
+        } rejectRawRequestLine(s"$method ${separator}HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest,
+          "Illegal request-target")
+        illegalRequestContextOf("GET  HTTP/1.1\r\nHost: x\r\n\r\n") should be((Some(GET), Some(""), None))
+      }
+
+      "an empty request target that arrives in small pieces" in new Test {
+        val errors = parseInSingleBytes("G", "ET  HTTP/1.1\r\nHost: x\r\n\r\n")
+          .collect { case error: MessageStartError => (error.status, error.info.summary) }
+        errors shouldEqual Seq((BadRequest, "Illegal request-target"))
+      }
+
       // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
       // line ends in both line-ending variants.
       "a bare LF line end in the request line or header section when `strict-line-parsing = on`" in new Test {

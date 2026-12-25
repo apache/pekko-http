@@ -46,6 +46,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   A request with a longer `:path` is answered with `414 URI Too Long` on its stream, as an HTTP/1.1 request with an
   over-long request target is; before, the limit was not applied to HTTP/2
   ([PR2304](https://github.com/apache/pekko-http/pull/2304)).
+
+* The HTTP/1 server now rejects a request line without a request target, such as `GET  HTTP/1.1` with two spaces,
+  with `400 Bad Request`. Before, the empty target was accepted and the request was dispatched as a request for the
+  root path. No form of the request target is empty
+  ([RFC 9112 §3.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2),
+  [#2248](https://github.com/apache/pekko-http/issues/2248)).
 * The HTTP/1 parser now requires CRLF line ends in the start-line (request-line or status-line) and the header
   section. A message with a bare LF line end there is rejected: the server answers such a request with
   `400 Bad Request`, and the client fails such a response. Bare LF line ends were accepted before, as RFC 9112
