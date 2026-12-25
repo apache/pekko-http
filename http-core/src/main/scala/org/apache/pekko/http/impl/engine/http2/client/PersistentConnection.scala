@@ -24,7 +24,14 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.Http2Demux
 import pekko.http.scaladsl.Http.OutgoingConnection
-import pekko.http.scaladsl.model.{ AttributeKey, HttpRequest, HttpResponse, RequestResponseAssociation, StatusCodes }
+import pekko.http.scaladsl.model.{
+  AttributeKey,
+  EarlyHintsObserver,
+  HttpRequest,
+  HttpResponse,
+  RequestResponseAssociation,
+  StatusCodes
+}
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.stream.scaladsl.{ Flow, Keep, Source }
 import pekko.stream.stage.TimerGraphStageLogic
@@ -65,7 +72,9 @@ private[http2] object PersistentConnection {
       }, settings.baseConnectionBackoff, settings.maxConnectionBackoff,
       settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter))
 
-  private class AssociationTag extends RequestResponseAssociation
+  private class AssociationTag(observer: EarlyHintsObserver) extends RequestResponseAssociation {
+    def completeEarlyHints(): Unit = if (observer ne null) observer.complete()
+  }
   private val associationTagKey = AttributeKey[AssociationTag]("PersistentConnection.associationTagKey")
   private val errorResponse =
     HttpResponse(
@@ -89,6 +98,8 @@ private[http2] object PersistentConnection {
         become(Unconnected)
 
         def become(state: State): Unit = setHandlers(requestIn, responseOut, state)
+
+        override def postStop(): Unit = currentConnection.foreach(_.completeEarlyHints())
 
         trait State extends InHandler with OutHandler
 
@@ -224,10 +235,12 @@ private[http2] object PersistentConnection {
               if (isAvailable(requestIn)) {
                 // fail the triggering request before failing the stream
                 val request = grab(requestIn)
+                val observer = EarlyHintsObserver.attachedOrNull(request.attributes)
+                if (observer ne null) observer.complete()
                 val response = HttpResponse(
                   StatusCodes.ServiceUnavailable,
                   entity = s"Connection failed after $maxAttempts attempts")
-                  .withAttributes(request.attributes)
+                  .withAttributes(request.attributes - EarlyHintsObserver.attributeKey)
                 emit(responseOut, response,
                   () => failStage(new RuntimeException(s"Connection failed after $maxAttempts attempts", cause)))
               } else {
@@ -322,6 +335,7 @@ private[http2] object PersistentConnection {
             disconnected = true
             cancelTimer(MaxConnectionAgeReached)
             currentConnection = None
+            completeEarlyHints()
 
             emitMultiple[HttpResponse](responseOut,
               ongoingRequests.values.map(errorResponse.withAttributes(_)).toVector,
@@ -345,6 +359,12 @@ private[http2] object PersistentConnection {
               }
             }
           }
+
+          /**
+           * The connection completes the observers of the requests it has opened a stream for. A request can also be
+           * lost before that, and completing an observer again has no effect.
+           */
+          def completeEarlyHints(): Unit = ongoingRequests.keysIterator.foreach(_.completeEarlyHints())
 
           // Also applies to a connection that the server is already retiring. Completing the requests starts
           // `completion-timeout`, so that a response that never ends cannot hold back new requests forever.
@@ -376,7 +396,7 @@ private[http2] object PersistentConnection {
 
           private def dispatchRequest(req: HttpRequest): Unit = {
             retiredDuringSetup = false
-            val tag = new AssociationTag
+            val tag = new AssociationTag(EarlyHintsObserver.attachedOrNull(req.attributes))
             // Some cross-compilation woes here:
             // Explicit type ascription is needed to make both 2.12 and 2.13 compile.
             ongoingRequests = ongoingRequests.updated(tag,

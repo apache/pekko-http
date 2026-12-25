@@ -502,7 +502,8 @@ private[http] object Http2Blueprint {
   def clientDemux(settings: ClientConnectionSettings, masterHttpHeaderParser: HttpHeaderParser)
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
     BidiFlow.fromGraph(
-      new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes))
+      new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes,
+        Some(settings.parserSettings)))
 
   /** Builds a demux with only built-in status metadata when client parser settings are unavailable. */
   def clientDemux(settings: Http2ClientSettings, masterHttpHeaderParser: HttpHeaderParser)
@@ -512,7 +513,8 @@ private[http] object Http2Blueprint {
   private[http2] def clientResultDemux(settings: ClientConnectionSettings, masterHttpHeaderParser: HttpHeaderParser)
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, ServerTerminator] =
     BidiFlow.fromGraph(new Http2ClientResultDemux(
-      settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes))
+      settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes,
+      Some(settings.parserSettings)))
 
   /**
    * Translation between substream frames and Http messages (both directions)
