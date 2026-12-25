@@ -28,13 +28,17 @@ object SingleWebSocketRequest {
     implicit val system = ActorSystem()
     import system.dispatcher
 
-    // print each incoming strict text message
+    // print each incoming text message
     val printSink: Sink[Message, Future[Done]] =
       Sink.foreach {
         case message: TextMessage.Strict =>
           println(message.text)
-        case _ =>
-        // ignore other message types
+        case message: TextMessage =>
+          // a streamed message has to be consumed, otherwise the incoming messages stall
+          message.textStream.runFold("")(_ + _).foreach(println)
+        case message: BinaryMessage =>
+          // ignore binary messages but drain content to avoid the stream being clogged
+          message.dataStream.runWith(Sink.ignore)
       }
 
     val helloSource: Source[Message, NotUsed] =
