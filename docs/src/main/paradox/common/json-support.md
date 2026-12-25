@@ -71,6 +71,13 @@ We also now support Jackson v3.
 `pekko-http-jackson3` works in much the same way as `pekko-http-jackson` but uses the newer
 version of Jackson libs (`tool.jackson` jars). This lib has a class called `org.apache.pekko.http.javadsl.marshallers.jackson3.Jackson`.
 
+The default `ObjectMapper` of both modules writes the properties of an object in alphabetical order. They differ for
+Java records: `pekko-http-jackson3` writes the record components first, in their declared order (Jackson 3 applies
+`MapperFeature.SORT_CREATOR_PROPERTIES_FIRST` to them), while `pekko-http-jackson` writes them in alphabetical order
+as well. If you depend on the order of the keys, for example after moving from `pekko-http-jackson` to
+`pekko-http-jackson3`, pass your own mapper to `Jackson.marshaller(mapper)`, such as one built with
+`JsonMapper.builder().disable(MapperFeature.SORT_CREATOR_PROPERTIES_FIRST).build()`.
+
 @@@
 
 
