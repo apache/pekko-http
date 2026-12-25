@@ -121,20 +121,12 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def retryAfterDateValue: Rule1[DateTime] = rule { parseHttpDate(NextSecond) }
 
   private def parseHttpDate(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
-    (`rfc850-date`(leapSecondPolicy) |
-    `legacy-HTTP-date`(allowNormalizedAsctimeDay = true, leapSecondPolicy = leapSecondPolicy)) ~ OWS
+    (`rfc850-date`(leapSecondPolicy) | `IMF-fixdate`(leapSecondPolicy) | parseAsctimeDate(leapSecondPolicy)) ~ OWS
   }
-
-  private def `legacy-HTTP-date`(allowNormalizedAsctimeDay: Boolean, leapSecondPolicy: LeapSecondPolicy)
-      : Rule1[DateTime] =
-    rule {
-      `IMF-fixdate`(leapSecondPolicy) | parseAsctimeDate(allowNormalizedAsctimeDay, leapSecondPolicy)
-    }
 
   // `0` is not an HTTP-date. Only Expires gives it a meaning: already expired (RFC 9111 §5.3), which `expires-date`
   // covers with its fallback. A conditional date that is not an HTTP-date has to be ignored (RFC 9110 §13.1.3 and
-  // §13.1.4), so the shared rules must not model it. The two other users keep their existing result:
-  // a cookie that is expired, and an If-Range validator that cannot match.
+  // §13.1.4), so the shared rules must not model it. If-Range keeps its existing result: a validator that cannot match.
   def zeroAsMinDate: Rule1[DateTime] = rule { '0' ~ push(DateTime.MinValue) }
 
   // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
@@ -199,16 +191,13 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     dateName("wednesday") ~ push(3) | dateName("thursday") ~ push(4) | dateName("friday") ~ push(5) |
     dateName("saturday") ~ push(6))
 
-  private def parseAsctimeDate(allowNormalizedDay: Boolean, leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] =
-    rule {
-      // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
-      // Only the HTTP-date rule accepts that normalized form, not the cookie expiry fallback.
-      `day-name` ~ ' ' ~
-      (date3 | test(allowNormalizedDay) ~ month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
-        (wkday, month, day, hour, min, sec, year) =>
-          createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
-      }
+  private def parseAsctimeDate(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
+    // HttpHeader.parse normalizes the space padding before a one-digit asctime day.
+    `day-name` ~ ' ' ~ (date3 | month ~ ' ' ~ digit) ~ ' ' ~ `time-of-day` ~ ' ' ~ year ~> {
+      (wkday, month, day, hour, min, sec, year) =>
+        createDateTime(year, month, day, hour, min, sec, wkday, leapSecondPolicy)
     }
+  }
 
   def date3 = rule { month ~ ' ' ~ (digit2 | ' ' ~ digit) }
 
@@ -371,11 +360,14 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   // Cookie receivers accept one or two digits per time component and interpret dates as UTC (RFC 6265, section 5.1.1).
-  // Keep this separate from HTTP-date: this only extends the existing date shapes, not the full token algorithm.
+  // Keep this separate from HTTP-date. A value that is one of the date shapes up to the end of the attribute keeps
+  // the validation of that shape, including the day name: each shape rule tests for the end of the attribute before
+  // it validates. The cookie shapes include the HTTP-date shapes that were tried here before. Any other value goes
+  // through the cookie-date token algorithm of that section. A cookie without a date in the value, such as `0`,
+  // counts as expired, as before. The value ends at the `;` of the next attribute, which is not part of it.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
-    (`cookie-IMF-fixdate` | `cookie-asctime-date` |
-    `legacy-HTTP-date`(allowNormalizedAsctimeDay = false, leapSecondPolicy = RejectLeapSecond) | zeroAsMinDate |
-    cookieImfDate(true) | cookieAsctimeDate(true) | zeroOrMore(ANY) ~ push(DateTime.MinValue)) ~ OWS
+    (`cookie-IMF-fixdate` | `cookie-asctime-date` | cookieImfDate(true) | cookieAsctimeDate(true) |
+    capture(zeroOrMore(noneOf(";"))) ~> ((value: String) => cookieDateFromTokens(value))) ~ OWS
   }
 
   def `cookie-time-of-day` = rule { (digit2 | digit) ~ ':' ~ (digit2 | digit) ~ ':' ~ (digit2 | digit) }
@@ -402,10 +394,9 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def cookieMonthSuffix(extended: Boolean): Rule0 =
     if (extended) rule { oneOrMore(ALPHANUM | ':' | `obs-text`) } else rule { MATCH }
 
-  // Check the suffix form is complete before running calendar and weekday validation.
-  // Once recognized, it reports validation errors just like the ordinary spelling.
-  private def cookieExpiryBoundary(extended: Boolean): Rule0 =
-    if (extended) rule { &(OWS ~ (anyOf(";") | EOI)) } else rule { MATCH }
+  // Check that the date shape is complete, up to the end of the attribute, before running calendar and weekday
+  // validation. Once recognized, a shape reports validation errors. Otherwise the token algorithm reads the value.
+  private def cookieExpiryBoundary: Rule0 = rule { &(OWS ~ (anyOf(";") | EOI)) }
 
   // Keep cookie-date1/2/3 in sync with date1/2/3 above, including the two-digit year mapping.
   // Only the month rule differs.
@@ -427,7 +418,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   private def cookieImfDate(extended: Boolean) = rule {
     (`day-name-l` | `day-name`) ~ ", " ~
     (`cookie-date1`(extended) | `cookie-date2`(extended)) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
-    (`GMT-or-UTC` | "-0000") ~ cookieExpiryBoundary(extended) ~> {
+    (`GMT-or-UTC` | "-0000") ~ cookieExpiryBoundary ~> {
       (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
@@ -437,7 +428,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   private def cookieAsctimeDate(extended: Boolean) = rule {
     `day-name` ~ ' ' ~ `cookie-date3`(extended) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~
-    optional(" -0000") ~ cookieExpiryBoundary(extended) ~> {
+    optional(" -0000") ~ cookieExpiryBoundary ~> {
       (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
     }
   }
@@ -710,4 +701,101 @@ private[parser] object CommonRules {
   private case object RejectLeapSecond extends LeapSecondPolicy
   private case object PreviousSecond extends LeapSecondPolicy
   private case object NextSecond extends LeapSecondPolicy
+
+  private val cookieMonthPrefixes =
+    Array("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+
+  /**
+   * The cookie-date algorithm of RFC 6265 section 5.1.1. The value is split into tokens at the delimiters. The
+   * first token of each kind counts: a time, a day of the month, a month and a year, in any order. All other
+   * tokens are skipped, such as a day name or a time zone, and the date is taken as UTC.
+   *
+   * Returns `DateTime.MinValue`, which stands for an expired cookie, if the value has no such date, if the date
+   * does not exist or if it is before the first year that `DateTime` can represent.
+   */
+  def cookieDateFromTokens(value: String): DateTime = {
+    val end = value.length
+    var hour = -1
+    var minute = -1
+    var second = -1
+    var day = -1
+    var month = -1
+    var year = -1
+
+    def digitCount(from: Int, tokenEnd: Int): Int = {
+      var ix = from
+      while (ix < tokenEnd && CharacterClasses.DIGIT(value.charAt(ix))) ix += 1
+      ix - from
+    }
+    def number(from: Int, count: Int): Int = {
+      var result = 0
+      var ix = from
+      while (ix < from + count) {
+        result = result * 10 + (value.charAt(ix) - '0')
+        ix += 1
+      }
+      result
+    }
+    // time = hms-time ( non-digit *OCTET ), with one or two digits per field
+    def readTime(start: Int, tokenEnd: Int): Boolean = {
+      val hourDigits = digitCount(start, tokenEnd)
+      val minuteStart = start + hourDigits + 1
+      val minuteDigits = digitCount(minuteStart, tokenEnd)
+      val secondStart = minuteStart + minuteDigits + 1
+      val secondDigits = digitCount(secondStart, tokenEnd)
+      def twoAtMost(digits: Int) = digits == 1 || digits == 2
+      val matches = twoAtMost(hourDigits) && twoAtMost(minuteDigits) && twoAtMost(secondDigits) &&
+        value.charAt(minuteStart - 1) == ':' && value.charAt(secondStart - 1) == ':'
+      if (matches) {
+        hour = number(start, hourDigits)
+        minute = number(minuteStart, minuteDigits)
+        second = number(secondStart, secondDigits)
+      }
+      matches
+    }
+    // month = one of the twelve three-letter prefixes in any case, then anything. Only ASCII letters match.
+    def readMonth(start: Int, tokenEnd: Int): Boolean = {
+      def prefixed(name: String): Boolean = {
+        var ix = 0
+        while (ix < 3 && value.charAt(start + ix) < 0x80 && (value.charAt(start + ix) | 0x20) == name.charAt(ix))
+          ix += 1
+        ix == 3
+      }
+      var index = 0
+      if (tokenEnd - start >= 3)
+        while (index < 12 && month < 0) {
+          if (prefixed(cookieMonthPrefixes(index))) month = index + 1
+          index += 1
+        }
+      month > 0
+    }
+
+    var ix = 0
+    while (ix < end) {
+      val start = ix
+      while (ix < end && !isCookieDateDelimiter(value.charAt(ix))) ix += 1
+      if (ix > start) {
+        // A token is tried as each kind that was not found yet, in this order.
+        val digits = digitCount(start, ix)
+        if (hour < 0 && readTime(start, ix)) ()
+        else if (day < 0 && (digits == 1 || digits == 2)) day = number(start, digits)
+        else if (month < 0 && readMonth(start, ix)) ()
+        else if (year < 0 && digits >= 2 && digits <= 4) year = number(start, digits)
+      } else ix += 1 // a delimiter
+    }
+
+    if (hour < 0 || day < 0 || month < 0 || year < 0) DateTime.MinValue
+    else {
+      val fullYear = if (year >= 70 && year <= 99) year + 1900 else if (year <= 69) year + 2000 else year
+      // The algorithm takes years from 1601 on. Earlier than 1800, the cookie has expired just the same.
+      if (fullYear < 1800 || hour > 23 || minute > 59 || second > 59 ||
+        day < 1 || day > YearMonth.of(fullYear, month).lengthOfMonth) DateTime.MinValue
+      else DateTime(fullYear, month, day, hour, minute, second)
+    }
+  }
+
+  // delimiter = %x09 / %x20-2F / %x3B-40 / %x5B-60 / %x7B-7E
+  private def isCookieDateDelimiter(c: Char): Boolean =
+    c == 0x09 || (c >= 0x20 && c <= 0x2F) || (c >= 0x3B && c <= 0x40) || (c >= 0x5B && c <= 0x60) ||
+    (c >= 0x7B && c <= 0x7E)
 }
