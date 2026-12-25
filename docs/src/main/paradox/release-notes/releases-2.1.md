@@ -179,6 +179,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([#2398](https://github.com/apache/pekko-http/issues/2398)).
 
+* `decodeRequest` and `decodeRequestWith` with a built-in decoder now also count the codings of a raw
+  `Content-Encoding` header when they reject a request with more than one content coding. Such a request is
+  rejected (`415 Unsupported Media Type` by default) instead of being decoded once with every `Content-Encoding`
+  header removed. A raw `Content-Encoding` header reaches a route when an application adds it, or when a received
+  value could not be parsed. A raw value without codings is not counted.
+
 * Valid `Content-Language` fields are now modeled as Scala `Content-Language` and Java `ContentLanguage` headers when
   modeled header parsing is enabled. Code that previously matched a `RawHeader` can instead match the new type or read
   the header by name. With modeled header parsing disabled, received fields still use `RawHeader`.
