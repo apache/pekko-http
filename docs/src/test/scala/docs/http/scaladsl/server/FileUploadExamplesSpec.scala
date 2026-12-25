@@ -22,8 +22,10 @@ import pekko.actor.ActorRef
 import pekko.http.scaladsl.model.Multipart.FormData.BodyPart
 import pekko.stream.scaladsl.Framing
 import pekko.stream.scaladsl._
-import pekko.http.scaladsl.model.Multipart
-import pekko.http.scaladsl.server.RoutingSpec
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, Multipart, StatusCodes }
+import pekko.http.scaladsl.server.{ Route, RoutingSpec }
+import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.testkit.TestDuration
 import pekko.util.ByteString
 import docs.CompileOnlySpec
 
@@ -32,9 +34,17 @@ import scala.concurrent.Future
 
 class FileUploadExamplesSpec extends RoutingSpec with CompileOnlySpec {
 
+  // test touches disk, so give it some time
+  implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(7.seconds.dilated)
+
   case class Video(file: File, title: String, author: String)
   object db {
-    def create(video: Video): Future[Unit] = Future.successful(())
+    @volatile var createResult: Future[Unit] = Future.successful(())
+    def create(video: Video): Future[Unit] = {
+      // do not leave the uploaded temporary file behind when the example is run as a test
+      video.file.delete()
+      createResult
+    }
   }
 
   "simple-upload" in {
@@ -59,7 +69,7 @@ class FileUploadExamplesSpec extends RoutingSpec with CompileOnlySpec {
 
           }.runFold(Map.empty[String, Any])((map, tuple) => map + tuple)
 
-          val done = allPartsF.map { allParts =>
+          val done: Future[Unit] = allPartsF.flatMap { allParts =>
             // You would have some better validation/unmarshalling here
             db.create(Video(
               file = allParts("file").asInstanceOf[File],
@@ -67,8 +77,8 @@ class FileUploadExamplesSpec extends RoutingSpec with CompileOnlySpec {
               author = allParts("author").asInstanceOf[String]))
           }
 
-          // when processing have finished create a response for the user
-          onSuccess(allPartsF) { allParts =>
+          // when processing and the database write have finished create a response for the user
+          onSuccess(done) {
             complete {
               "ok!"
             }
@@ -76,6 +86,24 @@ class FileUploadExamplesSpec extends RoutingSpec with CompileOnlySpec {
         }
       }
     // #simple-upload
+
+    val upload = Multipart.FormData(
+      BodyPart.Strict("title", HttpEntity("A title")),
+      BodyPart.Strict("author", HttpEntity("An author")),
+      BodyPart.Strict("file", HttpEntity(ContentTypes.`application/octet-stream`, ByteString("video")),
+        Map("filename" -> "video.mp4")))
+
+    Post("/video", upload) ~> uploadVideo ~> check {
+      responseAs[String] shouldEqual "ok!"
+    }
+
+    // the response depends on the database write: a failed write is not answered with "ok!"
+    db.createResult = Future.failed(new RuntimeException("write failed"))
+    try
+      Post("/video", upload) ~> Route.seal(uploadVideo) ~> check {
+        status shouldEqual StatusCodes.InternalServerError
+      }
+    finally db.createResult = Future.successful(())
   }
 
   object MetadataActor {
