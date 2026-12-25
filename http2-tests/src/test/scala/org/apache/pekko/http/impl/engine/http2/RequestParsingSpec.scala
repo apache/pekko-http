@@ -709,6 +709,18 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
               include("header field value must not start or end with whitespace")))
           }
         }
+
+        "reject an ':authority' with a port above 65535" in {
+          forAll(Seq("65536", "99999")) { port =>
+            val info = parseExpectError(
+              keyValuePairs = Vector(
+                ":method" -> "POST",
+                ":scheme" -> "https",
+                ":authority" -> s"example.com:$port",
+                ":path" -> "/"))
+            info.summary shouldEqual s"Invalid port $port"
+          }
+        }
       }
 
       // ... The authority

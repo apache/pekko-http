@@ -49,8 +49,8 @@ private[http] final class UriParser(
 
   def parseAbsoluteUri(): Uri =
     rule(`absolute-URI` ~ EOI).run() match {
-      case Right(_) => createUnsafe(_scheme, Authority(_host, _port, _userinfo), collapseDotSegments(_path),
-          _rawQueryString, _fragment)
+      case Right(_) => createUnsafe(_scheme, Authority(_host, normalizePort(_port, _scheme), _userinfo),
+          collapseDotSegments(_path), _rawQueryString, _fragment)
       case Left(error) => fail(error, "absolute URI")
     }
 
@@ -62,7 +62,9 @@ private[http] final class UriParser(
 
   def parseAndResolveUriReference(base: Uri): Uri =
     rule(`URI-reference` ~ EOI).run() match {
-      case Right(_)    => resolveUnsafe(_scheme, _userinfo, _host, _port, _path, _rawQueryString, _fragment, base)
+      case Right(_) =>
+        // the same port rule as for `Uri(reference).resolvedAgainst(base)`
+        resolveUnsafe(_scheme, _userinfo, _host, normalizePort(_port, _scheme), _path, _rawQueryString, _fragment, base)
       case Left(error) => fail(error, "URI reference")
     }
 
@@ -112,9 +114,16 @@ private[http] final class UriParser(
 
   def parseAuthority(): Authority =
     rule(authority ~ EOI).run() match {
-      case Right(_)    => Authority(_host, _port, _userinfo)
+      case Right(_)    => Authority(_host, validPort(), _userinfo)
       case Left(error) => fail(error, "authority")
     }
+
+  /**
+   * The parsed port for results that keep the port as it was written: an authority on its own has no scheme whose
+   * default port could be removed, and a request target is modeled as it was received. The `port` rule accepts up
+   * to five digits, so the value still has to be checked against the 16-bit range, as `createUriReference` does.
+   */
+  private def validPort(): Int = normalizePort(_port, "")
 
   def fail(error: ParseError, target: String): Nothing = {
     val formatter = new ErrorFormatter(showLine = false)
@@ -334,7 +343,7 @@ private[http] final class UriParser(
     rule(`request-target` ~ EOI).run() match {
       case Right(_) =>
         val path = if (_scheme.isEmpty) _path else collapseDotSegments(_path)
-        createUnsafe(_scheme, Authority(_host, _port, _userinfo), path, _rawQueryString, _fragment)
+        createUnsafe(_scheme, Authority(_host, validPort(), _userinfo), path, _rawQueryString, _fragment)
       case Left(error) => fail(error, "request-target")
     }
 
@@ -346,7 +355,7 @@ private[http] final class UriParser(
 
   def parseHttp2AuthorityPseudoHeader(): Uri.Authority =
     rule(`http2-authority-pseudo-header` ~ EOI).run() match {
-      case Right(_)    => Authority(_host, _port)
+      case Right(_)    => Authority(_host, validPort())
       case Left(error) => fail(error, "http2-authority-pseudo-header")
     }
 
