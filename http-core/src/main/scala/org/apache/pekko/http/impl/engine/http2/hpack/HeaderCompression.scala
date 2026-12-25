@@ -70,8 +70,13 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
       val os = new ByteStringOutputStream(128)
       private var smallestPendingTableSize = Int.MaxValue
       private var pendingTableSize = -1
+      // true while a header block that was split into CONTINUATION frames has not been emitted completely
+      private var continuationPending = false
 
       def onPull(): Unit = pull(eventsIn)
+      // A header block must reach the peer whole: when upstream completes while CONTINUATION fragments are still
+      // waiting for downstream demand, the stage completes after the fragment that carries END_HEADERS.
+      override def onUpstreamFinish(): Unit = if (!continuationPending) completeStage()
       def onPush(): Unit = grab(eventsIn) match {
         case ack @ SettingsAckFrame(s) =>
           recordSettings(s)
@@ -105,6 +110,7 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
                 HeadersFrame(streamId, endStream, endHeaders = false, result.take(currentMaxFrameSize), prioInfo)
 
               push(eventsOut, first)
+              continuationPending = true
               setHandler(eventsOut,
                 new OutHandler {
                   private var remainingData = result.drop(currentMaxFrameSize)
@@ -115,8 +121,11 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
                     val last = rest.isEmpty
 
                     push(eventsOut, ContinuationFrame(streamId, endHeaders = last, thisFragment))
-                    if (last) setHandler(eventsOut, logic)
-                    else remainingData = rest
+                    if (last) {
+                      continuationPending = false
+                      if (isClosed(eventsIn)) completeStage()
+                      else setHandler(eventsOut, logic)
+                    } else remainingData = rest
                   }
                 })
             }

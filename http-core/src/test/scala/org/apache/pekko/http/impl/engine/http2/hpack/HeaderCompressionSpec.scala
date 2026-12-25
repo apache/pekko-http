@@ -34,6 +34,7 @@ import pekko.http.scaladsl.settings.Http2CommonSettings.HpackPolicyOptions
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, ParserSettings, ServerSettings }
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.testkit._
 import pekko.util.{ ByteString, OptionVal }
 
@@ -51,6 +52,41 @@ class HeaderCompressionSpec extends PekkoSpec {
     frame.asInstanceOf[HeadersFrame].headerBlockFragment.map(b => f"$b%02x").mkString
 
   "Header compression" should {
+    "emit every CONTINUATION fragment of an oversized header block when upstream completes" in {
+      // 40000 octets that are not Huffman-compressible below the 16384 octet frame size: three fragments
+      val value = "\u00ff" * 40000
+      // Source.single completes right after the element, while the CONTINUATION fragments are still pending
+      val frames = compress(headers(1, Seq("x-large" -> value)))
+
+      frames.map {
+        case HeadersFrame(1, false, endHeaders, fragment, None) => ("HEADERS", endHeaders, fragment.size)
+        case ContinuationFrame(1, endHeaders, fragment)         => ("CONTINUATION", endHeaders, fragment.size)
+        case other                                              => fail(s"Unexpected frame $other")
+      }.map(f => f._1 -> f._2) shouldBe Seq("HEADERS" -> false, "CONTINUATION" -> false, "CONTINUATION" -> true)
+
+      // the reassembled block decodes to the original field (compare the length, not 40000 characters of clue)
+      val settings = ParserSettings(system).withMaxHeaderValueLength(65536)
+      val decompression = new HeaderDecompression(HttpHeaderParser(settings, system.log), settings, 65536)
+      val decoded = Await.result(Source(frames.toList).via(decompression).runWith(Sink.seq), 3.seconds.dilated)
+      decoded.flatMap(_.asInstanceOf[ParsedHeadersFrame].keyValuePairs).map { case (name, header) =>
+        val decodedValue = header.asInstanceOf[HttpHeader].value
+        (name, decodedValue.length, decodedValue == value)
+      } shouldBe Seq(("x-large", 40000, true))
+    }
+
+    "complete only after the last CONTINUATION fragment was pulled" in {
+      val probe = Source.single(headers(1, Seq("x-large" -> "\u00ff" * 40000))).via(HeaderCompression)
+        .runWith(TestSink[FrameEvent]())
+      probe.request(1)
+      probe.expectNext() shouldBe a[HeadersFrame]
+      // upstream is complete now, but the header block is not
+      probe.request(1)
+      probe.expectNext().asInstanceOf[ContinuationFrame].endHeaders shouldBe false
+      probe.request(1)
+      probe.expectNext().asInstanceOf[ContinuationFrame].endHeaders shouldBe true
+      probe.expectComplete()
+    }
+
     "reuse absolute parsed dates but reparse an indexed clock-dependent date" in {
       val relative = headers(1, Seq("last-modified" -> "Sunday, 06-Nov-94 08:49:37 GMT"))
       val absolute = headers(3, Seq("last-modified" -> "Sun, 06 Nov 1994 08:49:37 GMT"))
