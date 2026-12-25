@@ -25,6 +25,7 @@ import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Trailer => _, _ }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
+import pekko.stream.scaladsl.Source
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -523,6 +524,83 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
         request.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
         response.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
       }
+    }
+
+    "omit fields nominated by a modeled Connection field from both initial field directions" in {
+      val headers = Seq(Connection("X-Hop", "keep-alive"), RawHeader("x-hop", "one"), RawHeader("X-HOP", "two"),
+        RawHeader("keep-alive", "timeout=5"), marker)
+      for (pairs <- List(requestPairs(headers: _*), responsePairs(headers: _*))) {
+        withClue(s"Actual fields: $pairs") {
+          pairs should contain("x-end-to-end" -> "kept")
+          pairs.map(_._1) should contain noneOf ("x-hop", "connection", "keep-alive")
+        }
+      }
+    }
+
+    "omit fields nominated by raw Connection fields, wherever these are in the header list" in {
+      val headers = Seq(RawHeader("x-first", "1"), RawHeader("Connection", " X-First ,x-second"), marker,
+        RawHeader("x-second", "2"), RawHeader("connection", "X-Third"), RawHeader("x-third", "3"))
+      for (pairs <- List(requestPairs(headers: _*), responsePairs(headers: _*))) {
+        withClue(s"Actual fields: $pairs") {
+          pairs should contain("x-end-to-end" -> "kept")
+          pairs.map(_._1) should contain noneOf ("x-first", "x-second", "x-third", "connection")
+        }
+      }
+    }
+
+    "keep `te: trailers` of a request that nominates TE in Connection, as HTTP/1.1 requires" in {
+      val pairs = requestPairs(Connection("TE"), TE(TransferEncodings.trailers), marker)
+      pairs should contain("te" -> "trailers")
+      pairs should contain("x-end-to-end" -> "kept")
+      pairs.map(_._1) should not contain "connection"
+    }
+
+    "omit fields nominated by Connection from attribute trailers" in {
+      val hop = RawHeader("X-Hop", "one")
+      val requestRendering = new RequestRendering(
+        ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
+        "https", Uri.Authority(Uri.Host("example.com")))
+      val responseRendering = new ResponseRendering(
+        ServerSettings(ConfigFactory.load("reference.conf")), NoLogging, dateHeaderRendering)
+
+      val trailer = Trailer(Seq(hop, marker))
+      val request = requestRendering(HttpRequest(uri = "/ordinary", headers = List(Connection("x-hop")))
+        .addAttribute(AttributeKeys.trailer, trailer))
+      val response = responseRendering(HttpResponse(headers = List(Connection("x-hop")))
+        .addAttribute(Http2.streamId, 1).addAttribute(AttributeKeys.trailer, trailer))
+      request.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+      response.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+    }
+
+    "generate a nominated Date, Server and User-Agent field and keep the entity's own fields" in {
+      val nominating = Connection("Date", "Server", "User-Agent", "Content-Type", "Content-Length")
+      val response = new ResponseRendering(
+        ServerSettings(ConfigFactory.load("reference.conf")).withServerHeader(Some(Server("own"))), NoLogging,
+        dateHeaderRendering)
+        .apply(HttpResponse(entity = "text", headers = List(Date(DateTime.MinValue), Server("upstream"), nominating))
+          .addAttribute(Http2.streamId, 1)).initialHeaders.keyValuePairs
+      (response should contain).allOf("content-type" -> "text/plain; charset=UTF-8", "content-length" -> "4")
+      response.collect { case ("server", value) => value } shouldEqual Seq("own")
+      val dates = response.collect { case ("date", value) => value }
+      dates should have size 1
+      dates should not contain DateTime.MinValue.toRfc1123DateTimeString
+
+      val userAgents = requestPairs(`User-Agent`("client"), nominating).collect { case ("user-agent", value) => value }
+      userAgents should have size 1
+      userAgents should not contain "client"
+    }
+
+    "leave a chunked entity alone if Connection has only options that do not nominate another field" in {
+      val chunks = Source.single[HttpEntity.ChunkStreamPart](HttpEntity.LastChunk)
+      val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, chunks)
+      val rendering = new ResponseRendering(ServerSettings(ConfigFactory.load("reference.conf")), NoLogging,
+        dateHeaderRendering)
+      def renderedData(connection: Connection): AnyRef =
+        rendering(HttpResponse(entity = entity, headers = List(connection)).addAttribute(Http2.streamId, 1)).data.merge
+
+      for (connection <- Seq(Connection("close"), Connection("Keep-Alive"), Connection("Upgrade", "TE")))
+        renderedData(connection) shouldBe theSameInstanceAs(chunks)
+      renderedData(Connection("x-hop")) should not be theSameInstanceAs(chunks)
     }
 
     "retain the modeled TE response direction filter" in {

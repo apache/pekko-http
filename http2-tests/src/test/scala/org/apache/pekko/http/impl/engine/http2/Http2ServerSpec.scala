@@ -3353,6 +3353,25 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedHEADERS(streamId = TheStreamId).headers should be(Seq(RawHeader("status",
           "grpc-status 10")))
       })
+      "not send fields nominated by a Connection header, in the header and in the trailer section".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          val response = HttpResponse(
+            headers = List(RawHeader("X-Hop", "header"), headers.Connection("x-hop"), RawHeader("x-kept", "yes")),
+            entity = HttpEntity.Chunked(
+              ContentTypes.`application/octet-stream`,
+              Source(List(
+                HttpEntity.Chunk("foo"),
+                HttpEntity.LastChunk(trailer = List(RawHeader("X-Hop", "trailer"), RawHeader("x-end", "done")))))))
+          // one each for the Connection header, the nominated header and the nominated trailer
+          EventFilter.warning(start = "Explicitly set HTTP header", occurrences = 3).intercept {
+            user.emitResponse(TheStreamId, response)
+            val pairs = network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = false)
+            pairs should contain("x-kept" -> "yes")
+            pairs.map(_._1) should contain noneOf ("x-hop", "connection")
+            network.expectDATA(TheStreamId, endStream = false, ByteString("foo"))
+            network.expectDecodedHEADERS(TheStreamId).headers shouldBe Seq(RawHeader("x-end", "done"))
+          }
+        })
       "include the trailing headers even when the buffer is emptied before sending the last chunk".inAssertAllStagesStopped(
         new WaitingForResponseSetup {
           val queuePromise = Promise[SourceQueueWithComplete[HttpEntity.ChunkStreamPart]]()

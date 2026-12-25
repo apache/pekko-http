@@ -379,6 +379,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([#2398](https://github.com/apache/pekko-http/issues/2398), [PR2499](https://github.com/apache/pekko-http/pull/2499)).
 
+* The HTTP/2 renderers now also leave out the header and trailer fields that a `Connection` header of the same
+  message nominates, such as `X-Foo` next to `Connection: X-Foo`, with a warning. Before, only `Connection` itself and
+  the connection-specific fields with fixed names were left out. `TE` is exempt, see
+  [RFC 9113 §8.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2)
+  ([#2393](https://github.com/apache/pekko-http/issues/2393), [PR2555](https://github.com/apache/pekko-http/pull/2555)).
+
 * An informational (1xx) response that a request handler returns for an HTTP/2 request is now answered with
   `500 Internal Server Error`, and an error is logged. Before, it was sent as the final `HEADERS` frame of the stream,
   which [RFC 9113 §8.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) defines as malformed. See the
