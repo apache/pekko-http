@@ -29,6 +29,10 @@ whether they appear in one `Content-Encoding` field or across multiple fields. T
 `415 Unsupported Media Type`: the decoder arguments are alternatives, not a decoding pipeline. This does not change
 direct calls to a decoder, custom decoder behavior, or how the directive handles unmodeled headers.
 
+When an HTTP/1.0 request is decoded, the inner route sees it as an HTTP/1.1 request, because the decoded length is not
+known up front and HTTP/1.0 does not support chunked entities. The response is still sent in a form that the HTTP/1.0
+client supports.
+
 If the request entity after decoding exceeds `pekko.http.routing.decode-max-size` the stream fails with an
 @scala[@scaladoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)]@java[@javadoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)].
 

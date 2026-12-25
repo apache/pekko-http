@@ -27,6 +27,10 @@ reporting successful completion with partial data.
 A request body with multiple modeled content codings is rejected rather than partially decoded. See
 @ref[decodeRequestWith](decodeRequestWith.md) for the scope of this check.
 
+When an HTTP/1.0 request is decoded, the inner route sees it as an HTTP/1.1 request, because the decoded length is not
+known up front and HTTP/1.0 does not support chunked entities. The response is still sent in a form that the HTTP/1.0
+client supports.
+
 If the request entity after decoding exceeds `pekko.http.routing.decode-max-size` the stream fails with an
 @scala[@scaladoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)]@java[@javadoc[EntityStreamSizeException](org.apache.pekko.http.scaladsl.model.EntityStreamSizeException)].
 

@@ -231,6 +231,12 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
   "Coders.decodeMessage" should {
     val gzip = Coders.Gzip
     val flowBasedGzip = Coders.fromFlows(HttpEncodings.gzip, gzip.encoderFlow, _ => gzip.decoderFlow)
+    val customGzip = new Decoder {
+      def encoding = HttpEncodings.gzip
+      def maxBytesPerChunk = gzip.maxBytesPerChunk
+      def withMaxBytesPerChunk(maxBytesPerChunk: Int): Decoder = this
+      def decoderFlow = gzip.decoderFlow
+    }
     for ((kind, decoder) <- Seq("built-in" -> gzip, "flow-based" -> flowBasedGzip)) {
       s"remove the encoded Content-Length from a request decoded by a $kind decoder" in {
         val entity = gzipEntity
@@ -250,6 +256,43 @@ class CodersSpec extends AnyWordSpec with CodecSpecSupport {
         decoded.headers shouldEqual Nil
         body(decoded) shouldEqual smallText
       }
+    }
+
+    for {
+      (decoderKind, decoder) <- Seq("built-in" -> gzip, "flow-based" -> flowBasedGzip, "custom" -> customGzip)
+      (entityKind, streamed) <- Seq("strict" -> false, "streamed" -> true)
+    } {
+      def http10Entity: UniversalEntity = {
+        val strict = gzipEntity
+        if (streamed) HttpEntity.Default(strict.contentType, strict.contentLength, Source.single(strict.data))
+        else strict
+      }
+      val headers = List(`Content-Encoding`(HttpEncodings.gzip))
+
+      s"decode a $entityKind HTTP/1.0 request with a $decoderKind decoder as an HTTP/1.1 request" in {
+        val request =
+          HttpRequest(HttpMethods.POST, headers = headers, entity = http10Entity, protocol = HttpProtocols.`HTTP/1.0`)
+        val decoded = decoder.decodeMessage(request)
+        decoded.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        decoded.headers shouldEqual Nil
+        decoded.entity.contentType shouldEqual request.entity.contentType
+        decoded.entity.toStrict(3.seconds.dilated).awaitResult(3.seconds.dilated).data.utf8String shouldEqual smallText
+      }
+
+      s"decode a $entityKind HTTP/1.0 response with a $decoderKind decoder as a close-delimited response" in {
+        val response = HttpResponse(headers = headers, entity = http10Entity, protocol = HttpProtocols.`HTTP/1.0`)
+        val decoded = decoder.decodeMessage(response)
+        decoded.protocol shouldEqual HttpProtocols.`HTTP/1.0`
+        decoded.entity.isCloseDelimited shouldBe true
+        decoded.headers shouldEqual Nil
+        decoded.entity.contentType shouldEqual response.entity.contentType
+        body(decoded) shouldEqual smallText
+      }
+    }
+
+    "leave an HTTP/1.0 request that is not decoded unchanged" in {
+      val request = HttpRequest(HttpMethods.POST, entity = "hello", protocol = HttpProtocols.`HTTP/1.0`)
+      (Coders.Gzip.decodeMessage(request) should be).theSameInstanceAs(request)
     }
 
     "preserve Content-Length when there is no Content-Encoding" in {

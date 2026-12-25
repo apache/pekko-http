@@ -40,7 +40,7 @@ import pekko.http.scaladsl.model.headers.{ Trailer => TrailerHeader, _ }
 import pekko.http.scaladsl.model.headers.HttpEncodings._
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.testkit.RouteTestTimeout
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Sink, Source, Tcp }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -1187,6 +1187,52 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
           }
         }
       }
+    }
+  }
+
+  "request decoding over HTTP/1.0" should {
+    "decode a gzipped request with a Content-Length and send a close-delimited response over TCP" in {
+      val route = decodeRequest {
+        extractRequest { request =>
+          complete(HttpEntity.Chunked.fromData(`application/octet-stream`, request.entity.dataBytes))
+        }
+      }
+      val binding = Http().newServerAt("localhost", 0).bind(route).awaitResult(3.seconds.dilated)
+      try {
+        val head = ByteString(
+          s"POST / HTTP/1.0\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: ${helloGzipped.size}\r\n\r\n")
+        val response = Source.single(head ++ helloGzipped)
+          .concat(Source.maybe[ByteString])
+          .via(Tcp().outgoingConnection(binding.localAddress))
+          .runFold(ByteString.empty)(_ ++ _)
+          .awaitResult(3.seconds.dilated)
+          .utf8String
+        response should startWith("HTTP/1.1 200 OK\r\n")
+        response should include("Connection: close\r\n")
+        (response should not).include("Transfer-Encoding")
+        response should endWith("\r\n\r\nHello")
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
+    }
+
+    "reject corrupt gzip content" in {
+      Post("/", "not gzip").withProtocol(HttpProtocols.`HTTP/1.0`) ~> `Content-Encoding`(gzip) ~>
+      decodeRequest { echoRequestContent }                         ~> check {
+        status shouldEqual BadRequest
+        responseAs[String] shouldEqual "The request's encoding is corrupt"
+      }
+    }
+
+    "accept a custom decoder that keeps the request's protocol and entity length" in {
+      val coding = HttpEncoding.custom("example-codec")
+      val decoder = new Decoder {
+        def encoding = coding
+        def maxBytesPerChunk = Decoder.MaxBytesPerChunkDefault
+        def withMaxBytesPerChunk(maxBytesPerChunk: Int): Decoder = this
+        def decoderFlow = Flow[ByteString]
+        override def decodeMessage(message: HttpMessage): message.Self = message.removeHeader("Content-Encoding")
+      }
+      Post("/", "Hello").withProtocol(HttpProtocols.`HTTP/1.0`) ~> `Content-Encoding`(coding) ~>
+      decodeRequestWith(decoder) { echoRequestContent }         ~> check { responseAs[String] shouldEqual "Hello" }
     }
   }
 

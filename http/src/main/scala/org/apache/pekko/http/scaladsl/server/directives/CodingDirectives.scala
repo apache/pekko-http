@@ -93,8 +93,9 @@ trait CodingDirectives {
         extractSettings.flatMap { settings =>
           val effectiveDecoder = decoder.withMaxBytesPerChunk(settings.decodeMaxBytesPerChunk)
           mapRequest { msg =>
-            Decoder.decodeMatchedRequest(effectiveDecoder, msg)
-              .transformEntityDataBytes(Flow[ByteString].mapError {
+            val decoded = Decoder.decodeMatchedRequest(effectiveDecoder, msg)
+            Decoder.transformEntityDataBytes(decoded,
+              Flow[ByteString].mapError {
                 case NonFatal(e) =>
                   IllegalRequestException(
                     StatusCodes.BadRequest,
