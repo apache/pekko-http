@@ -69,13 +69,14 @@ private[http] object Handshake {
       def hasAllRequiredWebsocketUpgradeHeaders: Boolean = {
         // single-pass through the headers list while collecting all needed requirements
         // this way we avoid scanning the requirements list 3 times (as we would with collect/find)
+        // Each requirement has its own bit, so that a repeated header cannot stand in for a missing one.
         val it = headers.iterator
         var requirementsMet = 0
-        val targetRequirements = 3
+        val targetRequirements = 7
         while (it.hasNext && (requirementsMet != targetRequirements)) it.next() match {
-          case u: Upgrade                 => if (u.hasWebSocket) requirementsMet += 1
-          case c: Connection              => if (c.hasUpgrade) requirementsMet += 1
-          case v: `Sec-WebSocket-Version` => if (v.hasVersion(CurrentWebSocketVersion)) requirementsMet += 1
+          case u: Upgrade                 => if (u.hasWebSocket) requirementsMet |= 1
+          case c: Connection              => if (c.hasUpgrade) requirementsMet |= 2
+          case v: `Sec-WebSocket-Version` => if (v.hasVersion(CurrentWebSocketVersion)) requirementsMet |= 4
           case _                          => // continue...
         }
         requirementsMet == targetRequirements

@@ -28,7 +28,11 @@ import pekko.http.scaladsl.model.HttpHeader
 import pekko.http.scaladsl.model.headers.{
   Connection,
   `Sec-WebSocket-Extensions`,
+  `Sec-WebSocket-Key` => HandshakeKey,
   `Sec-WebSocket-Protocol`,
+  `Sec-WebSocket-Version` => HandshakeVersion,
+  Upgrade,
+  UpgradeProtocol,
   WebSocketExtension
 }
 import pekko.http.scaladsl.model.ws._
@@ -2373,12 +2377,92 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
     }
 
     "reject invalid WebSocket handshakes" should {
-      "missing `Upgrade: websocket` header" in pending
-      "missing `Connection: upgrade` header" in pending
-      "missing `Sec-WebSocket-Key header" in pending
-      "`Sec-WebSocket-Key` with wrong amount of base64 encoded data" in pending
-      "missing `Sec-WebSocket-Version` header" in pending
-      "unsupported `Sec-WebSocket-Version`" in pending
+      import Handshake.{ ConnectionUpgradeHeader, SecWebSocketVersionHeader, UpgradeHeader }
+      val keyHeader = HandshakeKey("dGhlIHNhbXBsZSBub25jZQ==")
+
+      def upgraded(headers: HttpHeader*): Boolean =
+        Handshake.Server.websocketUpgrade(
+          headers.toList,
+          hostHeaderPresent = true,
+          pekko.http.scaladsl.settings.ServerSettings(system).websocketSettings,
+          pekko.event.NoLogging).isDefined
+
+      "accept the required headers in any order (control)" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe true
+        upgraded(keyHeader, SecWebSocketVersionHeader, ConnectionUpgradeHeader, UpgradeHeader) shouldBe true
+        // repeated required headers do not invalidate a complete handshake
+        upgraded(UpgradeHeader, UpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader,
+          SecWebSocketVersionHeader, SecWebSocketVersionHeader, keyHeader) shouldBe true
+      }
+      "missing `Upgrade: websocket` header" in {
+        upgraded(ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(Upgrade(List(UpgradeProtocol("h2c"))), ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          keyHeader) shouldBe false
+      }
+      "missing `Connection: upgrade` header" in {
+        upgraded(UpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, Connection(List("keep-alive")), SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Sec-WebSocket-Key header" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader) shouldBe false
+      }
+      "`Sec-WebSocket-Key` with wrong amount of base64 encoded data" in {
+        // 14 and 17 bytes
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          HandshakeKey("dGhlIHNhbXBsZSBub24=")) shouldBe false
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          HandshakeKey("dGhlIHNhbXBsZSBub25jZTE=")) shouldBe false
+      }
+      "missing `Sec-WebSocket-Version` header" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+      }
+      "unsupported `Sec-WebSocket-Version`" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, HandshakeVersion(Seq(12)), keyHeader) shouldBe false
+      }
+
+      // A repeated required header must not stand in for a missing one (RFC 6455 section 4.2.1).
+      "missing `Upgrade: websocket` header with another required header repeated" in {
+        upgraded(SecWebSocketVersionHeader, SecWebSocketVersionHeader, ConnectionUpgradeHeader, keyHeader) shouldBe
+        false
+        upgraded(ConnectionUpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Connection: upgrade` header with another required header repeated" in {
+        upgraded(UpgradeHeader, UpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, SecWebSocketVersionHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Sec-WebSocket-Version` header with another required header repeated" in {
+        upgraded(UpgradeHeader, UpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+      }
+      "two required headers missing with the third one sent three times" in {
+        upgraded(UpgradeHeader, UpgradeHeader, UpgradeHeader, keyHeader) shouldBe false
+        upgraded(ConnectionUpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+        upgraded(SecWebSocketVersionHeader, SecWebSocketVersionHeader, SecWebSocketVersionHeader,
+          keyHeader) shouldBe false
+      }
+      "a request received with two `Upgrade` field lines and no `Sec-WebSocket-Version`" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          send(
+            """GET /chat HTTP/1.1
+              |Host: server.example.com
+              |Upgrade: websocket
+              |Upgrade: websocket
+              |Connection: Upgrade
+              |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+              |
+              |""")
+          try {
+            val request = expectRequest()
+            request.headers.count(_.is("upgrade")) shouldBe 2
+            request.attribute(webSocketUpgrade) shouldBe None
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
     }
   }
 

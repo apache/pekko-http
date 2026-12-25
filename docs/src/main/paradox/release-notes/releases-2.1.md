@@ -209,6 +209,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
 
+* The server no longer treats a request as a WebSocket opening handshake when one of the required
+  `Upgrade: websocket`, `Connection: Upgrade` and `Sec-WebSocket-Version: 13` headers is missing and another one
+  of them is repeated. Previously a repeated header made up for a missing one. Such a request now has no
+  WebSocket upgrade attribute, like any other incomplete handshake.
+
 * Valid repeated `Connection` field lines in an HTTP/1.1 request or response now appear as one modeled
   header with all options in received order. Previously applications could see only the first modeled field line.
   Connection lifetime is unchanged. HTTP/1.0 still exposes the first modeled field line, while its
