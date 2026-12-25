@@ -25,6 +25,8 @@ abstract class RangeDirectives extends PathDirectives {
    * route into partial responses if the initial request contained a valid `Range` request header. The requested
    * byte-ranges may be coalesced.
    * This directive is transparent to non-GET requests
+   * If the response entity has no known length (chunked or close-delimited), the response is passed on without
+   * `Accept-Ranges` and the `Range` header is ignored.
    * Rejects requests with unsatisfiable ranges `UnsatisfiableRangeRejection`.
    * Rejects requests with too many expected ranges.
    *

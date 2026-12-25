@@ -39,6 +39,13 @@ Requests with unsatisfiable ranges are rejected with an @apidoc[UnsatisfiableRan
 The default `416 Range Not Satisfiable` response includes `Content-Range` only when the complete
 length of the selected representation is known.
 
+If the response entity from the inner route has no known length (`HttpEntity.Chunked` or
+`HttpEntity.CloseDelimited`), the directive cannot tell where a range ends or whether it is satisfiable.
+It then ignores the `Range` header and passes the full `200 OK` response on, which
+[RFC 9110, Section 14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows. It adds no
+`Accept-Ranges` header to such a response, with or without a `Range` header in the request. Use an entity with a
+known length (`HttpEntity.Strict` or `HttpEntity.Default`) to get partial responses.
+
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 

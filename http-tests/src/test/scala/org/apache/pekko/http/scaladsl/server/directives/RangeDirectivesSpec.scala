@@ -362,15 +362,59 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
-    for ((kind, entity, length) <- Seq[(String, ResponseEntity, Option[Long])](
-        ("unknown", HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("abc"))), None),
-        ("known zero", HttpEntity.Empty, Some(0L)),
-        ("known positive", HttpEntity("abc"), Some(3L)))) {
+    "ignore Range for a response entity of unknown length" in {
+      val chunks = List("abc", "def", "ghi")
+      def data = Source(chunks.map(ByteString(_)))
+      val closeDelimited = HttpEntity.CloseDelimited(ContentTypes.`application/octet-stream`, data)
+      val chunked = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, data)
+
+      for {
+        entity <- List[ResponseEntity](closeDelimited, chunked)
+        range <- List(None, Some(Range(ByteRange(0, 4))), Some(Range(ByteRange(100, 200))),
+          Some(Range(ByteRange.suffix(2))), Some(Range(ByteRange(0, 1), ByteRange(4, 5))))
+      } {
+        Get().withHeaders(range.toList) ~> Route.seal(wrs(complete(HttpResponse(entity = entity)))) ~> check {
+          status shouldEqual OK
+          headers shouldBe empty // neither Content-Range nor Accept-Ranges
+          responseEntity.isInstanceOf[UniversalEntity] shouldBe false
+          responseAs[String] shouldEqual "abcdefghi"
+        }
+      }
+    }
+
+    "return an Accept-Ranges(bytes) header for an entity of known length, also with a partial response" in {
+      val ranges = List(None, Some(Range(ByteRange(0, 1))), Some(Range(ByteRange(0, 1), ByteRange(7, 8))))
+      for ((range, expectedStatus) <- ranges.zip(List(OK, PartialContent, PartialContent)))
+        Get().withHeaders(range.toList) ~> completeWithRangedBytes(10) ~> check {
+          status shouldEqual expectedStatus
+          headers.filter(_.is("accept-ranges")) shouldEqual List(`Accept-Ranges`(RangeUnits.Bytes))
+        }
+    }
+
+    "send a chunked response in full for a ranged GET over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val route = withRangeSupport {
+        complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`, Source(List("abc", "def", "ghi").map(ByteString(_)))))
+      }
+
+      Get().withHeaders(RawHeader("Range", "bytes=0-4")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        headers.exists(header => header.is("content-range") || header.is("accept-ranges")) shouldBe false
+        responseAs[String] shouldEqual "abcdefghi"
+      }
+    }
+
+    for ((kind, route, length) <- Seq[(String, Route, Option[Long])](
+        // The directive knows the length whenever it rejects, but an application's own rejection may not.
+        ("unknown", reject(UnsatisfiableRangeRejection(ByteRange(100, 200) :: Nil, -1)), None),
+        ("known zero", wrs(complete(HttpResponse(entity = HttpEntity.Empty))), Some(0L)),
+        ("known positive", wrs(complete(HttpResponse(entity = HttpEntity("abc")))), Some(3L)))) {
       s"return a sealed 416 for a single range with $kind representation length" in {
         val requested = ByteRange(100, 200)
         val expectedHeaders = length.map(n => `Content-Range`(ContentRange.Unsatisfiable(n))).toList
 
-        Get() ~> addHeader(Range(requested)) ~> Route.seal(wrs(complete(HttpResponse(entity = entity)))) ~> check {
+        Get() ~> addHeader(Range(requested)) ~> Route.seal(route) ~> check {
           status shouldEqual RangeNotSatisfiable
           headers.filter(_.is("content-range")) shouldEqual expectedHeaders
           responseAs[String] shouldEqual s"None of the following requested Ranges were satisfiable:\n$requested"
