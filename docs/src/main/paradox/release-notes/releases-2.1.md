@@ -144,6 +144,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   frames. Requests without a body are upgraded as before
   ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
 
+* The HTTP/1.1 server now sends a `100 Continue` response in front of a `101 Switching Protocols` response when the
+  upgrade request carried `Expect: 100-continue` and its entity was not streamed, as RFC 9110 section 7.8 requires.
+  Before, such a request was answered with the 101 response alone. A declined upgrade still gets only its final
+  response.
+
 * Pekko HTTP now renders modeled `Accept-Encoding` headers in initial HTTP/1.1 and HTTP/2 responses when
   supplied by an application, including when a handler copies the header from the request. The renderer
   does not add this header on its own.
