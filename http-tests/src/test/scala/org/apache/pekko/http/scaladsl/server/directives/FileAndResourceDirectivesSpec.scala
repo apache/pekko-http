@@ -433,6 +433,149 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
     }
   }
 
+  "getFromFileVariants" should {
+    val contentType = ContentTypes.`text/plain(UTF-8)`
+    val br = HttpEncoding.custom("br")
+    val vary = RawHeader("Vary", "Accept-Encoding")
+
+    class Asset(encoding: HttpEncoding, name: String, directory: java.nio.file.Path, day: Int) {
+      val file = directory.resolve(name).toFile
+      val tag = EntityTag(s"$name-v1")
+      val lastModified = DateTime(2024, 1, day)
+      val variant = FileVariant(encoding, file, tag)
+      val contentEncoding = if (encoding == HttpEncodings.identity) None else Some(`Content-Encoding`(encoding))
+      writeAllText(s"content of $name", file)
+      file.setLastModified(lastModified.clicks)
+    }
+
+    class Assets(directory: java.nio.file.Path) {
+      val original = new Asset(HttpEncodings.identity, "a.txt", directory, 1)
+      val brotli = new Asset(br, "a.txt.br", directory, 2)
+      val gzipped = new Asset(HttpEncodings.gzip, "a.txt.gz", directory, 3)
+      val all = List(original, brotli, gzipped)
+      // the position of the original file does not matter
+      val route = getFromFileVariants(List(brotli, gzipped, original).map(_.variant), contentType)
+    }
+
+    def withAssets(test: Assets => Any): Unit = {
+      val directory = Files.createTempDirectory("pekkoHttpTest")
+      try test(new Assets(directory))
+      finally {
+        directory.toFile.listFiles.foreach(_.delete())
+        Files.delete(directory)
+      }
+    }
+
+    def checkServed(asset: Asset) = {
+      status shouldEqual StatusCodes.OK
+      header[`Content-Encoding`] shouldEqual asset.contentEncoding
+      header[ETag] shouldEqual Some(ETag(asset.tag))
+      header[`Last-Modified`] shouldEqual Some(`Last-Modified`(asset.lastModified))
+      headers.filter(_.is("vary")) shouldEqual List(vary)
+      responseEntity.contentType shouldEqual contentType
+      responseAs[String] shouldEqual s"content of ${asset.file.getName}"
+    }
+
+    "select the variant with the Accept-Encoding header" in withAssets { assets =>
+      import assets._
+      import HttpEncodings.{ deflate, gzip, identity }
+      val any = HttpEncodingRange.`*`
+
+      Get() ~> route ~> check(checkServed(original))
+      val selections = List(
+        `Accept-Encoding`(gzip) -> gzipped,
+        `Accept-Encoding`(br) -> brotli,
+        `Accept-Encoding`(gzip, deflate, br) -> brotli, // the first one of several with the same preference
+        `Accept-Encoding`(br.withQValue(0.5f), gzip) -> gzipped,
+        `Accept-Encoding`(deflate) -> original,
+        `Accept-Encoding`(gzip, identity) -> original,
+        `Accept-Encoding`(any) -> original,
+        `Accept-Encoding`(gzip.withQValue(0f)) -> original,
+        `Accept-Encoding`(identity.withQValue(0f), any) -> brotli,
+        `Accept-Encoding`(identity.withQValue(0f), br.withQValue(0f), any.withQValue(0.5f)) -> gzipped)
+      for ((acceptEncoding, expected) <- selections)
+        withClue(s"$acceptEncoding: ") {
+          Get() ~> acceptEncoding ~> route ~> check(checkServed(expected))
+        }
+    }
+
+    "reject the request if no variant is acceptable" in withAssets { assets =>
+      val expected = UnacceptedResponseEncodingRejection(Set(HttpEncodings.identity, br, HttpEncodings.gzip))
+      for (acceptEncoding <- List(
+          `Accept-Encoding`(HttpEncodingRange.`*`(0f)),
+          `Accept-Encoding`(HttpEncodings.deflate, HttpEncodings.identity.withQValue(0f))))
+        Get() ~> acceptEncoding ~> assets.route ~> check {
+          rejection shouldEqual expected
+        }
+    }
+
+    "evaluate preconditions with the validators of the selected file" in withAssets { assets =>
+      for (selected <- assets.all; other <- assets.all if other ne selected) {
+        val request =
+          Get().withHeaders(`Accept-Encoding`(selected.contentEncoding.fold(HttpEncodings.identity)(_.encodings.head)))
+
+        for (condition <- List(`If-None-Match`(selected.tag), `If-Modified-Since`(selected.lastModified)))
+          request.addHeader(condition) ~> assets.route ~> check {
+            status shouldEqual StatusCodes.NotModified
+            header[ETag] shouldEqual Some(ETag(selected.tag))
+            header[`Last-Modified`] shouldEqual Some(`Last-Modified`(selected.lastModified))
+            header[`Content-Encoding`] shouldEqual None
+            headers.filter(_.is("vary")) shouldEqual List(vary)
+            response.entity shouldEqual HttpEntity.Empty
+          }
+        request.addHeader(`If-None-Match`(other.tag)) ~> assets.route ~> check(checkServed(selected))
+        request.addHeader(`If-Match`(other.tag))      ~> assets.route ~> check {
+          status shouldEqual StatusCodes.PreconditionFailed
+          headers.filter(_.is("vary")) shouldEqual List(vary)
+        }
+      }
+    }
+
+    "neither send validators nor evaluate preconditions with file-get-conditional = off" in withAssets { assets =>
+      import assets._
+      Get().withHeaders(`Accept-Encoding`(HttpEncodings.gzip), `If-None-Match`(gzipped.tag)) ~>
+      mapSettings(_.withFileGetConditional(false))(route)                                    ~> check {
+        status shouldEqual StatusCodes.OK
+        headers should contain theSameElementsAs List(vary, `Content-Encoding`(HttpEncodings.gzip))
+        responseAs[String] shouldEqual "content of a.txt.gz"
+      }
+    }
+
+    "ignore Range" in withAssets { assets =>
+      import assets._
+      Get().withHeaders(`Accept-Encoding`(HttpEncodings.gzip), Range(ByteRange(0, 3))) ~> route ~> check {
+        checkServed(gzipped)
+        header[`Accept-Ranges`] shouldEqual None
+      }
+    }
+
+    "leave out variants that cannot be read, but require the original file" in withAssets { assets =>
+      import assets._
+      val request = Get().withHeaders(`Accept-Encoding`(br, HttpEncodings.gzip))
+      brotli.file.delete()
+      request ~> route ~> check(checkServed(gzipped))
+      gzipped.file.delete()
+      request ~> route ~> check(checkServed(original))
+      original.file.delete()
+      request ~> route ~> check { handled shouldEqual false }
+    }
+
+    "require one original file and different strong entity tags" in {
+      val file = new File("a.txt")
+      val original = FileVariant(HttpEncodings.identity, file, EntityTag("a"))
+      val gzipped = FileVariant(HttpEncodings.gzip, file, EntityTag("b"))
+
+      an[IllegalArgumentException] should be thrownBy
+      FileVariant(HttpEncodings.gzip, file, EntityTag("b", weak = true))
+      for (invalid <- List(
+          Nil,
+          List(gzipped),
+          List(original, gzipped, FileVariant(HttpEncodings.identity, file, EntityTag("c"))),
+          List(original, FileVariant(HttpEncodings.gzip, file, EntityTag("a")))))
+        an[IllegalArgumentException] should be thrownBy getFromFileVariants(invalid, contentType)
+    }
+  }
+
   "getFromDirectory" should {
     def _getFromDirectory(directory: String) = getFromDirectory(new File(testRoot, directory).getCanonicalPath)
 

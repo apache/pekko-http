@@ -38,6 +38,31 @@ class FileAndResourceDirectivesExamplesSpec extends RoutingSpec with CompileOnly
     }
     // #getFromFile-examples
   }
+  "getFromFileVariants-examples" in compileOnlySpec {
+    // #getFromFileVariants
+    import java.io.File
+    import org.apache.pekko.http.scaladsl.model.ContentTypes
+    import org.apache.pekko.http.scaladsl.model.headers._
+    import org.apache.pekko.http.scaladsl.server.directives.FileVariant
+
+    // the build of the assets writes the files and computes the tags
+    val route =
+      path("index.html") {
+        getFromFileVariants(
+          List(
+            FileVariant(HttpEncodings.identity, new File("assets/index.html"), EntityTag("5d41402a")),
+            FileVariant(HttpEncodings.zstd, new File("assets/index.html.zst"), EntityTag("7a3f91c0")),
+            FileVariant(HttpEncodings.gzip, new File("assets/index.html.gz"), EntityTag("e29b8d14"))),
+          ContentTypes.`text/html(UTF-8)`)
+      }
+
+    // tests:
+    Get("/index.html") ~> `Accept-Encoding`(HttpEncodings.gzip, HttpEncodings.zstd) ~> route ~> check {
+      header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(HttpEncodings.zstd))
+      header[ETag] shouldEqual Some(ETag(EntityTag("7a3f91c0")))
+    }
+    // #getFromFileVariants
+  }
   "getFromResource-examples" in compileOnlySpec {
     // #getFromResource-examples
     import org.apache.pekko.http.scaladsl.server.directives._

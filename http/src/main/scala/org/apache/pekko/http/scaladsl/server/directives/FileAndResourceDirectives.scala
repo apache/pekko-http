@@ -19,10 +19,12 @@ import java.net.{ JarURLConnection, URL, URLConnection }
 import java.nio.file.{ InvalidPathException, Paths }
 
 import scala.annotation.tailrec
+import scala.collection.immutable
 import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
+import pekko.annotation.ApiMayChange
 import pekko.event.LoggingAdapter
 import pekko.http.impl.util._
 import pekko.http.impl.util.JavaMapping.Implicits._
@@ -83,13 +85,58 @@ trait FileAndResourceDirectives {
       else reject
     }
 
+  /**
+   * Completes GET requests with the content of a file or of one of its precompressed variants, depending on the
+   * `Accept-Encoding` header of the request.
+   *
+   * Exactly one variant must have the `identity` encoding. This is the original file. It is used if the client does not
+   * prefer another variant, and the request is rejected if it cannot be found or read. Other variants that cannot be
+   * found or read are left out. If the client prefers several of them equally, the first one in the list is used.
+   *
+   * Unless `pekko.http.routing.file-get-conditional` is turned off, preconditions are evaluated with the entity tag and
+   * the modification time of the selected file. The files must not change while the route uses the same entity tags.
+   *
+   * Byte ranges are not supported, and the files are not compressed on demand.
+   *
+   * @since 2.1.0
+   * @group fileandresource
+   */
+  @ApiMayChange
+  def getFromFileVariants(variants: immutable.Seq[FileVariant], contentType: ContentType): Route = {
+    val (originals, precompressed) = variants.toList.partition(_.encoding == HttpEncodings.identity)
+    require(originals.size == 1, "Exactly one variant must have the `identity` encoding")
+    require(variants.map(_.entityTag).distinct.size == variants.size, "The variants must have different entity tags")
+    val original = originals.head
+
+    get {
+      if (original.isReadable)
+        extractRequest { request =>
+          val available = original :: precompressed.filter(_.isReadable)
+          val encodings = available.map(_.encoding)
+          EncodingNegotiator(request.headers).pickEncoding(encodings) match {
+            case Some(encoding) =>
+              val selected = available.find(_.encoding == encoding).get
+              val headers = if (selected eq original) Nil else List(`Content-Encoding`(encoding))
+              mapResponse(_.addHeader(RawHeader("Vary", "Accept-Encoding"))) {
+                conditionalFor(selected.entityTag, selected.file.lastModified) {
+                  complete(HttpResponse(headers = headers, entity = HttpEntity.fromFile(contentType, selected.file)))
+                }
+              }
+            case None => reject(UnacceptedResponseEncodingRejection(encodings.toSet))
+          }
+        }
+      else reject
+    }
+  }
+
   private def conditionalFor(length: Long, lastModified: Long): Directive0 =
+    conditionalFor(EntityTag(java.lang.Long.toHexString(lastModified ^ java.lang.Long.reverse(length))), lastModified)
+
+  private def conditionalFor(entityTag: EntityTag, lastModified: Long): Directive0 =
     extractSettings.flatMap(settings =>
-      if (settings.fileGetConditional) {
-        val tag = java.lang.Long.toHexString(lastModified ^ java.lang.Long.reverse(length))
-        val lastModifiedDateTime = DateTime(math.min(lastModified, System.currentTimeMillis))
-        conditional(EntityTag(tag), lastModifiedDateTime)
-      } else pass)
+      if (settings.fileGetConditional)
+        conditional(entityTag, DateTime(math.min(lastModified, System.currentTimeMillis)))
+      else pass)
 
   /**
    * Completes GET requests with the content of the given class-path resource.
@@ -425,6 +472,38 @@ object FileAndResourceDirectives extends FileAndResourceDirectives {
       new DirectoryRenderer {
         def marshaller(renderVanityFooter: Boolean): ToEntityMarshaller[DirectoryListing] = _marshaller
       }
+  }
+}
+
+/**
+ * A file with the content of `getFromFileVariants` in one encoding.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+final class FileVariant private (
+    private[directives] val encoding: HttpEncoding,
+    private[directives] val file: File,
+    private[directives] val entityTag: EntityTag) extends javadsl.server.directives.FileVariant {
+  private[directives] def isReadable: Boolean = file.isFile && file.canRead
+}
+
+/**
+ * @since 2.1.0
+ */
+@ApiMayChange
+object FileVariant {
+
+  /**
+   * @param encoding the encoding of the file, `HttpEncodings.identity` for the original file
+   * @param file the file, which is served as it is
+   * @param entityTag a strong entity tag for the bytes of this file
+   * @throws IllegalArgumentException if the entity tag is weak
+   * @since 2.1.0
+   */
+  def apply(encoding: HttpEncoding, file: File, entityTag: EntityTag): FileVariant = {
+    require(!entityTag.weak, "The entity tag of a file variant must be strong")
+    new FileVariant(encoding, file, entityTag)
   }
 }
 

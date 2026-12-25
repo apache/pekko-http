@@ -30,6 +30,20 @@ import static org.apache.pekko.http.javadsl.server.Directives.getFromFile;
 import static org.apache.pekko.http.javadsl.server.Directives.path;
 
 // #getFromFile
+// #getFromFileVariants
+import static org.apache.pekko.http.javadsl.server.Directives.getFromFileVariants;
+import static org.apache.pekko.http.javadsl.server.Directives.path;
+
+import java.io.File;
+import java.util.List;
+import org.apache.pekko.http.javadsl.model.ContentTypes;
+import org.apache.pekko.http.javadsl.model.headers.AcceptEncoding;
+import org.apache.pekko.http.javadsl.model.headers.ETag;
+import org.apache.pekko.http.javadsl.model.headers.EntityTag;
+import org.apache.pekko.http.javadsl.model.headers.HttpEncodings;
+import org.apache.pekko.http.javadsl.server.directives.FileVariant;
+
+// #getFromFileVariants
 // #getFromResource
 import static org.apache.pekko.http.javadsl.server.Directives.getFromResource;
 import static org.apache.pekko.http.javadsl.server.Directives.path;
@@ -101,6 +115,44 @@ public class FileAndResourceDirectivesExamplesTest extends JUnitJupiterRouteTest
     // tests:
     testRoute(route).run(HttpRequest.GET("/logs/example")).assertEntity("example file contents");
     // #getFromFile
+  }
+
+  @Disabled("Compile only test")
+  @Test
+  public void testGetFromFileVariants() {
+    // #getFromFileVariants
+    // the build of the assets writes the files and computes the tags
+    final FileVariant original =
+        FileVariant.create(
+            HttpEncodings.IDENTITY,
+            new File("assets/index.html"),
+            EntityTag.create("5d41402a", false));
+    final FileVariant zstd =
+        FileVariant.create(
+            HttpEncodings.ZSTD,
+            new File("assets/index.html.zst"),
+            EntityTag.create("7a3f91c0", false));
+    final FileVariant gzip =
+        FileVariant.create(
+            HttpEncodings.GZIP,
+            new File("assets/index.html.gz"),
+            EntityTag.create("e29b8d14", false));
+
+    final Route route =
+        path(
+            "index.html",
+            () -> getFromFileVariants(List.of(original, zstd, gzip), ContentTypes.TEXT_HTML_UTF8));
+
+    // tests:
+    testRoute(route)
+        .run(
+            HttpRequest.GET("/index.html")
+                .addHeader(
+                    AcceptEncoding.create(
+                        HttpEncodings.GZIP.toRange(), HttpEncodings.ZSTD.toRange())))
+        .assertHeaderExists("Content-Encoding", "zstd")
+        .assertHeaderExists(ETag.create(EntityTag.create("7a3f91c0", false)));
+    // #getFromFileVariants
   }
 
   @Disabled("Compile only test")
