@@ -2366,6 +2366,50 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001))) // more than default `incoming-stream-level-buffer-size = 512kB`
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
           })
+        "reset the stream if WINDOW_UPDATE frames received before the response overflow its flow-control window"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // without collecting, the request has been dispatched with a streamed entity
+            if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+
+            // Sent as raw frames, since the test side's window tracking would reject them. The first increment takes
+            // the window to its maximum of 2^31-1, which is allowed.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+            network.expectNoBytes(100.millis)
+            // RFC 9113, section 6.9.1: an increment that takes the window above 2^31-1 is a stream error of type
+            // FLOW_CONTROL_ERROR. The sum of the two increments does not fit into an Int.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            if (minCollectStrictEntityBytes == 0) entityDataIn.expectError()
+
+            // the reset closed the stream, the connection carries on
+            val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+            network.sendRequest(3, nextRequest)
+            user.expectRequest() shouldBe nextRequest
+            user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+          })
+        "give back the connection-level credit of request data dropped when early WINDOW_UPDATE frames overflow"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // The data sent below takes up more than half of this connection-level buffer, so the server only grants
+            // connection-level credit again once that data has stopped counting as buffered. With one concurrent
+            // stream, `min-collect-strict-entity-size` may be larger than that data, which keeps it collected.
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(
+                _.withIncomingConnectionLevelBufferSize(100000).withMaxConcurrentStreams(1)
+                  .withMinCollectStrictEntitySize(if (minCollectStrictEntityBytes == 0) 0 else 80000))
+
+            // without collecting, the request is dispatched, but its entity is not read: the data stays buffered
+            if (minCollectStrictEntityBytes == 0) user.expectRequest()
+            (1 to 4).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("0" * 15000)))
+
+            // one increment that is too much on top of the initial window; the RST_STREAM is the next frame
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+            // the dropped data does not stay reserved, so the peer gets its whole connection window back
+            network.expectWindowUpdate()
+            network.remainingWindowForIncomingDataOnConnection shouldEqual 100000
+          })
         "not send a response on a stream that was reset for exceeding its stream-level window"
           .inAssertAllStagesStopped(new WaitingForRequestData {
             override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
@@ -2995,6 +3039,46 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val (_, errorCode) = network.expectGOAWAY(TheStreamId)
           errorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR
           network.expectComplete()
+        })
+
+      "reset a stream whose WINDOW_UPDATE frames overflow its window before an outgoing stream is created"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          // Sent as raw frames, since the test side's window tracking would reject them. The first increment takes
+          // the window to its maximum of 2^31-1, which is allowed. The sum of the two does not fit into an Int.
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+          network.expectNoBytes(100.millis)
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+          // the reset closed the stream: the response is dropped, the next frames belong to the next request
+          user.emitResponse(TheStreamId, HttpResponse(entity = "too late"))
+          val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+          network.sendRequest(3, nextRequest)
+          user.expectRequest() shouldBe nextRequest
+          user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+          network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+        })
+
+      "reset a stream whose WINDOW_UPDATE overflows its window when the WINDOW_UPDATE arrives, not with the response"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          // one increment that is valid by itself, but too much on top of the initial window of 65535
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+        })
+
+      "accept a WINDOW_UPDATE of 2^31-1 before an outgoing stream is created if the initial window size is 0"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          network.sendSETTING(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 0)
+          network.expectSettingsAck()
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+          network.updateFromServerWindows(TheStreamId, _ => Int.MaxValue)
+
+          user.emitResponse(TheStreamId,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              ByteString("ok"))))
+          network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+            ":status" -> "200")
+          network.expectDATA(TheStreamId, endStream = true, ByteString("ok"))
         })
 
       "dequeue a buffered stream when SETTINGS_INITIAL_WINDOW_SIZE makes its window negative".inAssertAllStagesStopped(
