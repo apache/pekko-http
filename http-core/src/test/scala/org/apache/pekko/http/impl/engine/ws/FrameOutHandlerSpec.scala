@@ -22,10 +22,12 @@ import scala.concurrent.{ Await, Future, Promise }
 
 import org.apache.pekko
 import pekko.http.impl.engine.ws.FrameHandler.{ PeerClosed, UserHandlerCompleted }
-import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.scaladsl.{ Keep, Sink, Source }
 import pekko.stream.testkit.Utils.assertAllStagesStopped
+import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.{ Materializer, SystemMaterializer }
 import pekko.testkit.{ CallingThreadDispatcher, ExplicitlyTriggeredScheduler, PekkoSpec, TestDuration }
+import pekko.util.ByteString
 
 class FrameOutHandlerSpec extends PekkoSpec(s"""
   pekko.scheduler.implementation = "${classOf[ExplicitlyTriggeredScheduler].getName}"
@@ -79,6 +81,101 @@ class FrameOutHandlerSpec extends PekkoSpec(s"""
         peerReply.trySuccess(None)
         transportEof.trySuccess(None)
       }
+    }
+  }
+
+  "The WebSocket frame output after a regular peer Close" should {
+    type Input = FrameOutHandler.Input
+    def scheduler = system.scheduler.asInstanceOf[ExplicitlyTriggeredScheduler]
+    val peerClose = PeerClosed(Some(Protocol.CloseCodes.GoingAway), "bye")
+    val closeEcho = FrameEvent.closeFrame(Protocol.CloseCodes.GoingAway, "bye")
+    val dataFrame = FrameEvent.fullFrame(Protocol.Opcode.Text, None, ByteString("late"), fin = true)
+
+    def run(serverSide: Boolean, handlerTimeout: Duration, closeTimeout: FiniteDuration = 1.second) =
+      TestSource[Input]()
+        .via(FrameOutHandler.create(serverSide, closeTimeout, handlerTimeout, log))
+        .toMat(TestSink[FrameStart]())(Keep.both)
+        .run()
+
+    "answer the Close on the server when the handler does not complete within peer-close-handler-timeout" in
+    assertAllStagesStopped {
+      val (handler, network) = run(serverSide = true, handlerTimeout = 100.millis)
+      network.request(1)
+      handler.sendNext(peerClose)
+
+      scheduler.timePasses(99.millis)
+      network.expectNoMessage(50.millis)
+
+      scheduler.timePasses(1.milli)
+      network.expectNext(closeEcho)
+      network.expectComplete()
+      handler.expectCancellation()
+    }
+
+    "answer the Close on the server after the timeout once the network accepts it" in assertAllStagesStopped {
+      val (handler, network) = run(serverSide = true, handlerTimeout = 100.millis)
+      network.request(1)
+      handler.sendNext(peerClose)
+      // the handler may still send frames while it is being waited for
+      handler.sendNext(dataFrame)
+      network.expectNext(dataFrame)
+
+      // no demand from the network when the timeout expires
+      scheduler.timePasses(100.millis)
+      network.expectNoMessage(50.millis)
+
+      network.request(1)
+      network.expectNext(closeEcho)
+      network.expectComplete()
+      handler.expectCancellation()
+    }
+
+    "answer the Close on the client after the timeout and then wait for the transport close" in
+    assertAllStagesStopped {
+      val (handler, network) = run(serverSide = false, handlerTimeout = 100.millis, closeTimeout = 200.millis)
+      network.request(1)
+      handler.sendNext(peerClose)
+
+      scheduler.timePasses(100.millis)
+      network.expectNext(closeEcho)
+
+      // what the handler still sends is dropped
+      network.request(1)
+      handler.sendNext(dataFrame)
+      handler.sendNext(UserHandlerCompleted)
+      network.expectNoMessage(50.millis)
+
+      scheduler.timePasses(199.millis)
+      network.expectNoMessage(50.millis)
+      scheduler.timePasses(1.milli)
+      network.expectComplete()
+      handler.expectCancellation()
+    }
+
+    "not use the timeout when the handler completes in time" in assertAllStagesStopped {
+      val (handler, network) = run(serverSide = true, handlerTimeout = 100.millis)
+      network.request(2)
+      handler.sendNext(peerClose)
+      handler.sendNext(dataFrame)
+      network.expectNext(dataFrame)
+      handler.sendNext(UserHandlerCompleted)
+      network.expectNext(closeEcho)
+      network.expectComplete()
+      handler.expectCancellation()
+    }
+
+    "keep waiting for the handler by default" in assertAllStagesStopped {
+      val (handler, network) = run(serverSide = true, handlerTimeout = Duration.Inf)
+      network.request(1)
+      handler.sendNext(peerClose)
+
+      scheduler.timePasses(1.hour)
+      network.expectNoMessage(50.millis)
+
+      handler.sendNext(UserHandlerCompleted)
+      network.expectNext(closeEcho)
+      network.expectComplete()
+      handler.expectCancellation()
     }
   }
 }

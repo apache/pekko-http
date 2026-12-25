@@ -109,7 +109,7 @@ private[http] object WebSocket {
       idleTimeout(websocketSettings)).atop(
       FrameLogger.logFramesIfEnabled(websocketSettings.logFrames)).atop(
       extension).atop(
-      frameHandling(serverSide, closeTimeout, log)).atop(
+      frameHandling(serverSide, closeTimeout, websocketSettings.peerCloseHandlerTimeout, log)).atop(
       periodicKeepAlive(websocketSettings)).atop(
       messageAPI(serverSide, shouldCompress))
 
@@ -233,9 +233,17 @@ private[http] object WebSocket {
       closeTimeout: FiniteDuration,
       log: LoggingAdapter)
       : BidiFlow[FrameEventOrError, FrameHandler.Output, FrameOutHandler.Input, FrameStart, NotUsed] =
+    frameHandling(serverSide, closeTimeout, Duration.Inf, log)
+
+  def frameHandling(
+      serverSide: Boolean,
+      closeTimeout: FiniteDuration,
+      peerCloseHandlerTimeout: Duration,
+      log: LoggingAdapter)
+      : BidiFlow[FrameEventOrError, FrameHandler.Output, FrameOutHandler.Input, FrameStart, NotUsed] =
     BidiFlow.fromFlows(
       FrameHandler.create(server = serverSide),
-      FrameOutHandler.create(serverSide, closeTimeout, log))
+      FrameOutHandler.create(serverSide, closeTimeout, peerCloseHandlerTimeout, log))
       .named("ws-frame-handling")
 
   /* Completes this branch of the flow if no more messages are expected and converts close codes into errors */

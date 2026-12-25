@@ -157,6 +157,18 @@ Java
 Use a status code permitted for servers and a reason of at most 123 UTF-8 bytes. Because the handler is chosen first,
 this works with any subprotocol or compression policy. It does not override a peer-initiated close or a handler failure.
 
+### Closing after the peer's Close frame
+
+When the client sends a Close frame, the incoming message stream of the handler completes. Pekko HTTP answers the
+Close frame and closes the connection once the handler has completed its outgoing stream as well. A handler whose
+outgoing stream does not depend on the incoming one, for example a server-push `Source` that never completes, keeps
+the connection open until the client closes it or an idle timeout applies.
+
+Set `pekko.http.server.websocket.peer-close-handler-timeout` to a finite duration to bound that wait. When the handler
+has not completed in time, the Close frame is answered and the connection is closed; the outgoing stream of the
+handler is cancelled and messages it has not sent by then are dropped. The default is `infinite`, which waits for
+the handler. The value can also be set with `WebSocketSettings.withPeerCloseHandlerTimeout`.
+
 When using @ref[handleWebSocketMessages](../routing-dsl/directives/websocket-directives/handleWebSocketMessages.md),
 wrap the directive with @ref[mapResponse](../routing-dsl/directives/basic-directives/mapResponse.md) to set the same policy:
 

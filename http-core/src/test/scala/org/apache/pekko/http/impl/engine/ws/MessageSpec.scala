@@ -1130,6 +1130,20 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         netOut.expectComplete()
         netIn.expectCancellation()
       }
+      "after receiving regular close frame when the handler does not complete within peer-close-handler-timeout" in
+      new ServerTestSetup {
+        override def websocketSettings: WebSocketSettings =
+          super.websocketSettings.withPeerCloseHandlerTimeout(200.millis.dilated)
+
+        pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = true))
+        expectComplete(messageIn)
+
+        // the handler never completes `messageOut`
+        expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+        netOut.expectComplete()
+        netIn.expectCancellation()
+        messageOut.expectCancellation()
+      }
       "after receiving regular close frame when idle (user still sends some data)" in new ServerTestSetup {
         pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = true))
         expectComplete(messageIn)

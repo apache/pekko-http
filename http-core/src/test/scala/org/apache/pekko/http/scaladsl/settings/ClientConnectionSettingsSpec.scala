@@ -220,6 +220,42 @@ class ClientConnectionSettingsSpec extends PekkoSpec {
       }
     }
 
+    for ((side, settings) <- Seq(
+        "client" -> ClientConnectionSettings(system).websocketSettings,
+        "server" -> ServerSettings(system).websocketSettings)) {
+      s"configure the $side websocket peer-close-handler-timeout without changing other settings" in {
+        settings.peerCloseHandlerTimeout shouldBe Duration.Inf
+        val updated = settings.withPeerCloseHandlerTimeout(750.millis)
+        updated.peerCloseHandlerTimeout shouldBe 750.millis
+        updated.getPeerCloseHandlerTimeout shouldBe java.time.Duration.ofMillis(750)
+        updated.withLogFrames(!settings.logFrames).peerCloseHandlerTimeout shouldBe 750.millis
+        updated.closeTimeout shouldBe settings.closeTimeout
+        settings.peerCloseHandlerTimeout shouldBe Duration.Inf
+        updated should not be settings
+        updated.withPeerCloseHandlerTimeout(Duration.Inf) shouldBe settings
+        val javaSettings: org.apache.pekko.http.javadsl.settings.WebSocketSettings = settings
+        javaSettings.withPeerCloseHandlerTimeout(java.time.Duration.ofSeconds(2))
+          .peerCloseHandlerTimeout shouldBe 2.seconds
+        intercept[IllegalArgumentException](settings.withPeerCloseHandlerTimeout(Duration.Zero))
+          .getMessage should include("peer-close-handler-timeout")
+        intercept[IllegalArgumentException](settings.withPeerCloseHandlerTimeout((-1).millis))
+      }
+
+      s"read the $side websocket peer-close-handler-timeout and default to infinite for an older subsection" in {
+        val section = system.settings.config.getConfig(s"pekko.http.$side.websocket")
+        def read(config: com.typesafe.config.Config): org.apache.pekko.http.javadsl.settings.WebSocketSettings =
+          if (side == "client") org.apache.pekko.http.javadsl.settings.WebSocketSettings.client(config)
+          else org.apache.pekko.http.javadsl.settings.WebSocketSettings.server(config)
+        def withValue(value: String) =
+          com.typesafe.config.ConfigFactory.parseString(s"peer-close-handler-timeout = $value").withFallback(section)
+        read(section).peerCloseHandlerTimeout shouldBe Duration.Inf
+        read(section.withoutPath("peer-close-handler-timeout")).peerCloseHandlerTimeout shouldBe Duration.Inf
+        read(withValue("750ms")).peerCloseHandlerTimeout shouldBe 750.millis
+        intercept[ConfigurationException](read(withValue("0s"))).getMessage shouldBe
+        "Config setting 'peer-close-handler-timeout' must be infinite or > 0"
+      }
+    }
+
     for (side <- Seq("client", "server")) {
       s"read $side websocket close-timeout and preserve defaults for an older subsection" in {
         val section = system.settings.config.getConfig(s"pekko.http.$side.websocket")
