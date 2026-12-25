@@ -38,8 +38,23 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
 
   private final case class Policy(options: HpackPolicyOptions) extends Attributes.Attribute
 
+  private final case class InitialRemoteSettings(settings: Seq[Setting]) extends Attributes.Attribute
+
   def withPolicy(options: Option[HpackPolicyOptions]): Graph[FlowShape[FrameEvent, FrameEvent], NotUsed] =
-    options.fold[Graph[FlowShape[FrameEvent, FrameEvent], NotUsed]](this)(o => addAttributes(Attributes(Policy(o))))
+    withPolicy(options, Nil)
+
+  /**
+   * @param initialRemoteSettings settings of the peer that are in effect from the start of the connection: those of
+   *                              the `HTTP2-Settings` field of an h2c upgrade request. They are not acknowledged with
+   *                              a SETTINGS frame, which is what otherwise carries the settings to this stage.
+   */
+  def withPolicy(options: Option[HpackPolicyOptions], initialRemoteSettings: Seq[Setting])
+      : Graph[FlowShape[FrameEvent, FrameEvent], NotUsed] = {
+    val policy = options.fold(Attributes.none)(o => Attributes(Policy(o)))
+    val attributes =
+      if (initialRemoteSettings.isEmpty) policy else policy.and(InitialRemoteSettings(initialRemoteSettings))
+    if (attributes.attributeList.isEmpty) this else addAttributes(attributes)
+  }
 
   /** RFC 9113 8.2.1: NUL, CR and LF are never valid in an HTTP/2 field name or value. */
   private[http2] def hasIllegalChar(s: String): Boolean =
@@ -70,6 +85,11 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
       val os = new ByteStringOutputStream(128)
       private var smallestPendingTableSize = Int.MaxValue
       private var pendingTableSize = -1
+
+      // RFC 7540, section 3.2.1: the 101 response acknowledges the settings of an h2c upgrade request, so the first
+      // header block already has to follow them.
+      override def preStart(): Unit =
+        inheritedAttributes.get[InitialRemoteSettings].foreach(initial => recordSettings(initial.settings))
 
       def onPull(): Unit = pull(eventsIn)
       def onPush(): Unit = grab(eventsIn) match {
