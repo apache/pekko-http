@@ -90,6 +90,48 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      // RFC 9112 section 2.2: ignore at least one empty line received prior to the request line.
+      // The inputs of these cases are not passed through `prep`, so that they keep their exact line ends in both
+      // line-ending variants.
+      "with an empty line before the request line" in new Test {
+        Seq("\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n") should rawMultiParseTo(
+          HttpRequest(headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "with an empty line after the body of the request before it" in new Test {
+        val input = "POST /first HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc" +
+          "\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n" +
+          "\r\nGET /third HTTP/1.1\r\nHost: x\r\n\r\n"
+        val expected = Seq(
+          HttpRequest(POST, "/first", List(Host("x")), HttpEntity(ByteString("abc"))),
+          HttpRequest(GET, "/second", List(Host("x"))),
+          HttpRequest(GET, "/third", List(Host("x"))))
+        Seq(input) should rawMultiParseTo(expected: _*)
+
+        // the requests and errors, without the entity parts, which depend on where the input is split
+        def startsAndErrors(input: Seq[String]): Seq[Any] = parseAll(input).collect {
+          case start: RequestStart => start.uri.path.toString
+          case error: ErrorOutput  => error
+        }
+        val paths = Seq("/first", "/second", "/third")
+        for (ix <- 1 until input.length)
+          withClue(s"split at $ix: ")(startsAndErrors(Seq(input.take(ix), input.drop(ix))) shouldEqual paths)
+        withClue("split everywhere: ")(startsAndErrors(input.map(_.toString)) shouldEqual paths)
+      }
+
+      "with a bare LF as the empty line before the request line when `strict-line-parsing = off`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+        Seq("\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n") should rawMultiParseTo(
+          HttpRequest(headers = List(Host("example.com"))))
+      }
+
+      "and end without an error when the connection is closed after an empty line" in new Test {
+        for (input <- Seq(Seq("\r\n"), Seq("GET / HTTP/1.1\r\nHost: x\r\n\r\n\r\n"),
+            Seq("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "\r", "\n")))
+          parseAll(input).collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
       "distinguish an explicitly empty Accept field from an absent one" in new Test {
         Seq(
           """GET /catalog/empty HTTP/1.1
@@ -1293,6 +1335,19 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         override protected def parserSettings: ParserSettings =
           super.parserSettings.withCustomMethods(HttpMethod.custom("PURGE"))
         rejectRawRequestLine("PURGE * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+      }
+
+      "more than one empty line before the request line" in new Test {
+        rejectRawRequestLine("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
+      }
+
+      "a bare LF as the empty line before the request line when `strict-line-parsing = on`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        rejectRawRequestLine("\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
+      }
+
+      "a bare CR before the request line" in new Test {
+        rejectRawRequestLine("\rGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
       }
 
       // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact

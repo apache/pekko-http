@@ -109,6 +109,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   and such a `PRIORITY` frame was handed to the prioritizer
   ([#2232](https://github.com/apache/pekko-http/issues/2232)).
 
+* The HTTP/1 server now ignores one empty line (CRLF) before a request line, as
+  [RFC 9112 §2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2) recommends for clients that send an extra
+  CRLF after a request body. Before, such a request was answered with `501 Not Implemented`. More than one empty
+  line is still rejected, and a bare LF counts as the empty line only with `strict-line-parsing = off`
+  ([#2247](https://github.com/apache/pekko-http/issues/2247)).
+
 * The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.
   Responses that the server still delivers can finish. A managed client sends later requests on a new connection,
   once these responses have been received. Before, the frame was ignored. See the

@@ -410,6 +410,42 @@ class HttpServerSpec extends PekkoSpec(
       shutdownBlueprint()
     })
 
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
+    "deliver the second message properly after an empty line that follows a Strict entity" in
+    assertAllStagesStopped(new TestSetup {
+      // some clients send an extra CRLF after the body of a request
+      send("""POST /strict HTTP/1.1
+             |Host: example.com
+             |Content-Length: 12
+             |
+             |abcdefghijkl
+             |""")
+
+      expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual
+      HttpRequest(
+        method = POST,
+        uri = "http://example.com/strict",
+        headers = List(Host("example.com")),
+        entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("abcdefghijkl")))
+
+      simpleResponse()
+
+      send("""GET /next HTTP/1.1
+             |Host: example.com
+             |
+             |""")
+
+      expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual
+      HttpRequest(uri = "http://example.com/next", headers = List(Host("example.com")))
+
+      simpleResponse()
+
+      // an empty line and nothing after it: the connection ends between two requests, without an error response
+      requests.request(1)
+      send("\r\n")
+      shutdownBlueprint()
+    })
+
     "deliver the second message properly after a Strict entity" in assertAllStagesStopped(new TestSetup {
       send("""POST /strict HTTP/1.1
              |Host: example.com
