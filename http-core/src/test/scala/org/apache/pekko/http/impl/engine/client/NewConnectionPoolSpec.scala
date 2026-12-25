@@ -676,6 +676,32 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
     } finally binding.unbind().awaitResult(3.seconds.dilated)
   }
 
+  "not reuse a connection after a request with `Expect: 100-continue` was rejected, even if the server keeps it open" in {
+    val connectionCounter = new AtomicInteger
+    // rejects every expectation, answers without a `Connection` header and never closes the connection itself
+    val binding = Tcp(system).bind("localhost", 0).to(Sink.foreach { connection =>
+      val nr = connectionCounter.incrementAndGet()
+      connection.handleWith(
+        Framing.delimiter(ByteString("\r\n\r\n"), 8192).map { head =>
+          val status = if (head.utf8String.contains("100-continue")) "417 Expectation Failed" else "200 OK"
+          ByteString(s"HTTP/1.1 $status\r\nConn-Nr: $nr\r\nContent-Length: 0\r\n\r\n")
+        })
+    }).run().awaitResult(3.seconds.dilated)
+
+    try {
+      val uri = s"http://${binding.localAddress.getHostString}:${binding.localAddress.getPort}/"
+      // with a single slot, the second request has to wait until the first one is done with the connection
+      val settings = ConnectionPoolSettings(system).withMaxConnections(1)
+      val rejected = Http().singleRequest(
+        HttpRequest(HttpMethods.PUT, uri, List(Expect.`100-continue`), "withheld"), settings = settings)
+      // the pool doesn't retry a POST, so it fails if it is sent on the connection that is closing
+      val next = Http().singleRequest(HttpRequest(HttpMethods.POST, uri), settings = settings)
+
+      rejected.awaitResult(3.seconds.dilated).status shouldEqual StatusCodes.ExpectationFailed
+      next.awaitResult(3.seconds.dilated).headers.find(_.is("conn-nr")).get.value shouldEqual "2"
+    } finally binding.unbind().awaitResult(3.seconds.dilated)
+  }
+
   "be able to handle 500 requests with connection termination" in new TestSetup(autoAccept = true) {
     def closeHeader(): List[Connection] =
       if (util.Random.nextInt(8) == 0) Connection("close") :: Nil
