@@ -397,6 +397,25 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
                        |just preamble text""".stripMarginWithNewline(lineFeed))))
             .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual "Unexpected end of multipart entity"
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"a part that the entity ends in ($entityName)" in {
+          val unexpectedEnd = ParsingException("Unexpected end of multipart entity")
+          def failure(body: String) =
+            Await.result(
+              Unmarshal(buildEntity(`multipart/mixed`.withBoundary("XYZABC"), ByteString(body)))
+                .to[Multipart.General]
+                .flatMap(_.toStrict(1.second.dilated)).failed,
+              1.second.dilated)
+
+          // too short to tell it from the start of a boundary
+          failure(s"--XYZABC$lineFeed${lineFeed}short") shouldEqual unexpectedEnd
+          failure(s"--XYZABC$lineFeed${lineFeed}a part that is longer than a boundary line") shouldEqual unexpectedEnd
+          // the last line of the part ends in another line end than the one in use
+          val otherLineFeed = if (lineFeed == "\n") "\r" else "\n"
+          failure(s"--XYZABC${lineFeed}Content-Type: text/csv$lineFeed${lineFeed}1,2,3,4,5,6,7,8,9" +
+            s"$otherLineFeed--XYZABC--") shouldEqual unexpectedEnd
+        }
+      }
       "more parts than the configured limit" in {
         implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxPartCount(2)
         val singlePart =
