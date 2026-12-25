@@ -66,6 +66,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   header fields. Before, only `Connection`, `Transfer-Encoding` and a `TE` other than `trailers` were rejected
   ([#2233](https://github.com/apache/pekko-http/issues/2233)).
 
+* A received `Age` field with a list-based value, such as `Age: 5, 10`, is now modeled as `Age` with its first member.
+  The other members are discarded, as [RFC 9111 §5.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1)
+  recommends for a cache. Before, such a field was kept as a `RawHeader`
+  ([#2236](https://github.com/apache/pekko-http/issues/2236)).
+
 * The HTTP/1 renderers now also leave out a header whose rendered name or value contains a control character other
   than HTAB, or DEL, and a `RawHeader` or custom header whose name is empty or not a token. Before, only CR, LF and NUL
   were checked. A warning is logged as for those. A chunk extension with such a character is left out as well

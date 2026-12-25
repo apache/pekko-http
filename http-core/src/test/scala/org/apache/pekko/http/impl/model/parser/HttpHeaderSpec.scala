@@ -600,6 +600,21 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Age: 3600" =!= Age(3600)
     }
 
+    "Age with a list-based value is modeled as its first member" in {
+      "Age: 5" =!= Age(5)
+      for (value <- Seq("5, 10", "5,10", "5 , 10", "5\t,\t10", "5, 10, 15", "5,", "5, ", "5, abc", "5, -1"))
+        withClue(s"Age: $value: ") {
+          HttpHeader.parse("Age", value) shouldEqual HttpHeader.ParsingResult.Ok(Age(5), Nil)
+        }
+      "Age: 0002147483648, 1" =!= Age(Int.MaxValue).renderedTo(Int.MaxValue.toString)
+      // the first member has to be valid: RFC 9111 section 5.1 only discards the members after it
+      for (value <- Seq("abc, 5", ", 5", "-1, 5", "5 10", "5; 10", "5.0, 10", ""))
+        HttpHeader.parse("Age", value) match {
+          case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+          case other                                             => fail(s"Expected an unmodeled Age: $value with errors, got $other")
+        }
+    }
+
     "leading-zero modeled durations" - {
       val values = Seq(
         "000000000007" -> 7L,
