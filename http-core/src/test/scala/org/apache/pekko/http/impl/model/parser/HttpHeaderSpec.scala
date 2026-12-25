@@ -635,6 +635,43 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "Set-Cookie Max-Age of zero or less is modeled and expires the cookie" in {
+      // RFC 6265 section 5.2.2: the value is an optional `-` followed by digits
+      "Set-Cookie: sid=x; Max-Age=-1; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-1), path = Some("/")))
+      "Set-Cookie: sid=x; Max-Age=0; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(0), path = Some("/")))
+      "Set-Cookie: sid=x; Max-Age=-0" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(0))).renderedTo("sid=x; Max-Age=0")
+      "Set-Cookie: sid=x; max-age=-0042 ; Secure" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-42), secure = true)).renderedTo("sid=x; Max-Age=-42; Secure")
+      "Set-Cookie: sid=x; Max-Age=-99999999999999999999999; HttpOnly" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-Int.MaxValue.toLong), httpOnly = true))
+          .renderedTo("sid=x; Max-Age=-2147483647; HttpOnly")
+      // the model renders what it parses
+      val expired = `Set-Cookie`(HttpCookie("sid", "x").withMaxAge(-5).withPath("/"))
+      HttpHeader.parse("Set-Cookie", expired.value) shouldEqual HttpHeader.ParsingResult.Ok(expired, Nil)
+      pekko.http.javadsl.model.HttpHeader.parse("Set-Cookie", "sid=x; Max-Age=-1; Path=/") shouldEqual
+      `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-1), path = Some("/")))
+    }
+
+    "Set-Cookie Max-Age that is not a number is ignored without losing the other attributes" in {
+      // RFC 6265 section 5.2.2: "ignore the cookie-av"
+      for (maxAge <- Seq("abc", "12abc", "1.5", "-", "--1", "+1", "-1-", "1 2", "", "0x10", "\"1\""))
+        withClue(s"Max-Age=$maxAge: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; Max-Age=$maxAge; Path=/; HttpOnly") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"sid=x; Path=/; Max-Age=$maxAge") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"))), Nil)
+        }
+      // a later valid Max-Age still counts
+      "Set-Cookie: sid=x; Max-Age=abc; Max-Age=60" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(60))).renderedTo("sid=x; Max-Age=60")
+      // an earlier valid Max-Age is kept
+      "Set-Cookie: sid=x; Max-Age=60; Max-Age=abc" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(60))).renderedTo("sid=x; Max-Age=60")
+    }
+
     "Allow" in {
       "Allow: " =!= Allow()
       "Allow: GET, PUT" =!= Allow(GET, PUT)

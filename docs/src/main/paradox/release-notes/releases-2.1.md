@@ -120,6 +120,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   taken to end after its header section. A 2xx response still does
   ([PR2389](https://github.com/apache/pekko-http/pull/2389)).
 
+* A received `Set-Cookie` header with a negative `Max-Age`, such as `Max-Age=-1`, is now modeled, with the negative
+  value in `HttpCookie.maxAge`. A `Max-Age` that is not a number is ignored and the other attributes are kept. Both
+  follow [RFC 6265 §5.2.2](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.2.2). Before, the whole header
+  was kept as a `RawHeader` ([#2254](https://github.com/apache/pekko-http/issues/2254)).
+
 * The `Link` header parser now accepts unquoted `anchor` values that are valid HTTP tokens and URI references,
   such as `anchor=chapter`, as specified by [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3).
   Quoted anchors are still accepted and the renderer still emits quoted anchors.
