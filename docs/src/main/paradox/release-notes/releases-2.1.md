@@ -623,6 +623,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   render such a value ([#2359](https://github.com/apache/pekko-http/issues/2359),
   [PR2548](https://github.com/apache/pekko-http/pull/2548)).
 
+* Unmarshalling a multipart entity whose `Content-Type` has no `boundary` parameter now fails with a
+  `ParsingException`, like other malformed multipart input. Before, it failed with a plain `RuntimeException` with
+  the same message
+  ([#2373](https://github.com/apache/pekko-http/issues/2373), [PR2550](https://github.com/apache/pekko-http/pull/2550)).
+
 * The `unknown` placeholder in a received `X-Forwarded-For` header is now matched without regard to case. Before,
   a member such as `Unknown` made the whole header a `RawHeader`, so `extractClientIP` skipped the header and used
   the next source. Now it uses the first member, which is `unknown` if the header starts with the placeholder, as for
