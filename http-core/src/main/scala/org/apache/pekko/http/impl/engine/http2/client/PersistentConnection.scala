@@ -100,7 +100,7 @@ private[http2] object PersistentConnection {
         }
 
         object Unconnected extends WaitingForConnection {
-          override def onPush(): Unit = connect(maxAttempts, Duration.Zero)
+          override def onPush(): Unit = if (isAvailable(responseOut)) connect(maxAttempts, Duration.Zero)
           override def onPull(): Unit =
             if (isAvailable(requestIn)) connect(maxAttempts, Duration.Zero)
             else if (isClosed(requestIn)) completeStage()
