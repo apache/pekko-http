@@ -353,6 +353,9 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   In a modeled `Link` value, the renderer quotes a `type` hint when another attribute in the same
   value follows it. A `type` hint in the last position renders as before.
 
+* The default directory listing (`listDirectoryContents`, `getFromBrowseableDirectory`) now percent-encodes file
+  names and the listing path in its links. Before, they were only HTML-escaped, so the link of a file or directory
+  whose name contains `#`, `?` or `%` led to another resource. The displayed names are unchanged.
 * `ServerSentEvent` now allows a `retry` of zero, which the
   [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
   permits. Before, `retry: 0` in a received event stream failed the stream. The parser now also ignores a `retry` value
