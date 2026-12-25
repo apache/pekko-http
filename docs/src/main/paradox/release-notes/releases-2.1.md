@@ -141,6 +141,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   subtype), with any underlying transport failure preserved as its cause
   ([PR1964](https://github.com/apache/pekko-http/pull/1964)). See @ref[Client-Side WebSocket Support](../client-side/websocket-support.md).
 
+* When the peer closes the connection in the middle of a WebSocket message without sending a close frame, the stream of
+  that message and the incoming message stream now fail, and the close frame has code 1002 (protocol error). Previously
+  the truncated message was completed as if it had been received in full. A connection that is closed in the middle of a
+  control frame is handled in the same way
+  ([#2380](https://github.com/apache/pekko-http/issues/2380)).
+
 * Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
   The boundary value remains case-sensitive.
 

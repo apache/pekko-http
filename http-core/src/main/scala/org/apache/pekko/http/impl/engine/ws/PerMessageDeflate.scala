@@ -328,6 +328,12 @@ private[http] object PerMessageDeflate {
           throw new ProtocolException(s"Invalid WebSocket compressed message: ${ex.getMessage}")
       }
 
+    // Nothing has been passed on of a frame that is not complete yet, so the stages after this one cannot detect that it
+    // was truncated.
+    override def onUpstreamFinish(): Unit =
+      if (compressedFrame.isDefined)
+        throw new ProtocolException("Truncated frame, peer closed connection in the middle of a compressed frame.")
+
     override def close(): Unit =
       inflater.end()
   }
@@ -430,6 +436,9 @@ private[http] object PerMessageDeflate {
   }
 
   private trait LifecycleMapConcat[-In, +Out] extends (In => immutable.Iterable[Out]) {
+
+    /** Called when there is no more input. Can throw to fail the stream instead of completing it. */
+    def onUpstreamFinish(): Unit = ()
     def close(): Unit
   }
 
@@ -456,6 +465,7 @@ private[http] object PerMessageDeflate {
           pushOrPull()
 
         override def onUpstreamFinish(): Unit = {
+          handler.onUpstreamFinish()
           upstreamFinished = true
           if (!pending.hasNext) completeStage()
         }
