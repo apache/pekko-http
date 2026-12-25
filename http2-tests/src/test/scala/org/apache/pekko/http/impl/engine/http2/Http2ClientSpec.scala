@@ -1934,6 +1934,37 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         }
       }
 
+      // RFC 9113, section 6.5.2: values outside of the defined range are a connection error of type PROTOCOL_ERROR. A
+      // server cannot push, so a client also treats SETTINGS_ENABLE_PUSH = 1 as such an error.
+      Seq(
+        ("SETTINGS_MAX_FRAME_SIZE below 2^14", SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 16383),
+        ("SETTINGS_MAX_FRAME_SIZE above 2^24-1", SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 16777216),
+        ("SETTINGS_ENABLE_PUSH other than 0 or 1", SettingIdentifier.SETTINGS_ENABLE_PUSH, 2),
+        ("SETTINGS_ENABLE_PUSH of 1", SettingIdentifier.SETTINGS_ENABLE_PUSH, 1)).foreach {
+        case (name, identifier, value) =>
+          s"react on $name with PROTOCOL_ERROR".inAssertAllStagesStopped(new TestSetup with NetProbes {
+            network.sendSETTING(identifier, value)
+
+            // the GOAWAY is the next frame: the invalid SETTINGS frame is not acknowledged
+            val goAwayFrame = network.expect[GoAwayFrame]()
+            goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+            network.toNet.expectComplete()
+          })
+      }
+
+      "accept valid SETTINGS_MAX_FRAME_SIZE and SETTINGS_ENABLE_PUSH values".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          Seq(
+            SettingIdentifier.SETTINGS_MAX_FRAME_SIZE -> 16384,
+            SettingIdentifier.SETTINGS_MAX_FRAME_SIZE -> 16777215,
+            SettingIdentifier.SETTINGS_ENABLE_PUSH -> 0).foreach {
+            case (identifier, value) =>
+              network.sendSETTING(identifier, value)
+              network.expectSettingsAck()
+          }
+          connectionShouldStillBeUsable()
+        })
+
       "received SETTINGS_MAX_CONCURRENT_STREAMS should limit the number of outgoing streams".inAssertAllStagesStopped(
         new TestSetup(
           Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 3)) with NetProbes {

@@ -326,6 +326,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   set `pekko.stream.materializer.dispatcher`. Nothing changes for bindings that use the system materializer while
   that setting has its default value ([PR2470](https://github.com/apache/pekko-http/pull/2470)).
 
+* A received HTTP/2 `SETTINGS_MAX_FRAME_SIZE` outside of 2^14 to 2^24-1, or a `SETTINGS_ENABLE_PUSH` other than 0 or 1,
+  now fails the connection with a `GOAWAY` frame of type `PROTOCOL_ERROR` instead of being acknowledged, as
+  [RFC 9113 §6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2) requires. A client also does this when
+  a server sends `SETTINGS_ENABLE_PUSH` with the value 1. Before, an out-of-range frame size was used for outgoing
+  frames
+  ([#2229](https://github.com/apache/pekko-http/issues/2229), [PR2471](https://github.com/apache/pekko-http/pull/2471)).
+
 * An HTTP/2 `HEADERS` frame that opens a stream which the peer cannot open now fails the connection with a `GOAWAY`
   frame of type `PROTOCOL_ERROR`, as [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)
   requires for an unexpected stream identifier. Before, the server handled a request on an even-numbered stream, and

@@ -4053,6 +4053,38 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           code should ===(ErrorCode.FLOW_CONTROL_ERROR)
           network.expectComplete()
         })
+
+      // RFC 9113, section 6.5.2: values outside of the defined range are a connection error of type PROTOCOL_ERROR
+      Seq(
+        ("SETTINGS_MAX_FRAME_SIZE below 2^14", SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 16383),
+        ("SETTINGS_MAX_FRAME_SIZE above 2^24-1", SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, 16777216),
+        ("SETTINGS_MAX_FRAME_SIZE of 0xffffffff", SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, -1),
+        ("SETTINGS_ENABLE_PUSH other than 0 or 1", SettingIdentifier.SETTINGS_ENABLE_PUSH, 2),
+        ("SETTINGS_ENABLE_PUSH of 0xffffffff", SettingIdentifier.SETTINGS_ENABLE_PUSH, -1)).foreach {
+        case (name, identifier, value) =>
+          s"react on invalid $name with PROTOCOL_ERROR".inAssertAllStagesStopped(
+            new TestSetup with RequestResponseProbes {
+              network.sendSETTING(identifier, value)
+
+              // the GOAWAY is the next frame: the invalid SETTINGS frame is not acknowledged
+              val (_, code) = network.expectGOAWAY()
+              code should ===(ErrorCode.PROTOCOL_ERROR)
+              network.expectComplete()
+            })
+      }
+
+      "accept the smallest and the largest SETTINGS_MAX_FRAME_SIZE and both values of SETTINGS_ENABLE_PUSH"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          Seq(
+            SettingIdentifier.SETTINGS_MAX_FRAME_SIZE -> 16384,
+            SettingIdentifier.SETTINGS_MAX_FRAME_SIZE -> 16777215,
+            SettingIdentifier.SETTINGS_ENABLE_PUSH -> 0,
+            SettingIdentifier.SETTINGS_ENABLE_PUSH -> 1).foreach {
+            case (identifier, value) =>
+              network.sendSETTING(identifier, value)
+              network.expectSettingsAck()
+          }
+        })
     }
 
     "enforce settings" should {
