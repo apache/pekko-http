@@ -35,7 +35,7 @@ import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, SourceQueueWithComplete, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.TestPublisher.ManualProbe
-import pekko.stream.testkit.scaladsl.StreamTestKit
+import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -3199,6 +3199,52 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectRST_STREAM(1, ErrorCode.INTERNAL_ERROR)
         }
       })
+
+      abstract class FailedResponseToUnreadRequest(endRequest: Boolean) extends TestSetup with RequestResponseProbes {
+        network.sendHEADERS(1, endStream = false, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "POST", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/upload")))
+        val upload = user.expectRequest().entity.dataBytes.runWith(TestSink[ByteString]())
+        network.sendDATA(1, endStream = false, ByteString("one"))
+        upload.requestNext(ByteString("one"))
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        // the entity fetches one part ahead, so the last one stays in the buffer of the connection
+        network.sendDATA(1, endStream = false, ByteString("two"))
+        network.sendDATA(1, endStream = endRequest, ByteString("three"))
+
+        val responseData = TestPublisher.probe[ByteString]()
+        user.emitResponse(1,
+          HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+            Source.fromPublisher(responseData))))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false)
+        val problem = new RuntimeException("no more data")
+        EventFilter[RuntimeException](pattern = "Substream 1 failed with .*", occurrences = 1).intercept {
+          responseData.sendError(problem)
+          network.expectRST_STREAM(1, ErrorCode.INTERNAL_ERROR)
+        }
+
+        def expectRequestEntityToFail(): Unit =
+          Iterator.continually(upload.expectNextOrError()).collectFirst { case Left(cause) => cause } shouldBe
+          Some(problem)
+      }
+      "fail the entity of a request that is still being received when the response entity fails"
+        .inAssertAllStagesStopped(new FailedResponseToUnreadRequest(endRequest = false) {
+          upload.expectError() shouldBe theSameInstanceAs(problem)
+        })
+      Seq(false, true).foreach { endRequest =>
+        s"keep the connection when the handler goes on reading the request after the response entity has failed (END_STREAM received: $endRequest)"
+          .inAssertAllStagesStopped(new FailedResponseToUnreadRequest(endRequest) {
+            upload.request(3)
+            expectRequestEntityToFail()
+
+            network.sendRequest(3, HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`))
+            user.expectRequest().uri.path.toString shouldBe "/next"
+            user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(3, endStream = true) should contain(":status" -> "204")
+          })
+      }
+
       "fail if advertised content-length doesn't match" in pending
 
       "send data frame with exactly the number of remaining connection-level window bytes even when chunk is bigger than that".inAssertAllStagesStopped(

@@ -1461,6 +1461,47 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expectRST_STREAM(streamId, ErrorCode.INTERNAL_ERROR)
         }
       }
+
+      abstract class RequestFailsAfterResponseStarted(endResponse: Boolean) extends StreamingRequestSent {
+        network.sendHEADERS(streamId, endStream = false, endHeaders = true,
+          network.encodeHeaderPairs(Seq(":status" -> "200")))
+        val responseData = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+        network.sendDATA(streamId, endStream = false, ByteString("one"))
+        responseData.requestNext(ByteString("one"))
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
+        // the entity fetches one part ahead, so the last one stays in the buffer of the connection
+        network.sendDATA(streamId, endStream = false, ByteString("two"))
+        network.sendDATA(streamId, endStream = endResponse, ByteString("three"))
+
+        val problem = new RuntimeException("no more data")
+        EventFilter[RuntimeException](pattern = "Substream 1 failed with .*", occurrences = 1).intercept {
+          requestStream.sendError(problem)
+          network.expectRST_STREAM(streamId, ErrorCode.INTERNAL_ERROR)
+        }
+
+        def expectConnectionToBeUsable(): Unit = {
+          user.emitRequest(Get("/next"))
+          network.expectDecodedHEADERS(3, endStream = true)
+          network.sendHEADERS(3, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(":status" -> "204")))
+          user.expectResponse().status shouldBe StatusCodes.NoContent
+        }
+      }
+      "fail the entity of a response that is still being received when the request entity fails" in
+      new RequestFailsAfterResponseStarted(endResponse = false) {
+        responseData.request(3)
+        Iterator.continually(responseData.expectNextOrError()).collectFirst { case Left(cause) => cause } shouldBe
+        Some(problem)
+        expectConnectionToBeUsable()
+      }
+      "deliver a response that has been received completely when the request entity fails" in
+      new RequestFailsAfterResponseStarted(endResponse = true) {
+        responseData.request(2)
+        responseData.expectNext(ByteString("two"), ByteString("three"))
+        responseData.expectComplete()
+        expectConnectionToBeUsable()
+      }
     }
 
     "respect flow-control" should {
