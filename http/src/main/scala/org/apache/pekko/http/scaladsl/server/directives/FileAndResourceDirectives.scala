@@ -24,6 +24,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.event.LoggingAdapter
+import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.impl.util._
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl
@@ -543,6 +544,31 @@ object DirectoryListing {
     sb.toString
   }
 
+  private val pathSegmentChars = CharacterClasses.`pchar-base`
+  private val pathChars = pathSegmentChars ++ '/'
+  private val percentEncodedOctet = java.util.regex.Pattern.compile("%[0-9A-Fa-f]{2}")
+
+  // Percent-encodes a file name for use as a path segment of a link: `#`, `?`, `%` and other characters that are not
+  // allowed in a path segment would otherwise change the target of the link.
+  private def encodeName(name: String): String =
+    UriRendering.encode(new StringRendering, name, UTF8, pathSegmentChars).get
+
+  // Percent-encodes the path of a listing for use in a link. The path that `listDirectoryContents` creates starts
+  // with the matched part of the request path, which is percent-encoded, followed by the path of the directory below
+  // it, which is not. The two parts cannot be told apart here, so percent-encoded octets are kept as they are and
+  // everything else that is not allowed in a path is encoded.
+  private def encodePath(path: String): String = {
+    val r = new StringRendering
+    val octets = percentEncodedOctet.matcher(path)
+    var from = 0
+    while (octets.find()) {
+      UriRendering.encode(r, path.substring(from, octets.start), UTF8, pathChars)
+      r ~~ octets.group()
+      from = octets.end
+    }
+    UriRendering.encode(r, path.substring(from), UTF8, pathChars).get
+  }
+
   def directoryMarshaller(renderVanityFooter: Boolean): ToEntityMarshaller[DirectoryListing] =
     Marshaller.StringMarshaller.wrap(MediaTypes.`text/html`) { listing =>
       val DirectoryListing(path, isRoot, files) = listing
@@ -556,16 +582,19 @@ object DirectoryListing {
       val maxNameLen = math.max(maxNameLength(directoryFilesAndNames) + 1, maxNameLength(fileFilesAndNames))
       val sb = new java.lang.StringBuilder
       val escapedPath = escapeHtml(path)
+      // Links are percent-encoded and then escaped for the attribute. The text is only escaped.
+      val linkPath = escapeHtml(encodePath(path))
       sb.append(html(0)).append(escapedPath).append(html(1)).append(escapedPath).append(html(2))
       if (!isRoot) {
         val secondToLastSlash = path.lastIndexOf('/', path.lastIndexOf('/', path.length - 1) - 1)
-        sb.append("<a href=\"%s/\">../</a>\n".format(escapeHtml(path.substring(0, secondToLastSlash))))
+        sb.append("<a href=\"%s/\">../</a>\n".format(escapeHtml(encodePath(path.substring(0, secondToLastSlash)))))
       }
       def lastModified(file: File) = DateTime(file.lastModified).toIsoLikeDateTimeString
-      def start(name: String) = {
-        val escapedName = escapeHtml(name)
-        sb.append("<a href=\"").append(escapeHtml(path)).append(escapedName).append("\">").append(escapedName).append(
-          "</a>")
+      // `suffix` is the "/" of a directory, which is not part of its name
+      def start(fileName: String, suffix: String = "") = {
+        val name = fileName + suffix
+        sb.append("<a href=\"").append(linkPath).append(escapeHtml(encodeName(fileName))).append(suffix)
+          .append("\">").append(escapeHtml(name)).append("</a>")
         var padding = maxNameLen - name.length
         while (padding > 0) {
           sb.append(' ')
@@ -574,7 +603,7 @@ object DirectoryListing {
         sb
       }
       def renderDirectory(file: File, name: String) =
-        start(name + '/').append("        ").append(lastModified(file)).append('\n')
+        start(name, "/").append("        ").append(lastModified(file)).append('\n')
       def renderFile(file: File, name: String) = {
         val size = pekko.http.impl.util.humanReadableByteCount(file.length, si = true)
         start(name).append("        ").append(lastModified(file))

@@ -29,6 +29,10 @@ To serve files and provide a browseable directory listing use @ref[getFromBrowse
 The rendering can be overridden by providing a custom @scala[@apidoc[Marshaller[DirectoryListing]]]@java[`DirectoryRenderer` implementation], you can read more about it in
 @ref[getFromDirectory](getFromDirectory.md) 's documentation.
 
+The default rendering shows file names as they are and percent-encodes them in the links, so that a name with
+characters such as `#`, `?`, `%` or a space leads to the listed file. A custom rendering has to do the same:
+`DirectoryListing.path` and the file names are not ready to be used in a link as they are.
+
 Note that it's not required to wrap this directive with `get` as this directive will only respond to `GET` requests.
 
 ## Example
