@@ -168,6 +168,67 @@ final class ServerSentEventParserSpec extends AsyncWordSpec with Matchers with B
           ignored.indices.map(ix => ServerSentEvent(ix.toString)) ++
           Vector(ServerSentEvent("valid", 512), ServerSentEvent("zero", 0), ServerSentEvent("kept", 512)))
     }
+    "ignore an id field whose value contains U+0000 NULL" in {
+      val input = Vector(
+        "data: only",
+        "id: a\u0000b",
+        "",
+        "data: after",
+        "id: kept",
+        "id: \u0000",
+        "",
+        "data: before",
+        "id: \u0000",
+        "id: set",
+        "",
+        "data: no-nul",
+        "id: 0",
+        "")
+      Source(input)
+        .via(new ServerSentEventParser(1048576, emitEmptyEvents = false))
+        .runWith(Sink.seq)
+        .map(
+          _ shouldBe Vector(
+            ServerSentEvent("only"),
+            ServerSentEvent("after", None, Some("kept")),
+            ServerSentEvent("before", None, Some("set")),
+            ServerSentEvent("no-nul", None, Some("0"))))
+    }
+    "clear the event type that was set earlier in the same event with an empty event field" in {
+      val input = Vector(
+        "event: foo",
+        "event:",
+        "data: colon",
+        "",
+        "event: foo",
+        "event",
+        "data: bare",
+        "",
+        "event: foo",
+        "event: ",
+        "data: space",
+        "",
+        "event: foo",
+        "event:",
+        "event: bar",
+        "data: set-again",
+        "",
+        "event: foo",
+        "event:  ",
+        "data: blank-type",
+        "")
+      Source(input)
+        .via(new ServerSentEventParser(1048576, emitEmptyEvents = false))
+        .runWith(Sink.seq)
+        .map(
+          _ shouldBe Vector(
+            ServerSentEvent("colon"),
+            ServerSentEvent("bare"),
+            ServerSentEvent("space"),
+            ServerSentEvent("set-again", "bar"),
+            // only one space after the colon is removed, the second one is the type
+            ServerSentEvent("blank-type", " ")))
+    }
     "preserve leading, internal, and trailing empty data fields while ignoring comment-only events" in {
       val input = Vector(
         ": comment only",

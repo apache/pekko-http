@@ -263,6 +263,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   empty `data` or `data:` field is still treated as a heartbeat and filtered by default unless
   `emit-empty-events` is enabled; partial events produced by `oversized-event-handling = "truncate"` are
   unchanged. See @ref[Server-Sent Events Support](../common/sse-support.md).
+* The SSE event stream parser now ignores an `id` field whose value contains U+0000 NULL, and an `event` field
+  with an empty value now resets the event type that was set earlier in the same event, as the
+  [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
+  describes. Before, such an id was reported and the empty `event` field was ignored.
 * The Java `formFieldList` directive with an unmarshaller now extracts all the values of a repeated form field, as
   `parameterList` does. Before, it only extracted the first one. A request is now rejected if any of the values is
   malformed, or is empty and the unmarshaller does not accept an empty value.

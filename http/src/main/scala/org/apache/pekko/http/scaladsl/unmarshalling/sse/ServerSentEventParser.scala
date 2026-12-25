@@ -63,6 +63,12 @@ private object ServerSentEventParser {
       eventType = Some(value)
     }
 
+    // An empty `event` field sets the event type back to the default.
+    def clearType(): Unit = {
+      _size -= eventType.fold(0)(6 + _.length)
+      eventType = None
+    }
+
     def setId(value: String): Unit = {
       val oldSize = id.fold(0)(3 + _.length)
       _size += 3 + value.length - oldSize
@@ -182,13 +188,14 @@ private final class ServerSentEventParser(
           builder.reset()
         } else { // Size is under limit. keep building event
           line match {
-            case Id                                => builder.setId("")
-            case Data                              => builder.appendData("", Data.length)
-            case Field(Data, data)                 => builder.appendData(data)
-            case Field(EventType, t) if t.nonEmpty => builder.setType(t)
-            case Field(Id, id)                     => builder.setId(id)
-            case Field(Retry, s @ Digits(r))       => builder.setRetry(r, s.length)
-            case _                                 => // ignore according to spec
+            case Id                          => builder.setId("")
+            case EventType                   => builder.clearType()
+            case Data                        => builder.appendData("", Data.length)
+            case Field(Data, data)           => builder.appendData(data)
+            case Field(EventType, t)         => if (t.nonEmpty) builder.setType(t) else builder.clearType()
+            case Field(Id, id)               => if (id.indexOf('\u0000') < 0) builder.setId(id) // else ignored
+            case Field(Retry, s @ Digits(r)) => builder.setRetry(r, s.length)
+            case _                           => // ignore according to spec
           }
           pull(in)
         }
