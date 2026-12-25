@@ -111,8 +111,10 @@ trait MultipartUnmarshallers {
                       case BodyPartStart(headers, createEntity) =>
                         val entity = createEntity(Source.empty) match {
                           case x: HttpEntity.Strict => x
-                          case x                    =>
-                            throw new IllegalStateException("Unexpected entity type from strict BodyPartParser: " + x)
+                          case _                    =>
+                            // All the data is parsed at once, so a part is only streamed when the data ends before
+                            // the boundary that ends the part. That is the error that streamed entities fail with.
+                            throw ParsingException("Unexpected end of multipart entity")
                         }
                         builder += createStrictBodyPart(entity, headers)
                       case ParseError(errorInfo) => throw ParsingException(errorInfo)

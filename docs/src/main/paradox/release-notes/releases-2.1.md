@@ -186,6 +186,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * Multipart unmarshallers now recognize the `boundary` parameter name in any ASCII letter case.
   The boundary value remains case-sensitive.
 
+* Unmarshalling a strict multipart entity that ends inside a part now always fails with
+  `ParsingException: Unexpected end of multipart entity`, as a streamed entity does. Before, it failed with an
+  `IllegalStateException` if the rest of the entity was longer than a boundary line
+  ([#2369](https://github.com/apache/pekko-http/issues/2369)).
+
 * Empty `Accept-Charset` and `Accept-Language` fields now parse as typed headers with empty range lists,
   rather than as raw headers. Scala and Java constructors also accept empty lists. Response selection is
   unchanged: an empty field continues to use the same negotiation defaults as an absent field.
