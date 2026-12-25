@@ -47,6 +47,9 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
    * The provided supplier will be invoked for each new keep-alive frame that is sent.
    * The ByteString will be included in the Ping or Pong frame sent as heartbeat,
    * so keep in mind to keep it relatively small, in order not to make the frames too bloated.
+   *
+   * The data must be at most 125 bytes, the payload limit of WebSocket control frames. If more is returned,
+   * the WebSocket stream is failed with an `IllegalArgumentException` instead of sending the frame.
    */
   def getPeriodicKeepAliveData: Supplier[ByteString]
 

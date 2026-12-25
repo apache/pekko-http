@@ -198,11 +198,11 @@ private[http] object WebSocket {
         val mkFrame = settings.periodicKeepAliveMode match {
           case "ping" if noCustomData => mkDirectAnswerPing // sending Ping should result in a Pong back
           case "ping"                 =>
-            () => DirectAnswer(FrameEvent.fullFrame(Opcode.Ping, None, settings.periodicKeepAliveData(), fin = true))
+            () => DirectAnswer(FrameEvent.fullFrame(Opcode.Ping, None, periodicKeepAliveData(settings), fin = true))
 
           case "pong" if noCustomData => mkDirectAnswerPong // sending Pong means we do not expect a reply
           case "pong"                 =>
-            () => DirectAnswer(FrameEvent.fullFrame(Opcode.Pong, None, settings.periodicKeepAliveData(), fin = true))
+            () => DirectAnswer(FrameEvent.fullFrame(Opcode.Pong, None, periodicKeepAliveData(settings), fin = true))
 
           case other => throw new IllegalArgumentException(s"Unsupported periodic-keep-alive-mode. " +
               s"Found: [$other] however only [ping] and [pong] are supported")
@@ -214,6 +214,18 @@ private[http] object WebSocket {
       case _ =>
         BidiFlow.identity
     }
+  }
+
+  /** RFC 6455 section 5.5: all control frames must have a payload length of 125 bytes or less. */
+  private final val MaxControlFramePayloadLength = 125
+
+  private def periodicKeepAliveData(settings: WebSocketSettings): ByteString = {
+    val data = settings.periodicKeepAliveData()
+    if (data.length > MaxControlFramePayloadLength)
+      throw new IllegalArgumentException(
+        s"WebSocket periodic keep-alive data must be at most $MaxControlFramePayloadLength bytes " +
+        s"(the control frame payload limit), but the configured supplier returned ${data.length} bytes")
+    data
   }
 
   private final val PingFullFrame: FrameStart =
