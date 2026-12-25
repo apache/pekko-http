@@ -1964,6 +1964,18 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
           "1.2.3.4, pekko.apache.org\n         ^")
     }
 
+    "X-Forwarded-For matches the unknown placeholder case-insensitively" in {
+      "X-Forwarded-For: Unknown" =!= `X-Forwarded-For`(RemoteAddress.Unknown).renderedTo("unknown")
+      "X-Forwarded-For: UNKNOWN" =!= `X-Forwarded-For`(RemoteAddress.Unknown).renderedTo("unknown")
+      "X-Forwarded-For: 192.0.2.1, Unknown" =!= `X-Forwarded-For`(remoteAddress("192.0.2.1"), RemoteAddress.Unknown)
+        .renderedTo("192.0.2.1, unknown")
+      "X-Forwarded-For: UnKnOwN, 192.0.2.1, 2001:db8::1" =!= `X-Forwarded-For`(RemoteAddress.Unknown,
+        remoteAddress("192.0.2.1"), remoteAddress("2001:db8::1")).renderedTo("unknown, 192.0.2.1, 2001:db8:0:0:0:0:0:1")
+      // the placeholder still has to be a complete list member
+      `X-Forwarded-For`.parseFromValueString("unknownhost").isLeft shouldEqual true
+      `X-Forwarded-For`.parseFromValueString("192.0.2.1, Unknown-proxy").isLeft shouldEqual true
+    }
+
     "X-Forwarded-Host" in {
       "X-Forwarded-Host: 1.2.3.4" =!= `X-Forwarded-Host`(Uri.Host("1.2.3.4"))
       "X-Forwarded-Host: [2001:db8:cafe:0:0:0:0:17]" =!= `X-Forwarded-Host`(Uri.Host("2001:db8:cafe:0:0:0:0:17"))
