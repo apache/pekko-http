@@ -1224,6 +1224,89 @@ class HttpServerSpec extends PekkoSpec(
         requests.expectError()
       })
 
+    "produce a `100 Continue` response before a `101 Switching Protocols` response for a `Strict` entity" in
+    assertAllStagesStopped(
+      new TestSetup {
+        send(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |Upgrade: test
+            |Connection: upgrade
+            |Expect: 100-continue
+            |Content-Length: 16
+            |
+            |0123456789ABCDEF""")
+        inside(expectRequest()) {
+          case HttpRequest(POST, _, _, Strict(_, data), _) =>
+            data shouldEqual ByteString("0123456789ABCDEF")
+            netOut.expectNoBytes(50.millis.dilated)
+            responses.sendNext(switchingProtocolsResponse)
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: test
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            send("ping")
+            netOut.expectUtf8EncodedString("ping")
+        }
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
+    "produce only one `100 Continue` response before a `101 Switching Protocols` response if the request entity was requested" in
+    assertAllStagesStopped(
+      new TestSetup {
+        send(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |Upgrade: test
+            |Connection: upgrade
+            |Expect: 100-continue
+            |Content-Length: 16
+            |
+            |""")
+        inside(expectRequest()) {
+          case HttpRequest(POST, _, _, Default(ContentType(`application/octet-stream`, None), 16, data), _) =>
+            val dataProbe = TestSubscriber.manualProbe[ByteString]()
+            data.to(Sink.fromSubscriber(dataProbe)).run()
+            val dataSub = dataProbe.expectSubscription()
+            dataSub.request(2) // triggers `100 Continue` response
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            send("0123456789ABCDEF")
+            dataProbe.expectNext(ByteString("0123456789ABCDEF"))
+            dataProbe.expectComplete()
+            responses.sendNext(switchingProtocolsResponse)
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: test
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            send("ping")
+            netOut.expectUtf8EncodedString("ping")
+        }
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
     "not fail with 'Cannot pull port (ControllerStage.requestParsingIn) twice' for early response to `100 Continue` request (after 100-Continue has been sent)" in
     assertAllStagesStopped(
       new TestSetup {
@@ -2156,6 +2239,15 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
   }
+
+  private def switchingProtocolsResponse: HttpResponse =
+    HttpResponse(
+      StatusCodes.SwitchingProtocols,
+      headers = List(
+        Upgrade(List(UpgradeProtocol("test"))),
+        Connection("upgrade"),
+        UpgradeToOtherProtocolResponseHeader(Flow[ByteString])))
+
   class TestSetup(maxContentLength: Int = -1) extends HttpServerTestSetupBase {
     implicit def system: ActorSystem = spec.system
     implicit def materializer: Materializer = spec.materializer

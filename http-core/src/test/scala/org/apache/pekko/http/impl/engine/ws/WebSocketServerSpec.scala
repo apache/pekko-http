@@ -24,7 +24,7 @@ import java.util.zip.Inflater
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, TextMessage => JavaTextMessage }
-import pekko.http.scaladsl.model.HttpHeader
+import pekko.http.scaladsl.model.{ HttpHeader, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.{
   Connection,
   `Sec-WebSocket-Extensions`,
@@ -297,6 +297,65 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
 
           sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
           expectWSCloseFrame(Protocol.CloseCodes.Regular)
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
+      // RFC 9110, section 7.8: 100 (Continue) has to precede 101 (Switching Protocols) for `Expect: 100-continue`.
+      "with a 100 Continue response before the 101 response for a request with Expect: 100-continue" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequest("Expect: 100-continue\r\n")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            // nothing is sent while the application has not answered: it may still decline the upgrade
+            netOut.expectNoBytes(100.millis)
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val text = ByteString("hello")
+            sendWSFrame(Protocol.Opcode.Text, text, fin = true, mask = true)
+            expectWSFrame(Protocol.Opcode.Text, text, fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "without a 100 Continue response when the upgrade of a request with Expect: 100-continue is declined" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequest("Expect: 100-continue\r\n")
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+
+          expectResponseWithWipedDate(
+            """HTTP/1.1 403 Forbidden
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Content-Length: 0
+              |
+              |""")
 
           closeNetworkInput()
           expectNetworkClose()

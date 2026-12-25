@@ -554,6 +554,13 @@ private[http] object HttpServerBluePrint {
                   newEntity
                 }
 
+              // RFC 9110, section 7.8: a server that received both `Upgrade` and `Expect: 100-continue` has to send a
+              // 100 (Continue) response before the 101 (Switching Protocols) response. For a streamed request entity
+              // that response is sent when the application reads the entity, see `with100ContinueTrigger`.
+              if (response.status == StatusCodes.SwitchingProtocols && requestStart.expect100Continue &&
+                !requestStart.createEntity.isInstanceOf[StreamedEntityCreator[?, ?]])
+                emit(responseCtxOut, ResponseRenderingContext(HttpResponse(StatusCodes.Continue)))
+
               val isEarlyResponse = messageEndPending && openRequests.isEmpty
               if (isEarlyResponse && response.status.isSuccess)
                 log.warning(
