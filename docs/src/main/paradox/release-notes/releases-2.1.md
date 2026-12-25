@@ -237,6 +237,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
   `Retry-After` handling are unchanged.
 
+* A received `Strict-Transport-Security` header with a directive whose name only starts with `includeSubDomains`,
+  such as `includeSubDomainsX`, is now modeled, and that directive is ignored like any other unrecognized directive
+  ([RFC 6797 §6.1](https://www.rfc-editor.org/rfc/rfc6797.html#section-6.1)). Before, the header was kept as a
+  `RawHeader` ([#2362](https://github.com/apache/pekko-http/issues/2362)).
+
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
