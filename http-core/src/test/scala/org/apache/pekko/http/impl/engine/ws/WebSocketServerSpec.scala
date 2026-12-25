@@ -506,6 +506,23 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
     }
+    "decline the upgrade for a malformed `Sec-WebSocket-Key`" in {
+      import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Key`
+      def upgradeFor(key: String) =
+        Handshake.Server.websocketUpgrade(
+          List(
+            Handshake.UpgradeHeader,
+            Handshake.ConnectionUpgradeHeader,
+            Handshake.SecWebSocketVersionHeader,
+            `Sec-WebSocket-Key`(key)),
+          hostHeaderPresent = true,
+          pekko.http.scaladsl.settings.ServerSettings(system).websocketSettings,
+          pekko.event.NoLogging)
+
+      upgradeFor("dGhlIHNhbXBsZSBub25jZQ==").isDefined shouldBe true
+      upgradeFor("not!base64!").isDefined shouldBe false
+      upgradeFor("dGhl!HNhbXBsZSBub25jZQ==").isDefined shouldBe false
+    }
     "prevent the selection of an unavailable subprotocol" in pending
     "support permessage-deflate compression" should {
       "accept canonical client window sizes and use the configured size for a valueless offer" in {

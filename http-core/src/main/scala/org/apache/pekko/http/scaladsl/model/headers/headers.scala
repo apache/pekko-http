@@ -1046,7 +1046,12 @@ private[http] final case class `Sec-WebSocket-Key`(key: String) extends RequestH
    * Checks if the key value is valid according to the WebSocket specification, i.e.
    * if the String is a Base64 representation of 16 bytes.
    */
-  def isValid: Boolean = Try(Base64.rfc2045().decode(key.toCharArray)).toOption.exists(_.length == 16)
+  def isValid: Boolean =
+    // 16 bytes are 22 Base64 characters and two padding characters (RFC 4648 section 4).
+    // The strict JDK decoder fails for a character outside the alphabet instead of skipping it.
+    key.length == 24 &&
+    (try java.util.Base64.getDecoder.decode(key).length == 16
+    catch { case _: IllegalArgumentException => false })
 }
 
 // https://www.rfc-editor.org/rfc/rfc6455.html#section-4.3
