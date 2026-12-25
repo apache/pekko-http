@@ -611,6 +611,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
   ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
 
+* `Accept-Patch` ([RFC 5789 §3.1](https://www.rfc-editor.org/rfc/rfc5789.html#section-3.1)) is now modeled as
+  Scala `Accept-Patch` and Java `AcceptPatch` rather than as a raw header. A field that is empty or lists a media
+  range such as `application/*` stays raw. The default rejection handler now adds `Accept-Patch` to the `415` response
+  for a `PATCH` request with an unsupported content type when the route reports supported media types
+  ([PR2534](https://github.com/apache/pekko-http/pull/2534)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line

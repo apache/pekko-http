@@ -26,6 +26,14 @@ method `PATCH` are passed on to the inner route. All others are rejected with a
 @apidoc[MethodRejection], which is translated into a `405 Method Not Allowed` response
 by the default @ref[RejectionHandler](../../rejections.md#the-rejectionhandler).
 
+When a `PATCH` request is rejected with an @apidoc[UnsupportedRequestContentTypeRejection], for example by the
+@ref[entity](../marshalling-directives/entity.md) directive, the `415 Unsupported Media Type` response of the default
+`RejectionHandler` lists the supported media types in an `Accept-Patch` header, as recommended by
+[RFC 5789, Section 2.2](https://www.rfc-editor.org/rfc/rfc5789.html#section-2.2). Supported media ranges such as
+`application/*` are not listed, because `Accept-Patch` takes media types only. The header is left out when no
+supported media type is known. Responses to `OPTIONS` requests do not get the header automatically; add
+@scala[`Accept-Patch`]@java[`AcceptPatch`] to them yourself where a resource supports `PATCH`.
+
 ## Example
 
 Scala
