@@ -50,6 +50,55 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
     }
   }
 
+  "Multipart entity creation" should {
+    val part = Multipart.FormData.BodyPart.Strict("field", HttpEntity("data"))
+    val generalPart = Multipart.General.BodyPart.Strict(HttpEntity("data"))
+    val percentEncoded = Multipart.FormData.FilenameEncoding.PercentEncoded
+    def entities(boundary: String): Seq[() => HttpEntity] = Seq(
+      () => Multipart.General(MediaTypes.`multipart/mixed`, Source.single(generalPart)).toEntity(boundary),
+      () => Multipart.General.Strict(MediaTypes.`multipart/mixed`, Seq(generalPart)).toEntity(boundary),
+      () => Multipart.FormData(Source.single(part)).toEntity(boundary),
+      () => Multipart.FormData(Source.single(part)).toEntity(boundary, percentEncoded),
+      () => Multipart.FormData.Strict(Seq(part)).toEntity(boundary),
+      () => Multipart.FormData.Strict(Seq(part)).toEntity(boundary, percentEncoded))
+
+    "reject a boundary that RFC 2046 does not allow in a delimiter line" in {
+      val illegalBoundaries = Seq(
+        "" -> "must be non-empty",
+        "0123456789" * 7 + "0" -> "must not be longer than 70 characters",
+        "simple boundary " -> "must not end with a space char",
+        "simple&boundary" -> "contains illegal character '&'",
+        "some*boundary" -> "contains illegal character '*'",
+        "\"quoted\"" -> "contains illegal character '\"'",
+        "caf\u00e9" -> "contains illegal character '\u00e9'",
+        "a\r\n--a--\r\n" -> "contains illegal character '\r'",
+        "a\nX-Injected: yes" -> "contains illegal character '\n'")
+      for {
+        (boundary, message) <- illegalBoundaries
+        createEntity <- entities(boundary)
+      } (the[IllegalArgumentException] thrownBy createEntity() should have).message(
+        s"requirement failed: 'boundary' parameter of multipart Content-Type $message")
+    }
+
+    "render a boundary with all the characters and with the maximum length that RFC 2046 allows" in {
+      for {
+        boundary <- Seq("0123456789 abcxyz ABCXYZ '()+_,-./:=?", "0123456789" * 7)
+        createEntity <- entities(boundary)
+      } {
+        val entity = createEntity()
+        entity.contentType.mediaType.params("boundary") shouldEqual boundary
+        val data = Await.result(entity.dataBytes.runFold(ByteString.empty)(_ ++ _), 1.second.dilated).utf8String
+        data should startWith(s"--$boundary\r\n")
+        data should endWith(s"\r\ndata\r\n--$boundary--")
+      }
+    }
+
+    "not generate a boundary that is longer than RFC 2046 allows" in {
+      for (length <- Seq(51, 52, 1000))
+        BodyPartRenderer.randomBoundary(length).length shouldEqual 68
+    }
+  }
+
   "Multipart.FormData" should {
     "match the name parameter of Content-Disposition without changing its value" in {
       val entity = HttpEntity("hello")

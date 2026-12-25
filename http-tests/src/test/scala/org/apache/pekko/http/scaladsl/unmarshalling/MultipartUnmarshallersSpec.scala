@@ -310,6 +310,15 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           Multipart.General] should haveParts(
           Multipart.General.BodyPart.Strict(HttpEntity.empty(ContentTypes.`text/plain(UTF-8)`)))
       }
+      "a boundary of more than 70 characters" in {
+        // RFC 2046 limits the boundary that a composer creates, not the one that a parser accepts
+        val boundary = "0123456789" * 10
+        Unmarshal(HttpEntity(
+          `multipart/mixed`.withBoundary(boundary),
+          ByteString(s"--$boundary$lineFeed${lineFeed}data$lineFeed--$boundary--"))).to[
+          Multipart.General] should haveParts(
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "data")))
+      }
       "parts without header separation in a streamed entity" in {
         // the stream of each of these parts has to be cancelled for the next part to arrive
         val bytes = ByteString("""--XYZABC
@@ -975,6 +984,19 @@ class MultipartUnmarshallersSpecCRLF extends MultipartUnmarshallersSpec {
           Unmarshal(entity).to[Multipart.FormData] should haveParts(part)
         }
       }
+    }
+
+    "limit an overridden length so that the boundary has at most 70 characters" in {
+      object LongBoundaryMarshallers extends MultipartMarshallers {
+        override protected def multipartBoundaryLength: Int = 64
+      }
+      val part = Multipart.FormData.BodyPart.Strict("name", HttpEntity("value"))
+      val entity = Marshal(Multipart.FormData.Strict(Seq(part)))
+        .to[RequestEntity](LongBoundaryMarshallers.multipartMarshaller[Multipart.FormData], ec)
+        .awaitResult(1.second.dilated)
+
+      (entity.contentType.mediaType.params("boundary") should fullyMatch).regex("[A-Za-z0-9+-]{68}")
+      Unmarshal(entity).to[Multipart.FormData] should haveParts(part)
     }
   }
 }

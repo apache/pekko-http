@@ -20,6 +20,7 @@ import org.parboiled2.util.Base64
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.parsing.BodyPartParser
 import pekko.http.impl.engine.rendering.RenderSupport._
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpEntity._
@@ -51,7 +52,8 @@ private[http] object BodyPartRenderer {
       boundary: String,
       partHeadersSizeHint: Int,
       _log: LoggingAdapter,
-      filenameEncoding: FilenameEncoding): GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] =
+      filenameEncoding: FilenameEncoding): GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] = {
+    requireValidBoundary(boundary)
     new GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] {
       var firstBoundaryRendered = false
 
@@ -110,6 +112,7 @@ private[http] object BodyPartRenderer {
         Source.single(Chunk(byteString))
 
     }
+  }
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter): ByteString =
@@ -117,6 +120,7 @@ private[http] object BodyPartRenderer {
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter, filenameEncoding: FilenameEncoding): ByteString = {
+    requireValidBoundary(boundary)
     val r = new ByteStringRendering(partHeadersSizeHint)
     if (parts.nonEmpty) {
       var first = true
@@ -165,6 +169,17 @@ private[http] object BodyPartRenderer {
       case header => header
     }
 
+  // RFC 2046, section 5.1.1: boundary delimiters "must be no longer than 70 characters, not counting the two
+  // leading hyphens"
+  private final val MaxBoundaryLength = 70
+
+  // The boundary is written to the delimiter lines as it is.
+  private def requireValidBoundary(boundary: String): Unit = {
+    BodyPartParser.requireValidBoundary(boundary)
+    require(boundary.length <= MaxBoundaryLength,
+      s"'boundary' parameter of multipart Content-Type must not be longer than $MaxBoundaryLength characters")
+  }
+
   private def renderBoundary(r: Rendering, boundary: String, suppressInitialCrLf: Boolean): Unit = {
     if (!suppressInitialCrLf) r ~~ CrLf
     r ~~ '-' ~~ '-' ~~ boundary ~~ CrLf
@@ -198,9 +213,10 @@ private[http] object BodyPartRenderer {
 
   /**
    * Creates a new random number of the given length and base64 encodes it (using a custom "safe" alphabet).
+   * The encoding gives four characters for every three bytes. More bytes than fit into a boundary are not used.
    */
   def randomBoundary(length: Int = 18, random: java.util.Random = defaultBoundaryRandom): String = {
-    val array = new Array[Byte](length)
+    val array = new Array[Byte](math.min(length, MaxBoundaryLength / 4 * 3))
     random.nextBytes(array)
     Base64.custom().encodeToString(array, false)
   }

@@ -68,6 +68,10 @@ sealed trait Multipart extends jm.Multipart {
 
   /**
    * Creates an entity from this multipart object using the specified boundary and logger.
+   *
+   * Throws an `IllegalArgumentException` if RFC 2046, section 5.1.1 does not allow the boundary: if it is empty, has
+   * more than 70 characters, ends with a space or contains a character other than ASCII letters, digits, spaces and
+   * `'()+_,-./:=?`. That holds for all the `toEntity` methods with a boundary.
    */
   def toEntity(boundary: String, log: LoggingAdapter): MessageEntity = {
     val chunks =

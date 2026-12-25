@@ -36,12 +36,14 @@ trait MultipartMarshallers {
 
   /**
    * The length of randomly generated multipart boundaries (before base64 encoding). Can be overridden
-   * to configure.
+   * to configure. A value of more than 51 counts as 51, as a longer encoded boundary would exceed the
+   * 70 characters that RFC 2046, section 5.1.1 allows.
    */
   protected def multipartBoundaryLength: Int = 18
 
   /**
    * The method used to create boundaries in `multipartMarshaller`. Can be overridden to create custom boundaries.
+   * Marshalling fails with an `IllegalArgumentException` for a boundary that RFC 2046, section 5.1.1 does not allow.
    */
   protected def randomBoundary(): String =
     BodyPartRenderer.randomBoundary(length = multipartBoundaryLength, random = multipartBoundaryRandom)
