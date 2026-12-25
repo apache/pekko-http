@@ -1386,6 +1386,29 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  "A managed HTTP/2 client that lost its connection" should {
+    "deliver every generated 502 when a new request arrives before all of them are taken" in {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+      responses.request(1)
+      requests.sendNext(request("/a"))
+      val first = connections.expectMsgType[Transport]
+      first.startForRequest("/a")
+      requests.sendNext(request("/b"))
+      first.expectRequest("/b")
+      first.peer.sendError(new RuntimeException("connection dropped"))
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      requests.sendNext(request("/c"))
+      responses.request(2)
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+
+      val second = connections.expectMsgType[Transport]
+      val id = second.startForRequest("/c")
+      second.peer.sendNext(headers(id, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+    }
+  }
+
   private def retire(lastStreamId: Int): GoAwayFrame =
     GoAwayFrame(lastStreamId, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
 
