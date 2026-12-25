@@ -79,12 +79,9 @@ private[http] object BodyPartRenderer {
                 case IndefiniteLength(_, data) => bodyPartChunks(data)
               }
 
-            renderBoundary(r, boundary, suppressInitialCrLf = !firstBoundaryRendered)
-            firstBoundaryRendered = true
-
             val bodyPart = grab(in)
-            renderEntityContentType(r, bodyPart.entity)
-            renderHeaders(r, partHeaders(bodyPart, filenameEncoding), log)
+            renderPartHead(r, boundary, first = !firstBoundaryRendered, bodyPart, filenameEncoding, log)
+            firstBoundaryRendered = true
 
             push(out, completePartRendering(bodyPart.entity))
           }
@@ -97,9 +94,7 @@ private[http] object BodyPartRenderer {
             if (isAvailable(out)) completeRendering()
 
           private def completeRendering(): Unit = {
-            val r = new ByteStringRendering(boundary.length + 4)
-            renderFinalBoundary(r, boundary)
-            push(out, chunkStream(r.get))
+            push(out, chunkStream(closingBoundary(boundary)))
             completeStage()
           }
 
@@ -111,6 +106,20 @@ private[http] object BodyPartRenderer {
 
     }
 
+  // `partHead` and `closingBoundary` are for sources that supply the data of all parts themselves, for example to
+  // read them through one file handle. Such a source emits a head, the data of the part, the next head and so on.
+  def partHead(boundary: String, first: Boolean, part: Multipart.BodyPart, log: LoggingAdapter): ByteString = {
+    val r = new ByteStringRendering(128)
+    renderPartHead(r, boundary, first, part, ExtendedFilename, log)
+    r.get
+  }
+
+  def closingBoundary(boundary: String): ByteString = {
+    val r = new ByteStringRendering(boundary.length + 6)
+    renderFinalBoundary(r, boundary)
+    r.get
+  }
+
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter): ByteString =
     strict(parts, boundary, partHeadersSizeHint, log, ExtendedFilename)
@@ -121,10 +130,8 @@ private[http] object BodyPartRenderer {
     if (parts.nonEmpty) {
       var first = true
       for (part <- parts) {
-        renderBoundary(r, boundary, suppressInitialCrLf = first)
+        renderPartHead(r, boundary, first, part, filenameEncoding, log)
         first = false
-        renderEntityContentType(r, part.entity)
-        renderHeaders(r, partHeaders(part, filenameEncoding), log)
         r ~~ part.entity.data
       }
     }
@@ -164,6 +171,13 @@ private[http] object BodyPartRenderer {
         }
       case header => header
     }
+
+  private def renderPartHead(r: Rendering, boundary: String, first: Boolean, part: Multipart.BodyPart,
+      filenameEncoding: FilenameEncoding, log: LoggingAdapter): Unit = {
+    renderBoundary(r, boundary, suppressInitialCrLf = first)
+    renderEntityContentType(r, part.entity)
+    renderHeaders(r, partHeaders(part, filenameEncoding), log)
+  }
 
   private def renderBoundary(r: Rendering, boundary: String, suppressInitialCrLf: Boolean): Unit = {
     if (!suppressInitialCrLf) r ~~ CrLf

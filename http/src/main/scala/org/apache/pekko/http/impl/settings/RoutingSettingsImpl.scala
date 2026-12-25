@@ -30,7 +30,8 @@ private[http] final case class RoutingSettingsImpl(
     decodeMaxBytesPerChunk: Int,
     decodeMaxSize: Long,
     useJarFileCache: Boolean,
-    rejectUnsafeResourceNames: Boolean) extends pekko.http.scaladsl.settings.RoutingSettings {
+    rejectUnsafeResourceNames: Boolean,
+    override val preserveRangeRequestOrder: Boolean) extends pekko.http.scaladsl.settings.RoutingSettings {
 
   override def productPrefix = "RoutingSettings"
 }
@@ -45,5 +46,7 @@ object RoutingSettingsImpl extends SettingsCompanionImpl[RoutingSettingsImpl]("p
     c.getIntBytes("decode-max-bytes-per-chunk"),
     c.getPossiblyInfiniteBytes("decode-max-size"),
     c.getBoolean("use-jar-file-cache"),
-    c.getBoolean("reject-unsafe-resource-names"))
+    c.getBoolean("reject-unsafe-resource-names"),
+    // Configs prepared before this option existed do not contain the key.
+    c.hasPath("preserve-range-request-order") && c.getBoolean("preserve-range-request-order"))
 }
