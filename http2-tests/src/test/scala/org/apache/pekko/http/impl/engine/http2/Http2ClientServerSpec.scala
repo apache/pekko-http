@@ -465,6 +465,77 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         finally binding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
+    // Request completion in both entity modes of the server (`min-collect-strict-entity-size`), for the two ways a
+    // request with a body can end: END_STREAM on a DATA frame, or a trailer section (RFC 9113, section 8.1).
+    for {
+      (mode, minCollectStrictEntitySize, collected) <- Seq(
+        ("a streamed HTTP/2 request", 0, false),
+        ("a collected HTTP/2 request", 1024, true),
+        ("an HTTP/2 request streamed above the collection threshold", 4, false))
+      (ending, trailer) <- Seq(
+        "END_STREAM on DATA" -> None,
+        "trailing fields" -> Some(headers.RawHeader("x-upload-result", "complete")))
+    } s"deliver $mode that ends with $ending completely and return its response" in new TestSetup {
+      override def serverSettings: ServerSettings =
+        super.serverSettings.mapHttp2Settings(_.withMinCollectStrictEntitySize(minCollectStrictEntitySize))
+
+      val chunks = List(ByteString("monthly "), ByteString("summary"))
+      val body = chunks.reduce(_ ++ _)
+      val last = HttpEntity.LastChunk(trailer = trailer.toList)
+      val terminal = Promise[HttpEntity.ChunkStreamPart]()
+      val entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`,
+        Source(chunks).map[HttpEntity.ChunkStreamPart](HttpEntity.Chunk(_)).concat(Source.future(terminal.future)))
+
+      try {
+        sendClientRequest(HttpRequest(HttpMethods.POST, "/upload",
+          trailer.map(field => headers.Trailer(Seq(field.name))).toList, entity))
+
+        val serverRequest =
+          if (collected) {
+            // The request is only dispatched once it has ended, with the whole body.
+            expectNoServerRequest(100.millis)
+            terminal.success(last)
+            val dispatched = expectServerRequest()
+            dispatched.request.entity shouldBe HttpEntity.Strict(ContentTypes.`application/octet-stream`, body)
+            dispatched
+          } else {
+            // The request is dispatched while the upload is still open, and its entity ends with the upload.
+            val dispatched = expectServerRequest()
+            dispatched.request.entity.isStrict shouldBe false
+            val seen = TestProbe()
+            val received = dispatched.request.entity.dataBytes.runFold(ByteString.empty) { (all, bytes) =>
+              seen.ref ! bytes.length
+              all ++ bytes
+            }
+            received.onComplete(_ => seen.ref ! Done)(ExecutionContext.parasitic)
+            var seenBytes = 0
+            while (seenBytes < body.length) seenBytes += seen.expectMsgType[Int]
+            // Having received all the data does not by itself complete the entity.
+            seen.expectNoMessage(100.millis)
+            terminal.success(last)
+            seen.expectMsg(Done)
+            received.futureValue shouldBe body
+            dispatched
+          }
+        serverRequest.request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        serverRequest.request.method shouldBe HttpMethods.POST
+        serverRequest.request.uri.path.toString shouldBe "/upload"
+        // Trailer fields are not merged into the header section of the request.
+        trailer.foreach(field => serverRequest.request.headers.exists(_.is(field.lowercaseName)) shouldBe false)
+
+        serverRequest.sendResponse(HttpResponse(entity = "received"))
+        val response = expectClientResponse()
+        response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "received"
+        // one request, one dispatch
+        expectNoServerRequest(100.millis)
+      } finally {
+        terminal.trySuccess(last)
+        try clientRequestsOut.sendComplete()
+        finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
     "deliver a modeled TE trailers request field over TLS HTTP/2" in new TestSetup {
       try {
         val te = headers.TE(TransferEncodings.trailers)
@@ -1498,6 +1569,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
 
     // server-side
     def expectServerRequest(): ServerRequest = serverRequestProbe.expectMsgType[ServerRequest]
+    def expectNoServerRequest(max: FiniteDuration): Unit = serverRequestProbe.expectNoMessage(max)
   }
 
   "HTTP/2 client local admission retirement" should {
