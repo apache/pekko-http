@@ -13,6 +13,7 @@
 
 package docs.http.javadsl.server.directives;
 
+import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.Multipart;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
@@ -21,11 +22,13 @@ import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Range;
 import org.apache.pekko.http.javadsl.model.headers.RangeUnits;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
+import org.apache.pekko.http.javadsl.server.RangeResource;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.unmarshalling.Unmarshaller;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.http.javadsl.testkit.TestRouteResult;
 import org.apache.pekko.stream.Materializer;
+import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
@@ -34,6 +37,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 
@@ -47,6 +51,32 @@ public class RangeDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Override
   public Config additionalConfig() {
     return ConfigFactory.parseString("pekko.http.routing.range-coalescing-threshold=2");
+  }
+
+  @Test
+  public void testGetFromRangeResource() {
+    // #getFromRangeResource
+    final ByteString content = ByteString.fromString("ABCDEFGH");
+    final RangeResource.Reader reader =
+        (offset, length) -> Source.single(content.slice((int) offset, (int) (offset + length)));
+
+    final RangeResource resource =
+        RangeResource.create(
+            ContentTypes.TEXT_PLAIN_UTF8,
+            content.size(),
+            () -> CompletableFuture.completedFuture(reader));
+
+    final Route route = getFromRangeResource(resource);
+
+    // test:
+    testRoute(route)
+        .run(
+            HttpRequest.GET("/")
+                .addHeader(Range.create(RangeUnits.BYTES, ByteRange.createSlice(3, 4))))
+        .assertStatusCode(StatusCodes.PARTIAL_CONTENT)
+        .assertHeaderExists("Content-Range", "bytes 3-4/8")
+        .assertEntity("DE");
+    // #getFromRangeResource
   }
 
   @Test
