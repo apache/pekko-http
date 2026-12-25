@@ -611,6 +611,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
   ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
 
+* A multipart boundary of more than 70 characters, the maximum of
+  [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), is now rejected. Unmarshalling an
+  entity with such a `boundary` parameter fails, and `Multipart.toEntity(boundary)` throws an
+  `IllegalArgumentException`. A marshaller that overrides `multipartBoundaryLength` must not return more than 51.
+  Before, the length was not checked
+  ([#2256](https://github.com/apache/pekko-http/issues/2256), [PR2531](https://github.com/apache/pekko-http/pull/2531)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line

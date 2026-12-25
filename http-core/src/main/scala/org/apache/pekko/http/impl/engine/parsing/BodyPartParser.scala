@@ -52,6 +52,7 @@ private[http] final class BodyPartParser(
   require(
     boundaryChar.matchesAll(boundary),
     s"'boundary' parameter of multipart Content-Type contains illegal character '${boundaryChar.firstMismatch(boundary).get}'")
+  requireMaxBoundaryLength(boundary)
 
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
 
@@ -396,6 +397,18 @@ private[http] final class BodyPartParser(
 private[http] object BodyPartParser {
   // http://tools.ietf.org/html/rfc2046#section-5.1.1
   val boundaryChar = CharPredicate.Digit ++ CharPredicate.Alpha ++ "'()+_,-./:=? "
+
+  // RFC 2046, section 5.1.1: boundary delimiters "must be no longer than 70 characters, not counting the two
+  // leading hyphens"
+  val maxBoundaryLength = 70
+
+  /**
+   * Fails with an `IllegalArgumentException` for a boundary that is longer than RFC 2046 allows. Both the parser and
+   * the renderer check it.
+   */
+  def requireMaxBoundaryLength(boundary: String): Unit =
+    require(boundary.length <= maxBoundaryLength,
+      s"'boundary' parameter of multipart Content-Type must not be longer than $maxBoundaryLength characters")
 
   private object BoundaryHeader extends HttpHeader {
     def renderInRequests = false

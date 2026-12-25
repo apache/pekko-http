@@ -327,6 +327,9 @@ a value of 1 to 70 ASCII characters from the grammar in
 Pass just the boundary value, without any header quotes or the delimiter's two extra hyphens.
 Choose a value that does not occur as a delimiter within any of the parts.
 
+A boundary of more than 70 characters is rejected. `toEntity(boundary)` throws an `IllegalArgumentException` for it,
+and unmarshalling a multipart entity whose `boundary` parameter is that long fails.
+
 ### Multipart form-data field names
 
 When reading a form-data body part, Pekko HTTP matches the `name` parameter of `Content-Disposition`

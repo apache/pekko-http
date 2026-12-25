@@ -36,7 +36,8 @@ trait MultipartMarshallers {
 
   /**
    * The length of randomly generated multipart boundaries (before base64 encoding). Can be overridden
-   * to configure.
+   * to configure. It must not be more than 51, as a boundary must not be longer than 70 characters and the
+   * encoding gives four characters for every three bytes or part of them.
    */
   protected def multipartBoundaryLength: Int = 18
 

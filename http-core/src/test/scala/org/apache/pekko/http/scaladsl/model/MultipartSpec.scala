@@ -50,6 +50,41 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
     }
   }
 
+  "Multipart entity creation" should {
+    val part = Multipart.FormData.BodyPart.Strict("field", HttpEntity("data"))
+    val generalPart = Multipart.General.BodyPart.Strict(HttpEntity("data"))
+    val percentEncoded = Multipart.FormData.FilenameEncoding.PercentEncoded
+    def entities(boundary: String): Seq[() => HttpEntity] = Seq(
+      () => Multipart.General(MediaTypes.`multipart/mixed`, Source.single(generalPart)).toEntity(boundary),
+      () => Multipart.General.Strict(MediaTypes.`multipart/mixed`, Seq(generalPart)).toEntity(boundary),
+      () => Multipart.FormData(Source.single(part)).toEntity(boundary),
+      () => Multipart.FormData(Source.single(part)).toEntity(boundary, percentEncoded),
+      () => Multipart.FormData.Strict(Seq(part)).toEntity(boundary),
+      () => Multipart.FormData.Strict(Seq(part)).toEntity(boundary, percentEncoded))
+
+    "accept a boundary of 70 characters, the longest that RFC 2046 allows" in {
+      val boundary = "0123456789" * 7
+      for (createEntity <- entities(boundary)) {
+        val entity = createEntity()
+        entity.contentType.mediaType.params("boundary") shouldEqual boundary
+        val data = Await.result(entity.dataBytes.runFold(ByteString.empty)(_ ++ _), 1.second.dilated).utf8String
+        data should startWith(s"--$boundary\r\n")
+        data should endWith(s"\r\ndata\r\n--$boundary--")
+      }
+    }
+
+    "reject a boundary of more than 70 characters" in {
+      for (createEntity <- entities("0123456789" * 7 + "0"))
+        (the[IllegalArgumentException] thrownBy createEntity() should have).message(
+          "requirement failed: 'boundary' parameter of multipart Content-Type must not be longer than 70 characters")
+    }
+
+    "generate a boundary of at most 70 characters from up to 51 random bytes" in {
+      BodyPartRenderer.randomBoundary(length = 51).length shouldEqual 68
+      BodyPartRenderer.randomBoundary(length = 52).length shouldEqual 72
+    }
+  }
+
   "Multipart.FormData" should {
     "match the name parameter of Content-Disposition without changing its value" in {
       val entity = HttpEntity("hello")

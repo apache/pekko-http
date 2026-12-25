@@ -20,6 +20,7 @@ import org.parboiled2.util.Base64
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.parsing.BodyPartParser
 import pekko.http.impl.engine.rendering.RenderSupport._
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpEntity._
@@ -51,7 +52,8 @@ private[http] object BodyPartRenderer {
       boundary: String,
       partHeadersSizeHint: Int,
       _log: LoggingAdapter,
-      filenameEncoding: FilenameEncoding): GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] =
+      filenameEncoding: FilenameEncoding): GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] = {
+    BodyPartParser.requireMaxBoundaryLength(boundary)
     new GraphStage[FlowShape[Multipart.BodyPart, Source[ChunkStreamPart, Any]]] {
       var firstBoundaryRendered = false
 
@@ -110,6 +112,7 @@ private[http] object BodyPartRenderer {
         Source.single(Chunk(byteString))
 
     }
+  }
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter): ByteString =
@@ -117,6 +120,7 @@ private[http] object BodyPartRenderer {
 
   def strict(parts: Seq[Multipart.BodyPart.Strict], boundary: String,
       partHeadersSizeHint: Int, log: LoggingAdapter, filenameEncoding: FilenameEncoding): ByteString = {
+    BodyPartParser.requireMaxBoundaryLength(boundary)
     val r = new ByteStringRendering(partHeadersSizeHint)
     if (parts.nonEmpty) {
       var first = true

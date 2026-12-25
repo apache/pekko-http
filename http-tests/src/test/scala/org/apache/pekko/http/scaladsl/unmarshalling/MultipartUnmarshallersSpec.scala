@@ -302,6 +302,14 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           }
         }
       }
+      "a boundary of 70 characters, the longest that RFC 2046 allows" in {
+        val boundary = "0123456789" * 7
+        Unmarshal(HttpEntity(
+          `multipart/mixed`.withBoundary(boundary),
+          ByteString(s"--$boundary$lineFeed${lineFeed}data$lineFeed--$boundary--"))).to[
+          Multipart.General] should haveParts(
+          Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "data")))
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed`.withBoundary("simple boundary"),
@@ -554,6 +562,13 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
                        |-----""".stripMarginWithNewline(lineFeed))))
             .to[Multipart.General].failed,
           1.second.dilated).getMessage shouldEqual "Illegal empty header name"
+      }
+      "a boundary of more than 70 characters" in {
+        val boundary = "0123456789" * 7 + "0"
+        Await.result(
+          Unmarshal(HttpEntity(`multipart/mixed`.withBoundary(boundary), ByteString(s"--$boundary--")))
+            .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual
+        "requirement failed: 'boundary' parameter of multipart Content-Type must not be longer than 70 characters"
       }
       "a boundary with a trailing space" in {
         Await.result(
