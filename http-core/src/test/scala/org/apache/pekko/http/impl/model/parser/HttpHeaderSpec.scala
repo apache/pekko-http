@@ -220,6 +220,45 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "Secure and HttpOnly Set-Cookie attributes" - {
+    "keep longer attribute names generic" in {
+      "Set-Cookie: a=b; Secure-Foo; Path=/" =!=
+        `Set-Cookie`(HttpCookie("a", "b", path = Some("/"), extension = Some("Secure-Foo")))
+          .renderedTo("a=b; Path=/; Secure-Foo")
+      "Set-Cookie: a=b; HttpOnlyPreview" =!=
+        `Set-Cookie`(HttpCookie("a", "b", extension = Some("HttpOnlyPreview")))
+      "Set-Cookie: a=b; securely=yes; Path=/" =!=
+        `Set-Cookie`(HttpCookie("a", "b", path = Some("/"), extension = Some("securely=yes")))
+          .renderedTo("a=b; Path=/; securely=yes")
+      "Set-Cookie: a=b; Secure Foo" =!=
+        `Set-Cookie`(HttpCookie("a", "b", extension = Some("Secure Foo")))
+      // the flag after a longer name still counts
+      "Set-Cookie: a=b; Secure-Foo; Secure; HttpOnlyPreview; HttpOnly" =!=
+        `Set-Cookie`(HttpCookie("a", "b", secure = true, httpOnly = true, extension = Some("HttpOnlyPreview")))
+          .renderedTo("a=b; Secure; HttpOnly; HttpOnlyPreview")
+    }
+
+    "set the flag when the attribute has a value" in {
+      // RFC 6265 sections 5.2.5 and 5.2.6: only the attribute name counts
+      for (attribute <- Seq("Secure", "sEcUrE", "Secure=", "Secure=true", "Secure=false", "secure = anything at all"))
+        withClue(s"$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"a=b; $attribute; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), secure = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"a=b; Path=/; $attribute") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), secure = true)), Nil)
+        }
+      for (attribute <- Seq("HttpOnly", "hTTPoNLY", "HttpOnly=", "HttpOnly=true", "httponly = 1"))
+        withClue(s"$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"a=b; $attribute; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"a=b; Path=/; $attribute") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), httpOnly = true)), Nil)
+        }
+      "Set-Cookie: a=b; Secure=true; HttpOnly=true" =!=
+        `Set-Cookie`(HttpCookie("a", "b", secure = true, httpOnly = true)).renderedTo("a=b; Secure; HttpOnly")
+    }
+  }
+
   for (date <- Seq(
       "Sun, 06 Nov 1994 08:09:07 -0000",
       "Sunday, 06-Nov-94 08:09:07 -0000",

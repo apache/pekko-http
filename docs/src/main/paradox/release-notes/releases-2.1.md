@@ -166,6 +166,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   partitioned cookies by inspecting `extension` (`getExtension()` in Java), use `partitioned`
   (`partitioned()` in Java) instead ([PR1562](https://github.com/apache/pekko-http/pull/1562)).
 
+* The `Secure` and `HttpOnly` attributes of a received `Set-Cookie` header are now matched as whole attribute names.
+  An attribute with a longer name, such as `Secure-Foo`, is kept as the cookie's `extension`, and `Secure=true` or
+  `HttpOnly=1` sets the flag, as [RFC 6265 §5.2.5](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.2.5) and
+  §5.2.6 describe. Before, such a header was kept as a `RawHeader`
+  ([#2346](https://github.com/apache/pekko-http/issues/2346)).
+
 * When the connection closes or fails before the WebSocket client opening handshake completes,
   the upgrade result now fails with `WebSocketUpgradeConnectionException` (a `RuntimeException`
   subtype), with any underlying transport failure preserved as its cause
