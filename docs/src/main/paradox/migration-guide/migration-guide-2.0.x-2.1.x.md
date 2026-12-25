@@ -150,6 +150,10 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * Trailer fields named `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Keep-Alive`, `Proxy-Connection`,
   `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` or `Content-Range` are no longer sent. They are left
   out with a warning ([PR2500](https://github.com/apache/pekko-http/pull/2500)).
+* Header and trailer fields that a `Connection` header of the same message names are no longer sent over HTTP/2, by the
+  server and by the client. An application that relays messages has to remove a received `Connection` header, and the
+  fields it names, before it adds its own fields. Otherwise the sender of that header can choose to have them left out
+  ([PR2555](https://github.com/apache/pekko-http/pull/2555)).
 * A WebSocket message that is cut short because the peer closes the connection without a close frame now fails, on
   the server and on the client. Before, it was completed as if it had been received in full
   ([PR2461](https://github.com/apache/pekko-http/pull/2461)).

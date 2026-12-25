@@ -24,6 +24,7 @@ import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.http2.hpack.HeaderCompression
 import pekko.http.impl.engine.rendering.DateHeaderRendering
+import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Host, `Raw-Request-URI` }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
@@ -235,7 +236,7 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val headerPairs = initialHeaderPairs(r)
 
     HttpMessageRendering.addContentHeaders(headerPairs, r.entity, contentLengthAllowed(r))
-    HttpMessageRendering.renderHeaders(r.headers, headerPairs, peerIdHeader, log,
+    val nominatedFields = HttpMessageRendering.renderHeaders(r.headers, headerPairs, peerIdHeader, log,
       isServer = r.isResponse,
       shouldRenderAutoHeaders = true, isTrailer = false, dateHeaderRendering)
 
@@ -245,7 +246,8 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
         case Some(trailer) if trailer.headers.nonEmpty =>
           val pairs = trailer.headers.flatMap { case (name, value) =>
             val header = pekko.http.scaladsl.model.headers.RawHeader(name, value)
-            if (HttpMessageRendering.allowsHeader(header, r.isResponse, isTrailer = true, log))
+            if (HttpMessageRendering.allowsHeader(header, r.isResponse, isTrailer = true, log) &&
+              !HttpMessageRendering.isNominated(header.lowercaseName, nominatedFields, log))
               Some(header.lowercaseName -> value)
             else None
           }
@@ -256,7 +258,10 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val endStream = r.entity.isKnownEmpty && endStreamOnEmptyEntity(r,
       trailingHeadersFrame.isDefined && trailingHeadersFrame.get.keyValuePairs.nonEmpty)
     val headersFrame = ParsedHeadersFrame(streamId, endStream, headerPairs.result(), None, None)
-    Http2SubStream(r.entity, headersFrame, trailingHeadersFrame,
+    val entity =
+      if (nominatedFields.isEmpty) r.entity
+      else HttpMessageRendering.withoutNominatedTrailers(r.entity, nominatedFields, log)
+    Http2SubStream(entity, headersFrame, trailingHeadersFrame,
       r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]))
   }
 }
@@ -269,6 +274,37 @@ private[http2] object HttpMessageRendering {
   def renderRequestAuthority(authority: Uri.Authority): String =
     if (authority.userinfo.isEmpty) authority.toString
     else authority.copy(userinfo = "").toString
+
+  // Connection options without a field to look for: `close` is not a field name, and `allowsHeader` already decides
+  // about the others. That includes `te`: an HTTP/1.1 sender has to nominate it (RFC 9110 section 10.1.4), while an
+  // HTTP/2 request may contain `te: trailers` (RFC 9113 section 8.2.2).
+  private val OptionsWithoutNominatedField =
+    Set("", "close", "connection", "keep-alive", "proxy-connection", "te", "transfer-encoding", "upgrade")
+
+  /** The lower-cased names of the hop-by-hop fields that a `Connection` field nominates (RFC 9110 section 7.6.1). */
+  private def nominatedFieldsOf(connection: HttpHeader): Set[String] =
+    connection.value.split(',').iterator.map(_.trim.toRootLowerCase).filterNot(OptionsWithoutNominatedField).toSet
+
+  def isNominated(lowercaseName: String, nominatedFields: Set[String], log: LoggingAdapter): Boolean =
+    nominatedFields.contains(lowercaseName) && {
+      log.warning("Explicitly set HTTP header '{}' is ignored, the Connection header of the message nominates it",
+        lowercaseName)
+      true
+    }
+
+  /** Removes the nominated fields from the trailer of a chunked entity, which is rendered separately at its end. */
+  def withoutNominatedTrailers(entity: HttpEntity, nominatedFields: Set[String], log: LoggingAdapter): HttpEntity =
+    entity match {
+      case HttpEntity.Chunked(contentType, chunks) =>
+        HttpEntity.Chunked(contentType,
+          chunks.map {
+            case HttpEntity.LastChunk(extension, trailer) =>
+              HttpEntity.LastChunk(extension,
+                trailer.filterNot(h => isNominated(h.lowercaseName, nominatedFields, log)))
+            case chunk => chunk
+          })
+      case other => other
+    }
 
   // One policy for initial fields and both streamed and attribute-supplied trailers.
   def allowsHeader(header: HttpHeader, isServer: Boolean, isTrailer: Boolean,
@@ -331,6 +367,8 @@ private[http2] object HttpMessageRendering {
    *                     peer. For example, a User-Agent on the client or a Server header on the server.
    * @param isTrailer whether the headers are rendered for a trailer section rather than an initial one, which
    *                  changes which fields are allowed (see `allowsHeader`)
+   * @return the names of the fields that a `Connection` header in `headersSeq` nominates. They have been left out
+   *         here, and must also be left out of the trailer section of the message.
    */
   def renderHeaders(
       headersSeq: Seq[HttpHeader],
@@ -340,11 +378,13 @@ private[http2] object HttpMessageRendering {
       isServer: Boolean,
       shouldRenderAutoHeaders: Boolean,
       isTrailer: Boolean,
-      dateHeaderRendering: DateHeaderRendering): Unit = {
+      dateHeaderRendering: DateHeaderRendering): Set[String] = {
     def suppressionWarning(h: HttpHeader, msg: String): Unit =
       log.warning("Explicitly set HTTP header '{}' is ignored, {}", h, msg)
 
     val it = headersSeq.iterator
+    val pairsBefore = headerPairs.size
+    var nominatedFields = Set.empty[String]
     var peerIdSeen, dateSeen = false
     var lastModified: DateTime = null
     def addHeader(h: HttpHeader): Unit = headerPairs += h.lowercaseName -> h.value
@@ -402,8 +442,18 @@ private[http2] object HttpMessageRendering {
             case x =>
               addHeader(x)
           }
-        }
+        } else if (!isTrailer && header.is("connection")) nominatedFields ++= nominatedFieldsOf(header)
       }
+    }
+
+    if (nominatedFields.nonEmpty) {
+      // A nominated field can come before the Connection header, so all of them are taken out again here.
+      val rendered = headerPairs.result()
+      headerPairs.clear()
+      headerPairs ++= rendered.take(pairsBefore)
+      headerPairs ++= rendered.drop(pairsBefore).filterNot { case (name, _) => isNominated(name, nominatedFields, log) }
+      dateSeen &&= !nominatedFields("date")
+      peerIdSeen &&= !peerIdHeader.exists { case (name, _) => nominatedFields(name) }
     }
 
     if (shouldRenderAutoHeaders && !dateSeen && isServer) {
@@ -417,6 +467,7 @@ private[http2] object HttpMessageRendering {
       }
     }
 
+    nominatedFields
   }
 
 }

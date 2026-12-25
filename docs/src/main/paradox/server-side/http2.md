@@ -304,4 +304,11 @@ $ curl -k -v https://localhost:8443
 
 If your curl output looks like above, you have successfully configured HTTP/2.
 
-Connection-specific headers set on the model are dropped with a warning when sent over HTTP/2.
+Connection-specific headers set on the model are dropped with a warning when sent over HTTP/2. This includes the
+headers and trailers that a `Connection` header of the same message nominates
+([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)), except for `TE`.
+
+This matters for security if an application relays messages. A `Connection` header received from a peer lets that peer
+choose which fields of the relayed message are left out. This includes fields that the application has added itself,
+such as `Authorization` or `X-Forwarded-For`. Such an application must remove the received `Connection` header, and the
+fields it names, before it adds its own fields.
