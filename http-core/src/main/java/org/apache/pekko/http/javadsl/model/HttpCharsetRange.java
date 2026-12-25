@@ -24,7 +24,11 @@ public abstract class HttpCharsetRange {
   /** The qValue for this range. */
   public abstract float qValue();
 
-  /** Returns if the given charset matches this range. */
+  /**
+   * Returns if the given charset matches this range. A range for a single charset matches a charset
+   * of the same name, ignoring case, and a charset that is one of its aliases or lists it as an
+   * alias.
+   */
   public abstract boolean matches(HttpCharset charset);
 
   /** Returns a copy of this range with the given qValue. */

@@ -103,6 +103,18 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
       accept(`text/plain`.withCharset(`UTF-8`)) should select(`text/plain`.withCharset(`UTF-8`))
     }
 
+    "Accept-Charset: csUTF16BE;q=0.9".test { accept =>
+      val aliased = `text/plain`.withCharset(HttpCharset.custom("UTF-16BE", "csUTF16BE"))
+      accept(aliased) should select(aliased)
+      accept(`text/plain`.withCharset(`UTF-16LE`)) should reject
+    }
+
+    "Accept-Charset: csUTF16BE;q=0, *;q=0.8".test { accept =>
+      val aliased = `text/plain`.withCharset(HttpCharset.custom("UTF-16BE", "csUTF16BE"))
+      accept(aliased) should reject
+      accept(aliased, `text/plain`.withCharset(`UTF-16LE`)) should select(`text/plain`.withCharset(`UTF-16LE`))
+    }
+
     "Accept-Charset: *".test { accept =>
       accept(`text/plain`) should select(`text/plain`.withCharset(`UTF-8`))
       accept(`text/plain`.withCharset(`UTF-16`)) should select(`text/plain`.withCharset(`UTF-16`))
@@ -339,6 +351,34 @@ class ContentNegotiationSpec extends AnyFreeSpec with Matchers {
       negotiator.pickCharset(List(`ISO-8859-1`, `UTF-8`)) shouldBe Some(`UTF-8`)
       negotiator.pickCharset(List(`UTF-16`, `ISO-8859-1`)) shouldBe Some(`ISO-8859-1`)
       negotiator.pickCharset(List(`UTF-16`)) shouldBe None
+    }
+
+    "matches a charset named by one of its aliases" in {
+      val offered = HttpCharset.custom("UTF-16BE", "csUTF16BE")
+
+      val preferred = new CharsetNegotiator(parseHeaders("Accept-Charset: csUTF16BE;q=0.9"))
+      preferred.qValueFor(offered) shouldBe 0.9f
+      preferred.isAccepted(offered) shouldBe true
+      preferred.pickCharset(List(`UTF-8`, offered)) shouldBe Some(offered)
+
+      val excluded = new CharsetNegotiator(parseHeaders("Accept-Charset: csutf16be;q=0, *;q=0.8"))
+      excluded.qValueFor(offered) shouldBe 0f
+      excluded.pickCharset(List(offered)) shouldBe None
+      excluded.pickCharset(List(offered, `UTF-8`)) shouldBe Some(`UTF-8`)
+    }
+
+    "matches an alias against a range that names the charset" in {
+      val named = HttpCharset.custom("UTF-16BE", "csUTF16BE")
+      val offered = HttpCharset.custom("csUTF16BE")
+
+      val excluded =
+        new CharsetNegotiator(List(headers.`Accept-Charset`(named.withQValue(0f), HttpCharsetRange.`*`)))
+      excluded.qValueFor(offered) shouldBe 0f
+      excluded.pickCharset(List(offered, `UTF-8`)) shouldBe Some(`UTF-8`)
+
+      val unrelated = new CharsetNegotiator(List(headers.`Accept-Charset`(named.withQValue(0.5f))))
+      unrelated.qValueFor(HttpCharset.custom("csUTF16LE")) shouldBe 0f
+      unrelated.qValueFor(`UTF-16LE`) shouldBe 0f
     }
 
     "lets the application encode the entity in the selected charset" in {

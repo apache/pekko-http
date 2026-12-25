@@ -121,6 +121,9 @@ object Unmarshaller
      * If a violation of this rule is detected at runtime, i.e. if an entity is encountered whose Content-Type
      * is matched by one of the given ranges but rejected by the underlying unmarshaller
      * an IllegalStateException will be thrown!
+     *
+     * A range for a single charset also matches an entity that names this charset by one of its aliases.
+     * The underlying unmarshaller sees the entity unchanged, with the charset name it was sent with.
      */
     def forContentTypes(ranges: ContentTypeRange*): FromEntityUnmarshaller[A] =
       Unmarshaller.withMaterializer { implicit ec => implicit mat => entity =>

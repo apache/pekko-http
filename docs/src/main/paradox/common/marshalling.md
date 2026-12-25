@@ -33,6 +33,12 @@ otherwise the first offered charset wins. Without charset preferences, the first
 is used. If none of the offered charsets is acceptable, the result is
 @scala[`None`]@java[`Optional.empty()`]. The application decides how to respond.
 
+A charset range names an offered charset if the two names are equal ignoring case, or if one of the two
+charsets lists the name of the other among its aliases. This applies to custom charsets, for example
+@scala[`HttpCharset.custom("UTF-16BE", "csUTF16BE")`]@java[`HttpCharsets.custom("UTF-16BE", "csUTF16BE")`],
+as the aliases of the predefined charsets are already resolved when a header is parsed.
+The same matching is used by the built-in marshallers and by content type ranges of unmarshallers.
+
 For example, if the request explicitly excludes UTF-8 but accepts other charsets, an
 application offering UTF-8 and ISO-8859-1 can select ISO-8859-1. Use the selected charset
 for both the body and its `Content-Type`.

@@ -19,6 +19,7 @@ package org.apache.pekko.http.javadsl.server;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.List;
 import java.util.Optional;
@@ -49,6 +50,26 @@ class CharsetNegotiatorTest {
     assertEquals(
         Optional.empty(),
         CharsetNegotiator.pickCharset(request.getHeaders(), List.of(HttpCharsets.UTF_8)));
+  }
+
+  @Test
+  void matchesACharsetNamedByOneOfItsAliases() {
+    HttpCharset offered = HttpCharsets.custom("UTF-16BE", "csUTF16BE");
+
+    HttpRequest preferred =
+        HttpRequest.GET("/").addHeader(HttpHeader.parse("Accept-Charset", "csUTF16BE;q=0.9"));
+    assertEquals(
+        Optional.of(offered),
+        CharsetNegotiator.pickCharset(
+            preferred.getHeaders(), List.of(HttpCharsets.UTF_8, offered)));
+
+    HttpRequest excluded =
+        HttpRequest.GET("/")
+            .addHeader(HttpHeader.parse("Accept-Charset", "csUTF16BE;q=0, *;q=0.8"));
+    assertEquals(
+        Optional.of(HttpCharsets.UTF_8),
+        CharsetNegotiator.pickCharset(excluded.getHeaders(), List.of(offered, HttpCharsets.UTF_8)));
+    assertTrue(offered.toRange().matches(HttpCharsets.custom("csutf16be")));
   }
 
   @Test

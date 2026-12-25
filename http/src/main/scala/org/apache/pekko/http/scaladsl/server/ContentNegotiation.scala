@@ -72,7 +72,8 @@ final class CharsetNegotiator(requestHeaders: Seq[HttpHeader]) {
 
   /**
    * Returns the q-value that the client (implicitly or explicitly) attaches to the given charset.
-   * See RFC 9110 sections 12.4.2 and 12.5.2.
+   * A range that names a charset also applies to a charset that is one of its aliases or lists it
+   * as an alias. See RFC 9110 sections 12.4.2 and 12.5.2.
    */
   def qValueFor(charset: HttpCharset): Float =
     acceptedCharsetRanges match {

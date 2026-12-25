@@ -50,7 +50,12 @@ object HttpCharsetRange {
 
   final case class One(charset: HttpCharset, qValue: Float) extends HttpCharsetRange {
     require(0.0f <= qValue && qValue <= 1.0f, "qValue must be >= 0 and <= 1.0")
-    def matches(charset: HttpCharset) = this.charset.value.equalsIgnoreCase(charset.value)
+
+    /**
+     * Returns `true` if the given charset has the name of this range's charset, or if one of the two is
+     * named by one of the aliases of the other.
+     */
+    def matches(charset: HttpCharset) = this.charset.isSameCharsetAs(charset)
     def withQValue(qValue: Float) = One(charset, qValue)
     def render[R <: Rendering](r: R): r.type = if (qValue < 1.0f) r ~~ charset ~~ ";q=" ~~ qValue else r ~~ charset
   }
@@ -82,6 +87,17 @@ final case class HttpCharset private[http] (override val value: String)(val alia
   private def readObject(in: java.io.ObjectInputStream): Unit = {
     in.defaultReadObject()
     _nioCharset = HttpCharset.findNioCharset(value)
+  }
+
+  /**
+   * Compares the names case-insensitively and also accepts a name of one charset that is listed
+   * among the aliases of the other one.
+   */
+  private[http] def isSameCharsetAs(other: HttpCharset): Boolean = {
+    def isNamed(charset: HttpCharset, name: String) =
+      charset.value.equalsIgnoreCase(name) || charset.aliases.exists(_.equalsIgnoreCase(name))
+
+    (this eq other) || isNamed(this, other.value) || isNamed(other, value)
   }
 
   def withQValue(qValue: Float): HttpCharsetRange = HttpCharsetRange(this, qValue.toFloat)

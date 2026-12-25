@@ -611,6 +611,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
   ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
 
+* `HttpCharsetRange.matches` for a single charset now also matches when one of the two charsets lists the name
+  of the other among its aliases, for example a custom `HttpCharset.custom("UTF-16BE", "csUTF16BE")` and a received
+  `csUTF16BE`. This applies to `Accept-Charset` negotiation, where a named range (including `q=0`) now covers the
+  aliased charset, and to `ContentTypeRange.matches`. Predefined charsets were already resolved by alias when a
+  header is parsed ([PR2532](https://github.com/apache/pekko-http/pull/2532)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line

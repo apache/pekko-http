@@ -132,6 +132,38 @@ class UnmarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll
       val um = Unmarshaller.stringUnmarshaller.forContentTypes(`application/CuStOm`)
       Await.result(um(HttpEntity(`application/custom`, "customValue")), 1.second.dilated) should ===("customValue")
     }
+
+    "should match a charset range against an alias of its charset" in {
+      val utf16be = HttpCharset.custom("UTF-16BE", "csUTF16BE")
+      val range = ContentTypeRange(MediaTypes.`text/plain`, utf16be)
+
+      range.matches(MediaTypes.`text/plain`.withCharset(HttpCharset.custom("csutf16be"))) should ===(true)
+      range.matches(MediaTypes.`text/plain`.withCharset(HttpCharsets.`UTF-16LE`)) should ===(false)
+      ContentTypeRange(MediaTypes.`text/plain`, HttpCharset.custom("csUTF16BE"))
+        .matches(MediaTypes.`text/plain`.withCharset(utf16be)) should ===(true)
+    }
+
+    "should unmarshal an entity that names a supported charset by an alias" in {
+      // The JVM knows this alias of UTF-16BE, so the entity can be decoded under the name it was sent with.
+      val utf16be = HttpCharset.custom("UTF-16BE", "UnicodeBigUnmarked")
+      val um = Unmarshaller.stringUnmarshaller.forContentTypes(ContentTypeRange(MediaTypes.`text/plain`, utf16be))
+      val contentType =
+        ContentType.parse("text/plain; charset=UnicodeBigUnmarked").fold(errors => fail(errors.toString), identity)
+
+      Await.result(um(HttpEntity(contentType, "Hêllö".getBytes(StandardCharsets.UTF_16BE))),
+        1.second.dilated) should ===("Hêllö")
+
+      // An alias that the JVM does not know matches the range, but the string unmarshaller cannot decode it.
+      val unknownToJvm = HttpCharset.custom("UTF-16BE", "x-example-utf16be")
+      val um2 =
+        Unmarshaller.stringUnmarshaller.forContentTypes(ContentTypeRange(MediaTypes.`text/plain`, unknownToJvm))
+      val contentType2 =
+        ContentType.parse("text/plain; charset=x-example-utf16be").fold(errors => fail(errors.toString), identity)
+      val failure =
+        Await.result(um2(HttpEntity(contentType2, "Hêllö".getBytes(StandardCharsets.UTF_16BE))).failed,
+          1.second.dilated)
+      failure shouldBe a[java.nio.charset.UnsupportedCharsetException]
+    }
   }
 
   override def afterAll() = TestKit.shutdownActorSystem(system)
