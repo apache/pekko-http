@@ -71,6 +71,29 @@ We also now support Jackson v3.
 `pekko-http-jackson3` works in much the same way as `pekko-http-jackson` but uses the newer
 version of Jackson libs (`tool.jackson` jars). This lib has a class called `org.apache.pekko.http.javadsl.marshallers.jackson3.Jackson`.
 
+The default `ObjectMapper` of both modules writes the properties of an object in alphabetical order. They differ for
+Java records: `pekko-http-jackson3` writes the record components first, in their declared order (Jackson 3 applies
+`MapperFeature.SORT_CREATOR_PROPERTIES_FIRST` to them), while `pekko-http-jackson` writes them in alphabetical order
+as well. If you depend on the order of the keys, for example after moving from `pekko-http-jackson` to
+`pekko-http-jackson3`, pass your own mapper to `Jackson.marshaller(mapper)`, such as one built with
+`JsonMapper.builder().disable(MapperFeature.SORT_CREATOR_PROPERTIES_FIRST).build()`.
+
+@@@@ warning
+
+Replace the default mapper with great care. A mapper that you build with `JsonMapper.builder()` is a plain Jackson
+mapper, without the setup that `pekko-http-jackson3` gives its default mapper:
+
+ * `DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES` is off, as it is by default in Jackson 3. JSON with unknown
+   properties is then accepted.
+ * The config in `pekko.http.marshallers.jackson3` is ignored: the read and write stream constraints and the buffer
+   recycler pool.
+
+For the order of the keys, your mapper is only needed in `Jackson.marshaller(mapper)`. Keep reading JSON with the
+default mapper, `Jackson.unmarshaller(MyType.class)`. If you pass your own mapper to the unmarshaller as well, enable
+`FAIL_ON_UNKNOWN_PROPERTIES` on it and set the constraints that you need on its `JsonFactory`.
+
+@@@@
+
 @@@
 
 
