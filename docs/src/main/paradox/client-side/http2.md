@@ -179,6 +179,18 @@ request and [RFC 9113, section 8.7](https://www.rfc-editor.org/rfc/rfc9113.html#
 a retry. At or below that bound, the server might have processed the request. The managed client does
 not replay dispatched requests in either case.
 
+## Local stream identifier exhaustion
+
+A connection cannot reuse stream IDs, so it can open at most 2^30 client streams
+(see [RFC 9113, section 5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)). After opening the last one,
+the client retires the connection in the same way as after a
+[graceful `GOAWAY`](#peer-initiated-connection-retirement): responses to the requests on it can take as long as they
+need, `completion-timeout` then bounds what is left, and a managed client sends the next requests on a replacement
+connection.
+
+On a direct connection, the application opens the next connection itself. A request that it offers after the last
+stream has been opened is not sent, and gets neither a response nor a request-specific error.
+
 ## Consuming responses after the peer closes
 
 When the client observes clean transport read EOF after a complete HTTP/2 response has arrived, it can still
