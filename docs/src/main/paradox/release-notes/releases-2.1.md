@@ -251,6 +251,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected
   by this change ([PR1608](https://github.com/apache/pekko-http/pull/1608)).
 
+* A streamed WebSocket text message that contains an unpaired U+DFFF now fails its stream with an
+  `IllegalArgumentException`, as the other unpaired low surrogates already did. It was sent as the bytes
+  `ED BF BF`, which are not valid UTF-8.
+
 * The server no longer treats a request as a WebSocket opening handshake when one of the required
   `Upgrade: websocket`, `Connection: Upgrade` and `Sec-WebSocket-Version: 13` headers is missing and another one
   of them is repeated. Previously a repeated header made up for a missing one. Such a request now has no

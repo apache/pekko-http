@@ -47,6 +47,24 @@ class Utf8CodingSpecs extends PekkoSpecWithMaterializer with ScalaCheckPropertyC
         decodeUtf8(encodeUtf8(utf16)) shouldEqual utf16
       }
     }
+
+    "reject every unpaired low surrogate" in {
+      // Surrogate code points have no UTF-8 encoding (RFC 3629 section 3).
+      (Utf8Encoder.SurrogateLowMask to 0xDFFF).foreach { low =>
+        val text = new String(Array('x', low.toChar, 'y'))
+        withClue(f"U+$low%04X: ") {
+          // awaitResult wraps the stream failure
+          val failure = (the[RuntimeException] thrownBy encodeUtf8(text)).getCause
+          failure shouldBe an[IllegalArgumentException]
+          failure.getMessage shouldBe "Unexpected UTF-16 surrogate continuation"
+        }
+      }
+    }
+
+    "encode the last low surrogate as the second half of a pair" in {
+      // U+10FFFF is the surrogate pair U+DBFF U+DFFF.
+      encodeUtf8("\uDBFF\uDFFF") shouldEqual ByteString(0xF4, 0x8F, 0xBF, 0xBF)
+    }
   }
 
   def encodeUtf8(str: String): ByteString =

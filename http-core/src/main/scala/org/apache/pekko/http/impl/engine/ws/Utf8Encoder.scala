@@ -61,7 +61,7 @@ private[http] object Utf8Encoder extends GraphStage[FlowShape[String, ByteString
               b(0x80 | (char & 0x3F)) // lower 6 bits
             } else if (char >= SurrogateHighMask && char < SurrogateLowMask) {
               surrogateValue = 0x10000 + ((char & 0x3FF) << 10)
-            } else if (char >= SurrogateLowMask && char < 0xDFFF) {
+            } else if (char >= SurrogateLowMask && char <= 0xDFFF) {
               throw new IllegalArgumentException(f"Unexpected UTF-16 surrogate continuation")
             } else if (char <= Utf8ThreeByteLimit) {
               b(0xE0 | ((char & 0xF000) >> 12)) // upper 4 bits
