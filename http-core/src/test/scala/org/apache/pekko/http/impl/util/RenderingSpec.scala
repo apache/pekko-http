@@ -38,6 +38,37 @@ class RenderingSpec extends PekkoSpecWithMaterializer with Matchers {
       (new StringRendering ~~% -10L).get shouldEqual "fffffffffffffff6"
     }
 
+    "render quality values with up to three decimals as before" in {
+      def render(f: Float): String = (new StringRendering ~~ f).get
+      render(0f) shouldEqual "0.0"
+      render(1f) shouldEqual "1.0"
+      render(0.5f) shouldEqual "0.5"
+      render(0.25f) shouldEqual "0.25"
+      render(0.874f) shouldEqual "0.874"
+      render(0.001f) shouldEqual "0.001"
+      render(0.999f) shouldEqual "0.999"
+      // a tie between two three-decimal values still rounds to the even one
+      render(0.0625f) shouldEqual "0.062"
+
+      val previousFormat =
+        new java.text.DecimalFormat("0.0##", java.text.DecimalFormatSymbols.getInstance(java.util.Locale.ROOT))
+      for (i <- 5 to 9994) {
+        val f = i / 10000f
+        withClue(s"$f: ") { render(f) shouldEqual previousFormat.format(f) }
+      }
+    }
+
+    "not round a quality value to 0 or 1 when it is not 0 or 1" in {
+      def render(f: Float): String = (new StringRendering ~~ f).get
+      render(0.0004f) shouldEqual "0.001"
+      render(0.00049f) shouldEqual "0.001"
+      render(1e-10f) shouldEqual "0.001"
+      render(java.lang.Float.MIN_VALUE) shouldEqual "0.001"
+      render(0.9996f) shouldEqual "0.999"
+      render(0.9999f) shouldEqual "0.999"
+      render(Math.nextDown(1f)) shouldEqual "0.999"
+    }
+
     "correctly render plain Strings" in {
       (new StringRendering ~~ "").get shouldEqual ""
       (new StringRendering ~~ "hello").get shouldEqual "hello"

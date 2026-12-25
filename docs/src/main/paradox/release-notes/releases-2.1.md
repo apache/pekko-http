@@ -85,6 +85,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
   the stream counted towards the server's limit of concurrent streams until the connection closed.
 
+* A quality value that is neither 0 nor 1 is no longer rendered as `0.0` or `1.0`. A weight below `0.0005`, such as
+  a parsed `q=0.0004`, now renders as `0.001`, and a weight of `0.9995` or more as `0.999`. Before, rounding to three
+  decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
+  ([#2242](https://github.com/apache/pekko-http/issues/2242)).
+
 * An HTTP/2 `HEADERS` frame that opens a stream which the peer cannot open now fails the connection with a `GOAWAY`
   frame of type `PROTOCOL_ERROR`, as [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)
   requires for an unexpected stream identifier. Before, the server handled a request on an even-numbered stream, and
