@@ -1580,6 +1580,23 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         maxAge = 1, includeSubDomains = true).renderedTo("max-age=1; includeSubDomains")
     }
 
+    "Strict-Transport-Security ignores a directive whose name only starts with includeSubDomains" in {
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: includeSubDomainsX; max-age=10" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX; preload" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: max-age=10; includeSubDomains-preview=1" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      // the real directive next to a look-alike is still recognized, in any case
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX; INCLUDESUBDOMAINS" =!= `Strict-Transport-Security`(
+        maxAge = 10, includeSubDomains = true).renderedTo("max-age=10; includeSubDomains")
+      // a value that does not follow the directive grammar is still not modeled
+      `Strict-Transport-Security`.parseFromValueString("max-age=10; includeSubDomains junk").isLeft shouldEqual true
+      `Strict-Transport-Security`.parseFromValueString("max-age=10; includeSubDomains=x").isLeft shouldEqual true
+    }
+
     "TE" in {
       "TE: chunked" =!= TE(TransferEncodings.chunked)
       "TE: gzip" =!= TE(TransferEncodings.gzip)

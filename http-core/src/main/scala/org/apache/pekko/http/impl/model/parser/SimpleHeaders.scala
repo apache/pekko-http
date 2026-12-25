@@ -239,7 +239,8 @@ private[parser] trait SimpleHeaders {
   def `strict-transport-security` = {
     def directives =
       rule(
-        ignoreCase("includesubdomains") ~ push(IncludeSubDomains)
+        // A longer directive name that only starts with `includeSubDomains` is an unrecognized directive.
+        ignoreCase("includesubdomains") ~ !CharacterClasses.tchar ~ push(IncludeSubDomains)
         | ignoreCase("max-age=") ~ `delta-seconds` ~> (MaxAge(_)))
     def ignoredDirective = rule {
       token ~ optional(ws("=") ~ word) ~> ((k: String, v: Option[String]) => IgnoredDirective(k + v.getOrElse("")))
