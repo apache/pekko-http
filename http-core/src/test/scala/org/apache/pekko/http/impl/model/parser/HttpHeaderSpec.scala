@@ -998,6 +998,30 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Authorization: Bearer" =!= Authorization(GenericHttpCredentials("Bearer", ""))
     }
 
+    "Authorization does not model a value without a colon as BasicHttpCredentials" in {
+      // RFC 7617 section 2: user-pass is the user-id, a single colon and the password
+      "Authorization: Basic QWxpY2U=" =!= Authorization(GenericHttpCredentials("Basic", "QWxpY2U=")) // "Alice"
+      "Authorization: bASIC QWxpY2U=" =!= Authorization(GenericHttpCredentials("bASIC", "QWxpY2U="))
+      "Proxy-Authorization: Basic QWxpY2U=" =!=
+        `Proxy-Authorization`(GenericHttpCredentials("Basic", "QWxpY2U="))
+      "Authorization: Basic realm=\"x\"" =!=
+        Authorization(GenericHttpCredentials("Basic", Map("realm" -> "x"))).renderedTo("Basic realm=x")
+      // like other credentials, they are not part of the string representation of the header
+      HttpHeader.parse("Authorization", "Basic QWxpY2U=") match {
+        case HttpHeader.ParsingResult.Ok(header, errors) =>
+          errors shouldBe empty
+          header.toString shouldEqual "Authorization"
+        case other => fail(s"unexpected result $other")
+      }
+
+      // the colon is what makes an empty password, an empty user-id or both valid
+      "Authorization: Basic QWxpY2U6" =!= Authorization(BasicHttpCredentials("Alice", "")) // "Alice:"
+      "Authorization: Basic OnNlY3JldA==" =!= Authorization(BasicHttpCredentials("", "secret")) // ":secret"
+      "Authorization: Basic Og==" =!= Authorization(BasicHttpCredentials("", "")) // ":"
+      // only the first colon separates
+      "Authorization: Basic YTpiOmM=" =!= Authorization(BasicHttpCredentials("a", "b:c")) // "a:b:c"
+    }
+
     "Cache-Control" in {
       "Cache-Control: no-cache, max-age=0" =!=
         `Cache-Control`(`no-cache`, `max-age`(0))
