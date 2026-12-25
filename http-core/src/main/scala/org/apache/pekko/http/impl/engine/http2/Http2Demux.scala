@@ -110,6 +110,7 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
   def maxConnectionAge: Duration = Duration.Inf
   def maxConnectionAgeGrace: Duration = Duration.Inf
   def maxConnectionAgeJitter: Double = 0.0
+  def gracefulShutdownAdvisoryTimeout: FiniteDuration = Duration.Zero
 }
 
 /**
@@ -157,6 +158,7 @@ private[http2] class Http2ServerDemux(
   def maxConnectionAge: Duration = http2Settings.maxConnectionAge
   def maxConnectionAgeGrace: Duration = http2Settings.maxConnectionAgeGrace
   def maxConnectionAgeJitter: Double = http2Settings.maxConnectionAgeJitter
+  def gracefulShutdownAdvisoryTimeout: FiniteDuration = http2Settings.gracefulShutdownAdvisoryTimeout
 }
 
 /**
@@ -314,6 +316,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
   def maxConnectionAge: Duration
   def maxConnectionAgeGrace: Duration
   def maxConnectionAgeJitter: Double
+  def gracefulShutdownAdvisoryTimeout: FiniteDuration
 
   // Only clients interpret response status codes.
   def isContentFreeFinalStatus(status: String): Boolean = false
@@ -325,7 +328,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
       logic =>
 
-      import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout, RequestEntitySubscriptionTimeout }
+      import Http2Demux._
 
       def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart] =
         stage.wrapTrailingHeaders(headers)
@@ -411,22 +414,47 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         discardPendingSubstream()
       }
       private var lastIdBeforeTermination: Int = 0
+      // when the advisory round trip has to end, only set while one is in progress
+      private var advisoryDeadline: OptionVal[Deadline] = OptionVal.None
+      private def advisoryPending: Boolean = advisoryDeadline.isDefined
+      private val shutdownBoundary =
+        if (gracefulShutdownAdvisoryTimeout > Duration.Zero)
+          OptionVal.Some(new ServerShutdownBoundary(if (upgraded) 1 else 0))
+        else OptionVal.None
+
+      override protected def admitPeerStream(streamId: Int, hasCapacity: Boolean): Boolean =
+        shutdownBoundary match {
+          case OptionVal.Some(boundary) => boundary.admit(streamId, hasCapacity)
+          case _                        => hasCapacity
+        }
+
       // when the forced close of a terminating connection is due, unset while no forced close is scheduled
       private var forcedCloseDeadline: OptionVal[Deadline] = OptionVal.None
-      private val terminateCallback = getAsyncCallback[FiniteDuration](triggerTermination)
+      private val terminateCallback = getAsyncCallback[FiniteDuration](triggerTermination(_))
       override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
         terminateCallback.invoke(deadline)
         terminationPromise.future
       }
-      private def triggerTermination(deadline: Duration): Unit = {
+      private def triggerTermination(deadline: Duration, skipAdvisory: Boolean = false): Unit = {
         if (!terminating) {
           log.debug(
             "Termination of this connection was triggered. Sending GOAWAY and waiting for open requests to complete for {}.",
             deadline)
           terminating = true
-          if (!retirementGoAwayQueued)
-            pushGOAWAY(ErrorCode.NO_ERROR, "Voluntary connection close.")
-          lastIdBeforeTermination = lastStreamId()
+          val canStartAdvisory = shutdownBoundary match {
+            // If the hard deadline is too close, the single-phase path sets the real boundary now.
+            case OptionVal.Some(boundary) =>
+              !skipAdvisory && boundary.isOpen && deadline > gracefulShutdownAdvisoryTimeout
+            case _ => false
+          }
+          if (canStartAdvisory) {
+            // Spend one budget on both handing off the PING and waiting for its ACK.
+            advisoryDeadline = OptionVal.Some(Deadline.now + gracefulShutdownAdvisoryTimeout)
+            scheduleOnce(AdvisoryTimeout, gracefulShutdownAdvisoryTimeout)
+            multiplexer.pushControlFrame(
+              GoAwayFrame(Int.MaxValue, ErrorCode.NO_ERROR, ByteString(VoluntaryClose)))
+            multiplexer.pushControlFrame(AdvisoryPing)
+          } else sendFinalShutdownGoAway()
           completeIfDone()
         }
         if (!isClosed(frameOut)) scheduleForcedCloseIfEarlier(deadline)
@@ -441,6 +469,11 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           if (earlier) {
             forcedCloseDeadline = OptionVal.Some(due)
             scheduleOnce(CompletionTimeout, deadline)
+            advisoryDeadline match {
+              // Announce the final boundary while there is still time to flush it and drain accepted streams.
+              case OptionVal.Some(advisoryDue) if due <= advisoryDue => completeAdvisory()
+              case _                                                 =>
+            }
           }
         case _ => // no deadline, wait for open requests to complete
       }
@@ -512,15 +545,33 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       // The first connection error seen while handling the current event, see `closeOnConnectionError`.
       private var connectionError: OptionVal[Http2Compliance.Http2ConnectionErrorException] = OptionVal.None
 
+      // Reporting the last stream ID to the peer closes admission, so that no later request can exceed it.
+      private def goAwayLastStreamId(): Int = shutdownBoundary match {
+        case OptionVal.Some(boundary) => boundary.finish()
+        case _                        => lastStreamId()
+      }
+
+      private def sendFinalShutdownGoAway(): Unit = {
+        advisoryDeadline = OptionVal.None
+        cancelTimer(AdvisoryTimeout)
+        if (!retirementGoAwayQueued) pushGOAWAY(ErrorCode.NO_ERROR, VoluntaryClose)
+        lastIdBeforeTermination = goAwayLastStreamId()
+      }
+
+      private def completeAdvisory(): Unit = if (advisoryPending) {
+        sendFinalShutdownGoAway()
+        completeIfDone()
+      }
+
       override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit =
         if (errorCode == ErrorCode.NO_ERROR)
-          multiplexer.pushControlFrame(GoAwayFrame(lastStreamId(), errorCode, ByteString(debug)))
+          multiplexer.pushControlFrame(GoAwayFrame(goAwayLastStreamId(), errorCode, ByteString(debug)))
         else if (connectionError.isEmpty)
           // A connection error also closes the connection (RFC 9113, section 5.4.1). It is often detected in the
           // middle of the stream state machine, so only record it here and let the handler that is running close the
           // connection once it is done.
           connectionError =
-            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, goAwayLastStreamId()))
 
       /**
        * Closes the connection if handling the current event raised a connection error. Failing the stage shuts down
@@ -609,7 +660,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                     "WINDOW_UPDATE would exceed maximum connection-level flow-control window size")
               case p: PriorityFrame    => multiplexer.updatePriority(p)
               case s: StreamFrameEvent =>
-                if (!terminating)
+                if (!terminating || advisoryPending)
                   handleStreamEvent(s)
                 else if (s.streamId <= lastIdBeforeTermination)
                   handleStreamEvent(s)
@@ -649,7 +700,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 // Start draining on any client GOAWAY (matching Go's HTTP/2 server): our own GOAWAY
                 // reports the highest incoming stream ID recorded so far without implying acceptance.
                 // Streams that are already open may finish (RFC 9113, section 6.8), so there is no deadline.
-                if (!terminating) triggerTermination(Duration.Inf)
+                // Everything that the client sent before its GOAWAY has already arrived, so there are no requests
+                // in flight that an advisory round trip would have to wait for.
+                if (!terminating) triggerTermination(Duration.Inf, skipAdvisory = true)
 
               // Keep error GOAWAY handling unchanged; this path only retires graceful connections.
               case GoAwayFrame(lastStreamId, ErrorCode.NO_ERROR, _) if !isServer =>
@@ -659,7 +712,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 unansweredAtRetirement ||= rejected
 
               case PingFrame(true, data) =>
-                if (data != ConfigurablePing.Ping.data) {
+                if (data == AdvisoryPing.data) {
+                  completeAdvisory() // does nothing if the ACK arrives after the advisory has timed out
+                } else if (data != ConfigurablePing.Ping.data) {
                   // We only ever push static data, so this does not acknowledge one of our pings. RFC 9113,
                   // section 6.7 does not make that a connection error, which would close the connection: ignore it.
                   debug("Ignoring PING ack with unexpected data")
@@ -881,7 +936,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         val noMoreOutgoingStreams =
           (terminating || (isClosed(substreamIn) && pendingSubstream.isEmpty)) && activeStreamCount() == 0
         def allOutgoingDataFlushed = isClosed(frameOut) || multiplexer.hasFlushedAllData
-        if (noMoreOutgoingStreams && allOutgoingDataFlushed) {
+        if (!advisoryPending && noMoreOutgoingStreams && allOutgoingDataFlushed) {
           log.debug("Closing connection after all streams are done and all data has been flushed.")
           if (isServer)
             completeStage()
@@ -953,7 +1008,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                   // Fail the stage, rather than only pushing a GOAWAY, so that all active streams are shut down and the
                   // connection is closed. `Http2Blueprint.errorHandling` renders the GOAWAY; pass on the last stream id,
                   // so the peer knows which streams were processed and does not retry them.
-                  failStage(new Http2Compliance.Http2ProtocolException(ex.errorCode, ex.getMessage, lastStreamId()))
+                  failStage(new Http2Compliance.Http2ProtocolException(ex.errorCode, ex.getMessage,
+                    goAwayLastStreamId()))
                   settingsAppliedOk = false
               }
             } else {
@@ -998,11 +1054,16 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           }
         case RequestEntitySubscriptionTimeout(streamId) =>
           requestEntitySubscriptionTimeout.foreach(requestEntitySubscriptionTimedOut(streamId, _))
+        case AdvisoryTimeout =>
+          completeAdvisory()
         case ReadCompletionTimeout =>
           abortClientDrain()
         case CompletionTimeout if clientReadClosed || clientRetiring =>
           abortClientDrain()
         case CompletionTimeout =>
+          // If the earlier timer callback was delayed, try to deliver the final boundary without delaying close.
+          if (advisoryPending && !isClosed(frameOut))
+            sendFinalShutdownGoAway()
           if (isServer)
             info(
               "Timeout: requests in flight did not complete within the termination deadline (the deadline passed to terminate, or the 'max-connection-age-grace' setting). Closing pending HTTP/2 streams.")
@@ -1074,4 +1135,29 @@ private[pekko] object Http2Demux {
   final case class RequestEntitySubscriptionTimeout(streamId: Int)
   case object ReadCompletionTimeout
   case object MaxConnectionAge
+  case object AdvisoryTimeout
+
+  // Distinct from the keepalive PING, and sent at most once per connection.
+  private val AdvisoryPing = PingFrame(ack = false, ByteString("shutdown"))
+  private val VoluntaryClose = "Voluntary connection close."
+
+  // Track only requests which could be processed, not all stream IDs observed by the connection.
+  // Announcing the final boundary closes admission before any later GOAWAY or request can change it.
+  private[http2] final class ServerShutdownBoundary(initialStreamId: Int) {
+    private var largestAdmittedStreamId = initialStreamId
+    private var open = true
+
+    def isOpen: Boolean = open
+
+    def admit(streamId: Int, hasCapacity: Boolean): Boolean =
+      if (open && hasCapacity) {
+        largestAdmittedStreamId = math.max(largestAdmittedStreamId, streamId)
+        true
+      } else false
+
+    def finish(): Int = {
+      open = false
+      largestAdmittedStreamId
+    }
+  }
 }
