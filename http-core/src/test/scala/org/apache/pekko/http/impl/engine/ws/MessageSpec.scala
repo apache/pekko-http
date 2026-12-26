@@ -1068,6 +1068,35 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           expectMaskedFrameOnNetwork(expectedOpcode, ByteString("ping-2"), fin = true)
           expectMaskedFrameOnNetwork(expectedOpcode, ByteString("ping-3"), fin = true)
         }
+
+        s"send keep-alive [$keepAliveMode] frames with the largest allowed control frame payload" in
+        new ServerTestSetup {
+          val data = ByteString(Array.fill[Byte](125)('x'))
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings
+              .withPeriodicKeepAliveMode(keepAliveMode)
+              .withPeriodicKeepAliveMaxIdle(100.millis)
+              .withPeriodicKeepAliveData(() => data)
+
+          expectFrameOnNetwork(expectedOpcode, data, fin = true)
+        }
+
+        s"fail instead of sending a keep-alive [$keepAliveMode] frame above the control frame payload limit" in
+        new ServerTestSetup {
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings
+              .withPeriodicKeepAliveMode(keepAliveMode)
+              .withPeriodicKeepAliveMaxIdle(100.millis)
+              .withPeriodicKeepAliveData(() => ByteString(Array.fill[Byte](126)('x')))
+
+          val error = messageIn.expectSubscriptionAndError()
+          error shouldBe an[IllegalArgumentException]
+          error.getMessage should include("at most 125 bytes")
+          error.getMessage should include("returned 126 bytes")
+          // no frame is written: the connection is torn down with the same failure
+          netOut.ensureSubscription()
+          netOut.expectError() shouldBe an[IllegalArgumentException]
+        }
       }
     }
     "provide close behavior" should {

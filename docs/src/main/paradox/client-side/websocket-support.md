@@ -273,6 +273,9 @@ Scala
 Java
 :  @@snip [WebSocketCoreExample.java](/docs/src/test/java/docs/http/javadsl/server/WebSocketCoreExample.java) { #websocket-client-ping-payload }
 
+The payload must be at most 125 bytes, which is the [payload limit of control frames](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5).
+If the function returns a longer payload, the frame is not sent and the WebSocket stream is failed with an `IllegalArgumentException`.
+
 ### Uni-directional Pong keep-alive
 
 

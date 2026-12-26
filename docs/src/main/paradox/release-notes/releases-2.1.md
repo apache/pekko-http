@@ -328,6 +328,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   Connection lifetime is unchanged. HTTP/1.0 still exposes the first modeled field line, while its
   connection handling continues to use all the received options. Other HTTP versions are unchanged.
 
+* Periodic WebSocket keep-alive data (`WebSocketSettings.withPeriodicKeepAliveData`) of more than 125 bytes, the
+  payload limit of control frames in RFC 6455 section 5.5, now fails the WebSocket stream with an
+  `IllegalArgumentException` when the keep-alive frame is due. Before, the over-long Ping or Pong frame was sent.
+
 * An HTTP/1.x request with explicit `Connection: close` now closes the connection after the final response,
   even if the application sets `Connection: keep-alive` on that response. If an HTTP/1.0 request lists both
   `close` and `keep-alive`, `close` takes precedence. An implicit HTTP/1.0 close without the `close` option can
