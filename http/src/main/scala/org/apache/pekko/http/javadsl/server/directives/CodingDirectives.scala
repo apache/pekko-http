@@ -164,7 +164,7 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   /**
    * Decodes the incoming request with the 'dcz' encoding of RFC 9842 and the dictionary of the given coder, like
    * [[decodeRequestWith]] does for a built-in coder: a request with another coding is rejected with an
-   * `UnsupportedRequestEncodingRejection`, and a non-empty request with more than one modeled content coding with an
+   * `UnsupportedRequestEncodingRejection`, and a non-empty request with more than one content coding with an
    * `UnsupportedRequestEncodingRejection` as well. A request compressed with a different dictionary fails to decode.
    *
    * @since 2.1.0

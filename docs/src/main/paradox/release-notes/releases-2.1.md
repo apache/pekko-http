@@ -1099,6 +1099,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Java API: the `Expect`, `If-Range` and `Upgrade` headers have classes in `javadsl.model.headers` (`Expect`,
   `IfRange`, `Upgrade` and `UpgradeProtocol`), so Java code can create them and read them by type
   ([PR2538](https://github.com/apache/pekko-http/pull/2538)).
+* The `dcz` content coding of [RFC 9842](https://www.rfc-editor.org/rfc/rfc9842), which compresses with a
+  dictionary that both sides have: the `encodeResponseWithDictionary` directive, `Coders.Dcz` (`DictionaryCoder`
+  in Java) and typed `Available-Dictionary`, `Dictionary-ID` and `Use-As-Dictionary` headers. It needs the
+  optional `zstd-jni` dependency, 1.5.7-26 or later. See
+  @ref[Compression dictionaries](../common/encoding.md#compression-dictionaries)
+  ([PR1402](https://github.com/apache/pekko-http/pull/1402)).
 
 ### Bug Fixes
 
@@ -1547,6 +1553,6 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 ### Dependency Changes
 
 * Pekko 2.1.0, which is now the minimum Pekko version ([PR2445](https://github.com/apache/pekko-http/pull/2445))
-* zstd-jni 1.6.0-3 (optional dependency, only needed for `Coders.Zstd`)
+* zstd-jni 1.6.0-3 (optional dependency, only needed for `Coders.Zstd` and `Coders.Dcz`)
 * jackson-databind 2.23.1
 * jackson-databind 3.3.1 (`pekko-http-jackson3`)
