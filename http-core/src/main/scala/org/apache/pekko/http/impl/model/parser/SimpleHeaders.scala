@@ -304,7 +304,10 @@ private[parser] trait SimpleHeaders {
   // https://www.rfc-editor.org/rfc/rfc7239.html#section-7.4
   def `x-forwarded-for` = {
     def addr =
-      rule { (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | "unknown" ~ push(RemoteAddress.Unknown) }
+      rule {
+        // The spelling of the `unknown` placeholder is not standardized, so match it case-insensitively.
+        (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | ignoreCase("unknown") ~ push(RemoteAddress.Unknown)
+      }
     rule { listStart ~ oneOrMore(addr).separatedBy(listSep) ~ listEnd ~ EOI ~> (`X-Forwarded-For`(_)) }
   }
 

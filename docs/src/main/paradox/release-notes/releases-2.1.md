@@ -429,6 +429,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
   The typed `Content-Encoding` header still requires at least one coding.
 
+* The `unknown` placeholder in a received `X-Forwarded-For` header is now matched without regard to case. Before,
+  a member such as `Unknown` made the whole header a `RawHeader`, so `extractClientIP` skipped the header and used
+  the next source. Now it uses the first member, which is `unknown` if the header starts with the placeholder, as for
+  the lowercase spelling ([#2374](https://github.com/apache/pekko-http/issues/2374)).
+
 * Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
   `Retry-After` handling are unchanged.
