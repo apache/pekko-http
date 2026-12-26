@@ -34,7 +34,7 @@ import org.scalatest.concurrent.Eventually
 
 import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
-import scala.util.{ Failure, Random }
+import scala.util.Random
 
 class MessageSpec extends PekkoSpecWithMaterializer(
       """
@@ -1679,8 +1679,6 @@ class MessageSpec extends PekkoSpecWithMaterializer(
       }
     }
     "convert any message to strict message" should {
-      import scala.concurrent.ExecutionContext.Implicits.global
-
       val msg = "JKS*s';@"
       val pre = "pre"
       val post = "post"
@@ -1722,27 +1720,20 @@ class MessageSpec extends PekkoSpecWithMaterializer(
             .Streamed(Source.empty)
             .toStrict(1.second), 1.second) should be(BinaryMessage.Strict(ByteString()))
       }
+      // The infinite streams are slow, because an unthrottled source fills the heap until the timeout.
       "convert streamed text to strict text if stream is infinite" in {
-        val future = Await.ready(
-          TextMessage
-            .Streamed(Source.repeat(msg))
-            .toStrict(1.second), 5.second)
+        val strict = TextMessage
+          .Streamed(Source.tick(Duration.Zero, 10.millis, msg))
+          .toStrict(100.millis.dilated)
 
-        future.onComplete {
-          case Failure(ex) => ex.getClass should be(classOf[TimeoutException])
-          case _           => fail()
-        }
+        Await.result(strict.failed, 5.seconds.dilated) shouldBe a[TimeoutException]
       }
       "convert streamed binary to strict binary if stream is infinite" in {
-        val future = Await.ready(
-          BinaryMessage
-            .Streamed(Source.repeat(ByteString(msg.getBytes(UTF_8))))
-            .toStrict(1.second), 5.second)
+        val strict = BinaryMessage
+          .Streamed(Source.tick(Duration.Zero, 10.millis, ByteString(msg.getBytes(UTF_8))))
+          .toStrict(100.millis.dilated)
 
-        future.onComplete {
-          case Failure(ex) => ex.getClass should be(classOf[TimeoutException])
-          case _           => fail()
-        }
+        Await.result(strict.failed, 5.seconds.dilated) shouldBe a[TimeoutException]
       }
     }
     "support per-message-compression extension" in pending
