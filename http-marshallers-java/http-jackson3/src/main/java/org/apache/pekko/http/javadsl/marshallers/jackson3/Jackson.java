@@ -15,6 +15,8 @@ package org.apache.pekko.http.javadsl.marshallers.jackson3;
 
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
+import com.typesafe.config.ConfigUtil;
+import java.util.function.BiConsumer;
 import org.apache.pekko.http.javadsl.marshalling.Marshaller;
 import org.apache.pekko.http.javadsl.model.HttpEntity;
 import org.apache.pekko.http.javadsl.model.MediaTypes;
@@ -25,13 +27,23 @@ import org.apache.pekko.http.scaladsl.model.ExceptionWithErrorInfo;
 import org.apache.pekko.util.ByteString;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.StreamReadConstraints;
+import tools.jackson.core.StreamReadFeature;
 import tools.jackson.core.StreamWriteConstraints;
+import tools.jackson.core.StreamWriteFeature;
 import tools.jackson.core.json.JsonFactory;
+import tools.jackson.core.json.JsonFactoryBuilder;
+import tools.jackson.core.json.JsonReadFeature;
+import tools.jackson.core.json.JsonWriteFeature;
 import tools.jackson.core.util.BufferRecycler;
 import tools.jackson.core.util.JsonRecyclerPools;
 import tools.jackson.core.util.RecyclerPool;
 import tools.jackson.databind.DeserializationFeature;
+import tools.jackson.databind.MapperFeature;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.cfg.DateTimeFeature;
+import tools.jackson.databind.cfg.EnumFeature;
+import tools.jackson.databind.cfg.MapperBuilder;
 import tools.jackson.databind.json.JsonMapper;
 
 /** A JSON marshaller/unmarshaller using the Jackson library. */
@@ -74,6 +86,18 @@ public class Jackson {
   public static <T> Marshaller<T, RequestEntity> marshaller(ObjectMapper mapper) {
     return Marshaller.wrapEntity(
         u -> toJSON(mapper, u), Marshaller.stringToEntity(), MediaTypes.APPLICATION_JSON);
+  }
+
+  /**
+   * Returns a marshaller that converts a value of type {@code T} to a JSON {@link RequestEntity}
+   * using a mapper that is built from the given builder, see {@link #mapperBuilder()}.
+   *
+   * @param <T> the type of the value to marshal
+   * @param builder the builder of the ObjectMapper to use for serialization
+   * @since 2.1.0
+   */
+  public static <T> Marshaller<T, RequestEntity> marshaller(MapperBuilder<?, ?> builder) {
+    return marshaller(builder.build());
   }
 
   /**
@@ -125,6 +149,34 @@ public class Jackson {
     return Unmarshaller.sync(s -> fromJSON(mapper, s.utf8String(), expectedType));
   }
 
+  /**
+   * Returns an unmarshaller that converts a JSON {@link HttpEntity} to a value of the given type
+   * using a mapper that is built from the given builder, see {@link #mapperBuilder()}.
+   *
+   * @param <T> the target type
+   * @param builder the builder of the ObjectMapper to use for deserialization
+   * @param expectedType the class of the target type
+   * @since 2.1.0
+   */
+  public static <T> Unmarshaller<HttpEntity, T> unmarshaller(
+      MapperBuilder<?, ?> builder, Class<T> expectedType) {
+    return unmarshaller(builder.build(), expectedType);
+  }
+
+  /**
+   * Returns an unmarshaller that converts a JSON {@link ByteString} to a value of the given type
+   * using a mapper that is built from the given builder, see {@link #mapperBuilder()}.
+   *
+   * @param <T> the target type
+   * @param builder the builder of the ObjectMapper to use for deserialization
+   * @param expectedType the class of the target type
+   * @since 2.1.0
+   */
+  public static <T> Unmarshaller<ByteString, T> byteStringUnmarshaller(
+      MapperBuilder<?, ?> builder, Class<T> expectedType) {
+    return byteStringUnmarshaller(builder.build(), expectedType);
+  }
+
   private static String toJSON(ObjectMapper mapper, Object object) {
     try {
       return mapper.writeValueAsString(object);
@@ -141,8 +193,29 @@ public class Jackson {
     }
   }
 
+  /**
+   * Returns a new {@link JsonMapper.Builder} that is set up like the default mapper of this module.
+   * All of that setup is taken from the {@code pekko.http.marshallers.jackson3} config: the stream
+   * constraints, the buffer recycler pool and the Jackson features (by default {@link
+   * DeserializationFeature#FAIL_ON_UNKNOWN_PROPERTIES} is enabled).
+   *
+   * <p>Change what you need on the builder and either build the mapper yourself, to pass it to the
+   * methods that take an {@link ObjectMapper}, or pass the builder to {@link
+   * #marshaller(MapperBuilder)}, {@link #unmarshaller(MapperBuilder, Class)} or {@link
+   * #byteStringUnmarshaller(MapperBuilder, Class)}.
+   *
+   * @since 2.1.0
+   */
+  public static JsonMapper.Builder mapperBuilder() {
+    return mapperBuilder(defaultConfig());
+  }
+
+  private static Config defaultConfig() {
+    return ConfigFactory.load().getConfig("pekko.http.marshallers.jackson3");
+  }
+
   private static ObjectMapper createMapper() {
-    return createMapper(ConfigFactory.load().getConfig("pekko.http.marshallers.jackson3"));
+    return createMapper(defaultConfig());
   }
 
   static JsonFactory createJsonFactory(final Config config) {
@@ -159,21 +232,86 @@ public class Jackson {
         StreamWriteConstraints.builder()
             .maxNestingDepth(config.getInt("write.max-nesting-depth"))
             .build();
-    return JsonFactory.builder()
-        .streamReadConstraints(streamReadConstraints)
-        .streamWriteConstraints(streamWriteConstraints)
-        .recyclerPool(getBufferRecyclerPool(config))
-        .build();
+    JsonFactoryBuilder builder =
+        JsonFactory.builder()
+            .streamReadConstraints(streamReadConstraints)
+            .streamWriteConstraints(streamWriteConstraints)
+            .recyclerPool(getBufferRecyclerPool(config));
+    forEachFeature(
+        config,
+        "stream-read-features",
+        StreamReadFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "stream-write-features",
+        StreamWriteFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "json-read-features",
+        JsonReadFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "json-write-features",
+        JsonWriteFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    return builder.build();
   }
 
   static ObjectMapper createMapper(final Config config) {
-    return JsonMapper.builder(createJsonFactory(config))
-        // Jackson 3 changed FAIL_ON_UNKNOWN_PROPERTIES default to false
-        // we keep it false because it is more secure to fail on unknown properties
-        // and it is consistent with previous pekko-http-jackson behavior
-        // and there are tests depending on this behavior
-        .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
-        .build();
+    return mapperBuilder(config).build();
+  }
+
+  static JsonMapper.Builder mapperBuilder(final Config config) {
+    JsonMapper.Builder builder = JsonMapper.builder(createJsonFactory(config));
+    // the features that this module sets by default are in its reference.conf
+    configureFeatures(config, builder);
+    return builder;
+  }
+
+  private static void configureFeatures(final Config config, JsonMapper.Builder builder) {
+    forEachFeature(
+        config,
+        "serialization-features",
+        SerializationFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "deserialization-features",
+        DeserializationFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "mapper-features",
+        MapperFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "datetime-features",
+        DateTimeFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+    forEachFeature(
+        config,
+        "enum-features",
+        EnumFeature.class,
+        (feature, enabled) -> builder.configure(feature, enabled));
+  }
+
+  private static <F extends Enum<F>> void forEachFeature(
+      final Config config, String path, Class<F> featureType, BiConsumer<F, Boolean> configure) {
+    Config features = config.getConfig(path);
+    for (String name : features.root().keySet()) {
+      F feature;
+      try {
+        feature = Enum.valueOf(featureType, name);
+      } catch (IllegalArgumentException e) {
+        throw new IllegalArgumentException(
+            "Unknown Jackson feature [" + name + "] in config [" + path + "]", e);
+      }
+      configure.accept(feature, features.getBoolean(ConfigUtil.quoteString(name)));
+    }
   }
 
   private static RecyclerPool<BufferRecycler> getBufferRecyclerPool(final Config cfg) {
