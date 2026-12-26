@@ -607,7 +607,9 @@ private[http] object HttpHeaderParser {
       val (headerValue, endIx) = scanHeaderValue(hhp, input, valueStart, valueStart + maxHeaderValueLength + 2, log,
         settings.illegalResponseHeaderValueProcessingMode)()
       val trimmedHeaderValue = headerValue.trim
-      val header = parser(trimmedHeaderValue, hhp.markTimeDependent) match {
+      val modeledValue =
+        if (headerName == "content-type") withQuotedTabs(input, valueStart, headerValue).trim else trimmedHeaderValue
+      val header = parser(modeledValue, hhp.markTimeDependent) match {
         case HeaderParser.Success(h)     => h
         case HeaderParser.Failure(error) =>
           onIllegalHeader(error.withSummaryPrepended(s"Illegal '$headerName' header").withErrorHeaderName(headerName))
@@ -618,6 +620,19 @@ private[http] object HttpHeaderParser {
       header -> endIx
     }
   }
+
+  /**
+   * `scanHeaderValue` replaces every tab with a space. Between the parts of a field value they mean the same, but a tab
+   * in a quoted string is data (RFC 9110 section 5.6.4). Returns the value with its original tabs if it has a quoted
+   * string and only differs from the input in them. A value that was changed in another way (a line fold, UTF-8 or an
+   * illegal character) is returned as it is.
+   */
+  private def withQuotedTabs(input: ByteString, valueStart: Int, value: String): String =
+    if (value.indexOf('"') < 0) value
+    else {
+      val original = asciiString(input, valueStart, valueStart + value.length)
+      if (original.replace('\t', ' ') == value) original else value
+    }
 
   private[parsing] class RawHeaderValueParser(headerName: String, maxHeaderValueLength: Int, maxValueCount: Int,
       log: LoggingAdapter, mode: IllegalResponseHeaderValueProcessingMode)
