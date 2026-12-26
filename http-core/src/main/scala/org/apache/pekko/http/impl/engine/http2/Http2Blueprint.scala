@@ -246,7 +246,7 @@ private[http] object Http2Blueprint {
 
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi)
       : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] =
-    clientStack(settings, log, telemetry, "", Uri.Authority.Empty)
+    clientStack(settings, log, telemetry, "", Uri.Authority.Empty).mapMaterializedValue(_ => NotUsed)
 
   /**
    * @param connectionScheme    the ':scheme' rendered for a request whose URI has none
@@ -254,14 +254,14 @@ private[http] object Http2Blueprint {
    */
   def clientStack(settings: ClientConnectionSettings, log: LoggingAdapter, telemetry: TelemetrySpi,
       connectionScheme: String, connectionAuthority: Uri.Authority)
-      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, NotUsed] = {
+      : BidiFlow[HttpRequest, ByteString, ByteString, HttpResponse, Http2ConnectionControl] = {
     // This is master header parser, every other usage should do .createShallowCopy()
     // HttpHeaderParser is not thread safe and should not be called concurrently,
     // the internal trie, however, has built-in protection and will do copy-on-write
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log)
     telemetry.client.atop(
-      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atop(
-      clientDemux(settings, masterHttpHeaderParser)).atop(
+      httpLayerClient(masterHttpHeaderParser, settings, log, connectionScheme, connectionAuthority)).atopMat(
+      clientDemux(settings, masterHttpHeaderParser))(Keep.right).atop(
       clientWireStack(masterHttpHeaderParser, settings, log))
   }
 
@@ -500,7 +500,7 @@ private[http] object Http2Blueprint {
    * and handles priorization (TODO: later)
    */
   def clientDemux(settings: ClientConnectionSettings, masterHttpHeaderParser: HttpHeaderParser)
-      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
+      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, Http2ConnectionControl] =
     BidiFlow.fromGraph(
       new Http2ClientDemux(settings.http2Settings, masterHttpHeaderParser, settings.parserSettings.customStatusCodes))
 

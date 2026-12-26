@@ -844,6 +844,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
+* HTTP/2 client: `http2WithRetirement()` and `http2WithPriorKnowledgeAndRetirement()` on
+  `OutgoingConnectionBuilder` tell when a direct connection stops opening streams, after a graceful `GOAWAY` from
+  the server or after its last stream ID, while responses can still arrive. These methods are `@ApiMayChange`. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#retirement-signal-of-a-direct-connection)
+  ([PR2185](https://github.com/apache/pekko-http/pull/2185)).
 
 ### Bug Fixes
 

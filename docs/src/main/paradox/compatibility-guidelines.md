@@ -77,6 +77,10 @@ Scala
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithRetirement
+    org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndRetirement
+    org.apache.pekko.http.scaladsl.Http2ClientConnection
+    org.apache.pekko.http.scaladsl.Http2ClientConnectionRetirement
     org.apache.pekko.http.scaladsl.settings.PoolImplementation
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#transport
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withTransport
@@ -109,6 +113,10 @@ Java
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithRetirement
+    org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndRetirement
+    org.apache.pekko.http.javadsl.Http2ClientConnection
+    org.apache.pekko.http.javadsl.Http2ClientConnectionRetirement
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#appendHostOverride
