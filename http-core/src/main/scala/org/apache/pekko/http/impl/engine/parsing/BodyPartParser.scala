@@ -46,12 +46,7 @@ private[http] final class BodyPartParser(
   import BodyPartParser._
   import settings._
 
-  require(boundary.nonEmpty, "'boundary' parameter of multipart Content-Type must be non-empty")
-  require(boundary.charAt(boundary.length - 1) != ' ',
-    "'boundary' parameter of multipart Content-Type must not end with a space char")
-  require(
-    boundaryChar.matchesAll(boundary),
-    s"'boundary' parameter of multipart Content-Type contains illegal character '${boundaryChar.firstMismatch(boundary).get}'")
+  requireValidBoundary(boundary)
 
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
 
@@ -409,6 +404,20 @@ private[http] final class BodyPartParser(
 }
 
 private[http] object BodyPartParser {
+
+  /**
+   * Fails with an `IllegalArgumentException` for a boundary that does not follow the grammar of RFC 2046, section
+   * 5.1.1, except for its length: the limit of 70 characters is for composers, so the parser does not check it.
+   */
+  def requireValidBoundary(boundary: String): Unit = {
+    require(boundary.nonEmpty, "'boundary' parameter of multipart Content-Type must be non-empty")
+    require(boundary.charAt(boundary.length - 1) != ' ',
+      "'boundary' parameter of multipart Content-Type must not end with a space char")
+    require(
+      boundaryChar.matchesAll(boundary),
+      s"'boundary' parameter of multipart Content-Type contains illegal character '${boundaryChar.firstMismatch(boundary).get}'")
+  }
+
   // http://tools.ietf.org/html/rfc2046#section-5.1.1
   val boundaryChar = CharPredicate.Digit ++ CharPredicate.Alpha ++ "'()+_,-./:=? "
 

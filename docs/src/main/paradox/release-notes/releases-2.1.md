@@ -631,6 +631,17 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
   ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
 
+* All `Multipart.toEntity` methods with a `boundary` parameter, in the Scala and the Java API, now throw an
+  `IllegalArgumentException` for a boundary that
+  [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1) does not allow. That is a boundary
+  that is empty, has more than 70 characters, ends with a space, or contains a character other than ASCII letters,
+  digits, spaces and `'()+_,-./:=?`. Before, the boundary was written to the delimiter lines as it was, so
+  `toEntity("some*boundary")` worked with receivers that are lenient. Marshalling fails in the same way if
+  `MultipartMarshallers.randomBoundary()` is overridden and returns such a boundary. An overridden
+  `multipartBoundaryLength` of more than 51 bytes is now treated as 51, which gives a boundary of 68 characters.
+  Multipart entities that are received with a longer boundary are parsed as before
+  ([#2256](https://github.com/apache/pekko-http/issues/2256), [#2264](https://github.com/apache/pekko-http/issues/2264), [PR2535](https://github.com/apache/pekko-http/pull/2535)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line
