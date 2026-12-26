@@ -136,8 +136,9 @@ private[http] object BodyPartRenderer {
     if (encoding == ExtendedFilename || !part.isInstanceOf[Multipart.FormData.BodyPart]) part.headers
     else part.headers.map {
       case header: `Content-Disposition`
-          if header.dispositionType == ContentDispositionTypes.`form-data` && header.params.contains("filename") =>
-        val params = header.params - "filename*"
+          if header.dispositionType == ContentDispositionTypes.`form-data` &&
+          header.canonicalParams.contains("filename") =>
+        val params = header.canonicalParams - "filename*"
         val renderedParams = params.get("filename").fold(params) { filename =>
           val r = new StringRendering
           if (encoding == AsciiFilename)

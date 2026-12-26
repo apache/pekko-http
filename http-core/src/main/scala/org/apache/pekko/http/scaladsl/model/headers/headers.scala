@@ -519,6 +519,8 @@ final case class `Content-Location`(uri: Uri) extends jm.headers.ContentLocation
  *
  * Note: Pekko HTTP uses "filename" key to store filename and handles encoding/decoding automatically.
  * To output customized ASCII fallback version of filename provide "filename*" for unicode and "filename" for ASCII.
+ * Both keys are matched case-insensitively when the header is rendered. If the map contains several spellings of the
+ * same key, only one of them is rendered: the lower-case one if there is one, otherwise the first one in map order.
  */
 object `Content-Disposition` extends ModeledCompanion[`Content-Disposition`]
 final case class `Content-Disposition`(dispositionType: ContentDispositionType, params: Map[String, String] = Map.empty)
@@ -526,6 +528,7 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
   def renderValue[R <: Rendering](r: R): r.type = {
     import Rendering.{ contentDispositionFilenameSafeChars => safeChars }
     r ~~ dispositionType
+    val params = canonicalParams
     val renderExtFilename =
       params.get("filename").exists(!safeChars.matchesAll(_))
     val withExtParams =
@@ -548,6 +551,26 @@ final case class `Content-Disposition`(dispositionType: ContentDispositionType, 
     }
     r
   }
+
+  /**
+   * The params with `filename` and `filename*` in lower case. Parameter names are case-insensitive (RFC 9110 section
+   * 5.6.6) and must not be repeated (RFC 6266 section 4.1), so of several spellings only one is kept.
+   * The parser creates lower-case names, only applications can use other ones.
+   */
+  private[http] def canonicalParams: Map[String, String] = {
+    def canonicalName(name: String): String =
+      if (CharUtils.equalsAsciiCaseInsensitive(name, "filename")) "filename"
+      else if (CharUtils.equalsAsciiCaseInsensitive(name, "filename*")) "filename*"
+      else name
+
+    if (params.keysIterator.forall(name => name == canonicalName(name))) params
+    else
+      params.foldLeft(Map.empty[String, String]) { case (result, (name, value)) =>
+        val canonical = canonicalName(name)
+        if (name == canonical || !result.contains(canonical)) result.updated(canonical, value) else result
+      }
+  }
+
   protected def companion = `Content-Disposition`
 
   /** Java API */
