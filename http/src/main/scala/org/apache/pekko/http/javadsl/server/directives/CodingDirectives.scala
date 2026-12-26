@@ -14,15 +14,18 @@
 package org.apache.pekko.http.javadsl.server
 package directives
 
-import java.util.function.Supplier
+import java.util.Optional
+import java.util.function.{ Function => JFunction, Supplier }
 
 import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 
 import org.apache.pekko
 import pekko.http.impl.util.JavaMapping.Implicits._
-import pekko.http.javadsl.coding.{ Coder, FlowCoder }
+import pekko.http.javadsl.coding.{ Coder, DictionaryCoder, FlowCoder }
 import pekko.http.javadsl.model.headers.HttpEncoding
 import pekko.http.scaladsl.server.{ Directives => D }
+import pekko.util.ByteString
 
 abstract class CodingDirectives extends CacheConditionDirectives {
 
@@ -75,6 +78,55 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   }
 
   /**
+   * Encodes the response with the 'dcz' encoding of RFC 9842 if the client accepts it and `lookup` finds the
+   * dictionary with the hash in the request's `Available-Dictionary` header. Otherwise the response is encoded like
+   * in [[encodeResponse]]. 'dcz' is ranked with the other encoders by the quality values of `Accept-Encoding`; on
+   * equal quality the dictionary wins.
+   *
+   * All responses vary by `Accept-Encoding` and `Available-Dictionary`, as caches must not reuse them for other
+   * dictionaries: the fields that a `Vary` header of the response does not list yet are added, and none to a response
+   * with `Vary: *`. Following RFC 9842, section 9.3.3, the dictionary is not used for a cross-origin request whose
+   * response cannot be read by the client. This looks at `Access-Control-Allow-Origin`, so a directive that adds this
+   * header has to be inside this one.
+   *
+   * @param lookup finds the coder of the dictionary with the given SHA-256 hash. It should not create the coder on
+   *               every call, as that hashes the dictionary
+   * @since 2.1.0
+   */
+  def encodeResponseWithDictionary(
+      lookup: JFunction[? >: ByteString, Optional[DictionaryCoder]], inner: Supplier[Route]): Route = RouteAdapter {
+    D.encodeResponseWithDictionary(scalaLookup(lookup)) {
+      inner.get.delegate
+    }
+  }
+
+  /**
+   * Encodes the response with the 'dcz' encoding of RFC 9842 if possible, see the overload without `coders`. Otherwise
+   * the response is encoded like in [[encodeResponseWith]]. If `coders` is empty, the default coders are used.
+   *
+   * @since 2.1.0
+   */
+  def encodeResponseWithDictionary(
+      lookup: JFunction[? >: ByteString, Optional[DictionaryCoder]],
+      coders: java.lang.Iterable[? <: Coder],
+      inner: Supplier[Route]): Route = RouteAdapter {
+    coders.asScala.toList match {
+      case head :: tail =>
+        D.encodeResponseWithDictionary(scalaLookup(lookup), head._underlyingScalaCoder,
+          tail.map(_._underlyingScalaCoder): _*) {
+          inner.get.delegate
+        }
+      case _ =>
+        D.encodeResponseWithDictionary(scalaLookup(lookup)) {
+          inner.get.delegate
+        }
+    }
+  }
+
+  private def scalaLookup(lookup: JFunction[? >: ByteString, Optional[DictionaryCoder]]) =
+    (hash: ByteString) => lookup.apply(hash).toScala.map(_._underlyingScalaCoder)
+
+  /**
    * Decodes the incoming request using the given decoder. The built-in gzip decoder also accepts
    * a single modeled `x-gzip` coding.
    * If the request encoding doesn't match the request is rejected with an `UnsupportedRequestEncodingRejection`.
@@ -105,6 +157,21 @@ abstract class CodingDirectives extends CacheConditionDirectives {
   @CorrespondsTo("decodeRequestWith")
   def decodeRequestWithFlowCoder(coder: FlowCoder, inner: Supplier[Route]): Route = RouteAdapter {
     D.decodeRequestWith(coder.delegate) {
+      inner.get.delegate
+    }
+  }
+
+  /**
+   * Decodes the incoming request with the 'dcz' encoding of RFC 9842 and the dictionary of the given coder, like
+   * [[decodeRequestWith]] does for a built-in coder: a request with another coding is rejected with an
+   * `UnsupportedRequestEncodingRejection`, and a non-empty request with more than one modeled content coding with an
+   * `UnsupportedRequestEncodingRejection` as well. A request compressed with a different dictionary fails to decode.
+   *
+   * @since 2.1.0
+   */
+  @CorrespondsTo("decodeRequestWith")
+  def decodeRequestWithDictionary(coder: DictionaryCoder, inner: Supplier[Route]): Route = RouteAdapter {
+    D.decodeRequestWith(coder._underlyingScalaCoder) {
       inner.get.delegate
     }
   }

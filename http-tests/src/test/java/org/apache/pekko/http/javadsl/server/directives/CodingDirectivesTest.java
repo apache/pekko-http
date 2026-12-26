@@ -18,18 +18,23 @@ import static org.apache.pekko.http.javadsl.server.Directives.*;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.zip.GZIPOutputStream;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.http.javadsl.coding.Coder;
+import org.apache.pekko.http.javadsl.coding.DictionaryCoder;
 import org.apache.pekko.http.javadsl.coding.FlowCoder;
+import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.model.headers.AcceptEncoding;
+import org.apache.pekko.http.javadsl.model.headers.AvailableDictionary;
 import org.apache.pekko.http.javadsl.model.headers.ContentEncoding;
 import org.apache.pekko.http.javadsl.model.headers.HttpEncodingRanges;
 import org.apache.pekko.http.javadsl.model.headers.HttpEncodings;
@@ -305,5 +310,126 @@ public class CodingDirectivesTest extends JUnitJupiterRouteTest {
     HttpResponse decoded = Coder.decodeResponse(encoded);
     Assertions.assertEquals(HttpEncodings.ZSTD, decoded.encoding());
     Assertions.assertEquals(encoded, decoded);
+  }
+
+  @Test
+  public void testDictionaryCoder() throws Exception {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    HttpResponse encoded = coder.encodeMessage(HttpResponse.create().withEntity("tester"));
+    Assertions.assertEquals(HttpEncodings.DCZ, encoded.encoding());
+    Assertions.assertEquals(32, coder.getDictionaryHash().length());
+
+    HttpResponse decoded = coder.decodeMessage(encoded);
+    Assertions.assertEquals(HttpEncodings.IDENTITY, decoded.encoding());
+    Assertions.assertEquals(
+        "tester",
+        decoded
+            .entity()
+            .toStrict(1000, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .getData()
+            .utf8String());
+
+    // a message with another encoding is not decoded
+    HttpResponse gzipped = Coder.Gzip.encodeMessage(HttpResponse.create().withEntity("tester"));
+    Assertions.assertSame(gzipped, coder.decodeMessage(gzipped));
+  }
+
+  @Test
+  public void testDictionaryCoderDecodesOnlyTheOutermostCoding() throws Exception {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    ByteString gzipped = compress("two-layer response", Compression.gzip());
+    // a compressible content type, so that the message filter does not decline it
+    HttpResponse dczOverGzip =
+        coder.encodeMessage(
+            HttpResponse.create().withEntity(ContentTypes.TEXT_PLAIN_UTF8, gzipped));
+    Assertions.assertEquals(HttpEncodings.DCZ, dczOverGzip.encoding());
+    HttpResponse response =
+        dczOverGzip.withHeaders(
+            List.of(
+                ContentEncoding.create(HttpEncodings.GZIP),
+                ContentEncoding.create(HttpEncodings.DCZ)));
+
+    HttpResponse partiallyDecoded = coder.decodeMessage(response);
+    Assertions.assertEquals(
+        ContentEncoding.create(HttpEncodings.GZIP),
+        partiallyDecoded.getHeader(ContentEncoding.class).orElseThrow());
+    // dcz is not the outermost coding any more
+    Assertions.assertSame(partiallyDecoded, coder.decodeMessage(partiallyDecoded));
+
+    HttpResponse decoded = Coder.Gzip.decodeMessage(partiallyDecoded);
+    Assertions.assertEquals(
+        "two-layer response",
+        decoded
+            .entity()
+            .toStrict(3000, materializer())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS)
+            .getData()
+            .utf8String());
+  }
+
+  @Test
+  public void testDecodeRequestWithDictionary() throws Exception {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    TestRoute route =
+        testRoute(
+            decodeRequestWithDictionary(coder, () -> extractEntity(entity -> complete(entity))));
+
+    HttpRequest encoded = coder.encodeMessage(HttpRequest.POST("/").withEntity("tester"));
+    route.run(encoded).assertStatusCode(200).assertEntity("tester");
+
+    // another coding is rejected, also when it is stacked on top of 'dcz'
+    HttpRequest gzipped = Coder.Gzip.encodeMessage(HttpRequest.POST("/").withEntity("tester"));
+    route.run(gzipped).assertStatusCode(415);
+    route
+        .run(
+            encoded.withHeaders(
+                List.of(ContentEncoding.create(HttpEncodings.GZIP, HttpEncodings.DCZ))))
+        .assertStatusCode(415);
+  }
+
+  @Test
+  public void testEncodeResponseWithDictionary() {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    TestRoute route =
+        testRoute(
+            encodeResponseWithDictionary(
+                hash ->
+                    hash.equals(coder.getDictionaryHash()) ? Optional.of(coder) : Optional.empty(),
+                List.of(Coder.Gzip),
+                () -> complete("tester")));
+
+    route
+        .run(
+            HttpRequest.create()
+                .addHeader(AcceptEncoding.create(HttpEncodings.DCZ))
+                .addHeader(AvailableDictionary.create(coder.getDictionaryHash())))
+        .assertHeaderExists(ContentEncoding.create(HttpEncodings.DCZ));
+
+    route
+        .run(HttpRequest.create().addHeader(AcceptEncoding.create(HttpEncodings.GZIP)))
+        .assertHeaderExists(ContentEncoding.create(HttpEncodings.GZIP));
+  }
+
+  @Test
+  public void testEncodeResponseWithDictionaryAcceptsPretypedArguments() {
+    DictionaryCoder coder = DictionaryCoder.create(ByteString.fromString("a dictionary"));
+    // a lookup that takes a supertype of ByteString
+    Function<Object, Optional<DictionaryCoder>> lookup =
+        hash -> hash.equals(coder.getDictionaryHash()) ? Optional.of(coder) : Optional.empty();
+    List<Coder> coders = List.of(Coder.Gzip);
+    HttpRequest request =
+        HttpRequest.create()
+            .addHeader(AcceptEncoding.create(HttpEncodings.DCZ))
+            .addHeader(AvailableDictionary.create(coder.getDictionaryHash()));
+
+    testRoute(encodeResponseWithDictionary(lookup, () -> complete("tester")))
+        .run(request)
+        .assertHeaderExists(ContentEncoding.create(HttpEncodings.DCZ));
+    testRoute(encodeResponseWithDictionary(lookup, coders, () -> complete("tester")))
+        .run(request)
+        .assertHeaderExists(ContentEncoding.create(HttpEncodings.DCZ));
   }
 }
