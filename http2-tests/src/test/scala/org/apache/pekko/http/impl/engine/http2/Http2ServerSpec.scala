@@ -1474,7 +1474,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
         // raise the connection window so that only the stream window can be exceeded below
         network.sendDATA(1, endStream = false, ByteString("0000"))
-        network.pollForWindowUpdates(500.millis)
+        network.expectWindowUpdate()
 
         // The entity bytes alone still fit the stream window (4 + initialWindow - 5 = initialWindow - 1), the
         // Pad Length field and one octet of padding do not.
@@ -1864,6 +1864,15 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
         protected def sendRequest(): Unit =
           network.sendRequestHEADERS(TheStreamId, request, endStream = false)
+
+        /**
+         * The first DATA frame raises the connection-level and the stream-level window from the initial to the
+         * configured size, once its data has been read. Waiting for exactly these two frames does not depend on timing.
+         */
+        def expectInitialWindowUpdates(): Unit = {
+          network.expectWindowUpdate()
+          network.expectWindowUpdate()
+        }
       }
       s"support stream for request entity data (min-collect-strict-entity-bytes = $minCollectStrictEntityBytes)" should {
         "send data frames to entity stream".inAssertAllStagesStopped(new WaitingForRequestData {
@@ -1952,8 +1961,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
             // Consume the initial connection and stream credit before checking the cancellation frames.
-            network.expectWindowUpdate()
-            network.expectWindowUpdate()
+            expectInitialWindowUpdates()
             network.remainingWindowForIncomingData(TheStreamId) should be > Http2Protocol.InitialWindowSize
 
             // cancel the entity, the stream is closed once the response has been sent
@@ -1973,7 +1981,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             // e.g. an entity that turned out to be larger than the application accepts
             entityDataIn.cancel()
@@ -1993,7 +2001,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             entityDataIn.cancel()
             // the cancellation arrives before the response, and sends nothing by itself
@@ -2009,7 +2017,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             entityDataIn.cancel()
             user.emitResponse(TheStreamId,
@@ -2029,7 +2037,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             val entityDataOut = TestPublisher.probe[ByteString]()
             user.emitResponse(TheStreamId,
@@ -2052,7 +2060,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             // The request ends on the wire while data of it is still buffered: these are more frames than the stages
             // between the buffer and the entity's subscriber take without demand.
@@ -2081,7 +2089,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         abstract class WithCanceledEntity extends WaitingForRequestData {
           network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
           entityDataIn.expectUtf8EncodedString("abcdef")
-          network.pollForWindowUpdates(500.millis)
+          expectInitialWindowUpdates()
 
           entityDataIn.cancel()
           // the stream is kept for the response: canceling the entity sends nothing by itself
@@ -2158,7 +2166,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               protocol = HttpProtocols.`HTTP/2.0`)
             network.sendRequestHEADERS(1, request, endStream = false)
             network.sendDATA(1, endStream = false, ByteString("abcdef"))
-            network.pollForWindowUpdates(100.millis)
+            network.expectWindowUpdate() // connection-level only, the entity is not read
 
             // the application answers without reading or discarding the request entity
             val entity = user.expectRequest().entity
@@ -2183,7 +2191,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val data1 = ByteString("abcdef")
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
@@ -2215,7 +2223,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val entity = user.expectRequest().entity
             // the client ends its request, and what it sent stays buffered and unread
             network.sendDATA(1, endStream = true, ByteString("ghijkl"))
-            network.pollForWindowUpdates(100.millis)
+            network.expectWindowUpdate() // connection-level only, the entity is not read
 
             user.emitResponse(1, HttpResponse(StatusCodes.NoContent))
             network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true) should contain(":status" -> "204")
@@ -2245,7 +2253,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               protocol = HttpProtocols.`HTTP/2.0`)
             network.sendRequestHEADERS(1, request, endStream = false)
             network.sendDATA(1, endStream = false, ByteString("abcdef"))
-            network.pollForWindowUpdates(100.millis)
+            network.expectWindowUpdate() // connection-level only, the entity is not read
             user.expectRequest()
 
             val entityDataOut = TestPublisher.probe[ByteString]()
@@ -2278,7 +2286,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               protocol = HttpProtocols.`HTTP/2.0`)
             network.sendRequestHEADERS(1, request, endStream = false)
             network.sendDATA(1, endStream = false, ByteString("abcdef"))
-            network.pollForWindowUpdates(100.millis)
+            network.expectWindowUpdate() // connection-level only, the entity is not read
 
             val entity = user.expectRequest().entity
             user.emitResponse(1, HttpResponse(StatusCodes.NoContent))
@@ -2299,8 +2307,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.expectWindowUpdate()
-            network.expectWindowUpdate()
+            expectInitialWindowUpdates()
 
             user.emitResponse(TheStreamId, HttpResponse(StatusCodes.NoContent))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = true) should contain(
@@ -2316,8 +2323,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
 
-            network.expectWindowUpdate()
-            network.expectWindowUpdate()
+            expectInitialWindowUpdates()
 
             user.emitResponse(TheStreamId, HttpResponse(entity = "done"))
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
@@ -2332,8 +2338,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val data1 = ByteString("abcdef")
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
-            network.expectWindowUpdate()
-            network.expectWindowUpdate()
+            expectInitialWindowUpdates()
 
             // The request ends on the wire while data is still unread in the buffer: nothing reads the entity any
             // more, and these are more frames than the stages between the buffer and the entity's subscriber take
@@ -2360,8 +2365,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val data1 = ByteString("abcdef")
             network.sendDATA(TheStreamId, endStream = false, data1)
             entityDataIn.expectBytes(data1)
-            network.expectWindowUpdate()
-            network.expectWindowUpdate()
+            expectInitialWindowUpdates()
 
             // A zero-increment stream WINDOW_UPDATE triggers resetStream -> RST_STREAM(PROTOCOL_ERROR) and removes
             // the stream from streamStates while leaving the incoming entity outlet open.
@@ -2427,7 +2431,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             // trigger a connection-level WINDOW_UPDATE
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis) // window resize/update triggered
+            expectInitialWindowUpdates()
 
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001))) // more than default `incoming-stream-level-buffer-size = 512kB`
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
@@ -2482,7 +2486,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis)
+            expectInitialWindowUpdates()
 
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001)))
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
@@ -2505,7 +2509,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis)
+            expectInitialWindowUpdates()
 
             val entityDataOut = TestPublisher.probe[ByteString]()
             user.emitResponse(TheStreamId,
@@ -2536,7 +2540,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             // get the request dispatched and both windows replenished to their configured sizes
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis)
+            expectInitialWindowUpdates()
 
             // a peer ignoring the stream-level window: the stream is reset but the connection keeps running
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * OversizedFrameSize)))
@@ -2544,14 +2548,14 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
 
             // the dropped data does not stay reserved, so the peer gets its whole connection window back
-            network.pollForWindowUpdates(500.millis)
+            network.expectWindowUpdate()
             network.remainingWindowForIncomingDataOnConnection shouldEqual ConnectionBufferSize
           })
         "fail stream if request entity is not fully pulled when connection dies".inAssertAllStagesStopped(
           new WaitingForRequestData {
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis)
+            expectInitialWindowUpdates()
 
             val bigData = ByteString("1" * 100000) // more than configured request-entity-chunk-size, so that something is left in buffer
             network.sendDATA(TheStreamId, endStream = false, bigData)
@@ -2569,7 +2573,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           new WaitingForRequestData {
             network.sendDATA(TheStreamId, endStream = false, ByteString("0000"))
             entityDataIn.expectUtf8EncodedString("0000")
-            network.pollForWindowUpdates(500.millis)
+            expectInitialWindowUpdates()
 
             val bigData = ByteString("1" * 100000) // more than configured request-entity-chunk-size, so that something is left in buffer
             network.sendDATA(TheStreamId, endStream = false, bigData)
@@ -2595,7 +2599,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           .inAssertAllStagesStopped(new WaitingForRequestDataWithContentLength {
             network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
             entityDataIn.expectBytes(ByteString("abc"))
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             network.sendDATA(TheStreamId, endStream = false, ByteString("defg"))
             network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
@@ -2605,7 +2609,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           .inAssertAllStagesStopped(new WaitingForRequestDataWithContentLength {
             network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
             entityDataIn.expectBytes(ByteString("abc"))
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             network.sendDATA(TheStreamId, endStream = true, ByteString("de"))
             network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
@@ -2684,7 +2688,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val limited = ByteStringSinkProbe()
             user.expectRequest().entity.withSizeLimit(5).dataBytes.runWith(limited.sink)
             limited.expectBytes(ByteString("abc"))
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             // the limit is crossed by a frame that does not end the request
             network.sendDATA(TheStreamId, endStream = false, ByteString("def"))
@@ -2755,7 +2759,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
             network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
             entityDataIn.expectBytes(ByteString("abc"))
-            network.pollForWindowUpdates(10.millis)
+            expectInitialWindowUpdates()
 
             network.sendDATA(TheStreamId, endStream = true, ByteString("de"))
             network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
@@ -2864,7 +2868,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               network.sendDATA(TheStreamId, endStream = endStreamSeen, data1)
               entityDataIn.expectBytes(data1)
               if (endStreamSeen) entityDataIn.expectComplete()
-              network.pollForWindowUpdates(100.millis)
+              network.expectWindowUpdate()
+              if (!endStreamSeen) network.expectWindowUpdate() // stream-level, not sent for a stream that has ended
 
               val entityDataOut = TestPublisher.probe[ByteString]()
 

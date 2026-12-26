@@ -1162,7 +1162,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendDATA(TheStreamId, endStream = false, data1)
         entityDataIn.expectBytes(data1)
 
-        network.pollForWindowUpdates(10.millis)
+        // the first DATA frame raises the connection-level and the stream-level window
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
 
         entityDataIn.cancel()
         network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
@@ -1232,7 +1234,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
         network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
         entityDataIn.expectBytes(ByteString("abc"))
-        network.pollForWindowUpdates(10.millis)
+        // the first DATA frame raises the connection-level and the stream-level window
+        network.expectWindowUpdate()
+        network.expectWindowUpdate()
 
         def expectMismatch(): Unit =
           entityDataIn.expectError().getMessage should include("response content does not match its content-length")
@@ -1285,7 +1289,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           response.entity shouldBe HttpEntity.Empty
           network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
           network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
-          network.pollForWindowUpdates(10.millis)
+          network.expectWindowUpdate()
           connectionShouldStillBeUsable()
         })
       "give an empty entity to a 304 response whose HEADERS end the stream with a content-length"
@@ -1323,7 +1327,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             val response = user.expectResponse()
             if (!endStream) {
               network.sendDATA(1, endStream = true, ByteString.empty)
-              network.pollForWindowUpdates(10.millis)
+              network.expectWindowUpdate()
             }
             response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
             connectionShouldStillBeUsable()
@@ -2893,7 +2897,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               .runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
             network.sendDATA(streamId, endStream = false, ByteString("abc"))
             chunks.requestNext() shouldBe Chunk(ByteString("abc"))
-            network.pollForWindowUpdates(10.millis)
+            // the first DATA frame raises the connection-level and the stream-level window
+            network.expectWindowUpdate()
+            network.expectWindowUpdate()
 
             network.sendHEADERS(streamId, endStream = true, endHeaders = true,
               network.encodeHeaderPairs(Seq("x-first" -> "1", field)))
@@ -2912,7 +2918,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
           entityDataIn.ensureSubscription()
           entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
-          network.pollForWindowUpdates(10.millis)
+          network.expectWindowUpdate()
           connectionShouldStillBeUsable()
         })
 
@@ -2929,7 +2935,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           upload.expectCancellation()
           entityDataIn.ensureSubscription()
           entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
-          network.pollForWindowUpdates(10.millis)
+          network.expectWindowUpdate()
           connectionShouldStillBeUsable()
         })
 
