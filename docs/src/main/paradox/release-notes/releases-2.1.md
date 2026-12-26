@@ -827,6 +827,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   there means no such attribute ([#2346](https://github.com/apache/pekko-http/issues/2346),
   [PR2565](https://github.com/apache/pekko-http/pull/2565)).
 
+* `Uri.IPv4Host(address)` now throws an `IllegalArgumentException` for an address with an octet that is not
+  in the range 0 to 255. Before, the octet was wrapped to a byte, so `IPv4Host("192.0.2.256")` was the host
+  `192.0.2.0`. Parsed URIs and `Host` headers are not affected, as their parser never read such an address as
+  an IPv4 host ([#2513](https://github.com/apache/pekko-http/issues/2513),
+  [PR2572](https://github.com/apache/pekko-http/pull/2572)).
+
 #### Routing and coding changes
 
 * CORS responses that depend on the request origin now carry `Vary: Origin` ([PR1429](https://github.com/apache/pekko-http/pull/1429)).
@@ -1426,6 +1432,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `http://192.0.2.1?x=y`, as an IPv4 host. It was read as a named host, so the HTTP/1.1 server answered an
   absolute-form request with such a target and a matching `Host` header with `400 Bad Request`
   ([PR2571](https://github.com/apache/pekko-http/pull/2571)).
+* `Uri.IPv6Host`: create the host from the 16 bytes of an IPv4-mapped IPv6 address, such as
+  `::ffff:192.0.2.1`. It failed with a `ClassCastException`
+  ([PR2573](https://github.com/apache/pekko-http/pull/2573)).
 * `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
   `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
   ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
