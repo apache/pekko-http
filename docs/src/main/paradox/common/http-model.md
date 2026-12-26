@@ -440,7 +440,8 @@ for senders by [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.ht
 the choice of representation. For cache selection, call `Vary.combined(response)` or pass the
 complete header collection to @scala[`Vary.combined(response.headers)`]@java[`Vary.combined(response.getHeaders())`].
 Both overloads combine all `Vary` lines in order, preserving spelling and duplicates. They parse raw
-lines even when modeled header parsing is disabled.
+lines even when modeled header parsing is disabled. Filtering by type first can hide a raw wildcard
+or a malformed line.
 
 - If any line is malformed, the result is @scala[`None`]@java[`Optional.empty()`]. Treat this as a cache miss.
 - If the field is absent or empty, the result contains a `Vary` with no field names. There are no additional request fields to compare.
@@ -450,9 +451,7 @@ For other values, compare the request fields listed by @scala[`fieldNames`]@java
 using case-insensitive field names and the matching rules in
 [RFC 9111, Section 4.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.1).
 
-Use `Vary.combine(lines)` only when you already have all the lines as modeled `Vary` instances.
-Typed header lookup skips raw lines. The `cache` and `alwaysCache` directives use the cache key
-you supply and do not automatically inspect `Vary`.
+The `cache` and `alwaysCache` directives use the cache key you supply and do not automatically inspect `Vary`.
 
 [Content-Language](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.5) describes the intended audience
 of a representation. With modeled header parsing enabled, read its ordered language tags through

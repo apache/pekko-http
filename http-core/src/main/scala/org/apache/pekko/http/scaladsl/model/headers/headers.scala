@@ -1396,16 +1396,13 @@ object Vary extends ModeledCompanion[Vary] {
     Some(Vary(names.result()))
   }
 
-  /** Combines modeled lines only. Use combined for cache selection (RFC 9111 section 4.1). */
-  def combine(lines: Seq[Vary]): Vary = Vary(lines.flatMap(_.fieldNames))
-
   private val fieldNamesRenderer = Renderer.defaultSeqRenderer[String]
 }
 
 /**
  * Request fields used to select a representation (RFC 9110 section 12.5.5).
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 final case class Vary(fieldNames: Seq[String]) extends jm.headers.Vary with ResponseHeader {
   require(

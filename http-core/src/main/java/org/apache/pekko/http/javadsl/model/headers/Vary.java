@@ -17,7 +17,6 @@
 
 package org.apache.pekko.http.javadsl.model.headers;
 
-import java.util.ArrayList;
 import java.util.Objects;
 import java.util.Optional;
 import org.apache.pekko.annotation.DoNotInherit;
@@ -30,7 +29,7 @@ import org.apache.pekko.util.OptionalUtil;
 /**
  * Request fields used to select a representation (RFC 9110 section 12.5.5).
  *
- * @since 2.1.0
+ * @since 2.2.0
  */
 @DoNotInherit
 public abstract class Vary extends org.apache.pekko.http.scaladsl.model.HttpHeader {
@@ -58,15 +57,5 @@ public abstract class Vary extends org.apache.pekko.http.scaladsl.model.HttpHead
   public static Optional<Vary> combined(Iterable<? extends HttpHeader> headers) {
     Objects.requireNonNull(headers, "headers must not be null");
     return OptionalUtil.convertOption(Vary$.MODULE$.combinedJava(headers));
-  }
-
-  /** Combines modeled lines only. Use {@link #combined(HttpResponse)} for cache selection. */
-  public static Vary combine(Iterable<? extends Vary> lines) {
-    Objects.requireNonNull(lines, "lines must not be null");
-    final ArrayList<String> names = new ArrayList<>();
-    for (Vary line : lines) {
-      line.getFieldNames().forEach(names::add);
-    }
-    return Vary$.MODULE$.apply(Util.<String, String>convertIterable(names));
   }
 }

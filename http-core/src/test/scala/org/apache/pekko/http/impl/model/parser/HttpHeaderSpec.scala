@@ -1329,10 +1329,11 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Vary: " =!= Vary(Seq.empty).renderedTo("")
       "Vary: X-*, origin, Origin" =!= Vary("X-*", "origin", "Origin")
       Vary("X-*").isWildcard shouldBe false
-      val combined = Vary.combine(Seq(fields, Vary("Accept")))
-      combined.fieldNames shouldBe Seq("Origin", "Accept-Encoding", "Accept")
-      combined.isWildcard shouldBe false
-      Vary.combine(Seq(Vary("*"), combined)).isWildcard shouldBe true
+      val lines = Seq(fields, Vary("Accept"))
+      val combined = Vary.combined(lines)
+      combined.map(_.fieldNames) shouldBe Some(Seq("Origin", "Accept-Encoding", "Accept"))
+      combined.map(_.isWildcard) shouldBe Some(false)
+      Vary.combined(Vary("*") +: lines).map(_.isWildcard) shouldBe Some(true)
       Vary.parseFromValueString("Origin, *").map(_.isWildcard) shouldBe Right(true)
       Vary.parseFromValueString("bad name").isLeft shouldBe true
       an[IllegalArgumentException] should be thrownBy Vary("bad name")

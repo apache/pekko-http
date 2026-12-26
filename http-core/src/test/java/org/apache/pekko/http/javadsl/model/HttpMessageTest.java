@@ -52,7 +52,7 @@ public class HttpMessageTest {
 
     final HttpResponse response =
         HttpResponse.create().withHeaders(List.of(first, Vary.create("Accept"), wildcard));
-    final Vary combined = Vary.combine(response.getHeaders(Vary.class));
+    final Vary combined = Vary.combined(response).orElseThrow();
     assertIterableEquals(
         List.of("Origin", "Accept-Encoding", "Accept", "*"), combined.getFieldNames());
     assertTrue(combined.isWildcard());
@@ -74,12 +74,15 @@ public class HttpMessageTest {
   }
 
   @Test
-  public void testVaryCombineAcceptsBoundedCollections() {
+  public void testVaryCombinedAcceptsBoundedCollections() {
     final List<? extends Vary> lines = List.of(Vary.create("Origin"), Vary.create("Accept"));
-    assertEquals(Vary.create("Origin", "Accept"), Vary.combine(lines));
-    assertEquals(
-        "lines must not be null",
-        assertThrows(NullPointerException.class, () -> Vary.combine(null)).getMessage());
+    assertEquals(Vary.create("Origin", "Accept"), Vary.combined(lines).orElseThrow());
+  }
+
+  @Test
+  public void testVaryCombinedRejectsNullArguments() {
+    assertThrows(NullPointerException.class, () -> Vary.combined((HttpResponse) null));
+    assertThrows(NullPointerException.class, () -> Vary.combined((Iterable<HttpHeader>) null));
   }
 
   @Test
