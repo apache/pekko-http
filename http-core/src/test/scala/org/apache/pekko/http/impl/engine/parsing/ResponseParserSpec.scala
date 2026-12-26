@@ -814,6 +814,20 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           ErrorInfo("An HTTP/1.0 message must not contain a Transfer-Encoding header")))
       }
 
+      // https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2.2
+      "status 101, whether or not bytes of the new protocol have arrived" in new Test {
+        for (received <-
+            Seq("", "\u0016\u0003\u0001", s"HTTP/1.1 200 OK${newLine}Content-Length: 0${newLine}${newLine}"))
+          Seq(prep(
+            """HTTP/1.1 101 Switching Protocols
+              |Connection: Upgrade
+              |Upgrade: example/1
+              |
+              |""") + received) should generalRawMultiParseTo(Left(MessageStartError(BadRequest,
+            ErrorInfo(
+              "Received a 101 Switching Protocols response, which is only supported with the client-side WebSocket API"))))
+      }
+
       "a 205 response with a non-zero Content-Length" in new Test {
         """HTTP/1.1 205 Reset Content
           |Content-Length: 3

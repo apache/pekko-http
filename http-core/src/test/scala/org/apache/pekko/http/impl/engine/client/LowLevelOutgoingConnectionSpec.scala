@@ -1467,6 +1467,24 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    "fail the request and close the connection for a 101 response" in new TestSetup {
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 101 Switching Protocols
+          |Connection: Upgrade
+          |Upgrade: example/1
+          |
+          |""")
+
+      responsesSub.request(1)
+      val error @ IllegalResponseException(info) = responses.expectError()
+      info.summary shouldEqual
+      "Received a 101 Switching Protocols response, which is only supported with the client-side WebSocket API"
+      netOut.expectError(error)
+      requestsSub.expectCancellation()
+      netInSub.expectCancellation()
+    }
+
     "keep the final Link after multiple HTTP/1.1 Early Hints" in new TestSetup {
       val timeout = 3.seconds.dilated
       sendStandardRequest()
