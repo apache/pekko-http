@@ -333,8 +333,8 @@ private[http2] object RequestParsing {
    * dropping the default port of the scheme, so `example.com:443` and `example.com` match for `https`.
    *
    * A `Host` value with an empty port, such as `example.com:` or `[::1]:`, is allowed by RFC 9110 section 7.2 with
-   * the port grammar of RFC 3986 section 3.2.3, and means the same as no port. The modeled `Host` parser does not
-   * accept it and leaves it as a `RawHeader`, so it is compared here as a host without a port.
+   * the port grammar of RFC 3986 section 3.2.3, and means the same as no port. The modeled `Host` parser reads it
+   * as a host without a port.
    */
   private[http2] def checkHostMatchesAuthority(
       scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit =
@@ -350,13 +350,7 @@ private[http2] object RequestParsing {
     hostHeaders.foreach {
       case model.headers.Host(host, port) =>
         if (!matches(host, port)) mismatch()
-      // `host` is always modelled, so a raw header means its value did not parse. Only the empty-port form is still
-      // compared; any other value cannot be shown to match.
-      case raw: model.headers.RawHeader =>
-        hostWithEmptyPort(raw.value) match {
-          case OptionVal.Some(host) => if (!matches(host, 0)) mismatch()
-          case _                    => mismatch()
-        }
+      // `host` is always modelled, so a raw header means its value did not parse and cannot be shown to match.
       case _ => mismatch()
     }
   }
@@ -377,13 +371,7 @@ private[http2] object RequestParsing {
     else {
       val fromHost = hostHeaders.last match {
         case model.headers.Host(host, port) => Uri.Authority(host, port)
-        // `host` is always modelled, so a raw header means its value did not parse. Only the empty-port form is
-        // still read (see `checkHostMatchesAuthority`).
-        case raw: model.headers.RawHeader =>
-          hostWithEmptyPort(raw.value) match {
-            case OptionVal.Some(host) => Uri.Authority(host)
-            case _                    => parseError("'host' header is not a valid host and port", "host")
-          }
+        // `host` is always modelled, so a raw header means its value did not parse.
         case _ => parseError("'host' header is not a valid host and port", "host")
       }
 
@@ -391,21 +379,6 @@ private[http2] object RequestParsing {
         checkHostMatches(scheme, fromHost, hostHeaders, "'host' headers do not name the same host and port")
       fromHost
     }
-
-  /** The host of a `Host` value of the form `host ":"`, which has an empty port. */
-  private def hostWithEmptyPort(value: String): OptionVal[Uri.Host] =
-    if (value.endsWith(":")) {
-      val host = value.substring(0, value.length - 1)
-      // what is left must be a host on its own: a colon is only allowed inside an IP literal
-      if ((host.startsWith("[") && host.endsWith("]")) || host.indexOf(':') < 0)
-        try {
-          val parsed = Uri.parseHttp2AuthorityPseudoHeader(host)
-          if (parsed.port == 0) OptionVal.Some(parsed.host) else OptionVal.None
-        } catch {
-          case _: IllegalUriException => OptionVal.None
-        }
-      else OptionVal.None
-    } else OptionVal.None
 
   private[http2] def checkRequiredPseudoHeader(name: String, value: AnyRef): Unit =
     if (value eq null) protocolError(s"Mandatory pseudo-header '$name' missing")

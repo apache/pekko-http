@@ -139,9 +139,9 @@ The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a 
 with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
 [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
 case, IP addresses by value, and an empty port (as in `example.com:`) or a port equal to the default port of the scheme
-is the same as no port. A `Host` header whose value cannot be parsed otherwise is rejected as well. A `Host` header
-that passes the comparison remains available to the application in the request headers, as a modeled `Host` header
-unless it has an empty port, which is passed on as a raw header; it is not replaced with the value of `:authority`.
+is the same as no port. A `Host` header whose value cannot be parsed is rejected as well. A `Host` header
+that passes the comparison remains available to the application in the request headers as a modeled `Host` header;
+it is not replaced with the value of `:authority`.
 A request with an empty `:authority` is not compared.
 
 This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute

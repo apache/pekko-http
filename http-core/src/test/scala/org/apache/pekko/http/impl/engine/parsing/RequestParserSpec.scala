@@ -127,6 +127,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "with an empty port in the Host header and in an absolute request-target" in new Test {
+        """GET / HTTP/1.1
+          |Host: example.com:
+          |
+          |""" should parseTo(HttpRequest(headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+
+        """GET http://example.com:/hello HTTP/1.1
+          |Host: example.com:
+          |
+          |""" should parseTo(HttpRequest(uri = "http://example.com/hello", headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
+      }
+
       if (mode == "CRLF") {
         "keep the first HTTP/1.0 Connection field and honor a later keep-alive option" in new Test {
           """GET / HTTP/1.0

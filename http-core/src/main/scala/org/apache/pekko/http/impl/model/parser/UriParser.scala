@@ -239,12 +239,16 @@ private[http] final class UriParser(
   /** A relaxed host rule to use in `parseHost` that also recognizes IPv6 address without the brackets. */
   def relaxedHost = rule { `IP-literal` | ipv6Host | ipv4Host | `reg-name` }
 
+  // RFC 3986 section 3.2.3: port = *DIGIT. An empty port is the same as no port, and leading zeros do not change
+  // the value. After the leading zeros at most five digits are read, as before, so the value is 99999 at most. This
+  // rule does not check that it is a 16-bit port number; that is up to the code that uses the parsed value.
   def port = rule {
-    DIGIT ~ run(setPort(lastChar - '0')) ~ optional(
-      DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
+    run(setPort(0)) ~ zeroOrMore('0') ~ optional(
+      DIGIT ~ run(setPort(lastChar - '0')) ~ optional(
         DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
           DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
-            DIGIT ~ run(setPort(10 * _port + lastChar - '0'))))))
+            DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
+              DIGIT ~ run(setPort(10 * _port + lastChar - '0')))))))
   }
 
   def `IP-literal` = rule { '[' ~ ipv6Host ~ ']' } // IPvFuture not currently recognized
