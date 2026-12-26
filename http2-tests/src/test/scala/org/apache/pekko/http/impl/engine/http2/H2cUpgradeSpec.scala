@@ -131,7 +131,10 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
 
     for ((name, connectionFields) <- Seq(
         "a combined field" -> Seq("Connection: Upgrade, HTTP2-Settings"),
-        "separate fields" -> Seq("Connection: Upgrade", "Connection: HTTP2-Settings"))) {
+        "separate fields" -> Seq("Connection: Upgrade", "Connection: HTTP2-Settings"),
+        "separate fields beside another option" ->
+        Seq("Connection: keep-alive", "Connection: Upgrade", "Connection: HTTP2-Settings"),
+        "a different case" -> Seq("Connection: UPGRADE, http2-settings"))) {
       s"accept h2c upgrade with required Connection options in $name" in {
         val settings = encode(Seq(SETTINGS_ENABLE_PUSH -> 0))
         val receivedRequest = Promise[HttpRequest]()
@@ -175,6 +178,33 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
             network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
           } finally network.plainDataProbe.cancel()
         } finally binding.terminate(1.second).awaitResult(5.seconds)
+      }
+    }
+
+    // RFC 7540, section 3.2.1 and RFC 9110, section 7.8: `Upgrade` and `HTTP2-Settings` are only meant for the next
+    // hop, so their sender has to list both as connection options.
+    for ((name, connectionFields) <- Seq(
+        "no Connection field" -> Nil,
+        "only the upgrade connection option" -> Seq("Connection: Upgrade"),
+        "only the HTTP2-Settings connection option" -> Seq("Connection: HTTP2-Settings"),
+        "only other connection options" -> Seq("Connection: keep-alive", "Connection: te"))) {
+      s"not upgrade a request with $name, and handle it as HTTP/1.1" in {
+        val request =
+          (Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}") ++
+          connectionFields ++ Seq("", "")).mkString("\r\n")
+        val frameProbe = Http2FrameProbe()
+
+        Source.single(ByteString(request)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 418 ")
+          (headers should not).include("Upgrade: h2c")
+          // nothing follows the HTTP/1.1 response: no SETTINGS frame and no response on stream 1
+          frameProbe.plainDataProbe.expectNoBytes(100.millis)
+        } finally frameProbe.plainDataProbe.cancel()
       }
     }
 
@@ -348,7 +378,8 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
 
     def testWith(settings: String, server: Http.ServerBinding = binding) = {
       val upgradeRequest =
-        Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
+        Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+          s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
       val frameProbe = Http2FrameProbe()
 
       Source.single(ByteString(upgradeRequest)).concat(Source.maybe)

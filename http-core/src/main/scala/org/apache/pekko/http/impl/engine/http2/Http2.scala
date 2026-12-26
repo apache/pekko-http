@@ -198,6 +198,16 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         log.debug("Ignoring h2c upgrade of a request with a body, continuing with HTTP/1.1")
         handler(req)
 
+      // RFC 7540, section 3.2.1 and RFC 9110, section 7.8: the sender of `Upgrade` and `HTTP2-Settings` has to list
+      // both as connection options, so that an intermediary does not forward them. Without the options the fields may
+      // not come from the peer of this connection, which then does not expect HTTP/2 on it: such a request is not
+      // upgraded and is handled as a regular HTTP/1.1 request instead.
+      case Some(upgrade)
+          if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) && !hasUpgradeConnectionOptions(req) =>
+        log.debug("Ignoring h2c upgrade of a request without the connection options 'upgrade' and " +
+          "'http2-settings', continuing with HTTP/1.1")
+        handler(req)
+
       case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) =>
         log.debug("Got h2c upgrade request from HTTP/1.1 to HTTP2")
 
@@ -249,6 +259,20 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         handler(req)
     }
   }
+
+  /** Whether the `Connection` fields of the request, taken together, list both `upgrade` and `http2-settings`. */
+  private def hasUpgradeConnectionOptions(req: HttpRequest): Boolean = {
+    var upgrade = false
+    var http2Settings = false
+    req.headers.foreach {
+      case connection: Connection =>
+        upgrade ||= connection.hasUpgrade
+        http2Settings ||= connection.tokens.exists(_.equalsIgnoreCase(Http2SettingsHeader.name))
+      case _ =>
+    }
+    upgrade && http2Settings
+  }
+
   val ConnectionUpgradeHeader = Connection(List("upgrade"))
   val UpgradeHeader = Upgrade(List(UpgradeProtocol("h2c")))
 
