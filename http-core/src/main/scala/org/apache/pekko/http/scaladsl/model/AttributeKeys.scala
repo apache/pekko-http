@@ -13,7 +13,9 @@
 
 package org.apache.pekko.http.scaladsl.model
 
-import org.apache.pekko.http.scaladsl.model.ws.WebSocketUpgrade
+import org.apache.pekko
+import pekko.annotation.ApiMayChange
+import pekko.http.scaladsl.model.ws.WebSocketUpgrade
 
 object AttributeKeys {
   val remoteAddress = AttributeKey[RemoteAddress]("remote-address")
@@ -27,4 +29,12 @@ object AttributeKeys {
    * @since 2.1.0
    */
   val asteriskRequestTarget = AttributeKey[String](name = "asterisk-request-target")
+
+  /**
+   * The single-use incoming side of a regular HTTP/2 CONNECT stream.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  val http2ConnectData = AttributeKey[Http2ConnectData](name = "http2-connect-data")
 }

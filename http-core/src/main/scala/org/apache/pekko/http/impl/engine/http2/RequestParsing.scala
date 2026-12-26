@@ -99,10 +99,20 @@ private[http2] object RequestParsing {
           cookies: StringBuilder,
           headers: VectorBuilder[HttpHeader],
           hostHeaders: List[HttpHeader]): ParseRequestResult = {
-        // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-        checkRequiredPseudoHeader(":scheme", scheme)
-        checkRequiredPseudoHeader(":method", method)
-        checkRequiredPseudoHeader(":path", pathAndRawQuery)
+        val regularConnect = method == HttpMethods.CONNECT && serverSettings.http2Settings.acceptConnectRequests
+        if (regularConnect) {
+          // RFC 9113 sections 8.5 and 8.1.1: a malformed regular CONNECT request is a stream error.
+          if (authority == null)
+            parseError("Malformed regular CONNECT request: missing ':authority' pseudo-header", ":authority")
+          if (scheme != null || pathAndRawQuery != null || authority.host.isEmpty || authority.port <= 0 ||
+            authority.port > 65535 || authority.userinfo.nonEmpty)
+            parseError("Invalid regular CONNECT request target", ":authority")
+        } else {
+          // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+          checkRequiredPseudoHeader(":scheme", scheme)
+          checkRequiredPseudoHeader(":method", method)
+          checkRequiredPseudoHeader(":path", pathAndRawQuery)
+        }
 
         // A `:path` longer than `max-uri-length` was not parsed. It is only looked at here, once the whole header
         // list went through the pseudo-header checks above and in `rec`: those are connection errors and stay so.
@@ -130,9 +140,22 @@ private[http2] object RequestParsing {
           if (authority ne null) {
             // A `host` header must identify the same entity as `:authority`:
             // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-            if (hostHeaders.nonEmpty && !authority.isEmpty) checkHostMatchesAuthority(scheme, authority, hostHeaders)
+            // A regular CONNECT request has no `:scheme`.
+            if (hostHeaders.nonEmpty && !authority.isEmpty)
+              checkHostMatchesAuthority(if (scheme eq null) "" else scheme, authority, hostHeaders)
             authority
           } else authorityWithoutPseudoHeader(scheme, hostHeaders)
+
+        if (regularConnect) {
+          val uri = Uri("", authority, Uri.Path.Empty, None)
+          val attributes = baseAttributes
+            .updated(Http2.streamId, subStream.streamId)
+            .updated(AttributeKeys.http2ConnectData,
+              new Http2ConnectData(subStream.createEntity(-1, OptionVal.None).dataBytes,
+                subStream.correlationAttributes(Http2ConnectData.acceptance).asInstanceOf[Http2ConnectData.Acceptance]))
+          return OkRequest(new HttpRequest(HttpMethods.CONNECT, uri, headers.result(), attributes, HttpEntity.Empty,
+            HttpProtocols.`HTTP/2.0`))
+        }
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
