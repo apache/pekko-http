@@ -709,6 +709,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder, custom decoders
   and unmodeled headers are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 
+* With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
+  for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
+  listener is unchanged ([RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2))
+  ([PR2025](https://github.com/apache/pekko-http/pull/2025)).
+
 * A range request with a suffix range for a representation that is known to be empty is answered with the
   original empty `200 OK` response, without `Content-Range`, instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
 

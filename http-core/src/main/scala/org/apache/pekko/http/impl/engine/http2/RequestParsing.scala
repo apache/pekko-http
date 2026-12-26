@@ -23,7 +23,7 @@ import scala.util.control.NoStackTrace
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.UnregisteredMethod
-import pekko.http.impl.engine.parsing.HttpHeaderParser
+import pekko.http.impl.engine.parsing.{ HttpHeaderParser, ParserOutput }
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
@@ -161,14 +161,15 @@ private[http2] object RequestParsing {
 
             // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
             // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
-            val effectiveMethod =
-              if (supported == HttpMethods.HEAD && serverSettings.transparentHeadRequests) HttpMethods.GET
-              else supported
+            val rewriteHead = supported == HttpMethods.HEAD && serverSettings.transparentHeadRequests
+            val effectiveMethod = if (rewriteHead) HttpMethods.GET else supported
             val uri = targetUri
             val streamAttributes = baseAttributes.updated(Http2.streamId, subStream.streamId)
             // Keep the raw target out of headers: the client uses Raw-Request-URI to override normal rendering.
-            val attributes =
+            val withAsterisk =
               if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
+            val attributes =
+              if (rewriteHead) withAsterisk.updated(ParserOutput.TranslatedHeadRequest, ()) else withAsterisk
 
             OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity,
               HttpProtocols.`HTTP/2.0`))
