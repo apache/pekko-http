@@ -96,6 +96,8 @@ Scala
     org.apache.pekko.http.scaladsl.model.headers.X-Forwarded-Proto
     org.apache.pekko.http.scaladsl.model.headers.Trailer
     org.apache.pekko.http.scaladsl.model.http2.PeerClosedStreamException
+    org.apache.pekko.http.scaladsl.model.http2.GoAwayExcludedStreamException
+    org.apache.pekko.http.scaladsl.model.http2.GoAwayUncertainStreamException
     org.apache.pekko.http.scaladsl.model.http2.LocallyResetStreamException
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute

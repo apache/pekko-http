@@ -37,6 +37,35 @@ class PeerClosedStreamException(val streamId: Int, val errorCode: String, val nu
 }
 
 /**
+ * Exception reported for a request that the peer excluded with a graceful `GOAWAY`: its stream ID is above the
+ * peer's last-stream-ID processing boundary, or the client had not opened the stream yet. Per RFC 9113 section 6.8
+ * the peer guarantees it did not process such a stream, so the request is safe to retry elsewhere.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+class GoAwayExcludedStreamException(val streamId: Int)
+    extends Http2Exception(
+      f"Stream with ID [$streamId%d] was excluded by the peer's GOAWAY and was not processed by the peer")
+    with NoStackTrace
+
+/**
+ * Exception reported for a request that a graceful `GOAWAY` did not exclude, when the peer then closed the connection
+ * before the response could be delivered. Unlike with [[GoAwayExcludedStreamException]], the stream ID is within the
+ * peer's last-stream-ID processing boundary. The peer may have processed the request, so it is not known to be safe
+ * to retry.
+ *
+ * It is specific to a graceful `GOAWAY`. A peer that closes the connection without one fails the connection as a whole.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+class GoAwayUncertainStreamException(val streamId: Int)
+    extends Http2Exception(
+      f"Stream with ID [$streamId%d] was cut off after the peer's GOAWAY, the peer may have processed it")
+    with NoStackTrace
+
+/**
  * Exception reported for a stream that was reset locally before its final response headers were received,
  * for example because a peer `WINDOW_UPDATE` overflowed the stream window.
  */

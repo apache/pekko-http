@@ -62,6 +62,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
   def dispatchClientLocalReset(streamId: Int, code: ErrorCode, correlationAttributes: Map[AttributeKey[?], ?]): Unit =
     ()
+  def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
+      excluded: Boolean): Boolean = false
   def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
@@ -502,17 +504,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     result
   }
 
+  /**
+   * Whether `state` belongs to a request without a dispatched response that this connection cannot report on its own.
+   * A response already dispatched to the application owns the rest of its outcome through its entity.
+   * Streams above the effective retirement boundary cannot have been processed. At a subsequent clean EOF,
+   * a stream within that boundary may have been processed.
+   */
+  private def unreportedClientRequest(streamId: Int, state: StreamState, excluded: Boolean): Boolean = {
+    def unreported(attributes: Map[AttributeKey[?], ?]): Boolean =
+      !dispatchClientRetirementFailure(streamId, attributes, excluded)
+
+    state match {
+      case s: OpenSendingData                     => unreported(s.correlationAttributes)
+      case s: HalfClosedLocalWaitingForPeerStream => unreported(s.correlationAttributes)
+      case s: CollectingIncomingData              => unreported(s.correlationAttributes)
+      case _                                      => false
+    }
+  }
+
   /** Remove only requests beyond the accepted boundary. Never replay their application sources. */
   def rejectClientRequestsAfter(lastStreamId: Int): Boolean = {
     var unanswered = false
     streamStates.keysIterator.filter(_ > lastStreamId).toVector.foreach { id =>
       updateState(id.toInt,
         state => {
-          state match {
-            case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream | _: CollectingIncomingData =>
-              unanswered = true
-            case _ =>
-          }
+          if (unreportedClientRequest(id.toInt, state, excluded = true)) unanswered = true
           state.shutdown()
           Closed
         }, "rejectClientRequest")
@@ -529,7 +545,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def clientUploadsFinished: Boolean = !streamStates.valuesIterator.exists(_.isInstanceOf[Sending])
 
-  /** Retain only complete incoming client entities and report whether a request had no final response. */
+  /** Retain only complete incoming client entities and report whether a request was left without a response. */
   def retainCompletedClientEntities(): Boolean = {
     var unanswered = false
     streamStates.keys.toVector.foreach { id =>
@@ -539,10 +555,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           case receiving: ReceivingDataWithBuffer if receiving.hasCompletedResponseToDrain =>
             receiving.finishSendingForClientReadClosed()
           case state =>
-            state match {
-              case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream => unanswered = true
-              case _                                                           =>
-            }
+            if (unreportedClientRequest(id.toInt, state, excluded = false)) unanswered = true
             state.shutdown()
             Closed
         }, "retainCompletedClientEntities")

@@ -15,14 +15,24 @@ package org.apache.pekko.http.javadsl;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.time.Duration;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.stream.Collectors;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.http.impl.util.ExampleHttpContexts;
 import org.apache.pekko.http.javadsl.model.HttpEntities;
@@ -30,6 +40,8 @@ import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
+import org.apache.pekko.http.scaladsl.model.http2.GoAwayExcludedStreamException;
+import org.apache.pekko.http.scaladsl.model.http2.GoAwayUncertainStreamException;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.stream.Materializer;
@@ -37,6 +49,7 @@ import org.apache.pekko.stream.SystemMaterializer;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.testkit.javadsl.TestKit;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -130,6 +143,67 @@ public class Http2JavaServerTest {
       }
     } finally {
       TestKit.shutdownActorSystem(system);
+    }
+  }
+
+  @Test
+  public void tellsUnprocessedAndUncertainRequestsApartAfterAGoAway() throws Exception {
+    ActorSystem system = ActorSystem.create("java-direct-http2-goaway");
+    try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      CompletableFuture<Void> peer =
+          CompletableFuture.runAsync(() -> acceptOnlyTheFirstOfTwoRequests(server));
+      Map<String, HttpResponseResult> results =
+          Source.from(
+                  List.of(
+                      Pair.create(HttpRequest.GET("/uncertain"), "uncertain"),
+                      Pair.create(HttpRequest.GET("/excluded"), "excluded")))
+              .via(
+                  Http.get(system)
+                      .connectionTo("127.0.0.1")
+                      .toPort(server.getLocalPort())
+                      .<String>http2WithPriorKnowledgeAndResult())
+              .runWith(Sink.seq(), system)
+              .toCompletableFuture()
+              .get(5, SECONDS)
+              .stream()
+              .collect(Collectors.toMap(Pair::second, Pair::first));
+
+      assertEquals(2, results.size());
+      GoAwayUncertainStreamException uncertain =
+          assertInstanceOf(
+              GoAwayUncertainStreamException.class, results.get("uncertain").getFailure());
+      assertEquals(1, uncertain.streamId());
+      GoAwayExcludedStreamException excluded =
+          assertInstanceOf(
+              GoAwayExcludedStreamException.class, results.get("excluded").getFailure());
+      assertEquals(3, excluded.streamId());
+      peer.get(5, SECONDS);
+    } finally {
+      TestKit.shutdownActorSystem(system);
+    }
+  }
+
+  /** Sends a GOAWAY with last stream ID 1 after the requests on streams 1 and 3, then closes. */
+  private static void acceptOnlyTheFirstOfTwoRequests(ServerSocket server) {
+    try (Socket socket = server.accept()) {
+      DataInputStream in = new DataInputStream(socket.getInputStream());
+      in.readFully(new byte[24]); // connection preface
+      socket.getOutputStream().write(new byte[] {0, 0, 0, 4, 0, 0, 0, 0, 0}); // SETTINGS
+      int lastRequest = 0;
+      while (lastRequest < 3) {
+        int lengthAndType = in.readInt();
+        in.readByte(); // flags
+        int streamId = in.readInt();
+        in.readFully(new byte[lengthAndType >>> 8]);
+        if ((lengthAndType & 0xff) == 1) lastRequest = streamId; // HEADERS
+      }
+      socket
+          .getOutputStream()
+          .write(new byte[] {0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0}); // GOAWAY
+      socket.shutdownOutput();
+      in.readAllBytes(); // closing with unread data would reset the connection
+    } catch (IOException e) {
+      throw new UncheckedIOException(e);
     }
   }
 }

@@ -39,7 +39,12 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
-import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
+import pekko.http.scaladsl.model.http2.{
+  GoAwayExcludedStreamException,
+  GoAwayUncertainStreamException,
+  LocallyResetStreamException,
+  PeerClosedStreamException
+}
 import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
 import pekko.macros.LogHelper
@@ -378,6 +383,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var terminating: Boolean = false
       // Set by a graceful GOAWAY and by the last local stream ID. Closes admission, not the transport.
       private var clientRetiring = false
+      // Not derived from `peerLastStreamId`: a first GOAWAY usually names the maximum stream ID.
+      private var gracefulGoAwayReceived = false
       private val lastClientStreamId = if (isServer) 0 else ClientStreamIds.last(inheritedAttributes)
       private var peerLastStreamId = Int.MaxValue
       private var retirementDrainCheckPending = false
@@ -657,6 +664,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
               // Keep error GOAWAY handling unchanged; this path only retires graceful connections.
               case GoAwayFrame(lastStreamId, ErrorCode.NO_ERROR, _) if !isServer =>
+                gracefulGoAwayReceived = true
                 retireClient()
                 peerLastStreamId = multiplexer.retireClientRequests(math.min(peerLastStreamId, lastStreamId))
                 val rejected = rejectClientRequestsAfter(peerLastStreamId)
@@ -779,6 +787,19 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           val _ = enqueueClientFailure(output(Http2LocalReset(streamId, cause, correlationAttributes)))
         }
 
+      override def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
+          excluded: Boolean): Boolean =
+        failureOutput match {
+          // A connection that ran out of stream IDs also retires, but then nothing tells what the peer has processed.
+          case Some(output) if gracefulGoAwayReceived && !isClosed(substreamOut) =>
+            // Each caller owns its Throwable, including its mutable cause and suppressed exceptions.
+            val cause: Throwable =
+              if (excluded) new GoAwayExcludedStreamException(streamId)
+              else new GoAwayUncertainStreamException(streamId)
+            enqueueClientFailure(output(Http2RetiredRequest(streamId, cause, correlationAttributes)))
+          case _ => false
+        }
+
       private def enqueueClientFailure(failure: Out): Boolean = {
         queuedFailureResults += 1
         bufferedSubStreamOutput.push(failure)
@@ -891,6 +912,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (clientReadClosed) {
           if (!closingClientStreams) {
             finishClientResponses()
+            // This also cancels a request side that is still open. The stages in front of this one hold that
+            // cancellation back for `stream-cancellation-delay`, so that a coupled application can complete first.
             if (activeStreamCount() == 0 && isClosed(substreamOut)) completeStage()
           }
           return
@@ -932,7 +955,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           def onPush(): Unit = {
             val sub = grab(substreamIn)
             // Retirement may leave one outstanding pull on a direct connection. It must not open a stream.
-            if (clientReadClosed || clientRetiring) discardUnadmittedSubstream(sub)
+            if (clientReadClosed || clientRetiring) settleUnadmittedSubstream(sub)
             // SETTINGS can lower the peer's limit after we have pulled. Keep that single request until
             // a SETTINGS update or a closed stream permits opening it.
             else if (isServer || canAdmitOutgoingSubstream) admitOutgoingSubstream(sub)
@@ -1042,11 +1065,13 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (pendingSubstream.isDefined) {
           val sub = pendingSubstream.get
           pendingSubstream = OptionVal.None
-          discardUnadmittedSubstream(sub)
+          settleUnadmittedSubstream(sub)
         }
       }
 
-      private def discardUnadmittedSubstream(sub: Http2SubStream): Unit =
+      /** Ends a request that was pulled but never opened a stream, with a result if this connection can deliver one. */
+      private def settleUnadmittedSubstream(sub: Http2SubStream): Unit = {
+        val _ = dispatchClientRetirementFailure(sub.streamId, sub.correlationAttributes, excluded = true)
         // Admission never materialized this entity. Cancel its source in a separate graph.
         try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
         catch {
@@ -1054,6 +1079,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             log.debug("Could not cancel the pending HTTP/2 request entity during connection shutdown: {}",
               ex.getClass.getSimpleName)
         }
+      }
 
       override def postStop(): Unit = {
         try discardPendingSubstream()
