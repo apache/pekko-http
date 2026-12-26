@@ -794,6 +794,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   cut to whole milliseconds, so a duration below one millisecond expired every entry at once
   ([PR2515](https://github.com/apache/pekko-http/pull/2515)).
 
+* `withRangeSupport` now ignores the `Range` header when the response entity has no known length (chunked or
+  close-delimited) and passes the full `200 OK` response on, which
+  [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows. Before, such a request was
+  rejected with `416 Range Not Satisfiable`, although the directive cannot know whether the range is satisfiable.
+  As no ranges are served for these entities, the response to a `GET` request no longer has an
+  `Accept-Ranges: bytes` header then, also when the request has no `Range` header
+  ([#2243](https://github.com/apache/pekko-http/issues/2243), [PR2528](https://github.com/apache/pekko-http/pull/2528)).
+
 * `withRangeSupport` now ignores a `Range` field that is sent as more than one field line and sends the full
   response, as it does for a single line with the combined value. Before, the first field line was applied.
   [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows a server to ignore the field

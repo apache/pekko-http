@@ -38,6 +38,8 @@ trait RangeDirectives {
    * route into partial responses if the initial request contained a valid `Range` request header. The requested
    * byte-ranges may be coalesced.
    * This directive is transparent to non-GET requests
+   * If the response entity has no known length (chunked or close-delimited), the response is passed on without
+   * `Accept-Ranges` and the `Range` header is ignored.
    * Rejects requests with unsatisfiable ranges `UnsatisfiableRangeRejection`.
    * Rejects requests with too many expected ranges.
    *
@@ -153,8 +155,9 @@ trait RangeDirectives {
                       ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
                   }
                 case None =>
-                  // Ranges not supported for Chunked or CloseDelimited responses
-                  ctx.reject(UnsatisfiableRangeRejection(ranges, -1)) // FIXME: provide better error
+                  // The length of a Chunked or CloseDelimited entity is not known here, so the ranges can neither
+                  // be applied nor be called unsatisfiable. Ignore the Range header (RFC 9110 section 14.2).
+                  ctx.complete(response)
               }
           }
         }
@@ -188,8 +191,13 @@ trait RangeDirectives {
 }
 
 object RangeDirectives extends RangeDirectives {
+  // No ranges are served for an entity of unknown length. This looks at the response of the inner route: the ranges
+  // are applied after it, so a partial response keeps the header, also the chunked one with multiple ranges.
   private val respondWithAcceptByteRangesHeader: Directive0 =
-    RespondWithDirectives.respondWithHeader(`Accept-Ranges`(RangeUnits.Bytes))
+    BasicDirectives.mapResponse { response =>
+      if (response.entity.contentLengthOption.isDefined) response.addHeader(`Accept-Ranges`(RangeUnits.Bytes))
+      else response
+    }
 }
 
 private[directives] object ByteRangeEnd {
