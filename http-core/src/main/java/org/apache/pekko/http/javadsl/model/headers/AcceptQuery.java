@@ -17,7 +17,12 @@
 
 package org.apache.pekko.http.javadsl.model.headers;
 
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
 import org.apache.pekko.http.impl.util.Util;
+import org.apache.pekko.http.javadsl.model.HttpHeader;
+import org.apache.pekko.http.javadsl.model.HttpResponse;
 import org.apache.pekko.http.javadsl.model.MediaRange;
 
 /**
@@ -31,5 +36,35 @@ public abstract class AcceptQuery extends org.apache.pekko.http.scaladsl.model.H
     return new org.apache.pekko.http.scaladsl.model.headers.Accept$minusQuery(
         Util.<MediaRange, org.apache.pekko.http.scaladsl.model.MediaRange>convertArray(
             mediaRanges));
+  }
+
+  /**
+   * Reads and combines all {@code Accept-Query} headers from the given response in order.
+   *
+   * <p>Returns an empty {@link Optional} if the response contains no {@code Accept-Query} headers
+   * or if any {@code Accept-Query} header line cannot be parsed into a valid modeled {@code
+   * Accept-Query} header.
+   *
+   * @since 2.1.0
+   */
+  public static Optional<List<MediaRange>> combinedMediaRanges(HttpResponse response) {
+    Objects.requireNonNull(response, "response must not be null");
+    return combinedMediaRanges(response.getHeaders());
+  }
+
+  /**
+   * Reads and combines all {@code Accept-Query} headers from the given headers in order.
+   *
+   * <p>Returns an empty {@link Optional} if no {@code Accept-Query} headers are present or if any
+   * {@code Accept-Query} header line cannot be parsed into a valid modeled {@code Accept-Query}
+   * header.
+   *
+   * @since 2.1.0
+   */
+  public static Optional<List<MediaRange>> combinedMediaRanges(
+      Iterable<? extends HttpHeader> headers) {
+    Objects.requireNonNull(headers, "headers must not be null");
+    return org.apache.pekko.http.scaladsl.model.headers.Accept$minusQuery$.MODULE$
+        .combinedMediaRangesJava(headers);
   }
 }

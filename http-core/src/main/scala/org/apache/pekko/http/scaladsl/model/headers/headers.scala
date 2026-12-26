@@ -244,6 +244,64 @@ object `Accept-Query` extends ModeledCompanion[`Accept-Query`] {
   def apply(firstMediaRange: MediaRange, otherMediaRanges: MediaRange*): `Accept-Query` =
     apply(firstMediaRange +: otherMediaRanges)
 
+  /**
+   * Reads and combines all `Accept-Query` headers from the given response in order.
+   *
+   * Returns `None` if the response contains no `Accept-Query` headers or if any `Accept-Query`
+   * header line cannot be parsed into a valid modeled `Accept-Query` header.
+   *
+   * @since 2.1.0
+   */
+  def combinedMediaRanges(response: HttpResponse): Option[immutable.Seq[MediaRange]] = {
+    util.Objects.requireNonNull(response, "response must not be null")
+    combinedMediaRanges(response.headers)
+  }
+
+  /**
+   * Reads and combines all `Accept-Query` headers from the given header sequence in order.
+   *
+   * Returns `None` if no `Accept-Query` headers are present or if any `Accept-Query`
+   * header line cannot be parsed into a valid modeled `Accept-Query` header.
+   *
+   * @since 2.1.0
+   */
+  def combinedMediaRanges(headers: Seq[HttpHeader]): Option[immutable.Seq[MediaRange]] = {
+    util.Objects.requireNonNull(headers, "headers must not be null")
+    val result = Vector.newBuilder[MediaRange]
+    var found = false
+    val iter = headers.iterator
+    while (iter.hasNext) {
+      iter.next() match {
+        case null =>
+          throw new NullPointerException("header must not be null")
+        case aq: `Accept-Query` =>
+          found = true
+          result ++= aq.mediaRanges
+        case header if header.is("accept-query") =>
+          parseFromValueString(header.value) match {
+            case Right(aq) =>
+              found = true
+              result ++= aq.mediaRanges
+            case Left(_) =>
+              return None
+          }
+        case _ =>
+      }
+    }
+    if (found) Some(result.result()) else None
+  }
+
+  /** INTERNAL API */
+  @InternalApi
+  private[http] def combinedMediaRangesJava(
+      headers: Iterable[? <: jm.HttpHeader]): util.Optional[util.List[jm.MediaRange]] = {
+    import scala.jdk.javaapi.{ CollectionConverters, OptionConverters }
+    val scalaHeaders =
+      CollectionConverters.asScala(headers).iterator.map(header => JavaMapping.toScala(header: jm.HttpHeader)).toVector
+    OptionConverters.toJava(combinedMediaRanges(scalaHeaders)
+      .map(ranges => CollectionConverters.asJava(ranges: Seq[jm.MediaRange])))
+  }
+
   private val sfTokenChar: CharPredicate = CharacterClasses.tchar ++ ":/"
 
   private implicit val mediaRangeRenderer: Renderer[MediaRange] = new Renderer[MediaRange] {
