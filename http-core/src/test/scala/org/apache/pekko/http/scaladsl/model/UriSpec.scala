@@ -141,6 +141,13 @@ class UriSpec extends AnyWordSpec with Matchers {
       Host("[a:b:c::12:1]") shouldEqual IPv6Host("000a000b000c00000000000000120001", "a:b:c::12:1")
       Host("[a:b::0:1:2:3]") shouldEqual IPv6Host("000a000b000000000000000100020003", "a:b::0:1:2:3")
     }
+
+    "reconstruct an IPv4-mapped IPv6 host from its bytes" in {
+      val host = Host("[::ffff:192.0.2.1]").asInstanceOf[IPv6Host]
+      IPv6Host(host.bytes).bytes shouldEqual host.bytes
+      IPv6Host(host.bytes.toArray).bytes shouldEqual host.bytes
+    }
+
     "support inetAddresses round-trip for Inet6Addresses" in {
       def fromAddress(address: String): IPv6Host = Host(s"[$address]").asInstanceOf[IPv6Host]
       def roundTrip(ip: String): Unit = {

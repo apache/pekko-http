@@ -537,7 +537,7 @@ object Uri {
     def inetAddresses = Seq(InetAddress.getByAddress(bytes.toArray))
   }
   object IPv6Host {
-    def apply(bytes: Array[Byte]): IPv6Host = Host(InetAddress.getByAddress(bytes).asInstanceOf[Inet6Address])
+    def apply(bytes: Array[Byte]): IPv6Host = Host(Inet6Address.getByAddress(null, bytes, -1))
     def apply(bytes: Seq[Byte]): IPv6Host = apply(bytes.toArray)
 
     private[http] def apply(bytes: String, address: String): IPv6Host = {
