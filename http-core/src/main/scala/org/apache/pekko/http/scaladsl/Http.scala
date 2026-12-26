@@ -25,7 +25,7 @@ import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.actor._
-import pekko.annotation.{ DoNotInherit, InternalApi, InternalStableApi }
+import pekko.annotation.{ ApiMayChange, DoNotInherit, InternalApi, InternalStableApi }
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import pekko.http.impl.engine.client._
@@ -101,8 +101,10 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   private def fuseServerBidiFlow(
       settings: ServerSettings,
       connectionContext: ConnectionContext,
-      log: LoggingAdapter): ServerLayerBidiFlow = {
-    val httpLayer = serverLayer(settings, None, log, connectionContext.isSecure)
+      log: LoggingAdapter,
+      upgrade: Option[Http1Upgrade.Registration]): ServerLayerBidiFlow = {
+    val baseLayer = serverLayer(settings, None, log, connectionContext.isSecure)
+    val httpLayer = upgrade.fold(baseLayer)(registration => baseLayer.addAttributes(Attributes(registration)))
     val tlsStage = sslTlsServerStage(connectionContext)
 
     val serverBidiFlow =
@@ -158,6 +160,17 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   def newServerAt(interface: String, port: Int): ServerBuilder = ServerBuilder(interface, port, system)
 
   /**
+   * Creates a builder whose handler can accept a completed, bodyless HTTP/1.1 OPTIONS offer
+   * for a registered custom protocol with [[pekko.http.scaladsl.model.Http1ProtocolUpgrade.fromRequest]].
+   * An empty sequence leaves custom upgrades disabled. Built-in upgrades use their usual paths.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def newServerAt(interface: String, port: Int, http1UpgradeProtocols: Seq[Http1UpgradeProtocol]): ServerBuilder =
+    ServerBuilder(interface, port, system, Http1Upgrade.Registration.from(http1UpgradeProtocols))
+
+  /**
    * Creates a [[pekko.stream.scaladsl.Source]] of [[pekko.http.scaladsl.Http.IncomingConnection]] instances which represents a prospective HTTP server binding
    * on the given `endpoint`.
    *
@@ -181,12 +194,13 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
   private[http] def bindImpl(interface: String, port: Int,
       connectionContext: ConnectionContext,
       settings: ServerSettings,
-      log: LoggingAdapter): Source[Http.IncomingConnection, Future[ServerBinding]] = {
+      log: LoggingAdapter,
+      upgrade: Option[Http1Upgrade.Registration]): Source[Http.IncomingConnection, Future[ServerBinding]] = {
     if (settings.enableHttp2)
       log.warning(
         "Binding with a connection source not supported with HTTP/2. Falling back to HTTP/1.1 for port [{}]", port)
 
-    val fullLayer: ServerLayerBidiFlow = fuseServerBidiFlow(settings, connectionContext, log)
+    val fullLayer: ServerLayerBidiFlow = fuseServerBidiFlow(settings, connectionContext, log, upgrade)
 
     val masterTerminator = new MasterServerTerminator(log)
 
@@ -222,13 +236,14 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       interface: String, port: Int,
       connectionContext: ConnectionContext,
       settings: ServerSettings,
-      log: LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
+      log: LoggingAdapter,
+      upgrade: Option[Http1Upgrade.Registration])(implicit fm: Materializer): Future[ServerBinding] = {
     if (settings.enableHttp2)
       log.warning(
         "Binding with a connection source not supported with HTTP/2. Falling back to HTTP/1.1 for port [{}].", port)
 
     val fullLayer: Flow[ByteString, ByteString, (Future[Done], ServerTerminator)] =
-      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log), handler)
+      fuseServerFlow(fuseServerBidiFlow(settings, connectionContext, log, upgrade), handler)
 
     val masterTerminator = new MasterServerTerminator(log)
 
@@ -283,7 +298,8 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       connectionContext: ConnectionContext,
       settings: ServerSettings,
       parallelism: Int,
-      log: LoggingAdapter)(implicit fm: Materializer): Future[ServerBinding] = {
+      log: LoggingAdapter,
+      upgrade: Option[Http1Upgrade.Registration])(implicit fm: Materializer): Future[ServerBinding] = {
     if (settings.enableHttp2) {
       log.debug("Binding server using HTTP/2")
 
@@ -291,14 +307,20 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
         if (parallelism > 0) settings.mapHttp2Settings(_.withMaxConcurrentStreams(parallelism))
         else if (parallelism < 0) throw new IllegalArgumentException("Only positive values allowed for `parallelism`.")
         else settings
-      Http2().bindAndHandleAsync(handler, interface, port, connectionContext, definitiveSettings, log)(fm)
+      upgrade match {
+        case None =>
+          Http2().bindAndHandleAsync(handler, interface, port, connectionContext, definitiveSettings, log)(fm)
+        case Some(registration) =>
+          Http2().bindAndHandleAsync(
+            handler, interface, port, connectionContext, definitiveSettings, log, registration)(fm)
+      }
     } else {
       val definitiveParallelism =
         if (parallelism > 0) parallelism
         else if (parallelism < 0) throw new IllegalArgumentException("Only positive values allowed for `parallelism`.")
         else settings.pipeliningLimit
       bindAndHandleImpl(Flow[HttpRequest].mapAsync(definitiveParallelism)(handler), interface, port, connectionContext,
-        settings, log)
+        settings, log, upgrade)
     }
   }
 

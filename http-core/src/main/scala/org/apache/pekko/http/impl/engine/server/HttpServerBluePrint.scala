@@ -136,6 +136,7 @@ private[http] object HttpServerBluePrint {
     override def createLogic(inheritedAttributes: Attributes) =
       new GraphStageLogic(shape) with InHandler with OutHandler {
         val remoteAddressOpt = inheritedAttributes.get[HttpAttributes.RemoteAddress].map(_.address)
+        val genericUpgradeEnabled = inheritedAttributes.get[Http1Upgrade.Registration].isDefined
 
         var downstreamPullWaiting = false
         var completionDeferred = false
@@ -184,7 +185,9 @@ private[http] object HttpServerBluePrint {
               }
             } else httpRequest
 
-            push(out, effectiveHttpRequest)
+            val request = if (genericUpgradeEnabled) Http1Upgrade.attachOffer(effectiveHttpRequest)
+            else effectiveHttpRequest
+            push(out, request)
           case other =>
             throw new IllegalStateException(s"unexpected element of type ${other.getClass}")
         }
@@ -464,10 +467,17 @@ private[http] object HttpServerBluePrint {
         val parsingErrorHandler: ParsingErrorHandler =
           settings.parsingErrorHandlerInstance(outerMaterializer.system)
         val pullHttpResponseIn = () => tryPull(httpResponseIn)
+        val genericUpgradeEnabled = inheritedAttributes.get[Http1Upgrade.Registration].isDefined
         var openRequests = immutable.Queue[RequestStart]()
         var oneHundredContinueResponsePending = false
         var pullSuppressed = false
         var messageEndPending = false
+        var responseEmissionPending = false
+        val onResponseEmitted = () => {
+          responseEmissionPending = false
+          if (isClosed(requestParsingIn) && openRequests.isEmpty) completeStage()
+          else pullHttpResponseIn()
+        }
 
         setHandler(requestParsingIn,
           new InHandler {
@@ -501,7 +511,7 @@ private[http] object HttpServerBluePrint {
                   push(requestPrepOut, x)
               }
             override def onUpstreamFinish() =
-              if (openRequests.isEmpty) completeStage()
+              if (openRequests.isEmpty && !responseEmissionPending) completeStage()
               else complete(requestPrepOut)
           })
 
@@ -554,13 +564,6 @@ private[http] object HttpServerBluePrint {
                   newEntity
                 }
 
-              // RFC 9110, section 7.8: a server that received both `Upgrade` and `Expect: 100-continue` has to send a
-              // 100 (Continue) response before the 101 (Switching Protocols) response. For a streamed request entity
-              // that response is sent when the application reads the entity, see `with100ContinueTrigger`.
-              if (response.status == StatusCodes.SwitchingProtocols && requestStart.expect100Continue &&
-                !requestStart.createEntity.isInstanceOf[StreamedEntityCreator[?, ?]])
-                emit(responseCtxOut, ResponseRenderingContext(HttpResponse(StatusCodes.Continue)))
-
               val isEarlyResponse = messageEndPending && openRequests.isEmpty
               if (isEarlyResponse && response.status.isSuccess)
                 log.warning(
@@ -581,9 +584,43 @@ private[http] object HttpServerBluePrint {
                 else if (requestStart.closeRequested) CloseRequested.RequestAskedForClosing
                 else CloseRequested.Unspecified
 
+              val boundary =
+                if (genericUpgradeEnabled)
+                  requestStart.attributes.get(Http1Upgrade.boundaryKey).collect {
+                    case value: Http1Upgrade.Boundary => value
+                  }
+                else None
+              val decidedResponse =
+                try {
+                  if (genericUpgradeEnabled)
+                    Http1Upgrade.decide(boundary, response, !close.shouldClose && openRequests.isEmpty)
+                  else if (response.status == StatusCodes.SwitchingProtocols)
+                    Http1Upgrade.decide(None, response, canSwitch = false)
+                  else response
+                } catch {
+                  case NonFatal(e) =>
+                    log.error(e, "Internal server error, sending 500 response")
+                    emitErrorResponse(HttpResponse(StatusCodes.InternalServerError))
+                    return
+                }
+              val effectiveClose =
+                if (decidedResponse.status != StatusCodes.SwitchingProtocols && !close.shouldClose &&
+                  openRequests.isEmpty && boundary.exists(!_.hasMoreHttpInputAfterDecline))
+                  CloseRequested.ForceClose
+                else close
+
+              // RFC 9110, section 7.8: a server that received both `Upgrade` and `Expect: 100-continue` has to send a
+              // 100 (Continue) response before the 101 (Switching Protocols) response. For a streamed request entity
+              // that response is sent when the application reads the entity, see `with100ContinueTrigger`. Only a 101
+              // response that is really sent counts: a custom upgrade that does not switch gets its final response alone.
+              if (decidedResponse.status == StatusCodes.SwitchingProtocols && requestStart.expect100Continue &&
+                !requestStart.createEntity.isInstanceOf[StreamedEntityCreator[?, ?]])
+                emit(responseCtxOut, ResponseRenderingContext(HttpResponse(StatusCodes.Continue)))
+
+              responseEmissionPending = true
               emit(responseCtxOut,
-                ResponseRenderingContext(response, requestStart.method, requestStart.protocol, close),
-                pullHttpResponseIn)
+                ResponseRenderingContext(decidedResponse, requestStart.method, requestStart.protocol, effectiveClose),
+                onResponseEmitted)
               if (!isClosed(requestParsingIn) && close.shouldClose && requestStart.expect100Continue)
                 maybePullRequestParsingIn()
             }

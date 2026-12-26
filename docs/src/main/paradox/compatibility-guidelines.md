@@ -75,6 +75,7 @@ Scala
     org.apache.pekko.http.scaladsl.ClientTransport
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsClient
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
+    org.apache.pekko.http.scaladsl.HttpExt#newServerAt (overload with http1UpgradeProtocols)
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     org.apache.pekko.http.scaladsl.settings.PoolImplementation
@@ -98,6 +99,8 @@ Scala
     org.apache.pekko.http.scaladsl.model.http2.PeerClosedStreamException
     org.apache.pekko.http.scaladsl.model.http2.LocallyResetStreamException
     org.apache.pekko.http.scaladsl.model.http2.Http2Exception
+    org.apache.pekko.http.scaladsl.model.Http1ProtocolUpgrade
+    org.apache.pekko.http.scaladsl.model.Http1UpgradeProtocol
     org.apache.pekko.http.scaladsl.model.SimpleRequestResponseAttribute
     org.apache.pekko.http.scaladsl.model.RequestResponseAssociation
     ```
@@ -107,8 +110,11 @@ Java
     org.apache.pekko.http.javadsl.ClientTransport
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
+    org.apache.pekko.http.javadsl.Http#newServerAt (overload with http1UpgradeProtocols)
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.javadsl.model.Http1ProtocolUpgrade
+    org.apache.pekko.http.javadsl.model.Http1UpgradeProtocol
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#appendHostOverride
