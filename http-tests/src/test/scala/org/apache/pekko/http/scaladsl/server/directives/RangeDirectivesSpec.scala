@@ -27,6 +27,7 @@ import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.testkit.RouteTestTimeout
 import pekko.stream.scaladsl.{ Sink, Source }
+import pekko.stream.testkit.TestPublisher
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -458,6 +459,163 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       val ranges = (1 to 20).map(a => ByteRange.fromOffset(a))
       Get() ~> addHeader(Range(ranges)) ~> completeWithRangedBytes(100) ~> check {
         rejection shouldEqual TooManyRangesRejection(10)
+      }
+    }
+  }
+
+  "The `withQueryRangeSupport` directive" should {
+    val query = HttpRequest(HttpMethods.QUERY, entity = HttpEntity("team=blue"))
+    val range = Range(ByteRange(1, 2))
+    val tag = EntityTag("blue-v1")
+    val variant = AttributeKey[String]("variant")
+    val result = HttpResponse(entity = "abcdef").addAttribute(variant, "blue")
+    val route = withQueryRangeSupport { complete(result) }
+
+    def expectPartialResult(): Unit = {
+      status shouldEqual PartialContent
+      header[`Content-Range`] shouldEqual Some(`Content-Range`(ContentRange(1, 2, 6)))
+      header[`Accept-Ranges`] shouldEqual Some(`Accept-Ranges`(RangeUnits.Bytes))
+      responseAs[String] shouldEqual "bc"
+    }
+    def expectCompleteResult(): Unit = {
+      status shouldEqual OK
+      header[`Content-Range`] shouldBe empty
+      responseAs[String] shouldEqual "abcdef"
+    }
+
+    "return the requested range of a result without validators" in {
+      query ~> route ~> check {
+        expectCompleteResult()
+        header[`Accept-Ranges`] shouldEqual Some(`Accept-Ranges`(RangeUnits.Bytes))
+      }
+      query.withHeaders(range) ~> route ~> check {
+        expectPartialResult()
+        response.attribute(variant) shouldEqual Some("blue")
+      }
+    }
+
+    "return the complete result for a Range field that is repeated" in {
+      query.withHeaders(range, Range(ByteRange(4, 5)))          ~> route ~> check(expectCompleteResult())
+      query.withHeaders(range, RawHeader("Range", "items=4-5")) ~> route ~> check(expectCompleteResult())
+    }
+
+    "return multiple ranges as 'multipart/byteranges'" in {
+      val disjointRanges = mapSettings(_.withRangeCoalescingThreshold(1L)) { route }
+
+      query.withHeaders(Range(ByteRange(0, 0), ByteRange(4, 5))) ~> disjointRanges ~> check {
+        status shouldEqual PartialContent
+        header[`Content-Range`] shouldBe empty
+        response.attribute(variant) shouldEqual Some("blue")
+        mediaType.withParams(Map.empty) shouldEqual MediaTypes.`multipart/byteranges`
+        val parts =
+          responseAs[Multipart.ByteRanges].toStrict(1.second.dilated).awaitResult(1.second.dilated).strictParts
+        parts.map(part => part.contentRange -> part.entity.data) shouldEqual Seq(
+          ContentRange(0, 0, 6) -> ByteString("a"),
+          ContentRange(4, 5, 6) -> ByteString("ef"))
+      }
+    }
+
+    "be transparent to GET, as `withRangeSupport` is to QUERY" in {
+      Get().withHeaders(range) ~> route ~> check {
+        expectCompleteResult()
+        header[`Accept-Ranges`] shouldBe empty
+      }
+      query.withHeaders(range) ~> withRangeSupport { complete(result) } ~> check {
+        expectCompleteResult()
+        header[`Accept-Ranges`] shouldBe empty
+      }
+    }
+
+    "return a partial result for an If-Range with the strong ETag given to `conditional`" in {
+      query.withHeaders(range, `If-Range`(tag)) ~!> conditional(tag) { route } ~> check {
+        expectPartialResult()
+        header[ETag] shouldEqual Some(ETag(tag))
+      }
+    }
+
+    "return the complete result for an If-Range that is not known to be true" in {
+      val weakTag = tag.copy(weak = true)
+      val date = DateTime(2025, 1, 1)
+      for ((selected, ifRange) <- Seq(
+          conditional(tag) -> Seq(`If-Range`(EntityTag("blue-v0"))),
+          conditional(tag) -> Seq(`If-Range`(weakTag)),
+          conditional(weakTag) -> Seq(`If-Range`(weakTag)),
+          conditional(tag) -> Seq(`If-Range`(tag), `If-Range`(EntityTag("blue-v0"))),
+          conditional(tag) -> Seq(`If-Range`(date)),
+          // The date matches, but nothing says that it is a strong validator.
+          conditional(tag, date) -> Seq(`If-Range`(date)),
+          conditional(date) -> Seq(`If-Range`(date)),
+          conditional(date) -> Seq(`If-Range`(tag)),
+          pass -> Seq(`If-Range`(tag)),
+          pass -> Seq(RawHeader("If-Range", tag.toString))))
+        query.withHeaders(range +: ifRange) ~> selected { route } ~> check {
+          withClue(ifRange) { expectCompleteResult() }
+        }
+    }
+
+    "evaluate the preconditions before the range" in {
+      query.withHeaders(range, `If-None-Match`(tag), `If-Range`(tag)) ~> conditional(tag) { route } ~> check {
+        status shouldEqual NotModified
+        header[`Content-Range`] shouldBe empty
+      }
+    }
+
+    "reject too many ranges before running the inner route, unless If-Range makes them irrelevant" in {
+      val runs = new AtomicInteger
+      val limited = (mapSettings(_.withRangeCountLimit(1)) & conditional(tag) & withQueryRangeSupport) {
+        extractRequest { _ =>
+          runs.incrementAndGet()
+          complete(result)
+        }
+      }
+      val ranges = Range(ByteRange(0, 0), ByteRange(2, 2))
+
+      for (headers <- Seq(Seq(ranges), Seq(ranges, `If-Range`(tag))))
+        query.withHeaders(headers) ~> limited ~> check {
+          rejection shouldEqual TooManyRangesRejection(1)
+          runs.get() shouldEqual 0
+        }
+      query.withHeaders(ranges, `If-Range`(EntityTag("blue-v0"))) ~> limited ~> check {
+        expectCompleteResult()
+        runs.get() shouldEqual 1
+      }
+    }
+
+    "reject an unsatisfiable range and cancel the result" in {
+      val requested = ByteRange(8, 9)
+      val data = TestPublisher.probe[ByteString]()
+      val entity = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 6, Source.fromPublisher(data))
+
+      query.withHeaders(Range(requested)) ~> withQueryRangeSupport { complete(entity) } ~> check {
+        rejection shouldEqual UnsatisfiableRangeRejection(requested :: Nil, 6)
+        data.expectCancellation()
+      }
+      query.withHeaders(Range(requested)) ~> Route.seal(route) ~> check {
+        status shouldEqual RangeNotSatisfiable
+        header[`Content-Range`] shouldEqual Some(`Content-Range`(ContentRange.Unsatisfiable(6)))
+      }
+    }
+
+    "return a result of unknown length completely" in {
+      val chunked = HttpEntity(ContentTypes.`text/plain(UTF-8)`, Source.single(ByteString("abcdef")))
+      query.withHeaders(range) ~> withQueryRangeSupport { complete(chunked) } ~> check {
+        expectCompleteResult()
+      }
+    }
+
+    "leave an empty result intact for a satisfiable suffix range" in {
+      query.withHeaders(Range(ByteRange.suffix(1))) ~> withQueryRangeSupport { complete(HttpResponse()) } ~> check {
+        status shouldEqual OK
+        header[`Content-Range`] shouldBe empty
+        response.entity shouldEqual HttpEntity.Empty
+      }
+    }
+
+    "be transparent to non-200 responses" in {
+      query.withHeaders(range) ~> withQueryRangeSupport { complete(result.withStatus(Accepted)) } ~> check {
+        status shouldEqual Accepted
+        header[`Content-Range`] shouldBe empty
+        responseAs[String] shouldEqual "abcdef"
       }
     }
   }

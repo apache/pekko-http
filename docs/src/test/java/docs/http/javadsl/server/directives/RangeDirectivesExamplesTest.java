@@ -13,11 +13,13 @@
 
 package docs.http.javadsl.server.directives;
 
+import org.apache.pekko.http.javadsl.model.HttpHeader;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.Multipart;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.model.headers.ByteRange;
 import org.apache.pekko.http.javadsl.model.headers.ContentRange;
+import org.apache.pekko.http.javadsl.model.headers.EntityTag;
 import org.apache.pekko.http.javadsl.model.headers.Range;
 import org.apache.pekko.http.javadsl.model.headers.RangeUnits;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
@@ -36,12 +38,20 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 // #withRangeSupport
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
 import static org.apache.pekko.http.javadsl.server.Directives.withRangeSupport;
 
 // #withRangeSupport
+
+// #withQueryRangeSupport
+import static org.apache.pekko.http.javadsl.server.Directives.complete;
+import static org.apache.pekko.http.javadsl.server.Directives.conditional;
+import static org.apache.pekko.http.javadsl.server.Directives.withQueryRangeSupport;
+
+// #withQueryRangeSupport
 
 public class RangeDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Override
@@ -120,6 +130,45 @@ public class RangeDirectivesExamplesTest extends JUnitJupiterRouteTest {
       // please handle this in production code
     }
     // #withRangeSupport
+  }
+
+  @Test
+  public void testWithQueryRangeSupport() {
+    // #withQueryRangeSupport
+    final EntityTag resultTag = EntityTag.create("team-blue-v2", false);
+    final Route route =
+        conditional(resultTag, () -> withQueryRangeSupport(() -> complete("ABCDEFGH")));
+
+    final HttpRequest rangeOfQuery =
+        HttpRequest.QUERY("/")
+            .withEntity("team=blue")
+            .addHeader(Range.create(RangeUnits.BYTES, ByteRange.createFromOffset(5)));
+
+    // the client has the first bytes of the current result
+    testRoute(route)
+        .run(rangeOfQuery.addHeader(HttpHeader.parse("If-Range", "\"team-blue-v2\"")))
+        .assertStatusCode(StatusCodes.PARTIAL_CONTENT)
+        .assertHeaderExists("Content-Range", "bytes 5-7/8")
+        .assertEntity("FGH");
+
+    // the client has the first bytes of an older result
+    testRoute(route)
+        .run(rangeOfQuery.addHeader(HttpHeader.parse("If-Range", "\"team-blue-v1\"")))
+        .assertStatusCode(StatusCodes.OK)
+        .assertEntity("ABCDEFGH");
+    // #withQueryRangeSupport
+  }
+
+  @Test
+  public void testWithQueryRangeSupportOfRouteSubtype() {
+    final Supplier<? extends Route> inner = () -> complete("ABCDEFGH");
+    testRoute(withQueryRangeSupport(inner))
+        .run(
+            HttpRequest.QUERY("/")
+                .withEntity("team=blue")
+                .addHeader(Range.create(RangeUnits.BYTES, ByteRange.createSlice(1, 2))))
+        .assertStatusCode(StatusCodes.PARTIAL_CONTENT)
+        .assertEntity("BC");
   }
 
   @Test

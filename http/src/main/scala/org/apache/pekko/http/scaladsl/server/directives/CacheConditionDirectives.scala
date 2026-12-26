@@ -107,7 +107,9 @@ trait CacheConditionDirectives {
           (mapRequest(_.mapHeaders(_.filterNot(_.isInstanceOf[Range]))) &
           addResponseHeaders)(route)
 
-        def isGetOrHead = method == HEAD || method == GET
+        // Methods that only retrieve the selected representation: a cache can revalidate their responses with a 304.
+        // For QUERY that representation is the query result (RFC 10008 section 2.6).
+        def isGetHeadOrQuery = method == HEAD || method == GET || method == QUERY
         def unmodified(ifModifiedSince: DateTime) =
           lastModified.get <= ifModifiedSince && ifModifiedSince.clicks < System.currentTimeMillis()
 
@@ -170,19 +172,19 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, inm, weakComparison = true) ||
                 matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
               if (!matched) step5()
-              else if (isGetOrHead) complete304()
+              else if (isGetHeadOrQuery) complete304()
               else complete412()
-            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetOrHead =>
+            case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetHeadOrQuery =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
               step5()
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
               // The wildcard matches any current representation, which the modification date shows to exist,
               // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetOrHead) complete304() else complete412()
+              if (isGetHeadOrQuery) complete304() else complete412()
             case _ => step4()
           }
         def step4(): Route =
-          if (isGetOrHead) {
+          if (isGetHeadOrQuery) {
             header[`If-Modified-Since`] match {
               case Some(`If-Modified-Since`(ims))
                   if lastModified.isDefined && unmodified(ims) && !isRepeated("if-modified-since") =>
@@ -200,6 +202,16 @@ trait CacheConditionDirectives {
                 if (lastModified.contains(date) && date.clicks < System.currentTimeMillis()) step6()
                 else innerRouteWithRangeHeaderFilteredOut
               case _ => step6()
+            }
+          else if (method == QUERY && header[Range].isDefined)
+            header[`If-Range`] match {
+              case Some(ifRange @ `If-Range`(Left(tag))) if eTag.exists(matches(_, tag, weakComparison = false)) =>
+                // `withQueryRangeSupport` applies Range only if no If-Range is left.
+                mapRequest(_.mapHeaders(_.filterNot(_ == ifRange)))(step6())
+              case Some(_) =>
+                // RFC 9110 section 13.1.5: a date has to be a strong validator, which is not known here.
+                innerRouteWithRangeHeaderFilteredOut
+              case None => step6()
             }
           else step6()
         def step6(): Route =
