@@ -108,6 +108,7 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
     Http2ResponseStatus.isContentFreeFinal(status, customStatusCodes)
 
   override def completionTimeout: FiniteDuration = http2Settings.completionTimeout
+  override protected def sendGoAwayOnGracefulClose: Boolean = http2Settings.sendGoAwayOnGracefulClose
 
   // the client side limits the age of managed persistent connections in PersistentConnection instead,
   // see `persistent-connection-max-age`
@@ -315,6 +316,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
   def completionTimeout: FiniteDuration
+  protected def sendGoAwayOnGracefulClose: Boolean = false
   def maxConnectionAge: Duration
   def maxConnectionAgeGrace: Duration
   def maxConnectionAgeJitter: Double
@@ -381,9 +383,11 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private val lastClientStreamId = if (isServer) 0 else ClientStreamIds.last(inheritedAttributes)
       private var peerLastStreamId = Int.MaxValue
       private var retirementDrainCheckPending = false
-      private var retirementGoAwayQueued = false
+      private var clientGoAwayQueued = false // set once this client has announced that it closes the connection
       private val requestAdmissionRetirement =
         OptionVal(inheritedAttributes.get[Http2Demux.RequestAdmissionRetirement].orNull)
+      // A managed connection also ends its requests when it reaches its maximum age or is cancelled.
+      private val sendGoAwayAfterLastRequest = stage.sendGoAwayOnGracefulClose && requestAdmissionRetirement.isEmpty
       private var clientReadClosed = false // logical read drain; the physical transport may still be closing
       private var closingClientStreams = false
       private var unansweredAtRetirement = false
@@ -428,7 +432,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             "Termination of this connection was triggered. Sending GOAWAY and waiting for open requests to complete for {}.",
             deadline)
           terminating = true
-          if (!retirementGoAwayQueued)
+          if (!clientGoAwayQueued)
             pushGOAWAY(ErrorCode.NO_ERROR, "Voluntary connection close.")
           lastIdBeforeTermination = lastStreamId()
           completeIfDone()
@@ -513,6 +517,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         }
       }
 
+      // A later error GOAWAY must not increase the last stream ID that `sendClientGoAway` has announced.
+      private def goAwayLastStreamId(): Int =
+        if (clientGoAwayQueued) Http2Protocol.NoStreamId else lastStreamId()
+
       // The first connection error seen while handling the current event, see `closeOnConnectionError`.
       private var connectionError: OptionVal[Http2Compliance.Http2ConnectionErrorException] = OptionVal.None
 
@@ -524,7 +532,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           // middle of the stream state machine, so only record it here and let the handler that is running close the
           // connection once it is done.
           connectionError =
-            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, goAwayLastStreamId()))
 
       /**
        * Closes the connection if handling the current event raised a connection error. Failing the stage shuts down
@@ -565,6 +573,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           val sub = pendingSubstream.get
           pendingSubstream = OptionVal.None
           admitOutgoingSubstream(sub)
+          if (isClosed(substreamIn)) finishClientWrites()
         }
       }
 
@@ -587,6 +596,19 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (sub.streamId == lastClientStreamId) retireClient()
         handleOutgoingCreated(sub)
         tryPullSubStreams()
+      }
+
+      // The request input is complete. A request that still waits for capacity is sent before the GOAWAY.
+      private def finishClientWrites(): Unit =
+        if (sendGoAwayAfterLastRequest && pendingSubstream.isEmpty && !clientGoAwayQueued && !isClosed(frameOut))
+          sendClientGoAway()
+        else completeIfDone()
+
+      // Flushing the frame calls `completeIfDone`, possibly during this call.
+      private def sendClientGoAway(): Unit = {
+        clientGoAwayQueued = true
+        // This client disables server push, so it has no peer-initiated stream to acknowledge.
+        multiplexer.pushControlFrame(GoAwayFrame(Http2Protocol.NoStreamId, ErrorCode.NO_ERROR, ByteString.empty))
       }
 
       // -----------------------------------------------------------------
@@ -872,14 +894,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           // Finish the writer without canceling the transport's read side while a retained
           // response entity still needs this stage. Actual read EOF may arrive during this drain.
           if (clientUploadsFinished && multiplexer.hasFlushedAllData) {
-            if (terminating || retirementGoAwayQueued || isClosed(frameIn) || isClosed(frameOut))
+            if (terminating || clientGoAwayQueued || isClosed(frameIn) || isClosed(frameOut))
               beginClientReadDrain()
-            else {
-              // A subsequent committed flush check closes the writer after the frame reaches its outlet.
-              retirementGoAwayQueued = true
-              // This client disables server push, so it has no peer-initiated stream to acknowledge.
-              multiplexer.pushControlFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
-            }
+            else sendClientGoAway()
           }
         }
       }
@@ -943,7 +960,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             if (isServer) // on the server side conservatively shut everything down if user handler completes prematurely
               super.onUpstreamFinish()
             else { // on the client side allow ongoing responses to be delivered for a while even if requests are done
-              completeIfDone()
+              finishClientWrites()
               // Keep the deadline even if the writer closed while a response waits for downstream demand.
               scheduleForcedCloseIfEarlier(completionTimeout)
             }
@@ -977,7 +994,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                   // Fail the stage, rather than only pushing a GOAWAY, so that all active streams are shut down and the
                   // connection is closed. `Http2Blueprint.errorHandling` renders the GOAWAY; pass on the last stream id,
                   // so the peer knows which streams were processed and does not retry them.
-                  failStage(new Http2Compliance.Http2ProtocolException(ex.errorCode, ex.getMessage, lastStreamId()))
+                  failStage(new Http2Compliance.Http2ProtocolException(ex.errorCode, ex.getMessage,
+                    goAwayLastStreamId()))
                   settingsAppliedOk = false
               }
             } else {
