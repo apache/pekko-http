@@ -431,6 +431,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalArgumentException`, as the other unpaired low surrogates already did. It was sent as the bytes
   `ED BF BF`, which are not valid UTF-8 ([PR2491](https://github.com/apache/pekko-http/pull/2491)).
 
+* A WebSocket frame whose payload length is not encoded in the minimal number of bytes, as
+  [RFC 6455 §5.2](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.2) requires, is now rejected with status code
+  1002. Before, such a frame was accepted
+  ([#2255](https://github.com/apache/pekko-http/issues/2255), [PR2530](https://github.com/apache/pekko-http/pull/2530)).
+
 * The server no longer offers a WebSocket upgrade for an HTTP/1.0 request
   ([RFC 6455 §4.2.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.1) requires HTTP/1.1 or higher and a
   `Host` header). Before, a WebSocket route answered such a request with `101 Switching Protocols` but the connection

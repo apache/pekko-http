@@ -72,14 +72,23 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
         val maskBit = (maskAndLength & MASK_MASK) != 0
         val length7 = maskAndLength & LENGTH_MASK
 
+        // RFC 6455 section 5.2: "the minimal number of bytes MUST be used to encode the length"
+        def notMinimal(length: Long): Nothing =
+          throw new ProtocolException(s"Payload length $length was not encoded in the minimal number of bytes")
+
         val length =
           length7 match {
-            case 126 => reader.readShortBE().toLong
-            case 127 => reader.readLongBE()
-            case x   => x.toLong
+            case 126 =>
+              val length16 = reader.readShortBE().toLong
+              if (length16 < 126) notMinimal(length16)
+              length16
+            case 127 =>
+              val length64 = reader.readLongBE()
+              if (length64 < 0) throw new ProtocolException("Highest bit of 64bit length was set")
+              if (length64 <= 0xFFFF) notMinimal(length64)
+              length64
+            case x => x.toLong
           }
-
-        if (length < 0) throw new ProtocolException("Highest bit of 64bit length was set")
 
         val mask =
           if (maskBit) Some(reader.readIntBE())
