@@ -14,8 +14,13 @@
 package org.apache.pekko.http.scaladsl.server
 package directives
 
+import java.nio.file.Path
+
+import scala.concurrent.Future
+
 import org.apache.pekko
 import pekko.http.impl.engine.parsing.ParserOutput
+import pekko.http.impl.server.PositionalReads
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
@@ -53,7 +58,12 @@ trait RangeDirectives {
    *
    * @group range
    */
-  def withRangeSupport: Directive0 =
+  def withRangeSupport: Directive0 = withRangeSupportFor(positional = None)
+
+  // `positional` is the entity that the inner route is known to complete with, if its bytes can also be read by
+  // position. A response with another entity, for example a transformed one, falls back to the one-pass stream.
+  private def withRangeSupportFor(positional: Option[(UniversalEntity, () => Future[PositionalReads.Reader])])
+      : Directive0 =
     extractRequestContext.flatMap { ctx =>
       val settings = ctx.settings
       implicit val log = ctx.log
@@ -90,12 +100,14 @@ trait RangeDirectives {
       def multipartRanges(ranges: Seq[ByteRange], entity: UniversalEntity): Multipart.ByteRanges = {
         val length = entity.contentLength
         val coalescedRanges = coalesceRanges(ranges.map(indexRange(length)))
-        entity match {
-          case strict: HttpEntity.Strict if settings.preserveRangeRequestOrder =>
+        (entity, positional) match {
+          case (strict: HttpEntity.Strict, _) if settings.preserveRangeRequestOrder =>
             Multipart.ByteRanges(Source(coalescedRanges).map { range =>
               Multipart.ByteRanges.BodyPart(range.contentRange(length),
                 HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
             })
+          case (_, Some((`entity`, open))) if settings.preserveRangeRequestOrder =>
+            PositionalReads.multipart(entity.contentType, coalescedRanges.map(_.contentRange(length)), open)
           case _ => singlePassRanges(coalescedRanges.sortBy(_.start), entity)
         }
       }
@@ -212,6 +224,10 @@ object RangeDirectives extends RangeDirectives {
       if (response.entity.contentLengthOption.isDefined) response.addHeader(`Accept-Ranges`(RangeUnits.Bytes))
       else response
     }
+
+  private[directives] def withFileRangeSupport(entity: UniversalEntity, path: Path): Directive0 =
+    (this: RangeDirectives).withRangeSupportFor(
+      Some((entity, () => Future.successful(new PositionalReads.FileReader(path)))))
 }
 
 private[directives] object ByteRangeEnd {
