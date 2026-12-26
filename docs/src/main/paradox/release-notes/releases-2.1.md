@@ -123,7 +123,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/1.1: chunk extensions are now checked against the `chunk-ext` grammar of
   [RFC 9112 §7.1.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.1). An extension that does not
   follow it, such as `;a=`, `;a b`, an unterminated quoted value, an unquoted value containing `/` or `=`, or a
-  trailing `;`, fails the entity stream. Previously only control characters were rejected ([PR2299](https://github.com/apache/pekko-http/pull/2299)).
+  trailing `;`, fails the entity stream. Previously everything after the `;` up to the line end was accepted
+  ([PR2299](https://github.com/apache/pekko-http/pull/2299)).
 
 * The HTTP/1 parser now requires CRLF line ends in the start-line (request-line or status-line) and the header
   section. A message with a bare LF line end there is rejected: the server answers such a request with
@@ -304,8 +305,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 
 * The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
   generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
-  Before, such a reset closed the whole connection if the request had been sent completely, and otherwise the request
-  never completed. See the @ref[HTTP/2 client documentation](../client-side/http2.md)
+  Before, such a reset was treated as a connection error (`GOAWAY(PROTOCOL_ERROR)`) if the request had been sent
+  completely, and otherwise the request never completed. See the @ref[HTTP/2 client documentation](../client-side/http2.md)
   ([#2282](https://github.com/apache/pekko-http/issues/2282), [PR2440](https://github.com/apache/pekko-http/pull/2440)).
 
 * The HTTP/2 client now releases the stream of a response with `Content-Length: 0` that ends with trailers. Before,
@@ -852,8 +853,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Apply the check for CR, LF and NUL to the `Content-Type` line of an entity, as for the other rendered
   headers ([PR2381](https://github.com/apache/pekko-http/pull/2381)).
 * Server: send `Content-Length: 0` for a response with a custom status code that does not allow an entity and an
-  empty chunked entity. It was sent without any framing on a connection that stayed open, so that the client
-  could not tell where it ended ([PR2454](https://github.com/apache/pekko-http/pull/2454)).
+  empty chunked entity. Before, the server failed the connection instead of sending such a response
+  ([PR2454](https://github.com/apache/pekko-http/pull/2454)).
 * Client: do not reuse a pooled connection after a request with `Connection: close`, also when the server's
   response does not have that header ([PR2460](https://github.com/apache/pekko-http/pull/2460)).
 * Client: do not send another request on a connection after an error response to a request with

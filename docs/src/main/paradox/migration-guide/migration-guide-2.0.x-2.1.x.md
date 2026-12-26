@@ -241,7 +241,7 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   in flight fail with the protocol exception. Before, most connection errors only sent a `GOAWAY`
   ([PR2097](https://github.com/apache/pekko-http/pull/2097)).
 * The HTTP/2 client completes a request whose stream is reset before the response headers with a generated `503`
-  (`REFUSED_STREAM`) or `502` response. Before, the connection failed or the request never completed
+  (`REFUSED_STREAM`) or `502` response. Before, the reset was treated as a connection error or the request never completed
   ([PR2440](https://github.com/apache/pekko-http/pull/2440)).
 * A client `max-content-length`, if one is configured, now also applies to HTTP/2 responses that declare a
   `content-length` ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
