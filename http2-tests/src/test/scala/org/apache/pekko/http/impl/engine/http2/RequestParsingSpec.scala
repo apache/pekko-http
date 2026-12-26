@@ -1424,5 +1424,15 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         attributes = HttpAttributes.remoteAddress(new InetSocketAddress(theAddress, 8080)))
       request.attributes(AttributeKeys.remoteAddress) should equal(RemoteAddress(theAddress, Some(8080)))
     }
+
+    "not apply the HTTP/1 check for an empty header name to a field whose name starts with a colon" in {
+      // `parseHeaderPair` puts the field into the form of a header line for the HTTP/1 header parser, which rejects a
+      // line that starts with a colon. The client hands the fields of a trailer section over without filtering, so a
+      // pseudo-header field in it, such as `:grpc-status`, gets here: it still is parsed as it was before that check.
+      val headerParser = HttpHeaderParser(ServerSettings(system).parserSettings, log)
+      RequestParsing.parseHeaderPair(headerParser, ":grpc-status", "0") shouldBe RawHeader("", "grpc-status: 0")
+      // the second time the header parser finds the line start in its cache
+      RequestParsing.parseHeaderPair(headerParser, ":grpc-status", "1") shouldBe RawHeader("", "grpc-status: 1")
+    }
   }
 }

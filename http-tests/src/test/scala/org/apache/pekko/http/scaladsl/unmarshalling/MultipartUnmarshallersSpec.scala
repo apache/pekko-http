@@ -543,6 +543,18 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
             .flatMap(_.toStrict(1.second.dilated)).failed,
           1.second.dilated).getMessage shouldEqual "Illegal character ' ' in header name"
       }
+      "a body part header with an empty name" in {
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/form-data`.withBoundary("-"),
+            ByteString("""---
+                       |: no name
+                       |
+                       |content
+                       |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed,
+          1.second.dilated).getMessage shouldEqual "Illegal empty header name"
+      }
       "a boundary with a trailing space" in {
         Await.result(
           Unmarshal(HttpEntity(`multipart/mixed`.withBoundary("simple boundary "), ByteString.empty))

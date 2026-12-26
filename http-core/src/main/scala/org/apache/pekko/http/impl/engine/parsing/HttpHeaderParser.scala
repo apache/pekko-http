@@ -125,11 +125,22 @@ private[engine] final class HttpHeaderParser private (
    */
   def parseHeaderLine(input: ByteString, lineStart: Int = 0)(cursor: Int = lineStart, nodeIx: Int = 0): Int = {
     resultTimeDependent = false
-    parseHeaderLineAt(input, lineStart, cursor, nodeIx)
+    parseHeaderLineAt(input, lineStart, cursor, nodeIx, http1 = true)
+  }
+
+  /**
+   * Parses an HTTP/2 field that was put into the form of a header line, see `RequestParsing.parseHeaderPair`.
+   * It differs from `parseHeaderLine` only in that the HTTP/1 check for an empty field name is not applied: the name
+   * of a pseudo-header field starts with a colon, so its line starts with one as well, and what happens to a field
+   * that is not allowed where it appears is decided by the HTTP/2 implementation.
+   */
+  private[engine] def parseHttp2HeaderLine(input: ByteString): Int = {
+    resultTimeDependent = false
+    parseHeaderLineAt(input, 0, 0, 0, http1 = false)
   }
 
   @tailrec
-  private def parseHeaderLineAt(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int): Int = {
+  private def parseHeaderLineAt(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int, http1: Boolean): Int = {
     def startValueBranch(rootValueIx: Int, valueParser: HeaderValueParser) = {
       val (header, endIx) = valueParser(this, input, cursor, onIllegalHeader)
       if (valueParser.cachingEnabled && resultCanBeCached)
@@ -157,30 +168,38 @@ private[engine] final class HttpHeaderParser private (
       case nodeChar =>
         val char = toLowerCase(byteChar(input, cursor))
         if (char == node) // fast match, advance and descend
-          parseHeaderLineAt(input, lineStart, cursor + 1, nodeIx + 1)
+          parseHeaderLineAt(input, lineStart, cursor + 1, nodeIx + 1, http1)
         else node >>> 8 match {
           case 0 => // header doesn't exist yet and has no model (since we have not yet seen a colon)
-            parseRawHeader(input, lineStart, cursor, nodeIx)
+            parseRawHeader(input, lineStart, cursor, nodeIx, http1)
           case msb => // branching node
             val signum = math.signum(char - nodeChar)
             branchData(rowIx(msb) + 1 + signum) match {
               case 0 => // header doesn't exist yet and has no model (otherwise we'd arrive at a value)
-                parseRawHeader(input, lineStart, cursor, nodeIx)
+                parseRawHeader(input, lineStart, cursor, nodeIx, http1)
               case subNodeIx => // descend into branch and advance on char matches (otherwise descend but don't advance)
-                parseHeaderLineAt(input, lineStart, cursor + 1 - math.abs(signum), subNodeIx)
+                parseHeaderLineAt(input, lineStart, cursor + 1 - math.abs(signum), subNodeIx, http1)
             }
         }
     }
   }
 
-  private def parseRawHeader(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int): Int = {
+  private def parseRawHeader(input: ByteString, lineStart: Int, cursor: Int, nodeIx: Int, http1: Boolean): Int = {
     val colonIx = scanHeaderNameAndReturnIndexOfColon(input, lineStart, lineStart + 1 + maxHeaderNameLength)(cursor)
+    // RFC 9110 section 5.1: a field name is a token, which has at least one character. Only an HTTP/1 header line is
+    // checked here: an HTTP/2 pseudo-header field gives a line that starts with a colon too.
+    if (http1 && colonIx == lineStart)
+      settings.illegalResponseHeaderNameProcessingMode match {
+        case IllegalResponseHeaderNameProcessingMode.Error  => fail("Illegal empty header name")
+        case IllegalResponseHeaderNameProcessingMode.Warn   => log.warning("Header name is empty")
+        case IllegalResponseHeaderNameProcessingMode.Ignore =>
+      }
     val headerName = asciiString(input, lineStart, colonIx)
     try {
       val valueParser = new RawHeaderValueParser(headerName, maxHeaderValueLength,
         headerValueCacheLimit(headerName), log, illegalResponseHeaderValueProcessingMode)
       insert(input, valueParser)(cursor, colonIx + 1, nodeIx, colonIx)
-      parseHeaderLineAt(input, lineStart, cursor, nodeIx)
+      parseHeaderLineAt(input, lineStart, cursor, nodeIx, http1)
     } catch {
       case OutOfTrieSpaceException => // if we cannot insert we drop back to simply creating new header instances
         val (headerValue, endIx) = scanHeaderValue(this, input, colonIx + 1, colonIx + maxHeaderValueLength + 3,

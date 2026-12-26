@@ -103,6 +103,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([PR1669](https://github.com/apache/pekko-http/pull/1669)).
 
+* The HTTP/1 parser now rejects a header line with an empty field name, such as `: value`, like a header name with
+  an illegal character: a request is answered with `400 Bad Request`, a response fails, and a trailer fails the entity
+  stream. This also applies to the headers of a multipart body part. Before, such a line became a `RawHeader` with an
+  empty name. Set `pekko.http.parsing.illegal-response-header-name-processing-mode` to `warn` or `ignore` to keep it.
+  HTTP/2 fields are not affected ([#2246](https://github.com/apache/pekko-http/issues/2246)).
+
 * An HTTP/2 `DATA` or `PRIORITY` frame with a stream identifier of 0 now fails the connection with a `GOAWAY` frame
   of type `PROTOCOL_ERROR`, on the server and on the client, as [RFC 9113 §6.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.1)
   and [§6.3](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.3) require. Before, such a `DATA` frame was dropped
