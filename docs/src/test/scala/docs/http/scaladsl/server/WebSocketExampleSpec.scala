@@ -99,10 +99,12 @@ class WebSocketExampleSpec extends AnyWordSpec with Matchers with CompileOnlySpe
     // returns a greeting message for that name
     val greeterWebSocketService =
       Flow[Message]
-        .collect {
-          case tm: TextMessage => TextMessage(Source.single("Hello ") ++ tm.textStream)
-          // ignore binary messages
-          // TODO #20096 in case a Streamed message comes in, we should runWith(Sink.ignore) its data
+        .mapConcat {
+          case tm: TextMessage   => TextMessage(Source.single("Hello ") ++ tm.textStream) :: Nil
+          case bm: BinaryMessage =>
+            // ignore binary messages but drain content to avoid the stream being clogged
+            bm.dataStream.runWith(Sink.ignore)
+            Nil
         }
 
     // #websocket-routing

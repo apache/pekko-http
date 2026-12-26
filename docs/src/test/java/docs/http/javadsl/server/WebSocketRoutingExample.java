@@ -13,20 +13,23 @@
 
 package docs.http.javadsl.server;
 
+import java.util.Collections;
 import org.apache.pekko.NotUsed;
+import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.http.javadsl.model.ws.Message;
 import org.apache.pekko.http.javadsl.model.ws.TextMessage;
 import org.apache.pekko.http.javadsl.server.AllDirectives;
 import org.apache.pekko.http.javadsl.server.Route;
-import org.apache.pekko.japi.JavaPartialFunction;
 import org.apache.pekko.stream.javadsl.Flow;
+import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 
 public class WebSocketRoutingExample extends AllDirectives {
 
   // #websocket-route
   public Route createRoute() {
-    return path("greeter", () -> handleWebSocketMessages(greeter()));
+    return path(
+        "greeter", () -> extractActorSystem(system -> handleWebSocketMessages(greeter(system))));
   }
 
   // #websocket-route
@@ -34,16 +37,16 @@ public class WebSocketRoutingExample extends AllDirectives {
   /**
    * A handler that treats incoming messages as a name, and responds with a greeting to that name
    */
-  public static Flow<Message, Message, NotUsed> greeter() {
+  public static Flow<Message, Message, NotUsed> greeter(ActorSystem system) {
     return Flow.<Message>create()
-        .collect(
-            new JavaPartialFunction<Message, Message>() {
-              @Override
-              public Message apply(Message msg, boolean isCheck) throws Exception {
-                if (isCheck) {
-                  if (msg.isText()) return null;
-                  else throw noMatch();
-                } else return handleTextMessage(msg.asTextMessage());
+        .mapConcat(
+            msg -> {
+              if (msg.isText()) {
+                return Collections.singletonList(handleTextMessage(msg.asTextMessage()));
+              } else {
+                // ignore binary messages but drain content to avoid the stream being clogged
+                msg.asBinaryMessage().getStreamedData().runWith(Sink.ignore(), system);
+                return Collections.emptyList();
               }
             });
   }

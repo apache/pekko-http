@@ -28,6 +28,7 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import pekko.http.scaladsl.model.ws._
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     // #half-closed-WebSocket-closing-example
 
@@ -35,7 +36,11 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     // the server websocket output like this
     val flow: Flow[Message, Message, NotUsed] =
       Flow.fromSinkAndSource(
-        Sink.foreach(println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source.empty)
 
     Http().singleWebSocketRequest(
@@ -54,6 +59,7 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import scala.concurrent.Promise
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     // #half-closed-WebSocket-working-example
 
@@ -61,7 +67,11 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     // which will allow us to complete the source later
     val flow: Flow[Message, Message, Promise[Option[Message]]] =
       Flow.fromSinkAndSourceMat(
-        Sink.foreach[Message](println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source.maybe[Message])(Keep.right)
 
     val (upgradeResponse, promise) =
@@ -83,13 +93,18 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import scala.concurrent.Promise
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     // #half-closed-WebSocket-finite-working-example
 
     // using emit "one" and "two" and then keep the connection open
     val flow: Flow[Message, Message, Promise[Option[Message]]] =
       Flow.fromSinkAndSourceMat(
-        Sink.foreach[Message](println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source(List(TextMessage("one"), TextMessage("two")))
           .concatMat(Source.maybe[Message])(Keep.right))(Keep.right)
 
@@ -112,10 +127,15 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import pekko.http.scaladsl.model.ws._
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     val flow: Flow[Message, Message, NotUsed] =
       Flow.fromSinkAndSource(
-        Sink.foreach(println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source.empty)
 
     // #authorized-single-WebSocket-request
@@ -142,10 +162,15 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import pekko.stream.scaladsl._
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     val flow: Flow[Message, Message, NotUsed] =
       Flow.fromSinkAndSource(
-        Sink.foreach(println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source.single(TextMessage("hello world!")))
 
     val proxyHost = "localhost"
@@ -170,10 +195,15 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     import pekko.stream.scaladsl._
 
     implicit val system = ActorSystem()
+    import system.dispatcher
 
     val flow: Flow[Message, Message, NotUsed] =
       Flow.fromSinkAndSource(
-        Sink.foreach(println),
+        Sink.foreach[Message] {
+          // consume the content of each message, otherwise the incoming messages stall
+          case message: TextMessage   => message.textStream.runFold("")(_ + _).foreach(println)
+          case message: BinaryMessage => message.dataStream.runWith(Sink.ignore)
+        },
         Source.single(TextMessage("hello world!")))
 
     val proxyHost = "localhost"

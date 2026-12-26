@@ -17,6 +17,7 @@ package docs.http.javadsl.server;
 
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
+import java.util.Collections;
 import java.util.Optional;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
@@ -38,10 +39,10 @@ import org.apache.pekko.http.javadsl.model.ws.WebSocketUpgrade;
 import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
 import org.apache.pekko.http.javadsl.settings.ServerSettings;
 import org.apache.pekko.http.javadsl.settings.WebSocketSettings;
-import org.apache.pekko.japi.JavaPartialFunction;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.javadsl.Flow;
+import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
 
@@ -57,7 +58,7 @@ public class WebSocketCoreExample {
           .getAttribute(AttributeKeys.webSocketUpgrade)
           .map(
               upgrade -> {
-                Flow<Message, Message, NotUsed> greeterFlow = greeter();
+                Flow<Message, Message, NotUsed> greeterFlow = greeter(system);
                 HttpResponse response = upgrade.handleMessagesWith(greeterFlow);
                 return response;
               })
@@ -100,21 +101,16 @@ public class WebSocketCoreExample {
   /**
    * A handler that treats incoming messages as a name, and responds with a greeting to that name
    */
-  public static Flow<Message, Message, NotUsed> greeter() {
+  public static Flow<Message, Message, NotUsed> greeter(ActorSystem system) {
     return Flow.<Message>create()
-        .collect(
-            new JavaPartialFunction<Message, Message>() {
-              @Override
-              public Message apply(Message msg, boolean isCheck) throws Exception {
-                if (isCheck) {
-                  if (msg.isText()) {
-                    return null;
-                  } else {
-                    throw noMatch();
-                  }
-                } else {
-                  return handleTextMessage(msg.asTextMessage());
-                }
+        .mapConcat(
+            msg -> {
+              if (msg.isText()) {
+                return Collections.singletonList(handleTextMessage(msg.asTextMessage()));
+              } else {
+                // ignore binary messages but drain content to avoid the stream being clogged
+                msg.asBinaryMessage().getStreamedData().runWith(Sink.ignore(), system);
+                return Collections.emptyList();
               }
             });
   }

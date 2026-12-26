@@ -49,11 +49,20 @@ public class WebSocketClientExampleTest {
     Http http = Http.get(system);
 
     // print each incoming text message
-    // would throw exception on non strict or binary message
     final Sink<Message, CompletionStage<Done>> printSink =
         Sink.foreach(
-            (message) ->
-                System.out.println("Got message: " + message.asTextMessage().getStrictText()));
+            message -> {
+              // consume the content of each message, otherwise the incoming messages stall
+              if (message.isText()) {
+                message
+                    .asTextMessage()
+                    .getStreamedText()
+                    .runFold("", String::concat, materializer)
+                    .thenAccept(text -> System.out.println("Got message: " + text));
+              } else {
+                message.asBinaryMessage().getStreamedData().runWith(Sink.ignore(), materializer);
+              }
+            });
 
     // send this as a message over the WebSocket
     final Source<Message, NotUsed> helloSource = Source.single(TextMessage.create("hello world"));
@@ -107,7 +116,24 @@ public class WebSocketClientExampleTest {
     // we may expect to be able to to just tail
     // the server websocket output like this
     final Flow<Message, Message, NotUsed> flow =
-        Flow.fromSinkAndSource(Sink.foreach(System.out::println), Source.empty());
+        Flow.fromSinkAndSource(
+            Sink.foreach(
+                message -> {
+                  // consume the content of each message, otherwise the incoming messages stall
+                  if (message.isText()) {
+                    message
+                        .asTextMessage()
+                        .getStreamedText()
+                        .runFold("", String::concat, materializer)
+                        .thenAccept(System.out::println);
+                  } else {
+                    message
+                        .asBinaryMessage()
+                        .getStreamedData()
+                        .runWith(Sink.ignore(), materializer);
+                  }
+                }),
+            Source.empty());
 
     http.singleWebSocketRequest(
         WebSocketRequest.create("ws://example.com:8080/some/path"), flow, materializer);
@@ -125,7 +151,25 @@ public class WebSocketClientExampleTest {
     // using Source.maybe materializes into a completable future
     // which will allow us to complete the source later
     final Flow<Message, Message, CompletableFuture<Optional<Message>>> flow =
-        Flow.fromSinkAndSourceMat(Sink.foreach(System.out::println), Source.maybe(), Keep.right());
+        Flow.fromSinkAndSourceMat(
+            Sink.foreach(
+                message -> {
+                  // consume the content of each message, otherwise the incoming messages stall
+                  if (message.isText()) {
+                    message
+                        .asTextMessage()
+                        .getStreamedText()
+                        .runFold("", String::concat, materializer)
+                        .thenAccept(System.out::println);
+                  } else {
+                    message
+                        .asBinaryMessage()
+                        .getStreamedData()
+                        .runWith(Sink.ignore(), materializer);
+                  }
+                }),
+            Source.maybe(),
+            Keep.right());
 
     final Pair<CompletionStage<WebSocketUpgradeResponse>, CompletableFuture<Optional<Message>>>
         pair =
@@ -150,7 +194,25 @@ public class WebSocketClientExampleTest {
             .concatMat(Source.maybe(), Keep.right());
 
     final Flow<Message, TextMessage, CompletableFuture<Optional<TextMessage>>> flow =
-        Flow.fromSinkAndSourceMat(Sink.foreach(System.out::println), source, Keep.right());
+        Flow.fromSinkAndSourceMat(
+            Sink.foreach(
+                message -> {
+                  // consume the content of each message, otherwise the incoming messages stall
+                  if (message.isText()) {
+                    message
+                        .asTextMessage()
+                        .getStreamedText()
+                        .runFold("", String::concat, materializer)
+                        .thenAccept(System.out::println);
+                  } else {
+                    message
+                        .asBinaryMessage()
+                        .getStreamedData()
+                        .runWith(Sink.ignore(), materializer);
+                  }
+                }),
+            source,
+            Keep.right());
 
     final Pair<CompletionStage<WebSocketUpgradeResponse>, CompletableFuture<Optional<TextMessage>>>
         pair =
@@ -186,11 +248,20 @@ public class WebSocketClientExampleTest {
     Http http = Http.get(system);
 
     // print each incoming text message
-    // would throw exception on non strict or binary message
     Sink<Message, CompletionStage<Done>> printSink =
         Sink.foreach(
-            (message) ->
-                System.out.println("Got message: " + message.asTextMessage().getStrictText()));
+            message -> {
+              // consume the content of each message, otherwise the incoming messages stall
+              if (message.isText()) {
+                message
+                    .asTextMessage()
+                    .getStreamedText()
+                    .runFold("", String::concat, materializer)
+                    .thenAccept(text -> System.out.println("Got message: " + text));
+              } else {
+                message.asBinaryMessage().getStreamedData().runWith(Sink.ignore(), materializer);
+              }
+            });
 
     // send this as a message over the WebSocket
     Source<Message, NotUsed> helloSource = Source.single(TextMessage.create("hello world"));
@@ -242,7 +313,23 @@ public class WebSocketClientExampleTest {
 
     final Flow<Message, Message, NotUsed> flow =
         Flow.fromSinkAndSource(
-            Sink.foreach(System.out::println), Source.single(TextMessage.create("hello world")));
+            Sink.foreach(
+                message -> {
+                  // consume the content of each message, otherwise the incoming messages stall
+                  if (message.isText()) {
+                    message
+                        .asTextMessage()
+                        .getStreamedText()
+                        .runFold("", String::concat, materializer)
+                        .thenAccept(System.out::println);
+                  } else {
+                    message
+                        .asBinaryMessage()
+                        .getStreamedData()
+                        .runWith(Sink.ignore(), materializer);
+                  }
+                }),
+            Source.single(TextMessage.create("hello world")));
 
     ClientTransport proxy =
         ClientTransport.httpsProxy(InetSocketAddress.createUnresolved("192.168.2.5", 8080));
@@ -270,7 +357,23 @@ public class WebSocketClientExampleTest {
 
     final Flow<Message, Message, NotUsed> flow =
         Flow.fromSinkAndSource(
-            Sink.foreach(System.out::println), Source.single(TextMessage.create("hello world")));
+            Sink.foreach(
+                message -> {
+                  // consume the content of each message, otherwise the incoming messages stall
+                  if (message.isText()) {
+                    message
+                        .asTextMessage()
+                        .getStreamedText()
+                        .runFold("", String::concat, materializer)
+                        .thenAccept(System.out::println);
+                  } else {
+                    message
+                        .asBinaryMessage()
+                        .getStreamedData()
+                        .runWith(Sink.ignore(), materializer);
+                  }
+                }),
+            Source.single(TextMessage.create("hello world")));
 
     // #auth-https-proxy-singleWebSocket-request-example
     InetSocketAddress proxyAddress = InetSocketAddress.createUnresolved("192.168.2.5", 8080);
