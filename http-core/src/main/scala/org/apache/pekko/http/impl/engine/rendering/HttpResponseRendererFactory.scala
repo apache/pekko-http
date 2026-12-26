@@ -205,7 +205,7 @@ private[http] class HttpResponseRendererFactory(
               closeWithoutLength: Boolean = false): Boolean = {
             var connHeader: Connection = null
             var serverSeen: Boolean = false
-            var transferEncodingSeen: Boolean = false
+            var transferEncoding: `Transfer-Encoding` = null
             var dateSeen: Boolean = false
             var lastModified: DateTime = null
             var upgradeAdvertisementRendered: Boolean = false
@@ -242,9 +242,7 @@ private[http] class HttpResponseRendererFactory(
                       suppressionWarning(log, x)
                     case Some(te) =>
                       // if the user applied some custom transfer-encoding we need to keep the header
-                      render(
-                        if (mustRenderTransferEncodingChunkedHeader || chunkedReplacesLength) te.withChunked else te)
-                      transferEncodingSeen = true
+                      transferEncoding = if (transferEncoding eq null) te else transferEncoding.append(te.encodings)
                   }
 
                 case x: Connection =>
@@ -268,6 +266,12 @@ private[http] class HttpResponseRendererFactory(
                   if (x.renderInResponses) render(x)
                   else log.warning("HTTP header '{}' is not allowed in responses", x)
               }
+
+            // All Transfer-Encoding headers in one field, so that chunked is added once, as the final coding.
+            val transferEncodingSeen = (transferEncoding ne null) &&
+              r.renderHeaderAndCheckWritten(
+                if (mustRenderTransferEncodingChunkedHeader || chunkedReplacesLength) transferEncoding.withChunked
+                else transferEncoding)
 
             if (!serverSeen) renderDefaultServerHeader(r)
             if (!dateSeen) r ~~

@@ -1283,6 +1283,85 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
             |
             |""", close = false)
       }
+
+      "with several Transfer-Encoding headers (one field, with chunked once as the final coding)" in new TestSetup() {
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+        val gzipChunked = `Transfer-Encoding`(TransferEncodings.gzip, TransferEncodings.chunked)
+        val onlyChunked = `Transfer-Encoding`(TransferEncodings.chunked)
+        val other = RawHeader("X-Fancy", "of course")
+
+        for {
+          (headers, expected) <- List(
+            List(fancy, other, gzipChunked) -> "fancy, gzip, chunked",
+            List(gzipChunked, other, fancy) -> "gzip, fancy, chunked",
+            List(onlyChunked, fancy, onlyChunked, other) -> "fancy, chunked")
+          entity <- List[ResponseEntity](Chunked(ContentTypes.`text/plain(UTF-8)`, source("Yahoooo")), "Yahoooo")
+        } HttpResponse(headers = headers, entity = entity) should renderTo(
+          s"""HTTP/1.1 200 OK
+             |X-Fancy: of course
+             |Transfer-Encoding: $expected
+             |Server: pekko-http/1.0.0
+             |Date: Thu, 25 Aug 2011 09:10:29 GMT
+             |Content-Type: text/plain; charset=UTF-8
+             |
+             |7
+             |Yahoooo
+             |0
+             |
+             |""")
+
+        // no chunks after a 304, so no chunked
+        HttpResponse(StatusCodes.NotModified, List(fancy, gzipChunked)) should renderTo(
+          """HTTP/1.1 304 Not Modified
+            |Transfer-Encoding: fancy, gzip
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |
+            |""")
+
+        // an HTTP/1.0 client knows no chunks either
+        ResponseRenderingContext(
+          HttpResponse(headers = List(fancy, gzipChunked),
+            entity = Chunked(ContentTypes.`text/plain(UTF-8)`, source("Yahoooo"))),
+          requestProtocol = HttpProtocols.`HTTP/1.0`) should renderTo(
+          """HTTP/1.1 200 OK
+            |Transfer-Encoding: fancy, gzip
+            |Server: pekko-http/1.0.0
+            |Date: Thu, 25 Aug 2011 09:10:29 GMT
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |Yahoooo""", close = true)
+      }
+
+      "with a transfer coding that is illegal in a header (framed as without the coding)" in new TestSetup() {
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+        val illegal = `Transfer-Encoding`(TransferEncodings.Extension("b\r\nad"))
+
+        for (transferEncodings <- List(List(illegal), List(illegal, fancy), List(fancy, illegal))) {
+          HttpResponse(headers = transferEncodings,
+            entity = Chunked(ContentTypes.`text/plain(UTF-8)`, source("Yahoooo"))) should renderTo(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Transfer-Encoding: chunked
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |7
+              |Yahoooo
+              |0
+              |
+              |""")
+          HttpResponse(headers = transferEncodings, entity = "Yahoooo") should renderTo(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/1.0.0
+              |Date: Thu, 25 Aug 2011 09:10:29 GMT
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 7
+              |
+              |Yahoooo""")
+        }
+      }
     }
 
     "chunked responses to a HTTP/1.0 request" - {

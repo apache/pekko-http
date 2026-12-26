@@ -217,6 +217,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   and HTTP/2 is unchanged
   ([#2417](https://github.com/apache/pekko-http/issues/2417), [PR2557](https://github.com/apache/pekko-http/pull/2557)).
 
+* The HTTP/1 renderers now render several `Transfer-Encoding` headers that the application set as one field, and add
+  `chunked` to it once, as the final coding. Before, `chunked` was added to each of these headers, but
+  [RFC 9112 §6.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.1) allows it only once. A message whose
+  transfer coding is left out, because its name is not allowed in a header, is now framed as without the coding
+  ([#2354](https://github.com/apache/pekko-http/issues/2354), [PR2564](https://github.com/apache/pekko-http/pull/2564)).
+
 #### HTTP/2 changes
 
 * The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.

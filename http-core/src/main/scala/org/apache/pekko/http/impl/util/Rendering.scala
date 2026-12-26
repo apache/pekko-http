@@ -248,6 +248,13 @@ private[http] trait Rendering {
       else this
     }
 
+  /** Renders a header like `~~` and returns whether it was written, so not left out as unsafe. */
+  final def renderHeaderAndCheckWritten(header: HttpHeader): Boolean = {
+    val before = mark
+    this ~~ header
+    mark > before
+  }
+
   /** Called for a header that is left out because its name is not a token */
   protected def illegalHeaderNameDiscarded(name: String): Unit = ()
 
@@ -414,13 +421,6 @@ private[http] class ByteArrayRendering(sizeHint: Int, logDiscardedHeader: String
 
   def remainingCapacity: Int = array.length - size
   def asByteString: ByteString = ByteString.ByteString1(array, 0, size)
-
-  // Observe safe header rendering without materializing the output.
-  final def renderHeaderAndCheckWritten(header: HttpHeader): Boolean = {
-    val before = size
-    this ~~ header
-    size > before
-  }
 
   override protected def illegalHeaderNameDiscarded(name: String): Unit =
     logDiscardedHeader(Rendering.illegalHeaderNameMessage(name))

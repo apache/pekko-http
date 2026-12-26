@@ -73,68 +73,72 @@ private[http] class HttpRequestRendererFactory(
 
     // returns whether a `Transfer-Encoding` header of the application was rendered
     @tailrec def renderHeaders(remaining: List[HttpHeader], hostHeaderSeen: Boolean = false,
-        userAgentSeen: Boolean = false, transferEncodingSeen: Boolean = false): Boolean =
+        userAgentSeen: Boolean = false, transferEncoding: `Transfer-Encoding` = null): Boolean =
       remaining match {
         case head :: tail => head match {
             case x: `Content-Length` =>
               suppressionWarning(log, x,
                 "explicit `Content-Length` header is not allowed. Use the appropriate HttpEntity subtype.")
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
 
             case x: `Content-Type` =>
               suppressionWarning(log, x,
                 "explicit `Content-Type` header is not allowed. Set `HttpRequest.entity.contentType` instead.")
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
 
             case x: `Transfer-Encoding` =>
               x.withChunkedPeeled match {
                 case None =>
                   suppressionWarning(log, head)
-                  renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+                  renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
                 case Some(te) =>
                   // if the user applied some custom transfer-encoding we need to keep the header
-                  render(
-                    if ((entity.isChunked && !entity.isKnownEmpty) || transferCodingReplacesLength) te.withChunked
-                    else te)
-                  renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen = true)
+                  renderHeaders(tail, hostHeaderSeen, userAgentSeen,
+                    if (transferEncoding eq null) te else transferEncoding.append(te.encodings))
               }
 
             case x: `Host` =>
               render(x)
-              renderHeaders(tail, hostHeaderSeen = true, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen = true, userAgentSeen, transferEncoding)
 
             case x: `User-Agent` =>
               render(x)
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen = true, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen = true, transferEncoding)
 
             case x: `Raw-Request-URI` => // we never render this header
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
 
             case x: CustomHeader =>
               if (x.renderInRequests) render(x)
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
 
             case x: RawHeader
                 if (x.is("content-type")) || (x.is("content-length")) ||
                 (x.is("transfer-encoding")) =>
               suppressionWarning(log, x, "illegal RawHeader")
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
 
             case x: RawHeader if x.is("user-agent") =>
               render(x)
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen = true, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen = true, transferEncoding)
 
             case x: RawHeader if x.is("host") =>
               render(x)
-              renderHeaders(tail, hostHeaderSeen = true, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen = true, userAgentSeen, transferEncoding)
 
             case x =>
               if (x.renderInRequests) render(x)
               else log.warning("HTTP header '{}' is not allowed in requests", x)
-              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncodingSeen)
+              renderHeaders(tail, hostHeaderSeen, userAgentSeen, transferEncoding)
           }
 
         case Nil =>
+          // All Transfer-Encoding headers in one field, so that chunked is added once, as the final coding.
+          val transferEncodingSeen = (transferEncoding ne null) &&
+            r.renderHeaderAndCheckWritten(
+              if ((entity.isChunked && !entity.isKnownEmpty) || transferCodingReplacesLength)
+                transferEncoding.withChunked
+              else transferEncoding)
           if (!hostHeaderSeen) r ~~ ctx.hostHeader
           if (!userAgentSeen && userAgentHeader.isDefined) r ~~ userAgentHeader.get
           if (entity.isChunked && !entity.isKnownEmpty && !transferEncodingSeen)

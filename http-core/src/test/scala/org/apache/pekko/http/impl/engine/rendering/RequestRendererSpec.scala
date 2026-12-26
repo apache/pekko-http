@@ -424,6 +424,67 @@ class RequestRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterA
               |"""
         }
       }
+
+      "POST request with several Transfer-Encoding headers (one field, with chunked once as the final coding)" in
+      new TestSetup() {
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+        val gzipChunked = `Transfer-Encoding`(TransferEncodings.gzip, TransferEncodings.chunked)
+        val onlyChunked = `Transfer-Encoding`(TransferEncodings.chunked)
+        val other = RawHeader("X-Fancy", "of course")
+
+        for {
+          (headers, expected) <- List(
+            List(fancy, other, gzipChunked) -> "fancy, gzip, chunked",
+            List(gzipChunked, other, fancy) -> "gzip, fancy, chunked",
+            List(onlyChunked, fancy, onlyChunked, other) -> "fancy, chunked")
+          entity <- List[RequestEntity](Chunked(ContentTypes.`text/plain(UTF-8)`, source("XXXX")), "XXXX")
+        } HttpRequest(POST, "/abc/xyz", headers, entity) should renderTo {
+          s"""POST /abc/xyz HTTP/1.1
+             |X-Fancy: of course
+             |Transfer-Encoding: $expected
+             |Host: test.com:8080
+             |User-Agent: pekko-http/1.0.0
+             |Content-Type: text/plain; charset=UTF-8
+             |
+             |4
+             |XXXX
+             |0
+             |
+             |"""
+        }
+      }
+
+      "POST request with a transfer coding that is illegal in a header (framed as without the coding)" in
+      new TestSetup() {
+        val fancy = `Transfer-Encoding`(TransferEncodings.Extension("fancy"))
+        val illegal = `Transfer-Encoding`(TransferEncodings.Extension("b\r\nad"))
+
+        for (transferEncodings <- List(List(illegal), List(illegal, fancy), List(fancy, illegal))) {
+          HttpRequest(POST, "/abc/xyz", transferEncodings,
+            Chunked(ContentTypes.`text/plain(UTF-8)`, source("XXXX"))) should renderTo {
+            """POST /abc/xyz HTTP/1.1
+              |Host: test.com:8080
+              |User-Agent: pekko-http/1.0.0
+              |Transfer-Encoding: chunked
+              |Content-Type: text/plain; charset=UTF-8
+              |
+              |4
+              |XXXX
+              |0
+              |
+              |"""
+          }
+          HttpRequest(POST, "/abc/xyz", transferEncodings, "XXXX") should renderTo {
+            """POST /abc/xyz HTTP/1.1
+              |Host: test.com:8080
+              |User-Agent: pekko-http/1.0.0
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 4
+              |
+              |XXXX"""
+          }
+        }
+      }
     }
 
     "properly handle the User-Agent header" - {
