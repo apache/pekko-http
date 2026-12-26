@@ -46,6 +46,7 @@ trait RangeDirectives {
    * on a higher level in your route structure in order to function correctly.
    *
    * @see [[https://www.rfc-editor.org/rfc/rfc9110.html#section-14]]
+   * @see [[https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.7.2]]
    *
    * @group range
    */
@@ -79,18 +80,29 @@ trait RangeDirectives {
         iRanges.foldLeft(Seq.empty[IndexRange]) { (acc, iRange) =>
           val (mergeCandidates, otherCandidates) = acc.partition(_.distance(iRange) <= rangeCoalescingThreshold)
           val merged = mergeCandidates.foldLeft(iRange)(_.mergeWith(_))
+          // Merging into the current range keeps the surviving ranges in request order.
           otherCandidates :+ merged
         }
 
       def multipartRanges(ranges: Seq[ByteRange], entity: UniversalEntity): Multipart.ByteRanges = {
         val length = entity.contentLength
-        val iRanges: Seq[IndexRange] = ranges.map(indexRange(length))
+        val coalescedRanges = coalesceRanges(ranges.map(indexRange(length)))
+        entity match {
+          case strict: HttpEntity.Strict if settings.preserveRangeRequestOrder =>
+            Multipart.ByteRanges(Source(coalescedRanges).map { range =>
+              Multipart.ByteRanges.BodyPart(range.contentRange(length),
+                HttpEntity(strict.contentType, strict.data.slice(range.start.toInt, range.end.toInt)))
+            })
+          case _ => singlePassRanges(coalescedRanges.sortBy(_.start), entity)
+        }
+      }
 
-        // It's only possible to run once over the input entity data stream because it's not known if the
-        // source is reusable.
-        // Therefore, ranges need to be sorted to prevent that some selected ranges already start to accumulate data
-        // but cannot be sent out because another range is blocking the queue.
-        val coalescedRanges = coalesceRanges(iRanges).sortBy(_.start)
+      // It's only possible to run once over the input entity data stream because it's not known if the
+      // source is reusable.
+      // Therefore, ranges need to be sorted to prevent that some selected ranges already start to accumulate data
+      // but cannot be sent out because another range is blocking the queue.
+      def singlePassRanges(coalescedRanges: Seq[IndexRange], entity: UniversalEntity): Multipart.ByteRanges = {
+        val length = entity.contentLength
         val source = coalescedRanges.size match {
           case 0 => Source.empty
           case 1 =>
