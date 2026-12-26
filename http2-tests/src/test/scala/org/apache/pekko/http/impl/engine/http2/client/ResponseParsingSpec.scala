@@ -201,5 +201,27 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
       malformedResponseMessage(Seq(":status" -> "200", "x-a" -> "a\r\nb")) should ===(
         "Malformed response: header field value must not contain CR, LF or NUL")
     }
+
+    "reject a :status pseudo-header that appears after a regular header" in {
+      for ((name, value) <- Seq("content-type" -> "text/plain", "content-length" -> "0", "x-a" -> "v"))
+        malformedResponseMessage(Seq(name -> value, ":status" -> "200")) should include(
+          "Pseudo-header field ':status' must not appear after a regular header")
+
+      val settings = ClientConnectionSettings(system).parserSettings
+      val parseTyped = ResponseParsing.parseResponse(HttpHeaderParser(settings, log), settings, Attributes())
+      val rawContentTypeBeforeStatus =
+        ParsedHeadersFrame(1, endStream = true, Seq("content-type" -> "text/plain", ":status" -> "200"), None, None)
+      val ex = intercept[Http2ProtocolException] {
+        parseTyped(Http2SubStream(rawContentTypeBeforeStatus, OptionVal.None, Left(ByteString.empty), Map.empty))
+      }
+      ex.getMessage should include("Pseudo-header field ':status' must not appear after a regular header")
+    }
+
+    "classify final three-digit status codes" in {
+      for (code <- Seq("200", "204", "304", "404", "599"))
+        Http2ResponseStatus.isFinal(code) shouldBe true
+      for (code <- Seq("100", "101", "103", "199", "099", "600", "+200", ""))
+        Http2ResponseStatus.isFinal(code) shouldBe false
+    }
   }
 }
