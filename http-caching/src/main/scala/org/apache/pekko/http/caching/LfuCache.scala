@@ -16,11 +16,13 @@ package org.apache.pekko.http.caching
 import java.util.concurrent.{ CompletableFuture, Executor, TimeUnit }
 import java.util.function.BiFunction
 
+import scala.annotation.tailrec
 import scala.concurrent.{ ExecutionContext, Future }
 import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
 import scala.jdk.FunctionConverters._
 import scala.jdk.FutureConverters._
+import scala.util.Failure
 
 import com.github.benmanes.caffeine.cache.{ AsyncCache, Caffeine }
 
@@ -114,19 +116,50 @@ object LfuCache {
 @InternalApi
 private[caching] class LfuCache[K, V](val store: AsyncCache[K, V]) extends Cache[K, V] {
 
-  def get(key: K): Option[Future[V]] = Option(store.getIfPresent(key)).map(_.asScala)
+  // A failed future counts as absent. It is not removed here: a loader may look up other keys, and Caffeine runs loaders
+  // in a map computation, in which the map must not be changed.
+  def get(key: K): Option[Future[V]] = {
+    val stored = store.getIfPresent(key)
+    if (stored eq null) None
+    else {
+      val future = stored.asScala
+      if (hasFailed(future)) None else Some(future)
+    }
+  }
 
-  def apply(key: K, genValue: () => Future[V]): Future[V] =
-    store.get(key, toJavaMappingFunction[K, V](genValue)).asScala
+  def apply(key: K, genValue: () => Future[V]): Future[V] = get(key) match {
+    case Some(future) => future
+    case None         => load(key, genValue)
+  }
+
+  @tailrec
+  private def load(key: K, genValue: () => Future[V]): Future[V] = {
+    var loadedByThisCall = false
+    val stored = store.get(key,
+      toJavaMappingFunction[K, V] { () =>
+        loadedByThisCall = true
+        genValue()
+      })
+    val future = stored.asScala
+    if (!loadedByThisCall && hasFailed(future)) {
+      // Caffeine removes a failed entry itself, but in an asynchronous callback of the stored future. Until then a caller
+      // that retries would get the old failure again.
+      store.asMap().remove(key, stored)
+      load(key, genValue)
+    } else future
+  }
+
+  private def hasFailed(future: Future[V]): Boolean = future.value match {
+    case Some(Failure(_)) => true
+    case _                => false
+  }
 
   /**
    * Multiple call to put method for the same key may result in a race condition,
    * the value yield by the last successful future for that key will replace any previously cached value.
    */
   def put(key: K, mayBeValue: Future[V])(implicit ex: ExecutionContext): Future[V] = {
-    val previouslyCacheValue = Option(store.getIfPresent(key))
-
-    previouslyCacheValue match {
+    get(key) match {
       case None =>
         store.put(key, mayBeValue.asJava.toCompletableFuture)
         mayBeValue
@@ -138,7 +171,7 @@ private[caching] class LfuCache[K, V](val store: AsyncCache[K, V]) extends Cache
   }
 
   def getOrLoad(key: K, loadValue: K => Future[V]): Future[V] =
-    store.get(key, toJavaMappingFunction[K, V](loadValue)).asScala
+    apply(key, () => loadValue(key))
 
   def remove(key: K): Unit = store.synchronous().invalidate(key)
 

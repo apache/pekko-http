@@ -14,9 +14,10 @@
 package org.apache.pekko.http.caching
 
 import java.util.Random
-import java.util.concurrent.{ CountDownLatch, TimeUnit }
+import java.util.concurrent.{ CountDownLatch, TimeUnit, TimeoutException }
+import java.util.concurrent.atomic.AtomicInteger
 
-import scala.concurrent.{ Await, Future, Promise }
+import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -138,6 +139,104 @@ class ExpiringLfuCacheSpec extends AnyWordSpec with Matchers with BeforeAndAfter
       }
       Await.result(cache.get(1, () => "A"), 3.seconds) should be("A")
     }
+    "not keep a future that has already failed" in {
+      val cache = lfuCache[String]()
+      (1 to 100).foreach { key =>
+        val failure = loadFailure()
+        Await.result(cache.getOrLoad(key, _ => Future.failed(failure)).failed, 3.seconds) should be(failure)
+        cache.get(key) should be(None)
+        Await.result(cache.getOrLoad(key, _ => Future.successful("A")), 3.seconds) should be("A")
+
+        val putKey = -key
+        Await.result(cache.put(putKey, Future.failed(failure)).failed, 3.seconds) should be(failure)
+        cache.get(putKey) should be(None)
+        Await.result(cache.get(putKey, () => "B"), 3.seconds) should be("B")
+      }
+    }
+    "load again when a caller retries in a callback of the failed future" in {
+      val cache = lfuCache[String]()
+      def retry(future: Future[String], key: Int): Future[String] =
+        future.recoverWith { case _ => cache.getOrLoad(key, _ => Future.successful("A")) }(ExecutionContext.parasitic)
+
+      (1 to 100).foreach { key =>
+        val loaded = Promise[String]()
+        val fromLoad = retry(cache.getOrLoad(key, _ => loaded.future), key)
+        // a second caller that got the pending future from the cache
+        val fromHit = retry(cache.get(key).get, key)
+        loaded.failure(loadFailure())
+        Await.result(fromLoad, 3.seconds) should be("A")
+        Await.result(fromHit, 3.seconds) should be("A")
+
+        val putKey = -key
+        val pending = Promise[String]()
+        val fromPut = retry(cache.put(putKey, pending.future), putKey)
+        pending.failure(loadFailure())
+        Await.result(fromPut, 3.seconds) should be("A")
+      }
+    }
+    "not serve a failure again to concurrent callers that retry" in {
+      val cache = lfuCache[String]()
+      val threads = 6
+      val stale = new AtomicInteger
+      val done = Future.traverse(1 to threads) { _ =>
+        Future {
+          (1 to 2000).foreach { key =>
+            val failure = loadFailure()
+            cache.getOrLoad(key, _ => Future.failed(failure)).failed.foreach { seen =>
+              // every later lookup has to run its own loader or get the result of another one, but not `seen`
+              cache.getOrLoad(key, _ => Future.failed(loadFailure())).failed.foreach { next =>
+                if (next eq seen) stale.incrementAndGet()
+              }(ExecutionContext.parasitic)
+            }(ExecutionContext.parasitic)
+          }
+        }
+      }
+      Await.result(done, 20.seconds)
+      stale.get should be(0)
+    }
+    "replace a failed entry with a put value" in {
+      val cache = lfuCache[String]()
+      (1 to 100).foreach { key =>
+        val loaded = Promise[String]()
+        val retried = cache.getOrLoad(key, _ => loaded.future).recoverWith { case _ =>
+          val pending = Promise[String]()
+          val put = cache.put(key, pending.future)
+          cache.get(key) should not be empty
+          pending.success("A")
+          put
+        }(ExecutionContext.parasitic)
+        loaded.failure(loadFailure())
+        Await.result(retried, 3.seconds) should be("A")
+        Await.result(cache.get(key).get, 3.seconds) should be("A")
+      }
+    }
+    "not lose an entry whose loader looks up a key that has just failed" in {
+      // Key(id) and Key(-id) have the same hash code, which puts them into the same bin of the underlying map
+      final case class Key(id: Int) { override def hashCode: Int = math.abs(id) }
+      val cache = LfuCache[Key, String](system)
+      val count = 200
+      (1 to count).foreach { id =>
+        val failed = Key(-id)
+        Await.result(cache.getOrLoad(failed, _ => Future.failed(loadFailure())).failed, 3.seconds)
+        val loaded = cache.getOrLoad(Key(id),
+          _ => {
+            cache.get(failed) should be(None)
+            Future.successful("A")
+          })
+        Await.result(loaded, 3.seconds) should be("A")
+      }
+      (1 to count).foreach(id => cache.get(Key(id)) should not be empty)
+    }
+    "return the same future for every hit" in {
+      val cache = lfuCache[String]()
+      val promise = Promise[String]()
+      val future = cache.getOrLoad(1, _ => promise.future)
+      (cache.get(1).get eq future) should be(true)
+      (cache.getOrLoad(1, _ => Future.successful("B")) eq future) should be(true)
+      promise.success("A")
+      Await.result(future, 3.seconds) should be("A")
+      (cache.get(1).get eq future) should be(true)
+    }
     "refresh an entries expiration time on cache hit" in {
       val cache = lfuCache[String]()
       Await.result(cache.get(1, () => "A"), 3.seconds) should be("A")
@@ -183,6 +282,9 @@ class ExpiringLfuCacheSpec extends AnyWordSpec with Matchers with BeforeAndAfter
       lfuCache[Int](timeToLive = 5.seconds, timeToIdle = 5.seconds) shouldBe a[LfuCache[?, ?]]
     }
   }
+
+  // Caffeine logs every other exception of a load with its stack trace
+  private def loadFailure() = new TimeoutException("Failure")
 
   override def afterAll(): Unit = {
     TestKit.shutdownActorSystem(system)
