@@ -709,6 +709,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder, custom decoders
   and unmodeled headers are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 
+* Server marshalling now prefers fixed alternatives constructed with `mediaType.withCharset(...)` whose charset
+  matches an `Accept` media-range `charset` parameter, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  Existing single-alternative routes whose media type is accepted by `ContentNegotiator.qValueFor` still return
+  `200 OK` rather than `406 Not Acceptable` if no alternative matches the `Accept` `charset` parameter.
+  `ContentNegotiator.qValueFor`, how open marshallers choose a charset, and the defaults for the separate
+  `Accept-Charset` header are unchanged ([PR2013](https://github.com/apache/pekko-http/pull/2013)).
+
 * A range request with a suffix range for a representation that is known to be empty is answered with the
   original empty `200 OK` response, without `Content-Range`, instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
 
