@@ -239,6 +239,23 @@ final case class `Accept-Ranges`(rangeUnits: Seq[RangeUnit]) extends jm.headers.
   def getRangeUnits: Iterable[jm.headers.RangeUnit] = rangeUnits.asJava
 }
 
+// https://www.rfc-editor.org/rfc/rfc5789.html#section-3.1
+object `Accept-Patch` extends ModeledCompanion[`Accept-Patch`] {
+  def apply(firstMediaType: MediaType, otherMediaTypes: MediaType*): `Accept-Patch` =
+    apply(firstMediaType +: otherMediaTypes)
+  implicit val mediaTypesRenderer: Renderer[immutable.Iterable[MediaType]] = Renderer.defaultSeqRenderer[MediaType] // cache
+}
+final case class `Accept-Patch`(mediaTypes: Seq[MediaType]) extends jm.headers.AcceptPatch
+    with ResponseHeader {
+  require(mediaTypes.nonEmpty, "mediaTypes must not be empty")
+  import `Accept-Patch`.mediaTypesRenderer
+  def renderValue[R <: Rendering](r: R): r.type = r ~~ mediaTypes
+  protected def companion = `Accept-Patch`
+
+  /** Java API */
+  def getMediaTypes: Iterable[jm.MediaType] = mediaTypes.asJava
+}
+
 // https://www.rfc-editor.org/rfc/rfc10008.html#section-3
 object `Accept-Query` extends ModeledCompanion[`Accept-Query`] {
   def apply(firstMediaRange: MediaRange, otherMediaRanges: MediaRange*): `Accept-Query` =

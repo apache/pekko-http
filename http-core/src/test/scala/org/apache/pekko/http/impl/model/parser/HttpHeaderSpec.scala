@@ -533,6 +533,26 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Access-Control-Request-Method: PROPFIND" =!= `Access-Control-Request-Method`(PROPFIND)
     }
 
+    "Accept-Patch" in {
+      "Accept-Patch: application/json-patch+json" =!= `Accept-Patch`(`application/json-patch+json`)
+      "Accept-Patch: application/json-patch+json, application/merge-patch+json" =!=
+        `Accept-Patch`(`application/json-patch+json`, `application/merge-patch+json`)
+      "Accept-Patch: Application/Example , text/XML,, " =!=
+        `Accept-Patch`(MediaType.customBinary("application", "example", MediaType.Compressible), `text/xml`)
+          .renderedTo("application/example, text/xml")
+      "Accept-Patch: text/example;charset=utf-8" =!=
+        `Accept-Patch`(MediaType.customWithOpenCharset("text", "example", params = Map("charset" -> "utf-8")))
+          .renderedTo("text/example; charset=utf-8")
+
+      // RFC 5789, Section 3.1: Accept-Patch = 1#media-type, so neither an empty list nor a media range is a value
+      HttpHeader.parse("Accept-Patch", "").errors should not be empty
+      HttpHeader.parse("Accept-Patch", ",").errors should not be empty
+      HttpHeader.parse("Accept-Patch", "application/*").errors should not be empty
+      HttpHeader.parse("Accept-Patch", "*/*").errors should not be empty
+      HttpHeader.parse("Accept-Patch", "application/json;q=0.5, */*").errors should not be empty
+      an[IllegalArgumentException] should be thrownBy `Accept-Patch`(Nil)
+    }
+
     "Accept-Ranges" in {
       "Accept-Ranges: bytes" =!= `Accept-Ranges`(RangeUnits.Bytes)
       "Accept-Ranges: bytes, sausages" =!= `Accept-Ranges`(RangeUnits.Bytes, RangeUnits.Other("sausages"))

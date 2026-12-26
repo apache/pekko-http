@@ -240,6 +240,7 @@ private[http] object HeaderParser {
     "accept-charset",
     "accept-encoding",
     "accept-language",
+    "accept-patch",
     "accept-query",
     "accept-ranges",
     "access-control-allow-credentials",

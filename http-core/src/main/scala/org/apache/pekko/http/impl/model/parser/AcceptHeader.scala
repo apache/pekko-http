@@ -34,6 +34,20 @@ private[parser] trait AcceptHeader { this: Parser with CommonRules with CommonAc
     listStart ~ zeroOrMore(`media-range-decl`).separatedBy(listSep) ~ listEnd ~ EOI ~> (Accept(_))
   }
 
+  // https://www.rfc-editor.org/rfc/rfc5789.html#section-3.1
+  def `accept-patch` = rule {
+    listStart ~ oneOrMore(`accept-patch-media-type`).separatedBy(listSep) ~ listEnd ~ EOI ~> (`Accept-Patch`(_))
+  }
+
+  // a media type, not a media range: neither `*/*` nor `type/*`
+  def `accept-patch-media-type` = rule {
+    `media-type` ~> { (main: String, sub: String, params: Seq[(String, String)]) =>
+      if (main == "*" || sub == "*") throw ParsingException(s"Illegal Accept-Patch media type '$main/$sub'")
+      val mediaTypeParams = TreeMap(params: _*)
+      getMediaType(main, sub, mediaTypeParams contains "charset", mediaTypeParams)
+    }
+  }
+
   // https://www.rfc-editor.org/rfc/rfc10008.html#section-3
   // Accept-Query uses Structured Fields syntax (RFC 9651): media types may appear
   // as tokens (application/json) or quoted strings ("application/jsonpath").

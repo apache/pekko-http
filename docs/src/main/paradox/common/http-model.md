@@ -435,6 +435,11 @@ of a representation. With modeled header parsing enabled, read its ordered langu
 Each field line remains a separate header; an empty field has an empty tag list, and an absent field is not synthesized.
 The original spelling of each tag is retained. It is not a language preference list like `Accept-Language`.
 
+[Accept-Patch](https://www.rfc-editor.org/rfc/rfc5789.html#section-3.1) lists the media types of the patch documents
+a resource accepts with `PATCH`. It is modeled as @scala[`Accept-Patch`]@java[`AcceptPatch`] and holds at least one
+media type; media ranges such as `application/*` are not valid in it. A media type parameter such as `charset` is kept
+as a parameter of the media type.
+
 Some headers have special status in HTTP and are therefore treated differently from "regular" headers:
 
 Content-Type
