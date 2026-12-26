@@ -99,23 +99,28 @@ private[http2] object RequestParsing {
           cookies: StringBuilder,
           headers: VectorBuilder[HttpHeader],
           hostHeaders: List[HttpHeader]): ParseRequestResult = {
-        // CONNECT is not supported, as with HTTP/1.1. Refuse it on its own stream, the connection stays usable. It has
-        // an ':authority' but no ':scheme' and ':path': https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5
-        if (method == HttpMethods.CONNECT) {
+        val isConnect = method == HttpMethods.CONNECT
+        if (isConnect) {
+          // It has an ':authority' but no ':scheme' and ':path':
+          // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5
           if ((authority eq null) || (scheme ne null) || (pathAndRawQuery ne null))
             parseError("A CONNECT request must have an ':authority' pseudo-header, but no ':scheme' and ':path'",
               ":method")
-          return RefusedRequest(
-            StatusCodes.BadRequest,
-            ErrorInfo("CONNECT requests are not supported"),
-            subStream.streamId,
-            subStream.createEntity(contentLength, contentType))
+          // Not supported by default, as with HTTP/1.1. Refuse it on its own stream, the connection stays usable.
+          if (!serverSettings.http2Settings.acceptConnectRequests)
+            return RefusedRequest(
+              StatusCodes.BadRequest,
+              ErrorInfo("CONNECT requests are not supported"),
+              subStream.streamId,
+              subStream.createEntity(contentLength, contentType))
+          if (authority.host.isEmpty || authority.port <= 0 || authority.port > 65535 || authority.userinfo.nonEmpty)
+            parseError("The ':authority' of a CONNECT request must consist of a host and a port", ":authority")
+        } else {
+          // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+          checkRequiredPseudoHeader(":scheme", scheme)
+          checkRequiredPseudoHeader(":method", method)
+          checkRequiredPseudoHeader(":path", pathAndRawQuery)
         }
-
-        // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-        checkRequiredPseudoHeader(":scheme", scheme)
-        checkRequiredPseudoHeader(":method", method)
-        checkRequiredPseudoHeader(":path", pathAndRawQuery)
 
         // A `:path` longer than `max-uri-length` was not parsed. It is only looked at here, once the whole header
         // list went through the pseudo-header checks above and in `rec`: those are connection errors and stay so.
@@ -143,9 +148,22 @@ private[http2] object RequestParsing {
           if (authority ne null) {
             // A `host` header must identify the same entity as `:authority`:
             // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-            if (hostHeaders.nonEmpty && !authority.isEmpty) checkHostMatchesAuthority(scheme, authority, hostHeaders)
+            // A CONNECT request has no `:scheme`.
+            if (hostHeaders.nonEmpty && !authority.isEmpty)
+              checkHostMatchesAuthority(if (scheme eq null) "" else scheme, authority, hostHeaders)
             authority
           } else authorityWithoutPseudoHeader(scheme, hostHeaders)
+
+        if (isConnect) {
+          val uri = Uri("", authority, Uri.Path.Empty, None)
+          val attributes = baseAttributes
+            .updated(Http2.streamId, subStream.streamId)
+            .updated(AttributeKeys.http2ConnectData,
+              new Http2ConnectData(subStream.createEntity(-1, OptionVal.None).dataBytes,
+                subStream.correlationAttributes(Http2ConnectData.acceptance).asInstanceOf[Http2ConnectData.Acceptance]))
+          return OkRequest(new HttpRequest(HttpMethods.CONNECT, uri, headers.result(), attributes, HttpEntity.Empty,
+            HttpProtocols.`HTTP/2.0`))
+        }
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {

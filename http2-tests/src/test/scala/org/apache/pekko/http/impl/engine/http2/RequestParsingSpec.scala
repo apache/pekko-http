@@ -411,9 +411,8 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       // pseudo-header field that appears in a header block after a regular
       // header field MUST be treated as malformed...
 
-      // Neither the CONNECT method of RFC 9113 section 8.5 nor the extended CONNECT of RFC 8441 is supported. Pinned
-      // here so that the CONNECT specific rule in HttpMethods.contentLengthAllowed is understood to be unreachable over
-      // HTTP/2.
+      // The CONNECT method of RFC 9113 section 8.5 is not supported by default, and the extended CONNECT of RFC 8441 is
+      // not supported at all.
       "refuse a CONNECT request" in {
         parse(Vector(":method" -> "CONNECT", ":authority" -> "www.example.com:443"), Source.empty, Attributes(),
           Uri.ParsingMode.Relaxed, ServerSettings(system)) match {
