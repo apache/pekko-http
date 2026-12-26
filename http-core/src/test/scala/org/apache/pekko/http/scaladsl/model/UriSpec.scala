@@ -1047,6 +1047,65 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri("http://user:p%40ssword@host/test").toString shouldEqual "http://user:p%40ssword@host/test"
     }
 
+    "reject a port above 65535 at every parser entry point" in {
+      val base = Uri("http://base/")
+      for (port <- Seq("65536", "99999")) {
+        def rejected(parse: => Any): Unit =
+          (the[IllegalUriException] thrownBy parse).getMessage shouldEqual s"Invalid port $port"
+
+        val absolute = s"http://example.com:$port/"
+        rejected(Uri(absolute))
+        rejected(Uri.parseAbsolute(absolute))
+        rejected(Uri.parseAndResolve(absolute, base))
+        rejected(Uri.parseAndResolve(s"//example.com:$port/", base))
+        rejected(Uri.Authority.parse(s"example.com:$port"))
+        rejected(Uri.parseHttpRequestTarget(absolute))
+        rejected(Uri.parseHttpRequestTarget(s"[::1]:$port"))
+        rejected(Uri.parseHttp2AuthorityPseudoHeader(s"example.com:$port"))
+      }
+
+      Uri.parseAbsolute("http://example.com:65535/").authority.port shouldEqual 65535
+      Uri.Authority.parse("example.com:65535").port shouldEqual 65535
+      Uri.parseHttpRequestTarget("http://example.com:65535/").authority.port shouldEqual 65535
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:65535").port shouldEqual 65535
+    }
+
+    "remove the default port of the scheme in parseAbsolute, parseAndResolve and resolvedAgainst as in Uri.apply" in {
+      val base = Uri("http://base/a/b")
+      for (uri <- Seq("http://example.com:80/x", "https://example.com:443/x", "ws://example.com:80/x",
+          "http://example.com:443/x", "https://example.com:80/x", "http://example.com:8080/x",
+          "http://example.com/x")) {
+        withClue(s"'$uri': ") {
+          Uri.parseAbsolute(uri) shouldEqual Uri(uri)
+          Uri.parseAndResolve(uri, base) shouldEqual Uri(uri).resolvedAgainst(base)
+        }
+      }
+      Uri.parseAbsolute("http://example.com:80/x").authority.port shouldEqual 0
+      Uri.parseAbsolute("http://example.com:80/x").toString shouldEqual "http://example.com/x"
+      Uri.parseAndResolve("https://example.com:443/x", base).toString shouldEqual "https://example.com/x"
+
+      // a network-path reference takes the scheme of the base, and the default port of that scheme is removed
+      for ((reference, baseUri, expected) <- Seq(
+          ("//example.com:80/x", "http://base/a/b", "http://example.com/x"),
+          ("//example.com:443/x", "https://base/a/b", "https://example.com/x"),
+          ("//example.com:80/x", "https://base/a/b", "https://example.com:80/x"),
+          ("//example.com:8080/x", "http://base/a/b", "http://example.com:8080/x"),
+          ("//example.com/x", "http://base:8080/a/b", "http://example.com/x"))) {
+        withClue(s"'$reference' against '$baseUri': ") {
+          Uri.parseAndResolve(reference, Uri(baseUri)) shouldEqual Uri(expected)
+          Uri(reference).resolvedAgainst(Uri(baseUri)) shouldEqual Uri(expected)
+          Uri.parseAndResolve(reference, Uri(baseUri)).toString shouldEqual expected
+        }
+      }
+      // without a scheme there is no default port to remove before the reference is resolved
+      Uri("//example.com:80/x").authority.port shouldEqual 80
+
+      // an authority on its own has no scheme, and a request target is kept as it was received
+      Uri.Authority.parse("example.com:80").port shouldEqual 80
+      Uri.parseHttpRequestTarget("http://example.com:80/x").authority.port shouldEqual 80
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:80").port shouldEqual 80
+    }
+
     "keep the specified authority port" in {
       Uri("example.com").withPort(0).authority.port shouldEqual 0
       Uri("example.com").withPort(80).authority.port shouldEqual 80

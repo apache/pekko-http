@@ -1151,6 +1151,17 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         "GETX " should parseToError(NotImplemented, ErrorInfo("Unsupported HTTP method", "GETX"))
       }
 
+      "a port above 65535 in an absolute-form request-target or in an authority-form one with an IP host" in new Test {
+        "GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
+        "GET http://example.com:65536/ HTTP/1.1\r\nHost: example.com\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 65536"))
+        "CONNECT [::1]:99999 HTTP/1.1\r\nHost: [::1]:99999\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
+        "CONNECT 127.0.0.1:99999 HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
+      }
+
       "a too long HTTP method" in new Test {
         "ABCDEFGHIJKLMNOPQ " should
         parseToError(

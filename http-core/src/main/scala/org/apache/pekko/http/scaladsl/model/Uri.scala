@@ -846,7 +846,12 @@ object Uri {
           val p = if (path.startsWithSlash) path else mergePaths(base, path)
           createUnsafe(base.scheme, base.authority, collapseDotSegments(p), query, fragment)
         }
-      else createUnsafe(base.scheme, Authority(host, port, userinfo), collapseDotSegments(path), query, fragment)
+      else {
+        // a network-path reference gets its scheme from the base only here, so the default port of that scheme is
+        // removed here, as it is for a reference with a scheme when that is created
+        val normalizedPort = if (port != 0 && defaultPorts(base.scheme) == port) 0 else port
+        createUnsafe(base.scheme, Authority(host, normalizedPort, userinfo), collapseDotSegments(path), query, fragment)
+      }
     else createUnsafe(scheme, Authority(host, port, userinfo), collapseDotSegments(path), query, fragment)
   }
 

@@ -115,6 +115,16 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   @ref[HTTP/2 client documentation](../client-side/http2.md#peer-initiated-connection-retirement)
   ([PR1445](https://github.com/apache/pekko-http/pull/1445)).
 
+* A port above 65535 is now rejected with an `IllegalUriException` by `Uri.parseAbsolute`, `Uri.parseAndResolve`,
+  `Uri.Authority.parse` and `Uri.parseHttpRequestTarget`, as it already was by `Uri.apply`. A request with such a
+  port in an absolute-form HTTP/1 request target, in an authority-form one with an IP address as host, or in an
+  HTTP/2 `:authority` is answered with `400 Bad Request`. `Uri.parseAbsolute` and `Uri.parseAndResolve` now also
+  remove the default port of the scheme, as `Uri.apply` does, so `Uri.parseAbsolute("http://example.com:80/")` equals
+  `Uri("http://example.com:80/")` and its `authority.port` is `0`; use `effectivePort` to get `80`. A network-path
+  reference such as `//example.com:80/x` takes the scheme of the base URI, so `Uri.parseAndResolve` and
+  `Uri.resolvedAgainst` now remove the default port of that scheme. The port of a received request target or
+  `:authority` is kept as it was sent ([#2251](https://github.com/apache/pekko-http/issues/2251)).
+
 * An HTTP/2 frame of an unknown type that arrives between the frames of a field block (after a `HEADERS`,
   `PUSH_PROMISE` or `CONTINUATION` frame without `END_HEADERS`) now fails the connection with a `GOAWAY` frame of type
   `PROTOCOL_ERROR`, as [RFC 9113 §5.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.5) requires. Before, the
