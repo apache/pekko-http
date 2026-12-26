@@ -210,6 +210,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
   ([#2337](https://github.com/apache/pekko-http/issues/2337), [PR2543](https://github.com/apache/pekko-http/pull/2543)).
 
+* The HTTP/1.1 client now accepts a response whose status code is an unregistered value from 600 to 999. The
+  response keeps its code and is delivered as a failure that can carry content, as
+  [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15) recommends for an invalid status code.
+  Before, such a response failed the request with "Illegal response status code". Codes below 100 are still rejected,
+  and HTTP/2 is unchanged
+  ([#2417](https://github.com/apache/pekko-http/issues/2417), [PR2557](https://github.com/apache/pekko-http/pull/2557)).
+
 #### HTTP/2 changes
 
 * The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.
