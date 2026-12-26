@@ -732,6 +732,21 @@ private[http] object HttpMessageParser {
     private def isQuotable(c: Char): Boolean = c == '\t' || (c >= ' ' && c <= '~') || c >= '\u0080'
   }
 
+  /**
+   * Whether `extension`, which is what a chunk line holds after its first `;`, matches the chunk-ext grammar the
+   * parser accepts. Each character is checked as the byte the renderer writes for it (its low 8 bits).
+   */
+  def isLegalChunkExtension(extension: String): Boolean = {
+    @tailrec def rec(ix: Int, state: Int): Boolean =
+      if (ix == extension.length) ChunkExtState.next(state, '\r') == ChunkExtState.End
+      else
+        ChunkExtState.next(state, (extension.charAt(ix) & 0xFF).toChar) match {
+          case ChunkExtState.Illegal | ChunkExtState.End => false
+          case nextState                                 => rec(ix + 1, nextState)
+        }
+    rec(0, ChunkExtState.NameStart)
+  }
+
   type CompletionHandling = () => Option[ErrorOutput]
   val CompletionOk: CompletionHandling = () => None
   val CompletionIsEntityStreamError: CompletionHandling =

@@ -204,6 +204,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   line is still rejected, and a bare LF counts as the empty line only with `strict-line-parsing = off`
   ([#2247](https://github.com/apache/pekko-http/issues/2247), [PR2529](https://github.com/apache/pekko-http/pull/2529)).
 
+* The HTTP/1 renderers now leave out a chunk extension (`HttpEntity.Chunk(data, extension)`, `LastChunk(extension)`)
+  that does not match the `chunk-ext` grammar of
+  [RFC 9112 §7.1.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.1), which is `name` or `name=value`,
+  separated by `;`. Free text such as `Chunk(data, "some note")` was sent before and is now left out. The chunk itself
+  is still sent, and a warning with the first extension that is left out is logged for each message. Before, only
+  extensions with a control character or DEL were left out, without a warning
+  ([#2335](https://github.com/apache/pekko-http/issues/2335), [PR2542](https://github.com/apache/pekko-http/pull/2542)).
+
 * The HTTP/1 response renderer no longer adds `Content-Length: 0` to an empty 1xx or 304 response. This only changes
   responses to `CONNECT` and to custom methods created without a `contentLengthAllowed` rule; for the other methods
   these responses already had no `Content-Length`. See

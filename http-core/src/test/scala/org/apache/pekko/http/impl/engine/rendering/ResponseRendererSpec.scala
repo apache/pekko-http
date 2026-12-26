@@ -21,7 +21,7 @@ import org.scalatest.BeforeAndAfterAll
 import org.scalatest.matchers.Matcher
 import org.apache.pekko
 import pekko.actor.ActorSystem
-import pekko.event.NoLogging
+import pekko.event.{ Logging, NoLogging }
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model.headers._
@@ -30,6 +30,7 @@ import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.impl.util._
 import pekko.util.ByteString
 import pekko.stream.scaladsl._
+import pekko.http.impl.engine.parsing.HttpMessageParser
 import pekko.http.impl.engine.rendering.ResponseRenderingContext.CloseRequested
 import pekko.http.impl.engine.server.UpgradeToOtherProtocolResponseHeader
 import pekko.http.impl.engine.ws.Handshake
@@ -1200,6 +1201,96 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
               |"""
           }
         }
+      }
+
+      "dropping a chunk extension that does not match the chunk-ext grammar" in new TestSetup() {
+        Seq(
+          "a b=c", // whitespace inside a name
+          "a=b c", // whitespace inside a token value
+          "=b", // no name
+          "a=", // no value after the `=`
+          "a;", // no name after the `;`
+          "a=\"b", // unclosed quoted string
+          "a=\"b\\", // unfinished quoted pair
+          "a=\"b\"c", // text after a quoted string
+          "a,b", // a delimiter in a name
+          "a=b,c", // a delimiter in a token value
+          "na\u00efve", // a non-ASCII character outside of a quoted string
+          "a=\"x\u010dy\"" // a character that renders as CR, inside of a quoted string
+        ).foreach { extension =>
+          withClue(s"extension [$extension]: ") {
+            HttpResponse(entity = Chunked(
+              ContentTypes.`text/plain(UTF-8)`,
+              source(
+                Chunk(ByteString("body123"), extension),
+                LastChunk(extension)))) should renderTo {
+              """HTTP/1.1 200 OK
+                |Server: pekko-http/1.0.0
+                |Date: Thu, 25 Aug 2011 09:10:29 GMT
+                |Transfer-Encoding: chunked
+                |Content-Type: text/plain; charset=UTF-8
+                |
+                |7
+                |body123
+                |0
+                |
+                |"""
+            }
+          }
+        }
+      }
+
+      "logging one escaped warning per message for the chunk extensions that are left out" in new TestSetup() {
+        val warnings = TestProbe()
+        system.eventStream.subscribe(warnings.ref, classOf[Logging.Warning])
+        def render(chunks: ChunkStreamPart*) =
+          Await.result(
+            Source(chunks.toList).via(RenderSupport.ChunkTransformer.flow).runFold(ByteString.empty)(_ ++ _),
+            awaitAtMost).utf8String
+
+        render(Chunk(ByteString("a"), "x=1"), Chunk(ByteString("b"), "ok\r\nfake: line"), Chunk(ByteString("c"), "a b"),
+          LastChunk) shouldEqual "1;x=1\r\na\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n"
+        warnings.expectMsgType[Logging.Warning].message.toString should startWith(
+          "Chunk extension 'ok\\r\\nfake: line' is not sent")
+        warnings.expectNoMessage(100.millis)
+
+        // the next message gets a warning of its own
+        render(Chunk(ByteString("a"), "a b"), LastChunk("c d")) shouldEqual "1\r\na\r\n0\r\n\r\n"
+        warnings.expectMsgType[Logging.Warning].message.toString should startWith("Chunk extension 'a b' is not sent")
+        warnings.expectNoMessage(100.millis)
+        system.eventStream.unsubscribe(warnings.ref)
+      }
+
+      "keeping chunk extensions that match the chunk-ext grammar" in new TestSetup() {
+        Seq(
+          "a",
+          "a=b",
+          "a=b;c;d=\"e f\"",
+          " a = b ; c = \"d\" ", // optional whitespace around the separators
+          "a=\"x\\\"y\\\\\"" // quoted pairs
+        ).foreach { extension =>
+          withClue(s"extension [$extension]: ") {
+            HttpResponse(entity = Chunked(
+              ContentTypes.`text/plain(UTF-8)`,
+              source(
+                Chunk(ByteString("body123"), extension),
+                LastChunk))) should renderTo {
+              s"""HTTP/1.1 200 OK
+                 |Server: pekko-http/1.0.0
+                 |Date: Thu, 25 Aug 2011 09:10:29 GMT
+                 |Transfer-Encoding: chunked
+                 |Content-Type: text/plain; charset=UTF-8
+                 |
+                 |7;$extension
+                 |body123
+                 |0
+                 |
+                 |"""
+            }
+          }
+        }
+        // obs-text is allowed in a quoted string (this spec decodes the output as UTF-8, so it is checked directly)
+        HttpMessageParser.isLegalChunkExtension("a=\"caf\u00e9\"") shouldBe true
       }
 
       "with one chunk and and extra LastChunks at the end (which should be ignored)" in new TestSetup() {

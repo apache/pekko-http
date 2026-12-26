@@ -19,6 +19,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.{ LoggingAdapter, NoLogging }
 import pekko.http.impl.engine.TrailerFields
+import pekko.http.impl.engine.parsing.{ escape, HttpMessageParser }
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.ContentTypes._
 import pekko.http.scaladsl.model._
@@ -53,7 +54,7 @@ private[http] object RenderSupport {
   private val TextHtmlContentType = preRenderContentType(`text/html(UTF-8)`)
   private val TextCsvContentType = preRenderContentType(`text/csv(UTF-8)`)
 
-  val defaultLastChunkBytes: ByteString = renderChunk(HttpEntity.LastChunk)
+  val defaultLastChunkBytes: ByteString = renderChunk(HttpEntity.LastChunk, extension = "")
 
   def CancelSecond[T, Mat](first: Source[T, Mat], second: Source[T, Any]): Source[T, Mat] =
     Source.fromGraph(GraphDSL.createGraph(first) { implicit b => frst =>
@@ -87,16 +88,38 @@ private[http] object RenderSupport {
 
     override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
       new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
+        private var extensionWarningLogged = false
+
         override def onPush(): Unit = {
           val chunk = grab(in)
+          val extension = extensionToRender(chunk)
           val bytes = chunk match {
-            // only a trailer section can have something to report, the stage creates its logger for nothing else
-            case HttpEntity.LastChunk(_, trailer) if trailer.nonEmpty => renderChunk(chunk, log)
-            case _                                                    => renderChunk(chunk)
+            // only a trailer section has something to report here, the stage creates its logger just when it needs it
+            case HttpEntity.LastChunk(_, trailer) if trailer.nonEmpty => renderChunk(chunk, extension, log)
+            case _                                                    => renderChunk(chunk, extension)
           }
           push(out, bytes)
           if (chunk.isLastChunk) completeStage()
         }
+
+        // Leaves out an extension that does not match the chunk-ext grammar (RFC 9112, section 7.1.1), checked as the
+        // bytes it renders to: it is rendered raw into the chunk-size line, so a CR/LF would break the chunk framing /
+        // split the response, and e.g. a space in a name or an unclosed quoted string would give a chunk line that a
+        // recipient, this parser included, rejects. The extension is optional metadata, so omitting an illegal one is
+        // safe.
+        private def extensionToRender(chunk: HttpEntity.ChunkStreamPart): String =
+          if (chunk.extension.isEmpty || HttpMessageParser.isLegalChunkExtension(chunk.extension)) chunk.extension
+          else {
+            // once per message, as each of its chunks may have such an extension
+            if (!extensionWarningLogged) {
+              extensionWarningLogged = true
+              log.warning(
+                "Chunk extension '{}' is not sent, it does not match the chunk-ext grammar of RFC 9112 section 7.1.1. " +
+                "Further chunk extensions of this message that are left out are not logged.",
+                chunk.extension.flatMap(escape))
+            }
+            ""
+          }
 
         override def onPull(): Unit = pull(in)
 
@@ -149,18 +172,16 @@ private[http] object RenderSupport {
     override def toString = "CheckContentLength"
   }
 
-  private def renderChunk(chunk: HttpEntity.ChunkStreamPart, log: LoggingAdapter = NoLogging): ByteString = {
-    import chunk._
+  private def renderChunk(
+      chunk: HttpEntity.ChunkStreamPart, extension: String, log: LoggingAdapter = NoLogging): ByteString = {
+    import chunk.data
     val renderedSize = // initial scratch space: payload fragments are appended without copying
       CharUtils.numberOfHexDigits(data.length) +
       (if (extension.isEmpty) 0 else extension.length + 1) +
       2 + 2
     val r = new ByteStringRendering(renderedSize)
     r ~~% data.length
-    // drop an extension carrying an illegal header character (control chars other than HTAB, or DEL): it is rendered
-    // raw into the chunk-size line, so a CR/LF would break the chunk framing / split the response, and other control
-    // chars or DEL are not legal there either. The extension is optional metadata, so omitting an illegal one is safe.
-    if (extension.nonEmpty && !extension.exists(ch => Rendering.isIllegalHeaderChar(ch))) r ~~ ';' ~~ extension
+    if (extension.nonEmpty) r ~~ ';' ~~ extension
     r ~~ CrLf
     chunk match {
       case HttpEntity.Chunk(data, _)        => r ~~ data
