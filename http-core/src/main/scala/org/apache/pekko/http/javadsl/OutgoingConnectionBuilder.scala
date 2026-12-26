@@ -20,9 +20,11 @@ import pekko.NotUsed
 import pekko.annotation.ApiMayChange
 import pekko.annotation.DoNotInherit
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.http2.OutgoingConnectionBuilderImpl
 import pekko.http.javadsl.model.HttpRequest
 import pekko.http.javadsl.model.HttpResponse
 import pekko.http.javadsl.settings.ClientConnectionSettings
+import pekko.japi.Pair
 import pekko.stream.javadsl.Flow
 
 /**
@@ -98,8 +100,37 @@ trait OutgoingConnectionBuilder {
   def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed]
 
   /**
+   * Opens one TLS HTTP/2 connection and returns final responses and the failures described below with their request contexts.
+   * Results can arrive out of order. Once the client opens a stream, a local or peer stream reset or an upload
+   * failure before final response headers produces a failure with that request's context. An upload failure retains
+   * the source's original exception. A request waiting for an available stream has not yet been admitted.
+   * Requests are not automatically retried.
+   * After a final response, no later failure produces a second result for that request. Read the response entity
+   * separately to observe body completion or failure. A connection-level failure can still fail this flow.
+   * This method throws `UnsupportedOperationException` if custom HTTP telemetry is configured.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithResult[T]()
+      : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], CompletionStage[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = false)
+
+  /**
+   * Opens one cleartext HTTP/2 connection using prior knowledge, with the same result handling, retry behavior
+   * and telemetry restrictions as [[http2WithResult]].
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithPriorKnowledgeAndResult[T]()
+      : Flow[Pair[HttpRequest, T], Pair[HttpResponseResult, T], CompletionStage[OutgoingConnection]] =
+    OutgoingConnectionBuilderImpl.directResultJava[T](this, priorKnowledge = true)
+
+  /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
-   * Only applicable for `https()` and `http2()`, overrides `defaultHttpsContext`
+   * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
+   * Cleartext prior-knowledge connections do not use this context.
    */
   def withCustomHttpsConnectionContext(httpsConnectionContext: HttpsConnectionContext): OutgoingConnectionBuilder
 

@@ -90,6 +90,48 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      // RFC 9112 section 2.2: ignore at least one empty line received prior to the request line.
+      // The inputs of these cases are not passed through `prep`, so that they keep their exact line ends in both
+      // line-ending variants.
+      "with an empty line before the request line" in new Test {
+        Seq("\r\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n") should rawMultiParseTo(
+          HttpRequest(headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "with an empty line after the body of the request before it" in new Test {
+        val input = "POST /first HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\n\r\nabc" +
+          "\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n" +
+          "\r\nGET /third HTTP/1.1\r\nHost: x\r\n\r\n"
+        val expected = Seq(
+          HttpRequest(POST, "/first", List(Host("x")), HttpEntity(ByteString("abc"))),
+          HttpRequest(GET, "/second", List(Host("x"))),
+          HttpRequest(GET, "/third", List(Host("x"))))
+        Seq(input) should rawMultiParseTo(expected: _*)
+
+        // the requests and errors, without the entity parts, which depend on where the input is split
+        def startsAndErrors(input: Seq[String]): Seq[Any] = parseAll(input).collect {
+          case start: RequestStart => start.uri.path.toString
+          case error: ErrorOutput  => error
+        }
+        val paths = Seq("/first", "/second", "/third")
+        for (ix <- 1 until input.length)
+          withClue(s"split at $ix: ")(startsAndErrors(Seq(input.take(ix), input.drop(ix))) shouldEqual paths)
+        withClue("split everywhere: ")(startsAndErrors(input.map(_.toString)) shouldEqual paths)
+      }
+
+      "with a bare LF as the empty line before the request line when `strict-line-parsing = off`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(false)
+        Seq("\nGET / HTTP/1.1\r\nHost: example.com\r\n\r\n") should rawMultiParseTo(
+          HttpRequest(headers = List(Host("example.com"))))
+      }
+
+      "and end without an error when the connection is closed after an empty line" in new Test {
+        for (input <- Seq(Seq("\r\n"), Seq("GET / HTTP/1.1\r\nHost: x\r\n\r\n\r\n"),
+            Seq("GET / HTTP/1.1\r\nHost: x\r\n\r\n", "\r", "\n")))
+          parseAll(input).collect { case error: ErrorOutput => error } shouldBe empty
+      }
+
       "distinguish an explicitly empty Accept field from an absent one" in new Test {
         Seq(
           """GET /catalog/empty HTTP/1.1
@@ -125,6 +167,20 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |
           |""" should parseTo(HttpRequest(uri = "http://127.0.0.1:8080/hello", headers = List(Host("127.0.0.1", 8080))))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "with an empty port in the Host header and in an absolute request-target" in new Test {
+        """GET / HTTP/1.1
+          |Host: example.com:
+          |
+          |""" should parseTo(HttpRequest(headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+
+        """GET http://example.com:/hello HTTP/1.1
+          |Host: example.com:
+          |
+          |""" should parseTo(HttpRequest(uri = "http://example.com/hello", headers = List(Host("example.com"))))
+        closeAfterResponseCompletion shouldEqual Seq(false, false)
       }
 
       if (mode == "CRLF") {
@@ -1134,6 +1190,16 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a header with an empty name in the trailer" in new Test {
+        Seq(
+          prep(start),
+          crlf("""0
+            |""") + prep(": pip")) should generalRawMultiParseTo(
+          Right(baseRequest),
+          Left(EntityStreamError(ErrorInfo("Illegal empty header name"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
       "an illegal header in the trailer" in new Test {
         Seq(
           prep(start),
@@ -1149,6 +1215,17 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "an illegal HTTP method" in new Test {
         "get " should parseToError(NotImplemented, ErrorInfo("Unsupported HTTP method", "get"))
         "GETX " should parseToError(NotImplemented, ErrorInfo("Unsupported HTTP method", "GETX"))
+      }
+
+      "a port above 65535 in an absolute-form request-target or in an authority-form one with an IP host" in new Test {
+        "GET http://example.com:99999/ HTTP/1.1\r\nHost: example.com\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
+        "GET http://example.com:65536/ HTTP/1.1\r\nHost: example.com\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 65536"))
+        "CONNECT [::1]:99999 HTTP/1.1\r\nHost: [::1]:99999\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
+        "CONNECT 127.0.0.1:99999 HTTP/1.1\r\nHost: 127.0.0.1:99999\r\n\r\n" should
+        parseToError(BadRequest, ErrorInfo("Invalid port 99999"))
       }
 
       "a too long HTTP method" in new Test {
@@ -1178,6 +1255,36 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |foo""" should parseToError(
           BadRequest,
           ErrorInfo("HTTP message must not contain more than one Host header"))
+      }
+
+      "a valid Host header followed by one that cannot be parsed" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.example.com
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a Host header that cannot be parsed followed by a valid one" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.example.com:80000
+          |Host: api.example.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a single Host header that cannot be parsed" in new Test {
+        """GET / HTTP/1.1
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
+      }
+
+      "a Host header that cannot be parsed in an HTTP/1.0 request" in new Test {
+        """GET / HTTP/1.0
+          |Host: api.exa mple.com
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Illegal `Host` header value"))
       }
 
       "a too-long URI" in new Test {
@@ -1236,6 +1343,48 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           rejectRawRequestLine(s"GET /$control HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
       }
 
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-3
+      "an empty request target" in new Test {
+        for {
+          method <- Seq("GET", "POST", "OPTIONS", "CONNECT")
+          separator <- Seq(" ", "\t")
+        } rejectRawRequestLine(s"$method ${separator}HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest,
+          "Illegal request-target")
+        illegalRequestContextOf("GET  HTTP/1.1\r\nHost: x\r\n\r\n") should be((Some(GET), Some(""), None))
+      }
+
+      "an empty request target that arrives in small pieces" in new Test {
+        val errors = parseInSingleBytes("G", "ET  HTTP/1.1\r\nHost: x\r\n\r\n")
+          .collect { case error: MessageStartError => (error.status, error.info.summary) }
+        errors shouldEqual Seq((BadRequest, "Illegal request-target"))
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4
+      "an asterisk-form request target and a method other than OPTIONS" in new Test {
+        for (method <- Seq("GET", "HEAD", "POST", "PUT", "DELETE", "TRACE", "CONNECT", "QUERY"))
+          rejectRawRequestLine(s"$method * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+        illegalRequestContextOf("GET * HTTP/1.1\r\nHost: x\r\n\r\n") should be((Some(GET), Some("*"), None))
+      }
+
+      "an asterisk-form request target and a custom method" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withCustomMethods(HttpMethod.custom("PURGE"))
+        rejectRawRequestLine("PURGE * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+      }
+
+      "more than one empty line before the request line" in new Test {
+        rejectRawRequestLine("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
+      }
+
+      "a bare LF as the empty line before the request line when `strict-line-parsing = on`" in new Test {
+        override protected def parserSettings: ParserSettings = super.parserSettings.withStrictLineParsing(true)
+        rejectRawRequestLine("\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
+      }
+
+      "a bare CR before the request line" in new Test {
+        rejectRawRequestLine("\rGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
+      }
+
       // The inputs of the `strict-line-parsing` cases are not passed through `prep`, so that they keep their exact
       // line ends in both line-ending variants.
       "a bare LF line end in the request line or header section when `strict-line-parsing = on`" in new Test {
@@ -1255,6 +1404,16 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
       "with an illegal char in a header name" in new Test {
         """GET / HTTP/1.1
           |User@Agent: curl/7.19.7""" should parseToError(BadRequest, ErrorInfo("Illegal character '@' in header name"))
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-5
+      "with an empty header name" in new Test {
+        for (line <- Seq(": curl/7.19.7", ":", ":curl/7.19.7"))
+          s"""GET / HTTP/1.1
+             |Host: x
+             |$line
+             |
+             |""" should parseToError(BadRequest, ErrorInfo("Illegal empty header name"))
       }
 
       "with DEL in a header value" in new Test {
@@ -1331,6 +1490,32 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
           |Content-Length: 3
           |
           |abc""" should parseToError(BadRequest, ErrorInfo("Illegal `Transfer-Encoding` header value"))
+      }
+
+      "with a Transfer-Encoding that only starts with the name of a known coding or adds parameters to it" in
+      new Test {
+        // modelled as an extension coding, which is not supported: never read as chunked or framed by Content-Length
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: chunkedx
+          |Content-Length: 3
+          |
+          |abc""" should parseToError(BadRequest, ErrorInfo("Unsupported Transfer-Encoding 'chunkedx'"))
+
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: chunked;x=1
+          |Content-Length: 3
+          |
+          |abc""" should parseToError(BadRequest, ErrorInfo("Unsupported Transfer-Encoding 'chunked'"))
+
+        """POST / HTTP/1.1
+          |Host: x
+          |Transfer-Encoding: gzipx, chunked
+          |
+          |0
+          |
+          |""" should parseToError(BadRequest, ErrorInfo("Multiple Transfer-Encoding entries not supported"))
       }
 
       "with an invalid Content-Length header value" in new Test {

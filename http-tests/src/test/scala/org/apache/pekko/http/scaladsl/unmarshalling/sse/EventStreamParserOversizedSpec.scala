@@ -166,7 +166,9 @@ final class EventStreamParserOversizedSpec extends AsyncWordSpec with Matchers w
         .map { result =>
           result shouldBe Vector(
             ServerSentEvent("event1"),
-            ServerSentEvent("event2"),
+            // The second event has no data left once its oversized lines are skipped, so it is not dispatched.
+            // Its id is reported with the next dispatched event.
+            ServerSentEvent("event2", None, Some("normal-id")),
             ServerSentEvent("event3"))
         }
     }

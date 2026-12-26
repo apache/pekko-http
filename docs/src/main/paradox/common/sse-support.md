@@ -39,7 +39,7 @@ Apache Pekko HTTP represents event streams as @apidoc[Source[ServerSentEvent, \_
 - @scala[`data: String`]@java[`String data`] – the actual payload, may span multiple lines (a line ends at CR LF, LF or CR; each is sent as LF)
 - @scala[`eventType: Option[String]`]@java[`Optional<String> type`] – optional qualifier, e.g. "added", "removed", etc.
 - @scala[`id: Option[String]`]@java[`Optional<String> id`] – optional identifier
-- @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds
+- @scala[`retry: Option[Int]`]@java[`OptionalInt retry`] – optional reconnection delay in milliseconds, zero or more
 
 In accordance to the SSE specification Apache Pekko HTTP also provides the @scala[`Last-Event-ID`]@java[`LastEventId`] header and the
 @scala[`text/event-stream`]@java[`TEXT_EVENT_STREAM`] media type.
@@ -64,6 +64,15 @@ Scala
 
 Java
 :  @@snip [EventStreamMarshallingTest.java](/http-tests/src/test/java/org/apache/pekko/http/javadsl/unmarshalling/sse/EventStreamUnmarshallingTest.java) { #event-stream-unmarshalling-example }
+
+An event without a `data` field is not dispatched, as the SSE specification describes. Its `id` and `retry` fields
+are not lost: they are reported with the next event that is dispatched, unless that event has such a field itself.
+The same applies to an event with empty data that is filtered as a heartbeat, and to an oversized event that is
+skipped with `log-and-skip` or `dead-letter`, for the fields that were read before the line that made it too large.
+An oversized event that is truncated is dispatched and reports them itself. Fields that are kept this way do not
+count towards the `max-event-size` of the event that reports them. The `id` of a dispatched event is not
+repeated on the events that follow it, so keep the last `id` you have seen if you need it for the
+@scala[`Last-Event-ID`]@java[`LastEventId`] header.
 
 ## Configuration
 

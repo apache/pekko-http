@@ -35,10 +35,17 @@ trait ScalaXmlSupport {
     nodeSeqUnmarshaller(ScalaXmlSupport.nodeSeqContentTypeRanges: _*)
 
   def nodeSeqUnmarshaller(ranges: ContentTypeRange*): FromEntityUnmarshaller[NodeSeq] =
-    Unmarshaller.byteStringUnmarshaller.forContentTypes(ranges: _*).mapWithCharset { (bytes, charset) =>
+    Unmarshaller.byteStringUnmarshaller.forContentTypes(ranges: _*).mapWithInput { (entity, bytes) =>
       if (bytes.nonEmpty) {
-        val reader = new InputStreamReader(bytes.asInputStream, charset.nioCharset)
-        XML.withSAXParser(createSAXParser()).load(reader): NodeSeq // blocking call! Ideally we'd have a `loadToFuture`
+        val loader = XML.withSAXParser(createSAXParser())
+        // blocking calls! Ideally we'd have a `loadToFuture`
+        entity.contentType.charsetOption match {
+          case Some(charset) => loader.load(new InputStreamReader(bytes.asInputStream, charset.nioCharset)): NodeSeq
+          case None          =>
+            // RFC 7303, section 3.2: without a charset parameter the encoding is determined from the document itself
+            // (byte order mark or encoding declaration, defaulting to UTF-8), so the parser needs to see the raw bytes
+            loader.load(bytes.asInputStream): NodeSeq
+        }
       } else NodeSeq.Empty
     }
 

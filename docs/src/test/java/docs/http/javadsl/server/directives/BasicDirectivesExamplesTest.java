@@ -899,7 +899,6 @@ public class BasicDirectivesExamplesTest extends JUnitJupiterRouteTest {
     // #provide
   }
 
-  @Disabled("Test failed")
   @Test
   public void testCancelRejections() {
     // #cancelRejections
@@ -911,7 +910,6 @@ public class BasicDirectivesExamplesTest extends JUnitJupiterRouteTest {
     // #cancelRejections
   }
 
-  @Disabled("Test failed")
   @Test
   public void testCancelRejection() {
     // #cancelRejection

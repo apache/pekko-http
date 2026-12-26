@@ -44,6 +44,9 @@ settings from the `pekko.http.routing` configuration.
 
 This directive is transparent to non-`GET` requests.
 
+A `Range` field that is sent as more than one field line is ignored, like a single line with the combined value:
+the full response is sent. This also holds when only one of the lines names a range unit other than `bytes`.
+
 Pekko HTTP recognizes the `bytes` range unit case-insensitively in `Range`, `Accept-Ranges`, and
 `Content-Range`. It also recognizes the reserved `none` value in `Accept-Ranges` case-insensitively.
 Modeled values render the recognized names in lowercase.

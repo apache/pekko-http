@@ -24,11 +24,15 @@ import java.util.zip.Inflater
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, TextMessage => JavaTextMessage }
-import pekko.http.scaladsl.model.HttpHeader
+import pekko.http.scaladsl.model.{ HttpHeader, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.headers.{
   Connection,
   `Sec-WebSocket-Extensions`,
+  `Sec-WebSocket-Key` => HandshakeKey,
   `Sec-WebSocket-Protocol`,
+  `Sec-WebSocket-Version` => HandshakeVersion,
+  Upgrade,
+  UpgradeProtocol,
   WebSocketExtension
 }
 import pekko.http.scaladsl.model.ws._
@@ -302,6 +306,65 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+      // RFC 9110, section 7.8: 100 (Continue) has to precede 101 (Switching Protocols) for `Expect: 100-continue`.
+      "with a 100 Continue response before the 101 response for a request with Expect: 100-continue" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            sendWebSocketRequest("Expect: 100-continue\r\n")
+            val upgrade = expectRequest().attribute(webSocketUpgrade).get
+            // nothing is sent while the application has not answered: it may still decline the upgrade
+            netOut.expectNoBytes(100.millis)
+            responses.sendNext(upgrade.handleMessages(Flow[Message]))
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: websocket
+                |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+
+            val text = ByteString("hello")
+            sendWSFrame(Protocol.Opcode.Text, text, fin = true, mask = true)
+            expectWSFrame(Protocol.Opcode.Text, text, fin = true)
+
+            sendWSCloseFrame(Protocol.CloseCodes.Regular, mask = true)
+            expectWSCloseFrame(Protocol.CloseCodes.Regular)
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "without a 100 Continue response when the upgrade of a request with Expect: 100-continue is declined" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequest("Expect: 100-continue\r\n")
+          expectRequest().attribute(webSocketUpgrade).isDefined shouldBe true
+          responses.sendNext(HttpResponse(StatusCodes.Forbidden))
+
+          expectResponseWithWipedDate(
+            """HTTP/1.1 403 Forbidden
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Content-Length: 0
+              |
+              |""")
+
+          closeNetworkInput()
+          expectNetworkClose()
+        }
+      }
       "for an absolute request target" in Utils.assertAllStagesStopped {
         new TestSetup {
           try {
@@ -442,6 +505,23 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+    }
+    "decline the upgrade for a malformed `Sec-WebSocket-Key`" in {
+      import pekko.http.scaladsl.model.headers.`Sec-WebSocket-Key`
+      def upgradeFor(key: String) =
+        Handshake.Server.websocketUpgrade(
+          List(
+            Handshake.UpgradeHeader,
+            Handshake.ConnectionUpgradeHeader,
+            Handshake.SecWebSocketVersionHeader,
+            `Sec-WebSocket-Key`(key)),
+          hostHeaderPresent = true,
+          pekko.http.scaladsl.settings.ServerSettings(system).websocketSettings,
+          pekko.event.NoLogging)
+
+      upgradeFor("dGhlIHNhbXBsZSBub25jZQ==").isDefined shouldBe true
+      upgradeFor("not!base64!").isDefined shouldBe false
+      upgradeFor("dGhl!HNhbXBsZSBub25jZQ==").isDefined shouldBe false
     }
     "prevent the selection of an unavailable subprotocol" in pending
     "support permessage-deflate compression" should {
@@ -1363,7 +1443,8 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         Source(List[FrameEventOrError](incompleteInboundFrame))
           .via(inflaterFlow(tracking))
           .runWith(Sink.ignore)
-          .futureValue
+          .failed
+          .futureValue shouldBe a[ProtocolException]
         Source(List[FrameEvent](incompleteOutboundMessage))
           .via(deflaterFlow(tracking))
           .runWith(Sink.ignore)
@@ -1481,6 +1562,37 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           expectNetworkClose()
         }
       }
+
+      for (fin <- Seq(true, false))
+        s"fail when the connection is closed in the middle of the first compressed frame of a message (fin=$fin)" in
+        Utils.assertAllStagesStopped {
+          new TestSetup {
+            sendWebSocketRequest("Sec-WebSocket-Extensions: permessage-deflate\r\n")
+
+            val request = expectRequest()
+            val upgrade = request.attribute(webSocketUpgrade)
+            val response = upgrade.get.handleMessages(Flow[Message])
+            responses.sendNext(response)
+
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+              |Upgrade: websocket
+              |Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
+              |Sec-WebSocket-Extensions: permessage-deflate
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: upgrade
+              |
+              |""")
+
+            val mask = 0x01020304
+            send(WSTestUtils.frameHeader(Protocol.Opcode.Text, CompressedHello.length, fin = fin, mask = Some(mask),
+              rsv1 = true) ++ WSTestUtils.maskedBytes(CompressedHello.take(3), mask)._1)
+            closeNetworkInput()
+            expectWSCloseFrame(Protocol.CloseCodes.ProtocolError)
+            expectNetworkClose()
+          }
+        }
 
       "fail non-continuation frames during fragmented compressed messages with a protocol error" in
       Utils.assertAllStagesStopped {
@@ -2341,12 +2453,92 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
     }
 
     "reject invalid WebSocket handshakes" should {
-      "missing `Upgrade: websocket` header" in pending
-      "missing `Connection: upgrade` header" in pending
-      "missing `Sec-WebSocket-Key header" in pending
-      "`Sec-WebSocket-Key` with wrong amount of base64 encoded data" in pending
-      "missing `Sec-WebSocket-Version` header" in pending
-      "unsupported `Sec-WebSocket-Version`" in pending
+      import Handshake.{ ConnectionUpgradeHeader, SecWebSocketVersionHeader, UpgradeHeader }
+      val keyHeader = HandshakeKey("dGhlIHNhbXBsZSBub25jZQ==")
+
+      def upgraded(headers: HttpHeader*): Boolean =
+        Handshake.Server.websocketUpgrade(
+          headers.toList,
+          hostHeaderPresent = true,
+          pekko.http.scaladsl.settings.ServerSettings(system).websocketSettings,
+          pekko.event.NoLogging).isDefined
+
+      "accept the required headers in any order (control)" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe true
+        upgraded(keyHeader, SecWebSocketVersionHeader, ConnectionUpgradeHeader, UpgradeHeader) shouldBe true
+        // repeated required headers do not invalidate a complete handshake
+        upgraded(UpgradeHeader, UpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader,
+          SecWebSocketVersionHeader, SecWebSocketVersionHeader, keyHeader) shouldBe true
+      }
+      "missing `Upgrade: websocket` header" in {
+        upgraded(ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(Upgrade(List(UpgradeProtocol("h2c"))), ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          keyHeader) shouldBe false
+      }
+      "missing `Connection: upgrade` header" in {
+        upgraded(UpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, Connection(List("keep-alive")), SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Sec-WebSocket-Key header" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader) shouldBe false
+      }
+      "`Sec-WebSocket-Key` with wrong amount of base64 encoded data" in {
+        // 14 and 17 bytes
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          HandshakeKey("dGhlIHNhbXBsZSBub24=")) shouldBe false
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader,
+          HandshakeKey("dGhlIHNhbXBsZSBub25jZTE=")) shouldBe false
+      }
+      "missing `Sec-WebSocket-Version` header" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+      }
+      "unsupported `Sec-WebSocket-Version`" in {
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, HandshakeVersion(Seq(12)), keyHeader) shouldBe false
+      }
+
+      // A repeated required header must not stand in for a missing one (RFC 6455 section 4.2.1).
+      "missing `Upgrade: websocket` header with another required header repeated" in {
+        upgraded(SecWebSocketVersionHeader, SecWebSocketVersionHeader, ConnectionUpgradeHeader, keyHeader) shouldBe
+        false
+        upgraded(ConnectionUpgradeHeader, ConnectionUpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Connection: upgrade` header with another required header repeated" in {
+        upgraded(UpgradeHeader, UpgradeHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, SecWebSocketVersionHeader, SecWebSocketVersionHeader, keyHeader) shouldBe false
+      }
+      "missing `Sec-WebSocket-Version` header with another required header repeated" in {
+        upgraded(UpgradeHeader, UpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+        upgraded(UpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+      }
+      "two required headers missing with the third one sent three times" in {
+        upgraded(UpgradeHeader, UpgradeHeader, UpgradeHeader, keyHeader) shouldBe false
+        upgraded(ConnectionUpgradeHeader, ConnectionUpgradeHeader, ConnectionUpgradeHeader, keyHeader) shouldBe false
+        upgraded(SecWebSocketVersionHeader, SecWebSocketVersionHeader, SecWebSocketVersionHeader,
+          keyHeader) shouldBe false
+      }
+      "a request received with two `Upgrade` field lines and no `Sec-WebSocket-Version`" in
+      Utils.assertAllStagesStopped {
+        new TestSetup {
+          send(
+            """GET /chat HTTP/1.1
+              |Host: server.example.com
+              |Upgrade: websocket
+              |Upgrade: websocket
+              |Connection: Upgrade
+              |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+              |
+              |""")
+          try {
+            val request = expectRequest()
+            request.headers.count(_.is("upgrade")) shouldBe 2
+            request.attribute(webSocketUpgrade) shouldBe None
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
     }
   }
 

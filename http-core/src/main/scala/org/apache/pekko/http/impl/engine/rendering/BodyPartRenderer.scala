@@ -90,13 +90,11 @@ private[http] object BodyPartRenderer {
           }
 
           override def onPull(): Unit =
-            if (isClosed(in) && firstBoundaryRendered)
-              completeRendering()
-            else if (isClosed(in)) completeStage()
+            if (isClosed(in)) completeRendering()
             else pull(in)
 
           override def onUpstreamFinish(): Unit =
-            if (isAvailable(out) && firstBoundaryRendered) completeRendering()
+            if (isAvailable(out)) completeRendering()
 
           private def completeRendering(): Unit = {
             val r = new ByteStringRendering(boundary.length + 4)

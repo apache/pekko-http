@@ -23,9 +23,10 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
-import pekko.http.scaladsl.HttpConnectionContext
+import pekko.http.scaladsl.{ Http, HttpConnectionContext }
 import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
+import pekko.stream.{ ActorAttributes, Materializer }
 import pekko.stream.scaladsl.{ Source, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.util.ByteString
@@ -67,9 +68,73 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       testWith(settings)
     }
 
+    "run the handler of an upgraded connection on the dispatcher of the binding's materializer" in {
+      val dispatcherId = "pekko.actor.default-blocking-io-dispatcher"
+      val bindingMaterializer = Materializer.createMaterializer(system, ActorAttributes.dispatcher(dispatcherId))
+      val handlerThread = Promise[String]()
+      try {
+        val server = Http2().bindAndHandleAsync(
+          _ => {
+            handlerThread.trySuccess(Thread.currentThread().getName)
+            Future.successful(HttpResponse(status = StatusCodes.ImATeapot))
+          },
+          "127.0.0.1",
+          port = 0,
+          HttpConnectionContext())(bindingMaterializer).awaitResult(5.seconds)
+        try {
+          testWith(encode(Nil), server)
+          handlerThread.future.awaitResult(5.seconds) should include(dispatcherId)
+        } finally server.terminate(1.second).awaitResult(5.seconds)
+      } finally bindingMaterializer.shutdown()
+    }
+
+    "respond with HTTP 101 for initial settings at the bounds of their valid ranges" in {
+      testWith(encode(Seq(
+        (SETTINGS_ENABLE_PUSH, 1),
+        (SETTINGS_INITIAL_WINDOW_SIZE, Int.MaxValue),
+        (SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MinFrameSize))))
+      testWith(encode(Seq(
+        (SETTINGS_INITIAL_WINDOW_SIZE, 0),
+        (SETTINGS_MAX_FRAME_SIZE, Http2Protocol.MaxFrameSize))))
+    }
+
+    // RFC 9113, section 6.5.2 defines the valid values, any other is a connection error in a SETTINGS frame. The
+    // connection is not switched to HTTP/2 with such a value, so that the request is still answered.
+    for ((name, setting) <- Seq[(String, (SettingIdentifier, Int))](
+        "SETTINGS_ENABLE_PUSH = 2" -> (SETTINGS_ENABLE_PUSH -> 2),
+        "SETTINGS_ENABLE_PUSH = 2^32-1" -> (SETTINGS_ENABLE_PUSH -> -1),
+        "SETTINGS_MAX_FRAME_SIZE = 100" -> (SETTINGS_MAX_FRAME_SIZE -> 100),
+        "SETTINGS_MAX_FRAME_SIZE = 2^14-1" -> (SETTINGS_MAX_FRAME_SIZE -> (Http2Protocol.MinFrameSize - 1)),
+        "SETTINGS_MAX_FRAME_SIZE = 2^24" -> (SETTINGS_MAX_FRAME_SIZE -> (Http2Protocol.MaxFrameSize + 1)),
+        "SETTINGS_INITIAL_WINDOW_SIZE = 2^31" -> (SETTINGS_INITIAL_WINDOW_SIZE -> Int.MinValue))) {
+      s"not upgrade a request with $name in HTTP2-Settings, and handle it as HTTP/1.1" in {
+        // a valid setting before and after the invalid one
+        val settings =
+          encode(Seq(SETTINGS_MAX_CONCURRENT_STREAMS -> 100, setting, SETTINGS_HEADER_TABLE_SIZE -> 4096))
+        val request = Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+          s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
+        val frameProbe = Http2FrameProbe()
+
+        Source.single(ByteString(request)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 418 ")
+          (headers should not).include("Upgrade: h2c")
+          // nothing follows the HTTP/1.1 response: no SETTINGS or GOAWAY frame and no response on stream 1
+          frameProbe.plainDataProbe.expectNoBytes(100.millis)
+        } finally frameProbe.plainDataProbe.cancel()
+      }
+    }
+
     for ((name, connectionFields) <- Seq(
         "a combined field" -> Seq("Connection: Upgrade, HTTP2-Settings"),
-        "separate fields" -> Seq("Connection: Upgrade", "Connection: HTTP2-Settings"))) {
+        "separate fields" -> Seq("Connection: Upgrade", "Connection: HTTP2-Settings"),
+        "separate fields beside another option" ->
+        Seq("Connection: keep-alive", "Connection: Upgrade", "Connection: HTTP2-Settings"),
+        "a different case" -> Seq("Connection: UPGRADE, http2-settings"))) {
       s"accept h2c upgrade with required Connection options in $name" in {
         val settings = encode(Seq(SETTINGS_ENABLE_PUSH -> 0))
         val receivedRequest = Promise[HttpRequest]()
@@ -113,6 +178,33 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
             network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
           } finally network.plainDataProbe.cancel()
         } finally binding.terminate(1.second).awaitResult(5.seconds)
+      }
+    }
+
+    // RFC 7540, section 3.2.1 and RFC 9110, section 7.8: `Upgrade` and `HTTP2-Settings` are only meant for the next
+    // hop, so their sender has to list both as connection options.
+    for ((name, connectionFields) <- Seq(
+        "no Connection field" -> Nil,
+        "only the upgrade connection option" -> Seq("Connection: Upgrade"),
+        "only the HTTP2-Settings connection option" -> Seq("Connection: HTTP2-Settings"),
+        "only other connection options" -> Seq("Connection: keep-alive", "Connection: te"))) {
+      s"not upgrade a request with $name, and handle it as HTTP/1.1" in {
+        val request =
+          (Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}") ++
+          connectionFields ++ Seq("", "")).mkString("\r\n")
+        val frameProbe = Http2FrameProbe()
+
+        Source.single(ByteString(request)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 418 ")
+          (headers should not).include("Upgrade: h2c")
+          // nothing follows the HTTP/1.1 response: no SETTINGS frame and no response on stream 1
+          frameProbe.plainDataProbe.expectNoBytes(100.millis)
+        } finally frameProbe.plainDataProbe.cancel()
       }
     }
 
@@ -205,6 +297,37 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       } finally binding.terminate(1.second).awaitResult(5.seconds)
     }
 
+    // RFC 7540, section 3.2.1: the settings of the upgrade request apply from the start, the 101 response acknowledges
+    // them. RFC 7541, section 4.2: a reduced table size has to be signalled at the start of the next header block.
+    for ((size, sizeUpdate) <- Seq(0 -> ByteString(0x20), 1024 -> ByteString(0x3F, 0xE1, 0x07))) {
+      s"apply SETTINGS_HEADER_TABLE_SIZE = $size from HTTP2-Settings to the first header block" in {
+        val outgoing = TestPublisher.probe[ByteString]()
+        val network = new Http2FrameHpackSupport {
+          override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+          override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+        }
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          // the decoder of the client already uses the size that it announced, and insists on the size update
+          network.decoder.setMaxHeaderTableSize(size)
+          val request = Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+            s"HTTP2-Settings: ${encode(Seq(SETTINGS_HEADER_TABLE_SIZE -> size))}", "", "").mkString("\r\n")
+          network.sendBytes(ByteString(request))
+          expectSwitchingProtocols(network)
+          network.expectSETTINGS()
+
+          val block = network.expectHeaderBlock(1, endStream = true)
+          block.take(sizeUpdate.length) shouldBe sizeUpdate
+          network.decodeHeaders(block) should contain(":status" -> "418")
+          network.decoder.endHeaderBlock() shouldBe false
+          network.decoder.getMaxHeaderTableSize shouldBe size
+        } finally network.plainDataProbe.cancel()
+      }
+    }
+
     "upgrade a POST request with Content-Length: 0" in {
       val receivedRequest = Promise[HttpRequest]()
       val applicationResponse = Promise[HttpResponse]()
@@ -253,13 +376,14 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       } finally binding.terminate(1.second).awaitResult(5.seconds)
     }
 
-    def testWith(settings: String) = {
+    def testWith(settings: String, server: Http.ServerBinding = binding) = {
       val upgradeRequest =
-        Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
+        Seq("GET / HTTP/1.1", "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+          s"HTTP2-Settings: $settings", "", "").mkString("\r\n")
       val frameProbe = Http2FrameProbe()
 
       Source.single(ByteString(upgradeRequest)).concat(Source.maybe)
-        .via(Tcp(system).outgoingConnection(binding.localAddress.getHostName, binding.localAddress.getPort))
+        .via(Tcp(system).outgoingConnection(server.localAddress.getHostName, server.localAddress.getPort))
         .runWith(frameProbe.sink)
 
       expectSwitchingProtocols(frameProbe)
@@ -290,6 +414,7 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
           (value >> 8).toByte,
           value.toByte)
     }
-    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String
+    // base64url, RFC 4648 section 5: `-` and `_` in place of `+` and `/`
+    ByteString.fromArrayUnsafe(bytes.toArray).encodeBase64.utf8String.replace('+', '-').replace('/', '_')
   }
 }

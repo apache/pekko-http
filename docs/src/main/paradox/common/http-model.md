@@ -190,6 +190,12 @@ HttpEntity.Chunked
 The content length is unknown. @scala[`chunks` has type `Source[HttpEntity.ChunkStreamPart, Any]`.]@java[`getChunks()` returns a @apidoc[Source[HttpEntity.ChunkStreamPart, Object]].]
 The stream contains zero or more @scala[non-empty `HttpEntity.Chunk` values]@java[non-empty chunks].
 It may end with @scala[an `HttpEntity.LastChunk`]@java[an empty last chunk] carrying optional trailer headers.
+Some fields cannot be processed outside the header section
+([RFC 9110 section 6.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-6.5.1)). Pekko HTTP does not send
+these fields as trailers: `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`, `Keep-Alive`,
+`Proxy-Connection`, `TE`, `Upgrade`, `Trailer`, `Content-Type`, `Content-Encoding` and `Content-Range`. A trailer
+with one of these names is left out with a warning, for both HTTP/1.1 and HTTP/2. The other trailers of the message
+are not affected. Received trailers are passed on as they arrive.
 
 HttpEntity.CloseDelimited
 : An unchunked entity of unknown length that is implicitly delimited by closing the connection (`Connection: close`).
@@ -272,6 +278,16 @@ content-length and then another limit is applied then this new limit will be eva
 content-length. If the entity is transformed in a way that changes the content-length and no new limit is applied
 then the previous limit will be applied against the previous content-length.
 Generally this behavior should be in line with your expectations.
+
+Over HTTP/2 the limit is attached to the entity of a message that declares a `content-length`. The declared length
+is checked against the limit when the entity data is first read, as for HTTP/1.1, and the entity stream is then
+terminated with an `EntityStreamSizeException`. The `content-length` of a response to a `HEAD` request is not checked
+against the limit, because it describes content that is not sent.
+A server can still answer a request whose entity failed like this, with the `413` of the routing DSL for example,
+even if the client has not finished sending the request: the response is sent, and the HTTP/2 stream is then reset
+with `NO_ERROR` to stop the client from sending the rest. The entity of an HTTP/2 message without a `content-length`
+does not carry the configured limit, because such a message is often an open-ended stream, a gRPC call for example.
+Apply a limit to it yourself with `withSizeLimit` where you need one.
 
 > <a id="1" href="#^1">[1]</a> *pekko.http.parsing.max-content-length* (applying to server- as well as client-side),
 *pekko.http.server.parsing.max-content-length* (server-side only),
@@ -433,6 +449,9 @@ As such chunked messages that do not have another deeper nested transfer encodin
 header in their `headers` @scala[sequence]@java[list].
 Similarly, a `Transfer-Encoding` header instance that is explicitly added to the `headers` of a request or
 response will not be rendered onto the wire and trigger a warning being logged instead!
+A `Transfer-Encoding` header that names another transfer coding is rendered. A message must not have both
+`Transfer-Encoding` and `Content-Length`, so an HTTP/1.1 message with such a header is sent without `Content-Length`,
+also when its entity has a known length: the chunked transfer coding is added as the final coding and frames the body.
 
 Content-Length
 : The content length of a message is modelled via its [HttpEntity](#httpentity). As such no `Content-Length` header will ever
@@ -604,7 +623,9 @@ well-known status codes, however sometimes you may need to use a custom one (or 
 Custom status reasons may be empty and may contain horizontal tabs, printable ASCII and ISO-8859-1
 characters above DEL, as specified by RFC 9112 section 4. Other control characters, DEL and characters
 outside the ISO-8859-1 range are rejected with `IllegalArgumentException` at construction, including
-when copying a status code. For an unregistered status code, HTTP/1.1 drops invalid characters from the
+when copying a status code. A status code value must have exactly three digits (100 to 999), as the status line
+requires (RFC 9112 section 4); other values are rejected with `IllegalArgumentException` as well.
+For an unregistered status code, HTTP/1.1 drops invalid characters from the
 received reason; HTTP/2 has no reason phrase and uses an empty string. Both clients preserve an unknown
 three-digit code in the 100–599 range and interpret it according to its class (RFC 9110 section 15).
 If a code is not predefined, both use the configured reason and entity semantics when a custom status is registered.

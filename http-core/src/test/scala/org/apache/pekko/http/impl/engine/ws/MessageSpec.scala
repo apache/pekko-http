@@ -1068,6 +1068,35 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           expectMaskedFrameOnNetwork(expectedOpcode, ByteString("ping-2"), fin = true)
           expectMaskedFrameOnNetwork(expectedOpcode, ByteString("ping-3"), fin = true)
         }
+
+        s"send keep-alive [$keepAliveMode] frames with the largest allowed control frame payload" in
+        new ServerTestSetup {
+          val data = ByteString(Array.fill[Byte](125)('x'))
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings
+              .withPeriodicKeepAliveMode(keepAliveMode)
+              .withPeriodicKeepAliveMaxIdle(100.millis)
+              .withPeriodicKeepAliveData(() => data)
+
+          expectFrameOnNetwork(expectedOpcode, data, fin = true)
+        }
+
+        s"fail instead of sending a keep-alive [$keepAliveMode] frame above the control frame payload limit" in
+        new ServerTestSetup {
+          override def websocketSettings: WebSocketSettings =
+            super.websocketSettings
+              .withPeriodicKeepAliveMode(keepAliveMode)
+              .withPeriodicKeepAliveMaxIdle(100.millis)
+              .withPeriodicKeepAliveData(() => ByteString(Array.fill[Byte](126)('x')))
+
+          val error = messageIn.expectSubscriptionAndError()
+          error shouldBe an[IllegalArgumentException]
+          error.getMessage should include("at most 125 bytes")
+          error.getMessage should include("returned 126 bytes")
+          // no frame is written: the connection is torn down with the same failure
+          netOut.ensureSubscription()
+          netOut.expectError() shouldBe an[IllegalArgumentException]
+        }
       }
     }
     "provide close behavior" should {
@@ -1261,6 +1290,116 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
         netOut.expectComplete()
       }
+      "after peer closes connection in the middle of a fragmented message" in new ServerTestSetup {
+        pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = true))
+        val text = TestSubscriber.probe[String]()
+        expectTextMessage().textStream.runWith(Sink.fromSubscriber(text))
+        text.requestNext("Hel")
+
+        netIn.sendComplete()
+        text.request(1).expectError() shouldBe a[ProtocolException]
+        expectError(messageIn) shouldBe a[ProtocolException]
+
+        expectProtocolErrorOnNetwork()
+        netOut.expectComplete()
+      }
+      "after peer closes connection in the middle of a frame" in new ServerTestSetup {
+        val mask = Random.nextInt()
+        pushInput(frameHeader(Opcode.Binary, 5, fin = true, mask = Some(mask)) ++
+          maskedBytes(ByteString("he"), mask)._1)
+        val data = TestSubscriber.probe[ByteString]()
+        expectBinaryMessage().dataStream.runWith(Sink.fromSubscriber(data))
+        data.requestNext(ByteString("he"))
+
+        netIn.sendComplete()
+        data.request(1).expectError() shouldBe a[ProtocolException]
+        expectError(messageIn) shouldBe a[ProtocolException]
+
+        expectProtocolErrorOnNetwork()
+        netOut.expectComplete()
+      }
+      "after peer closes connection in the middle of a control frame within a fragmented message" in
+      new ServerTestSetup {
+        pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = true))
+        val text = TestSubscriber.probe[String]()
+        expectTextMessage().textStream.runWith(Sink.fromSubscriber(text))
+        text.requestNext("Hel")
+
+        val mask = Random.nextInt()
+        pushInput(frameHeader(Opcode.Ping, 5, fin = true, mask = Some(mask)) ++ maskedBytes(ByteString("pi"), mask)._1)
+        netIn.sendComplete()
+        text.request(1).expectError() shouldBe a[ProtocolException]
+
+        expectProtocolErrorOnNetwork()
+        netOut.expectComplete()
+      }
+      for (opcode <- Seq(Opcode.Ping, Opcode.Pong, Opcode.Close))
+        s"after peer closes connection in the middle of a $opcode frame between messages" in new ServerTestSetup {
+          val mask = Random.nextInt()
+          pushInput(frameHeader(opcode, 5, fin = true, mask = Some(mask)) ++ maskedBytes(ByteString("pi"), mask)._1)
+          netIn.sendComplete()
+          expectError(messageIn) shouldBe a[ProtocolException]
+
+          expectProtocolErrorOnNetwork()
+          netOut.expectComplete()
+        }
+      "without a second close frame if server closes connection in the middle of a frame after both close frames (client)" in
+      new ClientTestSetup {
+        messageOut.sendComplete()
+        expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+        pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+        expectComplete(messageIn)
+
+        pushInput(frameHeader(Opcode.Text, 5, fin = true).take(1))
+        netIn.sendComplete()
+        netOut.expectComplete()
+      }
+      "after server closes connection in the middle of a fragmented message (client)" in new ClientTestSetup {
+        pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = false))
+        val text = TestSubscriber.probe[String]()
+        expectTextMessage().textStream.runWith(Sink.fromSubscriber(text))
+        text.requestNext("Hel")
+
+        netIn.sendComplete()
+        text.request(1).expectError() shouldBe a[ProtocolException]
+        expectError(messageIn) shouldBe a[ProtocolException]
+
+        expectProtocolErrorOnNetwork()
+        netOut.expectComplete()
+      }
+      "after peer closes connection right after the last part of a message that was not read yet" in
+      new ServerTestSetup {
+        pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = true))
+        val text = TestSubscriber.probe[String]()
+        expectTextMessage().textStream.runWith(Sink.fromSubscriber(text))
+        text.requestNext("Hel")
+
+        pushInput(frame(Opcode.Continuation, ByteString("lo"), fin = true, mask = true))
+        netIn.sendComplete()
+        text.expectNoMessage(100.millis)
+
+        text.requestNext("lo")
+        text.request(1).expectComplete()
+        expectComplete(messageIn)
+        messageOut.sendComplete()
+
+        expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+        netOut.expectComplete()
+      }
+      "without a second close frame if peer closes connection in the middle of a message after user handler closed" in
+      new ServerTestSetup {
+        pushInput(frame(Opcode.Text, ByteString("Hel"), fin = false, mask = true))
+        val text = TestSubscriber.probe[String]()
+        expectTextMessage().textStream.runWith(Sink.fromSubscriber(text))
+        text.requestNext("Hel")
+
+        messageOut.sendComplete()
+        expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+
+        netIn.sendComplete()
+        text.request(1).expectError() shouldBe a[ProtocolException]
+        netOut.expectComplete()
+      }
       "when user handler closes (simple)" in new ServerTestSetup {
         messageOut.sendComplete()
         expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
@@ -1349,6 +1488,28 @@ class MessageSpec extends PekkoSpecWithMaterializer(
           netIn.expectCancellation()
         }
       }
+      for (pendingMessage <- Seq(false, true))
+        s"handle control frames after the user handler cancelled its input${
+            if (pendingMessage) " with a message waiting for demand" else ""
+          }" in new ClientTestSetup {
+          def pushText(text: String): Unit = pushInput(frame(Opcode.Text, ByteString(text), fin = true, mask = false))
+          def expectPong(payload: ByteString): Unit = {
+            pushInput(frame(Opcode.Ping, payload, fin = true, mask = false))
+            expectMaskedFrameOnNetwork(Opcode.Pong, payload, fin = true)
+          }
+
+          if (pendingMessage) (1 to 5).foreach(i => pushText(s"unread $i")) else expectPong(ByteString("before"))
+          messageIn.cancel()
+          pushText("ignored 1")
+          pushText("ignored 2")
+          expectPong(ByteString("after"))
+
+          pushInput(closeFrame(Protocol.CloseCodes.Regular, mask = false))
+          messageOut.sendComplete()
+          expectCloseCodeOnNetwork(Protocol.CloseCodes.Regular)
+          netIn.sendComplete()
+          netOut.expectComplete()
+        }
       "timeout if user handler closes and peer doesn't send a close frame" in new ServerTestSetup {
         override protected def closeTimeout: FiniteDuration = 100.millis.dilated
 

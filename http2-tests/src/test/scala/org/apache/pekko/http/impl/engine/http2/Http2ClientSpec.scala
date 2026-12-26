@@ -33,6 +33,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.Flags
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.impl.engine.server.HttpAttributes
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
@@ -58,6 +59,7 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
+import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
@@ -638,6 +640,38 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.toNet.expectComplete()
         })
 
+      // RFC 9113, section 5.1.1: a server cannot open a stream with a HEADERS frame. Odd identifiers belong to streams
+      // the client opens, and an even one would have to be promised with PUSH_PROMISE first, which the client disables.
+      Seq(
+        ("an odd stream the client has not opened", 3),
+        ("an even stream that was not promised", 2)).foreach {
+        case (name, unexpectedStreamId) =>
+          s"GOAWAY when the server sends HEADERS on $name".inAssertAllStagesStopped(new TestSetup with NetProbes {
+            user.emitRequest(Get("/"))
+            network.expectDecodedHEADERS(streamId = 1, endStream = true)
+
+            network.sendHEADERS(unexpectedStreamId, endStream = true, Seq(RawHeader(":status", "200")))
+
+            val goAwayFrame = network.expect[GoAwayFrame]()
+            goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+            goAwayFrame.debug.utf8String should ===(
+              s"Received HEADERS frame for stream $unexpectedStreamId, which this client has not opened")
+            network.toNet.expectComplete()
+            // the unsolicited HEADERS must not be taken for the response to the request on stream 1
+            user.responseIn.request(1)
+            user.responseIn.expectError()
+          })
+      }
+
+      "GOAWAY when the server sends HEADERS before the client has opened a stream".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+
+          val goAwayFrame = network.expect[GoAwayFrame]()
+          goAwayFrame.errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.toNet.expectComplete()
+        })
+
       "GOAWAY when the response has headers mid stream".inAssertAllStagesStopped(new TestSetup with NetProbes {
         val streamId = 0x1
         user.emitRequest(Get("/"))
@@ -959,6 +993,42 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         entityDataIn.expectBytes(data3)
         entityDataIn.expectComplete()
       })
+      // `max-content-length` is attached to a response entity with a declared content-length, as it is for HTTP/1.1
+      abstract class WaitingForResponseWithSizeLimit extends WaitingForResponse {
+        override def settings: ClientConnectionSettings =
+          super.settings.withParserSettings(super.settings.parserSettings.withMaxContentLength(4))
+      }
+      "fail the entity stream of a response whose declared content-length exceeds max-content-length"
+        .inAssertAllStagesStopped(new WaitingForResponseWithSizeLimit {
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(6)))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          // the stream handling enforces the declared length, so it is checked before any DATA arrives
+          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, Some(6))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+          connectionShouldStillBeUsable()
+        })
+      "not apply max-content-length to the content-length of a response to HEAD"
+        .inAssertAllStagesStopped(new TestSetup with NetProbes {
+          override def settings: ClientConnectionSettings =
+            super.settings.withParserSettings(super.settings.parserSettings.withMaxContentLength(4))
+          user.emitRequest(HttpRequest(HttpMethods.HEAD, "https://www.example.com/"))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(6)))
+          val response = user.expectResponse()
+          network.sendDATA(1, endStream = true, ByteString.empty)
+          // the first DATA frame always raises the connection-level window, and the ended stream gets no update
+          network.expectWindowUpdate()
+          response.entity.toStrict(3.seconds).futureValue.data shouldBe ByteString.empty
+          connectionShouldStillBeUsable()
+        })
+      "not apply max-content-length to a response entity without a declared content-length"
+        .inAssertAllStagesStopped(new WaitingForResponseWithSizeLimit {
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+          entityDataIn.expectBytes(ByteString("abcdef"))
+          entityDataIn.expectComplete()
+        })
       "handle content-length and content-type of incoming response".inAssertAllStagesStopped(new WaitingForResponse {
         network.sendHEADERS(TheStreamId, endStream = false,
           Seq(
@@ -1012,6 +1082,45 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         }
       }
 
+      for (uploading <- Seq(false, true)) {
+        val request = if (uploading) "an upload" else "a request without content"
+        s"release the stream of $request after a zero-length response with trailers".inAssertAllStagesStopped(
+          new TestSetup(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1)) with NetProbes {
+            val upload = TestPublisher.probe[ByteString]()
+            user.emitRequest(
+              if (uploading)
+                Post("/", HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+              else Get("/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+
+            network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200"), `Content-Length`(0)))
+            user.expectResponse().entity.isStrict() shouldBe true
+            network.sendHEADERS(1, endStream = true, Seq(RawHeader("x-trailer", "value")))
+
+            if (uploading) {
+              upload.sendNext(ByteString("abc"))
+              network.expectDATA(1, endStream = false, ByteString("abc"))
+              upload.sendComplete()
+              network.expectDATA(1, endStream = true, ByteString.empty)
+            }
+
+            // the peer allows a single stream, so this needs the first one to be released
+            connectionShouldStillBeUsable()
+          })
+      }
+      for ((errorCode, status) <- Seq(
+          ErrorCode.REFUSED_STREAM -> StatusCodes.ServiceUnavailable,
+          ErrorCode.INTERNAL_ERROR -> StatusCodes.BadGateway))
+        s"fail only the request if the peer resets its stream with $errorCode before the response".inAssertAllStagesStopped(
+          new TestSetup with NetProbes {
+            user.emitRequest(Get("/"))
+            val streamId = network.expect[HeadersFrame]().streamId
+
+            network.sendRST_STREAM(streamId, errorCode)
+            expectResetResponse(streamId, errorCode, status)
+
+            connectionShouldStillBeUsable()
+          })
       "fail entity stream if peer sends RST_STREAM frame".inAssertAllStagesStopped(new WaitingForResponseData {
         val data1 = ByteString("abcdef")
         network.sendDATA(TheStreamId, endStream = false, data1)
@@ -1093,7 +1202,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.sendDATA(TheStreamId, endStream = false, data1)
           entityDataIn.expectBytes(data1)
 
-          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader(":grpc-status", "0")))
+          network.sendHEADERS(TheStreamId, endStream = true, Seq(RawHeader("grpc-status", "0")))
           // This '.request(1)' can be removed when we move to Akka 2.6, since that has
           // https://github.com/akka/akka/pull/28467
           entityDataIn.request(1)
@@ -1267,9 +1376,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
         entityDataOut.expectCancellation()
+        expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
 
         connectionShouldStillBeUsable()
       })
+      "fail only the request if the peer refuses its stream while the entity is being sent".inAssertAllStagesStopped(
+        new WaitingForRequestData {
+          network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
+          entityDataOut.expectCancellation()
+          expectResetResponse(TheStreamId, ErrorCode.REFUSED_STREAM, StatusCodes.ServiceUnavailable)
+
+          connectionShouldStillBeUsable()
+        })
       "handle RST_STREAM while waiting for a window update".inAssertAllStagesStopped(new WaitingForRequestData {
         val entitySize = 70000
         entityDataOut.sendNext(ByteString(Array.fill[Byte](entitySize)(0x23))) // 70000 > Http2Protocol.InitialWindowSize
@@ -1290,6 +1408,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         network.sendWINDOW_UPDATE(0, 10000)
         network.expectNoBytes(100.millis) // don't expect anything, stream has been cancelled in the meantime
 
+        expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
         connectionShouldStillBeUsable()
       })
       "handle unknown frames while waiting for a window update".inAssertAllStagesStopped(new WaitingForRequestData {
@@ -1382,6 +1501,297 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             setup.network.fromNet.sendComplete()
             setup.network.toNet.cancel()
           }
+        }
+      }
+    }
+
+    "stop admitting requests only once the final rendered stream is admitted" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val retired = Promise[Unit]()
+      val retirement = new Http2Demux.RequestAdmissionRetirement(() => retired.success(()))
+      val rendered = Promise[Int]()
+      val admit = Promise[Unit]()
+      val gate = Flow[Http2SubStream].mapAsync(1) { stream =>
+        rendered.success(stream.streamId)
+        admit.future.map(_ => stream)(ExecutionContext.parasitic)
+      }
+
+      val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+        .atop(BidiFlow.fromFlows(gate, Flow[Http2SubStream]))
+        .atop(BidiFlow.fromGraph(
+          new Http2ClientDemux(settings.http2Settings, parser, settings.parserSettings.customStatusCodes)))
+        .addAttributes(Attributes(ClientStreamIds.Limit(1)).and(Attributes(retirement)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val framesIn = TestPublisher.probe[FrameEvent]()
+      val framesOut = TestSubscriber.probe[FrameEvent]()
+      val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+      Source.fromPublisher(requests)
+        .via(client.join(peer))
+        .to(Sink.fromSubscriber(responses))
+        .run()
+
+      try {
+        framesOut.requestNext() shouldBe a[SettingsFrame]
+        framesIn.sendNext(SettingsFrame(Nil))
+        framesIn.sendNext(SettingsAckFrame(Nil))
+        framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+        requests.sendNext(Get("https://www.example.com/retire"))
+        rendered.future.futureValue shouldBe 1
+        // The final substream has been rendered, but cannot have entered the demux yet.
+        retirement.isRetired shouldBe false
+
+        admit.success(())
+        val sent = framesOut.requestNext() match {
+          case headers: ParsedHeadersFrame => headers
+          case frame                       => fail(s"Expected request HEADERS, got $frame")
+        }
+        sent.streamId shouldBe 1
+        sent.endStream shouldBe true
+        sent.keyValuePairs should contain(":path" -> "/retire")
+        retired.future.futureValue
+
+        framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
+          priorityInfo = None, headerParseErrorDetails = None))
+        responses.requestNext().status shouldBe StatusCodes.OK
+      } finally {
+        admit.trySuccess(())
+        requests.sendComplete()
+        framesIn.sendComplete()
+        framesOut.cancel()
+        responses.cancel()
+      }
+    }
+
+    "complete a reset final stream with a generated 502 response and finish draining earlier responses cleanly" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+        .atop(BidiFlow.fromGraph(
+          new Http2ClientDemux(settings.http2Settings, parser, settings.parserSettings.customStatusCodes)))
+        .addAttributes(Attributes(ClientStreamIds.Limit(3)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val framesIn = TestPublisher.probe[FrameEvent]()
+      val framesOut = TestSubscriber.probe[FrameEvent]()
+      val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+      Source.fromPublisher(requests).via(client.join(peer)).to(Sink.fromSubscriber(responses)).run()
+
+      try {
+        framesOut.requestNext() shouldBe a[SettingsFrame]
+        framesIn.sendNext(SettingsFrame(Nil))
+        framesIn.sendNext(SettingsAckFrame(Nil))
+        framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+        requests.sendNext(Get("https://www.example.com/first"))
+        framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 1
+        requests.sendNext(Get("https://www.example.com/final"))
+        framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 3
+
+        framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
+          priorityInfo = None, headerParseErrorDetails = None))
+        framesIn.sendNext(RstStreamFrame(3, ErrorCode.INTERNAL_ERROR))
+
+        responses.requestNext().status shouldBe StatusCodes.OK
+        val resetResponse = responses.requestNext()
+        resetResponse.status shouldBe StatusCodes.BadGateway
+        ByteStringSinkProbe(resetResponse.entity.dataBytes).expectError() match {
+          case ex: PeerClosedStreamException =>
+            ex.streamId shouldBe 3
+            ex.numericErrorCode shouldBe ErrorCode.INTERNAL_ERROR.id
+          case other => fail(s"Expected PeerClosedStreamException, got $other")
+        }
+        responses.request(1)
+        responses.expectComplete()
+      } finally {
+        requests.sendComplete()
+        framesIn.sendComplete()
+        framesOut.cancel()
+        responses.cancel()
+      }
+    }
+
+    "isolate pre-header peer resets and upload failures per request on a retiring result-aware connection" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val client = Http2Blueprint.clientResultStack(
+        settings, system.log, "https", Uri.Authority(Uri.Host("www.example.com")))
+        .addAttributes(Attributes(ClientStreamIds.Limit(5)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val results = TestSubscriber.probe[Http2Blueprint.ClientResult]()
+      val fromNet = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        val frameProbeDelegate = Http2FrameProbe()
+        def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+      }
+      val peer = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(fromNet))
+      Source.fromPublisher(requests).via(client.join(peer)).to(Sink.fromSubscriber(results)).run()
+
+      val upload = TestPublisher.probe[ByteString]()
+      val uploadFailure = new RuntimeException("result-aware final upload boom") with scala.util.control.NoStackTrace
+      try {
+        results.request(4)
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network.sendFrame(SettingsFrame(Nil))
+        network.expectSettingsAck()
+
+        requests.sendNext(Get("https://www.example.com/first"))
+        network.expect[HeadersFrame]().streamId shouldBe 1
+
+        requests.sendNext(Get("https://www.example.com/reset"))
+        network.expect[HeadersFrame]().streamId shouldBe 3
+
+        requests.sendNext(Post("https://www.example.com/final",
+          HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+        network.expect[HeadersFrame]().streamId shouldBe 5
+
+        network.sendHEADERS(1, endStream = true, Seq(RawHeader(":status", "200")))
+        network.sendRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+        EventFilter.error(pattern = "Substream 5 failed with.*", occurrences = 1).intercept {
+          upload.ensureSubscription()
+          upload.sendError(uploadFailure)
+          network.expectRST_STREAM(5, ErrorCode.INTERNAL_ERROR)
+        }
+
+        val observed = (1 to 3).map(_ => results.expectNext())
+        observed.collect { case Right(resp) => resp.status } shouldBe Seq(StatusCodes.OK)
+        val failures = observed.collect { case Left(f) => f.cause }
+        failures should contain(uploadFailure)
+        failures.collect {
+          case ex: PeerClosedStreamException => (ex.streamId, ex.numericErrorCode)
+        } shouldBe Seq((3, ErrorCode.REFUSED_STREAM.id))
+
+        results.expectComplete()
+        network.expect[GoAwayFrame]() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
+      } finally {
+        requests.sendComplete()
+        fromNet.sendComplete()
+        results.cancel()
+      }
+    }
+
+    "fail a retiring direct connection after draining earlier responses when the final upload fails before headers" in
+    StreamTestKit.assertAllStagesStopped {
+      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+      val parser = HttpHeaderParser(settings.parserSettings, system.log)
+      val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+        .atop(BidiFlow.fromGraph(
+          new Http2ClientDemux(settings.http2Settings, parser, settings.parserSettings.customStatusCodes)))
+        .addAttributes(Attributes(ClientStreamIds.Limit(3)))
+      val requests = TestPublisher.probe[HttpRequest]()
+      val responses = TestSubscriber.probe[HttpResponse]()
+      val framesIn = TestPublisher.probe[FrameEvent]()
+      val framesOut = TestSubscriber.probe[FrameEvent]()
+      val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+      Source.fromPublisher(requests).via(client.join(peer)).to(Sink.fromSubscriber(responses)).run()
+
+      val upload = TestPublisher.probe[ByteString]()
+      val uploadFailure = new RuntimeException("boom during final upload") with scala.util.control.NoStackTrace
+      try {
+        framesOut.requestNext() shouldBe a[SettingsFrame]
+        framesIn.sendNext(SettingsFrame(Nil))
+        framesIn.sendNext(SettingsAckFrame(Nil))
+        framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+        requests.sendNext(Get("https://www.example.com/first"))
+        framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 1
+        requests.sendNext(Post("https://www.example.com/final",
+          HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+        framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 3
+
+        framesIn.sendNext(ParsedHeadersFrame(1, endStream = true, keyValuePairs = Seq(":status" -> "200"),
+          priorityInfo = None, headerParseErrorDetails = None))
+        EventFilter.error(pattern = "Substream 3 failed with.*", occurrences = 1).intercept {
+          upload.ensureSubscription()
+          upload.sendError(uploadFailure)
+          framesOut.requestNext() shouldBe RstStreamFrame(3, ErrorCode.INTERNAL_ERROR)
+        }
+
+        responses.requestNext().status shouldBe StatusCodes.OK
+        responses.request(1)
+        responses.expectError() shouldBe theSameInstanceAs(uploadFailure)
+      } finally {
+        requests.sendComplete()
+        framesIn.sendComplete()
+        framesOut.cancel()
+        responses.cancel()
+      }
+    }
+
+    Seq(false, true).foreach { failFinalUpload =>
+      val last = if (failFinalUpload) "the failure of the final upload" else "the final response"
+      s"deliver buffered responses and $last when the peer closes a retiring direct connection during a delayed cancellation" in
+      StreamTestKit.assertAllStagesStopped {
+        val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withCompletionTimeout(10.seconds))
+        val parser = HttpHeaderParser(settings.parserSettings, system.log)
+        val client = Http2Blueprint.httpLayerClient(parser, settings, system.log)
+          .atop(BidiFlow.fromGraph(
+            new Http2ClientDemux(settings.http2Settings, parser, settings.parserSettings.customStatusCodes)))
+          .addAttributes(Attributes(ClientStreamIds.Limit(3)))
+          // much longer than the test, so the end of the peer's output always arrives first
+          .addAttributes(Http.cancellationStrategyAttributeForDelay(1.minute))
+        val requests = TestPublisher.probe[HttpRequest]()
+        val responses = TestSubscriber.probe[HttpResponse]()
+        val framesIn = TestPublisher.probe[FrameEvent]()
+        val framesOut = TestSubscriber.probe[FrameEvent]()
+        val peer = Flow.fromSinkAndSource(Sink.fromSubscriber(framesOut), Source.fromPublisher(framesIn))
+        Source.fromPublisher(requests).via(client.join(peer)).to(Sink.fromSubscriber(responses)).run()
+
+        def sendResponse(streamId: Int, status: String): Unit = {
+          val _ =
+            framesIn.sendNext(ParsedHeadersFrame(streamId, endStream = true, keyValuePairs = Seq(":status" -> status),
+              priorityInfo = None, headerParseErrorDetails = None))
+        }
+
+        val upload = TestPublisher.probe[ByteString]()
+        val uploadFailure = new RuntimeException("boom during final upload") with scala.util.control.NoStackTrace
+        try {
+          framesOut.requestNext() shouldBe a[SettingsFrame]
+          framesIn.sendNext(SettingsFrame(Nil))
+          framesIn.sendNext(SettingsAckFrame(Nil))
+          framesOut.requestNext() shouldBe SettingsAckFrame(Nil)
+
+          requests.sendNext(Get("https://www.example.com/first"))
+          framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 1
+          requests.sendNext(
+            if (failFinalUpload)
+              Post("https://www.example.com/final",
+                HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+            else Get("https://www.example.com/final"))
+          framesOut.requestNext().asInstanceOf[ParsedHeadersFrame].streamId shouldBe 3
+
+          sendResponse(1, "200")
+          if (failFinalUpload)
+            EventFilter.error(pattern = "Substream 3 failed with.*", occurrences = 1).intercept {
+              upload.ensureSubscription()
+              upload.sendError(uploadFailure)
+              framesOut.requestNext() shouldBe RstStreamFrame(3, ErrorCode.INTERNAL_ERROR)
+            }
+          else sendResponse(3, "204")
+
+          // The peer closes in answer to the end of our output, before the application has asked for any response.
+          framesOut.requestNext() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty)
+          framesOut.expectComplete()
+          framesIn.sendComplete()
+
+          responses.requestNext().status shouldBe StatusCodes.OK
+          if (failFinalUpload) {
+            responses.request(1)
+            responses.expectError() shouldBe theSameInstanceAs(uploadFailure)
+          } else {
+            responses.requestNext().status shouldBe StatusCodes.NoContent
+            responses.expectComplete()
+          }
+        } finally {
+          requests.sendComplete()
+          framesIn.sendComplete()
+          framesOut.cancel()
+          responses.cancel()
         }
       }
     }
@@ -2046,17 +2456,19 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       case class UploadStopCase(
           action: String,
           cancelUnread: Boolean = false,
-          closePeerFirst: Boolean = false,
+          bareEof: Boolean = false,
+          peerGoAway: Boolean = false,
           trailer: Option[RawHeader] = None,
           finishUploadFirst: Boolean = false)
       Seq(
         UploadStopCase("read the complete response"),
         UploadStopCase("cancel the unread response", cancelUnread = true),
-        UploadStopCase("read the complete response after peer EOF", closePeerFirst = true),
+        UploadStopCase("read the complete response after peer EOF", bareEof = true),
+        UploadStopCase("read the complete response after graceful retirement", peerGoAway = true),
         UploadStopCase("read the complete response with trailing fields",
           trailer = Some(RawHeader("x-upload-result", "complete"))),
         UploadStopCase("read the complete response when the upload has already finished", finishUploadFirst = true))
-        .foreach { case UploadStopCase(action, cancelUnread, closePeerFirst, trailer, finishUploadFirst) =>
+        .foreach { case UploadStopCase(action, cancelUnread, bareEof, peerGoAway, trailer, finishUploadFirst) =>
           s"after an upload stop over TCP, $action" in StreamTestKit.assertAllStagesStopped {
             val frames = Http2FrameProbe()
             val network = new NetworkSide(TestPublisher.probe[ByteString](), frames.plainDataProbe, frames)
@@ -2175,15 +2587,20 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
                   chunks.foldLeft(ByteString.empty)(_ ++ _.data) shouldBe expected
               }
 
-              if (closePeerFirst) {
-                // Complete the peer's TCP write side, then observe the production client close its
-                // request/response flow and TCP write side before the entity is materialized.
-                network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+              if (bareEof || peerGoAway) {
+                if (peerGoAway) {
+                  // Keep the peer writable until the reciprocal GOAWAY arrives.
+                  network.sendFrame(GoAwayFrame(uploadId, ErrorCode.NO_ERROR))
+                  network.expect[GoAwayFrame]() shouldBe GoAwayFrame(0, ErrorCode.NO_ERROR)
+                }
                 finishPeerWrite()
-                requests.expectCancellation()
+                if (bareEof) requests.expectCancellation()
                 responses.expectComplete()
                 network.plainDataProbe.expectComplete()
+                // A direct client defers request cancellation during graceful retirement so that
+                // a coupled request producer cannot cut off the accepted response entity.
                 readResponse()
+                if (peerGoAway) requests.expectCancellation()
                 earlyCredit shouldBe 0
               } else {
                 if (cancelUnread) {
@@ -2409,6 +2826,91 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
         chunks.futureValue shouldBe Seq(LastChunk(trailer = Seq(headers.ETag("response-v1"))))
       })
+
+      // RFC 9113 section 8.1: trailers must not include pseudo-header fields. Sections 8.2.1 and 8.2.2: a field block
+      // with an invalid or a connection-specific field is malformed. Section 8.1.1: a malformed response is a stream
+      // error of type PROTOCOL_ERROR.
+      val malformedTrailers = Seq(
+        "the pseudo-header :status" -> (":status" -> "200"),
+        "the pseudo-header :path" -> (":path" -> "/"),
+        "the pseudo-header :method" -> (":method" -> "GET"),
+        "the pseudo-header :scheme" -> (":scheme" -> "https"),
+        "the pseudo-header :authority" -> (":authority" -> "www.example.com"),
+        "an unknown pseudo-header" -> (":grpc-status" -> "0"),
+        "keep-alive" -> ("keep-alive" -> "timeout=5"),
+        "proxy-connection" -> ("proxy-connection" -> "keep-alive"),
+        "upgrade" -> ("upgrade" -> "websocket"),
+        "te" -> ("te" -> "trailers"),
+        "an uppercase field name" -> ("X-Result" -> "ok"),
+        "a field value with leading whitespace" -> ("x-result" -> " ok"))
+
+      for ((description, field) <- malformedTrailers) {
+        s"fail the response entity for response trailers with $description".inAssertAllStagesStopped(
+          new WaitingForResponseSetup {
+            network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+            val chunks = user.expectResponse().entity.asInstanceOf[Chunked].chunks
+              .runWith(TestSink[ChunkStreamPart]()(system.classicSystem))
+            network.sendDATA(streamId, endStream = false, ByteString("abc"))
+            chunks.requestNext() shouldBe Chunk(ByteString("abc"))
+            network.pollForWindowUpdates(10.millis)
+
+            network.sendHEADERS(streamId, endStream = true, endHeaders = true,
+              network.encodeHeaderPairs(Seq("x-first" -> "1", field)))
+
+            chunks.request(1)
+            chunks.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+            // the stream is closed on both sides, so the next frame is the next request and not an RST_STREAM
+            connectionShouldStillBeUsable()
+          })
+      }
+
+      "fail the response entity for malformed response trailers when only the data is read".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+
+      "reset the stream and stop the upload for malformed response trailers".inAssertAllStagesStopped(
+        new TestSetup with NetProbes {
+          val upload = TestPublisher.probe[ByteString]()
+          user.emitRequest(Post("https://www.example.com/",
+            HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload))))
+          network.expect[HeadersFrame]().streamId shouldBe 1
+          network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          network.sendHEADERS(1, endStream = true, Seq(RawHeader(":path", "/")))
+          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          upload.expectCancellation()
+          entityDataIn.ensureSubscription()
+          entityDataIn.expectError().getMessage should include("Malformed HTTP/2 response trailer section")
+          network.pollForWindowUpdates(10.millis)
+          connectionShouldStillBeUsable()
+        })
+
+      "not fail on content-type and content-length in response trailers".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val chunks = user.expectResponse().entity.asInstanceOf[Chunked].chunks.runWith(Sink.seq)
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq("content-type" -> "text/plain", "content-length" -> "3", "x-result" -> "ok")))
+          val Seq(LastChunk(_, trailer)) = chunks.futureValue
+          trailer.map(header => header.lowercaseName -> header.value) shouldBe
+          Seq("content-type" -> "text/plain", "content-length" -> "3", "x-result" -> "ok")
+          connectionShouldStillBeUsable()
+        })
+
+      "still treat malformed HEADERS that do not end the stream as a connection error".inAssertAllStagesStopped(
+        new WaitingForResponseSetup {
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          user.expectResponse()
+          network.sendHEADERS(streamId, endStream = false, Seq(RawHeader(":status", "200")))
+          network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+        })
 
     }
 
@@ -3032,6 +3534,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
     network.sendFrame(SettingsFrame(Seq.empty ++ initialServerSettings))
     network.expectSettingsAck()
+
+    /** Expects the response the client creates for a request whose stream was reset before response headers arrived */
+    def expectResetResponse(streamId: Int, errorCode: ErrorCode, status: StatusCode): Unit = {
+      val response = user.expectResponse()
+      response.status shouldBe status
+      ByteStringSinkProbe(response.entity.dataBytes).expectError() match {
+        case ex: PeerClosedStreamException =>
+          ex.streamId shouldBe streamId
+          ex.numericErrorCode shouldBe errorCode.id
+        case other => fail(s"Unexpected entity failure: $other")
+      }
+    }
 
     def connectionShouldStillBeUsable(): Unit = {
       user.emitRequest(Get("/"))

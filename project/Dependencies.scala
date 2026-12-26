@@ -29,8 +29,8 @@ object Dependencies {
   val h2specArtifactExtension = if (h2specExe.endsWith("exe")) "zip" else "tar.gz"
   val h2specUrl =
     s"https://github.com/summerwind/h2spec/releases/download/v$h2specVersion/$h2specName.$h2specArtifactExtension"
-  val classGraphVersion = "5.0.3"
-  val zstdJniVersion = "1.6.0-2"
+  val classGraphVersion = "5.0.4"
+  val zstdJniVersion = "1.6.0-3"
   val bouncyCastleVersion = "1.87"
   val conscryptVersion = "2.10.0"
 
@@ -96,7 +96,7 @@ object Dependencies {
       // For pekko-http-testkit-java (JUnit 4 support for library users) -- deprecated since 2.0.0
       val junit4 = "junit" % "junit" % junit4Version
       val specs2 = "org.specs2" %% "specs2-core" % "4.23.0"
-      val munit = "org.scalameta" %% "munit" % "1.3.6"
+      val munit = "org.scalameta" %% "munit" % "1.3.7"
 
       val scalacheck = "org.scalacheck" %% "scalacheck" % scalaCheckVersion % "test"
 

@@ -165,6 +165,54 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     HeaderParser.Success(`Retry-After`(DateTime(2017, 1, 1)))
   }
 
+  "match day names, month names and GMT in HTTP-dates case-insensitively" in {
+    val dayNames = Seq("Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday")
+    val monthNames = Seq("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    def parseAt2026(name: String, value: String): HeaderParser.Result =
+      HeaderParser.dispatch(new HeaderParser(value + org.parboiled2.EOI) {
+          override protected def rfc850Now: Instant = Instant.parse("2026-01-01T00:00:00Z")
+        }, name)
+
+    // one date per month, which also covers every day of the week
+    for (month <- 1 to 12) {
+      val instant = DateTime(2026, month, 10 + month, 8, 12, 31)
+      val dayName = dayNames(instant.weekday)
+      val monthName = monthNames(month - 1)
+      val imfFixdate = s"${dayName.take(3)}, ${instant.day} $monthName 2026 08:12:31 GMT"
+      val rfc850 = s"$dayName, ${instant.day}-$monthName-26 08:12:31 GMT"
+      val asctime = s"${dayName.take(3)} $monthName ${instant.day} 08:12:31 2026"
+      imfFixdate shouldEqual instant.toRfc1123DateTimeString
+      for {
+        canonical <- Seq(imfFixdate, rfc850, asctime)
+        value <-
+          Seq(canonical, canonical.toLowerCase(java.util.Locale.ROOT), canonical.toUpperCase(java.util.Locale.ROOT))
+        expected <- Seq[HttpHeader](Date(instant), Expires(instant), `Last-Modified`(instant),
+          `If-Modified-Since`(instant), `If-Unmodified-Since`(instant), `If-Range`(instant), `Retry-After`(instant))
+      } withClue(s"${expected.name}: $value: ") {
+        parseAt2026(expected.lowercaseName, value) shouldEqual HeaderParser.Success(expected)
+      }
+    }
+
+    HttpHeader.parse("Date", "wEd, 13 jUL 2011 08:12:31 gMt") shouldEqual
+    HttpHeader.ParsingResult.Ok(Date(DateTime(2011, 7, 13, 8, 12, 31)), Nil)
+    HttpHeader.parse("Date", "wed, 13 jul 2011 08:12:31 utc") shouldEqual
+    HttpHeader.ParsingResult.Ok(Date(DateTime(2011, 7, 13, 8, 12, 31)), Nil)
+    // a future expiry in lower case must not be read as already expired
+    HttpHeader.parse("Expires", "thu, 01 jan 2099 00:00:00 gmt") shouldEqual
+    HttpHeader.ParsingResult.Ok(Expires(DateTime(2099, 1, 1)), Nil)
+    HttpHeader.parse("Set-Cookie", "sid=value; Expires=thu, 01 jan 2099 00:00:00 gmt; Path=/") shouldEqual
+    HttpHeader.ParsingResult.Ok(
+      `Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime(2099, 1, 1)), path = Some("/"))), Nil)
+
+    // only ASCII letters are matched: U+0130 and U+212A have `i` and `k` as their lower case
+    for (value <- Seq("Fr\u0130, 15 Jul 2011 08:12:31 GMT", "Fr\u0130day, 15-Jul-11 08:12:31 GMT",
+        "Fr\u0130 Jul 15 08:12:31 2011", "Wed, 13 Jul 2011 08:12:31 GM", "Wed, 13 July 2011 08:12:31 GMT"))
+      HttpHeader.parse("Date", value) match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected an unmodeled Date: $value with errors, got $other")
+      }
+  }
+
   "parse a standard space-padded asctime day in date response headers" in {
     val instant = DateTime(2026, 1, 5, 12, 34, 56)
     val value = "Mon Jan  5 12:34:56 2026"
@@ -217,6 +265,45 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       raw.toString shouldBe expected
       both.toString shouldBe expected
       both.withPartitioned(false) shouldBe raw
+    }
+  }
+
+  "Secure and HttpOnly Set-Cookie attributes" - {
+    "keep longer attribute names generic" in {
+      "Set-Cookie: a=b; Secure-Foo; Path=/" =!=
+        `Set-Cookie`(HttpCookie("a", "b", path = Some("/"), extension = Some("Secure-Foo")))
+          .renderedTo("a=b; Path=/; Secure-Foo")
+      "Set-Cookie: a=b; HttpOnlyPreview" =!=
+        `Set-Cookie`(HttpCookie("a", "b", extension = Some("HttpOnlyPreview")))
+      "Set-Cookie: a=b; securely=yes; Path=/" =!=
+        `Set-Cookie`(HttpCookie("a", "b", path = Some("/"), extension = Some("securely=yes")))
+          .renderedTo("a=b; Path=/; securely=yes")
+      "Set-Cookie: a=b; Secure Foo" =!=
+        `Set-Cookie`(HttpCookie("a", "b", extension = Some("Secure Foo")))
+      // the flag after a longer name still counts
+      "Set-Cookie: a=b; Secure-Foo; Secure; HttpOnlyPreview; HttpOnly" =!=
+        `Set-Cookie`(HttpCookie("a", "b", secure = true, httpOnly = true, extension = Some("HttpOnlyPreview")))
+          .renderedTo("a=b; Secure; HttpOnly; HttpOnlyPreview")
+    }
+
+    "set the flag when the attribute has a value" in {
+      // RFC 6265 sections 5.2.5 and 5.2.6: only the attribute name counts
+      for (attribute <- Seq("Secure", "sEcUrE", "Secure=", "Secure=true", "Secure=false", "secure = anything at all"))
+        withClue(s"$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"a=b; $attribute; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), secure = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"a=b; Path=/; $attribute") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), secure = true)), Nil)
+        }
+      for (attribute <- Seq("HttpOnly", "hTTPoNLY", "HttpOnly=", "HttpOnly=true", "httponly = 1"))
+        withClue(s"$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"a=b; $attribute; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"a=b; Path=/; $attribute") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", path = Some("/"), httpOnly = true)), Nil)
+        }
+      "Set-Cookie: a=b; Secure=true; HttpOnly=true" =!=
+        `Set-Cookie`(HttpCookie("a", "b", secure = true, httpOnly = true)).renderedTo("a=b; Secure; HttpOnly")
     }
   }
 
@@ -540,6 +627,30 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       parsed shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
     }
 
+    "weights with more than three decimals keep their meaning when rendered" in {
+      // RFC 9110 section 12.4.2: 0 means "not acceptable" and a sender generates at most three decimals
+      "Accept-Language: en;q=0.0004, de;q=0.9999, fr;q=0" =!=
+        `Accept-Language`(Language("en").withQValue(0.0004f), Language("de").withQValue(0.9999f),
+          Language("fr").withQValue(0f)).renderedTo("en;q=0.001, de;q=0.999, fr;q=0.0")
+      "Accept: text/html;q=0.0004, text/*;q=0.9999" =!=
+        Accept(`text/html`.withQValue(0.0004f), `text/*`.withQValue(0.9999f))
+          .renderedTo("text/html;q=0.001, text/*;q=0.999")
+      "Accept-Charset: UTF-8;q=0.0004, *;q=0.9999" =!=
+        `Accept-Charset`(`UTF-8`.withQValue(0.0004f), HttpCharsetRange.`*`.withQValue(0.9999f))
+          .renderedTo("UTF-8;q=0.001, *;q=0.999")
+      "Accept-Encoding: gzip;q=0.0004, *;q=0.9999" =!=
+        `Accept-Encoding`(gzip.withQValue(0.0004f), HttpEncodingRange.`*`.withQValue(0.9999f))
+          .renderedTo("gzip;q=0.001, *;q=0.999")
+
+      // a second recipient sees the same acceptability and still a weight below 1
+      val rendered = `Accept-Language`(Language("en").withQValue(0.0004f), Language("de").withQValue(0.9999f)).value
+      val HttpHeader.ParsingResult.Ok(reparsed: `Accept-Language`, Nil) = HttpHeader.parse("Accept-Language", rendered)
+      reparsed.languages.map(_.qValue) shouldEqual Seq(0.001f, 0.999f)
+
+      // the smallest weight, which `RequestContext.withAcceptAll` adds to a request, must stay acceptable
+      Accept(MediaRanges.`*/*;q=MIN`).value shouldEqual "*/*;q=0.001"
+    }
+
     "case-insensitive content negotiation weights" in {
       for (key <- Seq("q", "Q")) {
         s"Accept: text/plain;Format=flowed;$key=0.5, text/*;$key=0.4" =!=
@@ -559,6 +670,21 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     "Age" in {
       "Age: 3600" =!= Age(3600)
+    }
+
+    "Age with a list-based value is modeled as its first member" in {
+      "Age: 5" =!= Age(5)
+      for (value <- Seq("5, 10", "5,10", "5 , 10", "5\t,\t10", "5, 10, 15", "5,", "5, ", "5, abc", "5, -1"))
+        withClue(s"Age: $value: ") {
+          HttpHeader.parse("Age", value) shouldEqual HttpHeader.ParsingResult.Ok(Age(5), Nil)
+        }
+      "Age: 0002147483648, 1" =!= Age(Int.MaxValue).renderedTo(Int.MaxValue.toString)
+      // the first member has to be valid: RFC 9111 section 5.1 only discards the members after it
+      for (value <- Seq("abc, 5", ", 5", "-1, 5", "5 10", "5; 10", "5.0, 10", ""))
+        HttpHeader.parse("Age", value) match {
+          case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+          case other                                             => fail(s"Expected an unmodeled Age: $value with errors, got $other")
+        }
     }
 
     "leading-zero modeled durations" - {
@@ -594,6 +720,43 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
           }
         }
       }
+    }
+
+    "Set-Cookie Max-Age of zero or less is modeled and expires the cookie" in {
+      // RFC 6265 section 5.2.2: the value is an optional `-` followed by digits
+      "Set-Cookie: sid=x; Max-Age=-1; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-1), path = Some("/")))
+      "Set-Cookie: sid=x; Max-Age=0; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(0), path = Some("/")))
+      "Set-Cookie: sid=x; Max-Age=-0" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(0))).renderedTo("sid=x; Max-Age=0")
+      "Set-Cookie: sid=x; max-age=-0042 ; Secure" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-42), secure = true)).renderedTo("sid=x; Max-Age=-42; Secure")
+      "Set-Cookie: sid=x; Max-Age=-99999999999999999999999; HttpOnly" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-Int.MaxValue.toLong), httpOnly = true))
+          .renderedTo("sid=x; Max-Age=-2147483647; HttpOnly")
+      // the model renders what it parses
+      val expired = `Set-Cookie`(HttpCookie("sid", "x").withMaxAge(-5).withPath("/"))
+      HttpHeader.parse("Set-Cookie", expired.value) shouldEqual HttpHeader.ParsingResult.Ok(expired, Nil)
+      pekko.http.javadsl.model.HttpHeader.parse("Set-Cookie", "sid=x; Max-Age=-1; Path=/") shouldEqual
+      `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(-1), path = Some("/")))
+    }
+
+    "Set-Cookie Max-Age that is not a number is ignored without losing the other attributes" in {
+      // RFC 6265 section 5.2.2: "ignore the cookie-av"
+      for (maxAge <- Seq("abc", "12abc", "1.5", "-", "--1", "+1", "-1-", "1 2", "", "0x10", "\"1\""))
+        withClue(s"Max-Age=$maxAge: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; Max-Age=$maxAge; Path=/; HttpOnly") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"sid=x; Path=/; Max-Age=$maxAge") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"))), Nil)
+        }
+      // a later valid Max-Age still counts
+      "Set-Cookie: sid=x; Max-Age=abc; Max-Age=60" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(60))).renderedTo("sid=x; Max-Age=60")
+      // an earlier valid Max-Age is kept
+      "Set-Cookie: sid=x; Max-Age=60; Max-Age=abc" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(60))).renderedTo("sid=x; Max-Age=60")
     }
 
     "Allow" in {
@@ -650,6 +813,31 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
           "Illegal HTTP header 'Authorization': Invalid input '=', expected tchar, OWS, auth-param, token68 or 'EOI' (line 1, column 23)",
           """QVFJQzV3TTJMWTRTZmN3Zk=
             |                      ^""".stripMarginWithNewline("\n"))
+    }
+
+    "Authorization keeps a scheme that only starts with Basic or Bearer generic" in {
+      // RFC 9110 section 11.4: credentials = auth-scheme [ 1*SP ( token68 / #auth-param ) ]
+      "Authorization: BearerX" =!= Authorization(GenericHttpCredentials("BearerX", ""))
+      "Authorization: BearerX mF_9.B5f-4.1JqM/" =!= Authorization(GenericHttpCredentials("BearerX", "mF_9.B5f-4.1JqM/"))
+      "Authorization: BasicX abc" =!= Authorization(GenericHttpCredentials("BasicX", "abc"))
+      "Authorization: Basic-v2 QWxhZGRpbjpvcGVuIHNlc2FtZQ==" =!=
+        Authorization(GenericHttpCredentials("Basic-v2", "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="))
+      "Proxy-Authorization: BearerX" =!= `Proxy-Authorization`(GenericHttpCredentials("BearerX", ""))
+      """Authorization: BearerX a=b""" =!= Authorization(GenericHttpCredentials("BearerX", Map("a" -> "b")))
+
+      // without the separator the whole token is the scheme, not `Basic` or `Bearer` credentials
+      "Authorization: BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ" =!=
+        Authorization(GenericHttpCredentials("BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ", ""))
+      Authorization.parseFromValueString("BasicQWxhZGRpbjpvcGVuIHNlc2FtZQ==").isLeft shouldEqual true
+      Authorization.parseFromValueString("Bearer=").isLeft shouldEqual true
+
+      // the modeled schemes still need their name and the separator only
+      "Authorization: bearer mF_9.B5f-4.1JqM/" =!=
+        Authorization(OAuth2BearerToken("mF_9.B5f-4.1JqM/")).renderedTo("Bearer mF_9.B5f-4.1JqM/")
+      "Authorization: Basic   QWxhZGRpbjpvcGVuIHNlc2FtZQ==" =!=
+        Authorization(BasicHttpCredentials("Aladdin", "open sesame")).renderedTo("Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==")
+      "Authorization: Basic" =!= Authorization(GenericHttpCredentials("Basic", ""))
+      "Authorization: Bearer" =!= Authorization(GenericHttpCredentials("Bearer", ""))
     }
 
     "Cache-Control" in {
@@ -1166,6 +1354,15 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Host: 127.0.0.1" =!= Host("127.0.0.1")
     }
 
+    "Host accepts an empty port and leading zeros in a port" in {
+      // RFC 9110 section 7.2: Host = uri-host [ ":" port ], with port = *DIGIT from RFC 3986
+      "Host: example.com:" =!= Host("example.com").renderedTo("example.com")
+      "Host: [2001:db8::1]:" =!= Host("[2001:db8::1]").renderedTo("[2001:db8::1]")
+      "Host: example.com:0008080" =!= Host("example.com", 8080).renderedTo("example.com:8080")
+      "Host: example.com:00080000" =!=
+        ErrorInfo("Illegal HTTP header 'Host': requirement failed", "Illegal port: 80000")
+    }
+
     "If-Match dispatching" in {
       // https://github.com/akka/akka-http/issues/443 Check dispatching for "if-match" does not throw "RuleNotFound"
       import scala.util._
@@ -1191,7 +1388,24 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "If-Modified-Since: Tue, 9 May 2017 18:49:57 GMT" =!=> "Tue, 09 May 2017 18:49:57 GMT"
       "If-Modified-Since: Tue, 9 May 17 18:49:57 GMT" =!=> "Tue, 09 May 2017 18:49:57 GMT"
       "If-Modified-Since: Sat, 09 May 70 18:49:57 GMT" =!=> "Sat, 09 May 1970 18:49:57 GMT"
-      "If-Modified-Since: 0" =!= `If-Modified-Since`(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+    }
+
+    "only Expires gives `0` a meaning as a date" in {
+      // RFC 9110 sections 13.1.3 and 13.1.4: a conditional date that is not a valid HTTP-date is ignored
+      for (name <- Seq("If-Modified-Since", "If-Unmodified-Since", "Last-Modified", "Date"); value <- Seq("0", " 0 "))
+        HttpHeader.parse(name, value) match {
+          case HttpHeader.ParsingResult.Ok(RawHeader(`name`, "0"), errors) => errors should not be empty
+          case other                                                       => fail(s"Expected an unmodeled $name: 0 with errors, got $other")
+        }
+      // RFC 9111 section 5.3: an invalid Expires date, "especially the value 0", means already expired
+      "Expires: 0" =!= Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Expires: 0 GMT" =!= Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Set-Cookie: sid=value; Expires=0; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime.MinValue), path = Some("/")))
+          .renderedTo("sid=value; Expires=Wed, 01 Jan 1800 00:00:00 GMT; Path=/")
+      // a validator that cannot match: the Range is ignored, as before
+      "If-Range: 0" =!= `If-Range`(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
+      "Retry-After: 0" =!= `Retry-After`(0)
     }
 
     "If-None-Match" in {
@@ -1330,6 +1544,19 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       // make sure we still parse unquoted rel uri
       """Link: <http://example.org/>; rel=http://example.net/relation/other""" =!=> """<http://example.org/>; rel="http://example.net/relation/other""""
       """Link: </>; rev=http://example.net/foo""" =!=> """</>; rev="http://example.net/foo""""
+    }
+
+    "Link accepts a link-value without parameters" in {
+      // RFC 8288 section 3: link-value = "<" URI-Reference ">" *( OWS ";" OWS link-param )
+      "Link: <http://example.com/>" =!= Link(Seq(LinkValue(Uri("http://example.com/"), Nil)))
+      "Link: <http://a/>, <http://b/>" =!=
+        Link(Seq(LinkValue(Uri("http://a/"), Nil), LinkValue(Uri("http://b/"), Nil)))
+      "Link: </a> , </b>; rel=next,</c>" =!=
+        Link(Seq(LinkValue(Uri("/a"), Nil), LinkValue(Uri("/b"), LinkParams.next), LinkValue(Uri("/c"), Nil)))
+          .renderedTo("</a>, </b>; rel=next, </c>")
+      // a parameter separator still needs a parameter
+      Link.parseFromValueString("</a>;").isLeft shouldEqual true
+      Link.parseFromValueString("</a>; , </b>").isLeft shouldEqual true
     }
 
     "Link extension attributes" in {
@@ -1499,11 +1726,46 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         maxAge = 1, includeSubDomains = true).renderedTo("max-age=1; includeSubDomains")
     }
 
+    "Strict-Transport-Security ignores a directive whose name only starts with includeSubDomains" in {
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: includeSubDomainsX; max-age=10" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX; preload" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      "Strict-Transport-Security: max-age=10; includeSubDomains-preview=1" =!= `Strict-Transport-Security`(maxAge = 10)
+        .renderedTo("max-age=10")
+      // the real directive next to a look-alike is still recognized, in any case
+      "Strict-Transport-Security: max-age=10; includeSubDomainsX; INCLUDESUBDOMAINS" =!= `Strict-Transport-Security`(
+        maxAge = 10, includeSubDomains = true).renderedTo("max-age=10; includeSubDomains")
+      // a value that does not follow the directive grammar is still not modeled
+      `Strict-Transport-Security`.parseFromValueString("max-age=10; includeSubDomains junk").isLeft shouldEqual true
+      `Strict-Transport-Security`.parseFromValueString("max-age=10; includeSubDomains=x").isLeft shouldEqual true
+    }
+
     "TE" in {
       "TE: chunked" =!= TE(TransferEncodings.chunked)
       "TE: gzip" =!= TE(TransferEncodings.gzip)
       "TE: trailers" =!= TE(TransferEncodings.trailers)
       "TE: someextension" =!= TE(TransferEncodings.Extension("someextension"))
+    }
+
+    "TE models a coding that only starts with the name of a known coding as an extension" in {
+      "TE: gzipx" =!= TE(TransferEncodings.Extension("gzipx"))
+      "TE: chunkedx, trailersx" =!= TE(TransferEncodings.Extension("chunkedx"),
+        TransferEncodings.Extension("trailersx"))
+      "TE: gzipx;q=0.5" =!= TE(TransferEncodings.Extension("gzipx", Map("q" -> "0.5"))).renderedTo("gzipx; q=0.5")
+      "TE: deflatex; q=0.5, gzip;q=0.5, trailers" =!= TE(
+        TransferEncodings.Extension("deflatex", Map("q" -> "0.5")),
+        TransferEncodings.Extension("gzip", Map("q" -> "0.5")),
+        TransferEncodings.trailers).renderedTo("deflatex; q=0.5, gzip; q=0.5, trailers")
+    }
+
+    "TE keeps the parameters of a known coding" in {
+      "TE: gzip;x=1" =!= TE(TransferEncodings.Extension("gzip", Map("x" -> "1"))).renderedTo("gzip; x=1")
+      "TE: gzip;x=1;q=0.5, trailers" =!= TE(
+        TransferEncodings.Extension("gzip", Map("x" -> "1", "q" -> "0.5")), TransferEncodings.trailers)
+        .renderedTo("gzip; q=0.5; x=1, trailers")
     }
 
     "TE preserves modeled weights for built-in transfer codings" in {
@@ -1535,6 +1797,35 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Transfer-Encoding: someextension" =!= `Transfer-Encoding`(TransferEncodings.Extension("someextension"))
     }
 
+    "Transfer-Encoding models a coding that only starts with the name of a known coding as an extension" in {
+      "Transfer-Encoding: gzipx" =!= `Transfer-Encoding`(TransferEncodings.Extension("gzipx"))
+      "Transfer-Encoding: chunkedx" =!= `Transfer-Encoding`(TransferEncodings.Extension("chunkedx"))
+      "Transfer-Encoding: deflatex, compress-2, trailers.x" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("deflatex"),
+        TransferEncodings.Extension("compress-2"),
+        TransferEncodings.Extension("trailers.x"))
+      "Transfer-Encoding: CHUNKEDx, gzip, chunked" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("CHUNKEDx"), TransferEncodings.gzip, TransferEncodings.chunked)
+
+      val HttpHeader.ParsingResult.Ok(header: `Transfer-Encoding`, Nil) =
+        HttpHeader.parse("Transfer-Encoding", "chunkedx"): @unchecked
+      header.isChunked shouldEqual false
+    }
+
+    "Transfer-Encoding keeps the parameters of a known coding" in {
+      "Transfer-Encoding: gzip;x=1" =!=
+        `Transfer-Encoding`(TransferEncodings.Extension("gzip", Map("x" -> "1"))).renderedTo("gzip; x=1")
+      "Transfer-Encoding: deflate ; level=\"9\", chunked" =!= `Transfer-Encoding`(
+        TransferEncodings.Extension("deflate", Map("level" -> "9")), TransferEncodings.chunked)
+        .renderedTo("deflate; level=9, chunked")
+
+      // a coding with parameters is not the plain coding
+      val HttpHeader.ParsingResult.Ok(header: `Transfer-Encoding`, Nil) =
+        HttpHeader.parse("Transfer-Encoding", "chunked;x=1"): @unchecked
+      header shouldEqual `Transfer-Encoding`(TransferEncodings.Extension("chunked", Map("x" -> "1")))
+      header.isChunked shouldEqual false
+    }
+
     "Range" in {
       "Range: bytes=0-1" =!= Range(ByteRange(0, 1))
       "Range: bytes=0-" =!= Range(ByteRange.fromOffset(0))
@@ -1546,6 +1837,27 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Range: bYtEs=0-1" =!= Range(ByteRange(0, 1)).renderedTo("bytes=0-1")
       // RFC 9110 verified erratum 7306 clarifies OWS after '='.
       "Range: bytes= 0-1" =!= Range(ByteRange(0, 1)).renderedTo("bytes=0-1")
+    }
+
+    "Range and Content-Range numbers keep their value behind leading zeros" in {
+      val zeros = "0" * 19 // more digits than the 18-digit cap, but the same value
+      s"Range: bytes=-${zeros}5" =!= Range(ByteRange.suffix(5)).renderedTo("bytes=-5")
+      s"Range: bytes=${zeros}1-2" =!= Range(ByteRange(1, 2)).renderedTo("bytes=1-2")
+      s"Range: bytes=1-${zeros}2" =!= Range(ByteRange(1, 2)).renderedTo("bytes=1-2")
+      s"Range: bytes=${zeros}7-" =!= Range(ByteRange.fromOffset(7)).renderedTo("bytes=7-")
+      s"Range: bytes=${zeros}0-${zeros}0" =!= Range(ByteRange(0, 0)).renderedTo("bytes=0-0")
+      s"Content-Range: bytes ${zeros}42-${zeros}1233/${zeros}1234" =!=
+        `Content-Range`(ContentRange(42, 1233, 1234)).renderedTo("bytes 42-1233/1234")
+      s"Content-Range: bytes */${zeros}1234" =!=
+        `Content-Range`(ContentRange.Unsatisfiable(1234)).renderedTo("bytes */1234")
+
+      // 18 significant digits are still exact, more are still capped
+      s"Range: bytes=-${zeros}123456789012345678" =!=
+        Range(ByteRange.suffix(123456789012345678L)).renderedTo("bytes=-123456789012345678")
+      s"Range: bytes=-${zeros}1234567890123456789" =!=
+        Range(ByteRange.suffix(999999999999999999L)).renderedTo("bytes=-999999999999999999")
+      "Range: bytes=-1234567890123456789" =!=
+        Range(ByteRange.suffix(999999999999999999L)).renderedTo("bytes=-999999999999999999")
     }
 
     "Sec-WebSocket-Accept" in {
@@ -1817,6 +2129,18 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         ErrorInfo(
           "Illegal HTTP header 'X-Forwarded-For': Invalid input 'p', expected WSP, CRLF, ',' or addr (line 1, column 10)",
           "1.2.3.4, pekko.apache.org\n         ^")
+    }
+
+    "X-Forwarded-For matches the unknown placeholder case-insensitively" in {
+      "X-Forwarded-For: Unknown" =!= `X-Forwarded-For`(RemoteAddress.Unknown).renderedTo("unknown")
+      "X-Forwarded-For: UNKNOWN" =!= `X-Forwarded-For`(RemoteAddress.Unknown).renderedTo("unknown")
+      "X-Forwarded-For: 192.0.2.1, Unknown" =!= `X-Forwarded-For`(remoteAddress("192.0.2.1"), RemoteAddress.Unknown)
+        .renderedTo("192.0.2.1, unknown")
+      "X-Forwarded-For: UnKnOwN, 192.0.2.1, 2001:db8::1" =!= `X-Forwarded-For`(RemoteAddress.Unknown,
+        remoteAddress("192.0.2.1"), remoteAddress("2001:db8::1")).renderedTo("unknown, 192.0.2.1, 2001:db8:0:0:0:0:0:1")
+      // the placeholder still has to be a complete list member
+      `X-Forwarded-For`.parseFromValueString("unknownhost").isLeft shouldEqual true
+      `X-Forwarded-For`.parseFromValueString("192.0.2.1, Unknown-proxy").isLeft shouldEqual true
     }
 
     "X-Forwarded-Host" in {

@@ -19,10 +19,10 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, HttpEncoding, HttpEncodings }
-import pekko.stream.{ FlowShape, Materializer }
+import pekko.http.scaladsl.model.headers.{ HttpEncoding, HttpEncodings, `Content-Encoding` }
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.stage.GraphStage
+import pekko.stream.{ FlowShape, Materializer }
 import pekko.util.ByteString
 
 trait Decoder {
@@ -31,6 +31,11 @@ trait Decoder {
   /**
    * Decodes a message explicitly with this decoder. Built-in decoders remove only a matching
    * outermost content coding from a request or response. If it does not match, the message is unchanged.
+   * Decoding removes any explicit Content-Length header because it describes the encoded entity.
+   * Responses whose status code forbids an entity are returned unchanged, including their Content-Encoding headers.
+   * The decoded length is not known up front, and HTTP/1.0 does not support chunked entities. A decoded HTTP/1.0
+   * request with a known entity length therefore becomes an HTTP/1.1 request, and such a response becomes
+   * close-delimited.
    */
   def decodeMessage(message: HttpMessage): message.Self =
     Decoder.decodeLegacyMessage(this, message)
@@ -62,11 +67,35 @@ object Decoder {
       case _                                     => decoder.decodeMessage(request)
     }
 
+  // When the status forbids content there is nothing to decode. Preserve Content-Encoding because
+  // it can describe the cached representation in a 304 response (RFC 9110 §§8.4 and 15.4.5).
+  private val allowsDecoding: HttpMessage => Boolean = {
+    case response: HttpResponse => response.status.allowsEntity
+    case _                      => true
+  }
+
+  /**
+   * INTERNAL API: transforms the entity of a message, whose length is not known afterwards. HTTP/1.0 messages cannot
+   * have a chunked entity, so a response becomes close-delimited instead. There is no such entity for requests, which
+   * become HTTP/1.1 requests. The server renders its response for the protocol that was received, not for this one.
+   */
+  @InternalApi
+  private[scaladsl] def transformEntityDataBytes(
+      message: HttpMessage, flow: Flow[ByteString, ByteString, Any]): message.Self =
+    if (message.protocol == HttpProtocols.`HTTP/1.0` && message.entity.contentLengthOption.isDefined) {
+      val transformed = message match {
+        case request: HttpRequest   => request.withProtocol(HttpProtocols.`HTTP/1.1`).transformEntityDataBytes(flow)
+        case response: HttpResponse =>
+          response.mapEntity(e => HttpEntity.CloseDelimited(e.contentType, e.dataBytes.via(flow)))
+      }
+      transformed.asInstanceOf[message.Self]
+    } else message.transformEntityDataBytes(flow)
+
   private def decodeLegacyMessage(decoder: Decoder, message: HttpMessage): message.Self =
-    if (message.headers.exists(Encoder.isContentEncodingHeader))
-      message
-        .transformEntityDataBytes(decoder.decoderFlow)
-        .withHeaders(message.headers.filterNot(Encoder.isContentEncodingHeader))
+    if (message.headers.exists(Encoder.isContentEncodingHeader) && allowsDecoding(message))
+      transformEntityDataBytes(message, decoder.decoderFlow)
+        .withHeaders(message.headers.filterNot(h =>
+          Encoder.isContentEncodingHeader(h) || Encoder.isContentLengthHeader(h)))
     else message.self
 
   // RFC 9110 §8.4.1.3: the legacy name identifies the same coding as gzip.
@@ -84,7 +113,7 @@ object Decoder {
     val headers = message.headers
     // List-valued fields preserve their order across field lines (RFC 9110 sections 5.3 and 8.4).
     val index = headers.lastIndexWhere(Encoder.isContentEncodingHeader)
-    if (index < 0) message.self
+    if (index < 0 || !allowsDecoding(message)) message.self
     else {
       val encodings: Seq[HttpEncoding] = headers(index) match {
         case ce: `Content-Encoding` => ce.encodings
@@ -97,9 +126,8 @@ object Decoder {
         }) {
         val remaining = encodings.dropRight(1)
         val replacement = if (remaining.isEmpty) Nil else List(`Content-Encoding`(remaining))
-        message
-          .transformEntityDataBytes(decoder.decoderFlow)
-          .withHeaders(headers.patch(index, replacement, 1))
+        transformEntityDataBytes(message, decoder.decoderFlow)
+          .withHeaders(headers.patch(index, replacement, 1).filterNot(Encoder.isContentLengthHeader))
       } else message.self
     }
   }

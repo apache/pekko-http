@@ -282,6 +282,23 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
       contain(":path" -> "/health")
     }
 
+    "not render an informational response as the final response of a stream" in {
+      val rendering = new ResponseRendering(ServerSettings(ConfigFactory.load("reference.conf")), NoLogging,
+        dateHeaderRendering)
+      val trailer = Trailer(RawHeader("x-checksum", "abc") :: Nil)
+      Seq[StatusCode](StatusCodes.Continue, StatusCodes.Processing, StatusCodes.EarlyHints).foreach { status =>
+        val subStream = rendering(
+          HttpResponse(status, headers = List(RawHeader("link", "</style.css>; rel=preload")))
+            .addAttribute(Http2.streamId, 5).addAttribute(AttributeKeys.trailer, trailer))
+        subStream.streamId shouldBe 5
+        subStream.initialHeaders.endStream shouldBe true
+        subStream.trailingHeaders.isDefined shouldBe false
+        val pairs = subStream.initialHeaders.keyValuePairs
+        pairs.head shouldBe (":status" -> "500")
+        pairs.map(_._1) should not contain "link"
+      }
+    }
+
     "handle empty trailer" in {
       val config = ConfigFactory.load("reference.conf")
       Try {
@@ -465,6 +482,36 @@ class HttpMessageRenderingSpec extends AnyWordSpec with Matchers {
           pairs shouldEqual Seq("x-end-to-end" -> "kept")
         }
         val trailer = Trailer(Seq(RawHeader(name, "trailers"), marker))
+        val requestRendering = new RequestRendering(
+          ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
+          "https", Uri.Authority(Uri.Host("example.com")))
+        val responseRendering = new ResponseRendering(
+          ServerSettings(ConfigFactory.load("reference.conf")), NoLogging, dateHeaderRendering)
+        val request = requestRendering(HttpRequest(uri = "/ordinary").addAttribute(AttributeKeys.trailer, trailer))
+        val response = responseRendering(HttpResponse().addAttribute(Http2.streamId, 1)
+          .addAttribute(AttributeKeys.trailer, trailer))
+        request.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+        response.trailingHeaders.get.keyValuePairs shouldEqual Seq("x-end-to-end" -> "kept")
+      }
+    }
+
+    // RFC 9110 section 6.5.1: a sender must not generate trailer fields for message framing, routing or the content
+    // format
+    for (name <- List("content-length", "host", "trailer", "content-type", "content-encoding", "content-range")) {
+      s"keep $name out of streamed and attribute trailers" in {
+        val nameOfHeader = name
+        val custom = new CustomHeader {
+          override def name: String = nameOfHeader
+          override def value: String = "1"
+          override def renderInRequests: Boolean = true
+          override def renderInResponses: Boolean = true
+        }
+        for (header <- Seq(RawHeader(name, "1"), custom); isServer <- Seq(false, true)) {
+          val pairs = HttpMessageRendering.renderHeaders(Seq(header, marker), NoLogging, isServer,
+            shouldRenderAutoHeaders = false, isTrailer = true, dateHeaderRendering)
+          pairs shouldEqual Seq("x-end-to-end" -> "kept")
+        }
+        val trailer = Trailer(Seq(RawHeader(name, "1"), marker))
         val requestRendering = new RequestRendering(
           ClientConnectionSettings(ConfigFactory.load("reference.conf")), NoLogging,
           "https", Uri.Authority(Uri.Host("example.com")))

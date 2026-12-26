@@ -207,9 +207,13 @@ public class HttpServerExampleDocTest {
                 } else if (uri.path().equals("/ping")) {
                   return HttpResponse.create().withEntity("PONG!");
                 } else {
+                  // important to drain incoming HTTP Entity stream
+                  request.discardEntityBytes(system);
                   return NOT_FOUND;
                 }
               } else {
+                // important to drain incoming HTTP Entity stream
+                request.discardEntityBytes(system);
                 return NOT_FOUND;
               }
             }

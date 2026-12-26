@@ -40,6 +40,15 @@ class JavaApiSpec extends AnyFreeSpec with Matchers {
         Uri.create("/abc/")
           .addPathSegment("def") must be(Uri.create("/abc/def"))
       }
+      "addSegment with characters that need encoding" in {
+        for (base <- Seq("/abc", "/abc/", "http://example.com/abc", "http://example.com/abc/")) {
+          val prefix = base.stripSuffix("/")
+          Uri.create(base).addPathSegment("a/b").toString must be(s"$prefix/a%2Fb")
+          Uri.create(base).addPathSegment("100%").toString must be(s"$prefix/100%25")
+          Uri.create(base).addPathSegment("a%2Fb").toString must be(s"$prefix/a%252Fb")
+        }
+        Uri.create("http://example.com").addPathSegment("a/b").toString must be("http://example.com/a%2Fb")
+      }
       "scheme/host/port" in {
         Uri.create("/abc")
           .scheme("http")

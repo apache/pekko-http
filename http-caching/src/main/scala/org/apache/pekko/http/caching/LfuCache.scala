@@ -83,13 +83,15 @@ object LfuCache {
       !timeToLive.isFinite || !timeToIdle.isFinite || timeToLive >= timeToIdle,
       s"timeToLive($timeToLive) must be >= than timeToIdle($timeToIdle)")
 
+    // Nanoseconds, so that the sub-millisecond part of a duration is kept. In milliseconds a duration below one
+    // millisecond would become zero, which expires every entry at once.
     def ttl: Caffeine[K, V] => Caffeine[K, V] = { builder =>
-      if (timeToLive.isFinite) builder.expireAfterWrite(timeToLive.toMillis, TimeUnit.MILLISECONDS)
+      if (timeToLive.isFinite) builder.expireAfterWrite(timeToLive.toNanos, TimeUnit.NANOSECONDS)
       else builder
     }
 
     def tti: Caffeine[K, V] => Caffeine[K, V] = { builder =>
-      if (timeToIdle.isFinite) builder.expireAfterAccess(timeToIdle.toMillis, TimeUnit.MILLISECONDS)
+      if (timeToIdle.isFinite) builder.expireAfterAccess(timeToIdle.toNanos, TimeUnit.NANOSECONDS)
       else builder
     }
 

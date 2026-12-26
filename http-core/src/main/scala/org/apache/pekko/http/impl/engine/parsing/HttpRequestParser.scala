@@ -104,21 +104,43 @@ private[http] final class HttpRequestParser(
           uriBytes = null
           protocolParsed = false
           explicitHttp10Close = false
-          var cursor = parseMethod(input, offset)
-          cursor = parseRequestTarget(input, cursor)
-          cursor = parseProtocol(input, cursor)
-          protocolParsed = true
-          if (byteAt(input, cursor) == CR_BYTE && byteAt(input, cursor + 1) == LF_BYTE)
-            parseHeaderLines(input, cursor + 2)
-          else if (byteAt(input, cursor) == LF_BYTE)
-            if (settings.strictLineParsing) failMessageStart("Illegal line end in request line, CRLF is required")
-            else parseHeaderLines(input, cursor + 1)
-          else onBadProtocol(input.drop(cursor))
+          val requestLineStart = skipEmptyLine(input, offset)
+          if (requestLineStart == input.length) {
+            // Nothing but an empty line has been read. A connection that is closed now ends between two requests.
+            // The empty line is kept, so that it is still the only one that is skipped when the request line follows.
+            setCompletionHandling(CompletionOk)
+            continue(input, offset)(startNewMessage)
+          } else {
+            var cursor = parseMethod(input, requestLineStart)
+            cursor = parseRequestTarget(input, cursor)
+            cursor = parseProtocol(input, cursor)
+            protocolParsed = true
+            if (byteAt(input, cursor) == CR_BYTE && byteAt(input, cursor + 1) == LF_BYTE)
+              parseHeaderLines(input, cursor + 2)
+            else if (byteAt(input, cursor) == LF_BYTE)
+              if (settings.strictLineParsing) failMessageStart("Illegal line end in request line, CRLF is required")
+              else parseHeaderLines(input, cursor + 1)
+            else onBadProtocol(input.drop(cursor))
+          }
         } else
           // Without HTTP pipelining it's likely that buffer is exhausted after reading one message,
           // so we check above explicitly if we are done and stop work here without running into NotEnoughDataException
           // when continuing to parse.
           continue(startNewMessage)
+
+      /**
+       * RFC 9112 section 2.2: a server should ignore at least one empty line received prior to the request line, as
+       * some clients send an extra CRLF after the body of the request before it. Exactly one is ignored here. A bare
+       * LF is taken for the empty line only where it is accepted as a line end.
+       *
+       * @return the index after the empty line at `offset`, or `offset` if there is none
+       */
+      private def skipEmptyLine(input: ByteString, offset: Int): Int =
+        input(offset) match {
+          case CR_BYTE => if (byteAt(input, offset + 1) == LF_BYTE) offset + 2 else offset
+          case LF_BYTE => if (settings.strictLineParsing) offset else offset + 1
+          case _       => offset
+        }
 
       /**
        * The request target is the one part of the request line that can be long. While it is incomplete, all that the
@@ -214,6 +236,18 @@ private[http] final class HttpRequestParser(
         if (separator == CR_BYTE || separator == LF_BYTE) onBadProtocol(input.drop(uriEnd))
         try {
           uriBytes = input.slice(uriStart, uriEnd)
+          // RFC 9112 section 3: every form of the request-target has at least one character. The URI parser would
+          // read an empty target as an empty authority, which the server turns into the root path.
+          if (uriEnd == uriStart)
+            throw new ParsingException(
+              BadRequest,
+              ErrorInfo("Illegal request-target", "The request-target must not be empty"))
+          // RFC 9112 section 3.2.4: the asterisk-form is only used for a server-wide OPTIONS request. The URI parser
+          // would read the asterisk as the authority-form of another method.
+          if (uriEnd - uriStart == 1 && input(uriStart) == '*' && method != HttpMethods.OPTIONS)
+            throw new ParsingException(
+              BadRequest,
+              ErrorInfo("Illegal request-target", "The asterisk-form is only allowed for OPTIONS requests"))
           uriParser.reset(new ByteStringParserInput(uriBytes))
           uri = uriParser.parseHttpRequestTarget()
         } catch {

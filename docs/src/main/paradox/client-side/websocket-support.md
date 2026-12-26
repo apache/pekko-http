@@ -87,6 +87,10 @@ only offers from fields that are sent and parse as valid lists. The server can s
 offers or select none. If the client rejects the server's subprotocol choice, the error lists the recognized
 offers, not the raw request header values.
 
+The server selects a subprotocol with one `Sec-WebSocket-Protocol` response field that names one subprotocol. The
+client rejects an upgrade response that has more than one `Sec-WebSocket-Protocol` field, or one field that lists
+more than one subprotocol, even if all of them were offered.
+
 ## Opening handshake timeout
 
 Set `pekko.http.client.websocket.opening-timeout` to bound how long the client waits for a complete upgrade
@@ -268,6 +272,9 @@ Scala
 
 Java
 :  @@snip [WebSocketCoreExample.java](/docs/src/test/java/docs/http/javadsl/server/WebSocketCoreExample.java) { #websocket-client-ping-payload }
+
+The payload must be at most 125 bytes, which is the [payload limit of control frames](https://www.rfc-editor.org/rfc/rfc6455.html#section-5.5).
+If the function returns a longer payload, the frame is not sent and the WebSocket stream is failed with an `IllegalArgumentException`.
 
 ### Uni-directional Pong keep-alive
 

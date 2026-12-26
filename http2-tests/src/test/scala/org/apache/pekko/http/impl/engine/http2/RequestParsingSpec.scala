@@ -435,6 +435,62 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         }
       }
 
+      // RFC 9110 section 7.2: the authority of a request is in ':authority' or in a Host header
+
+      "take the authority from the Host header of a request without ':authority'" in {
+        def uriFor(host: String, scheme: String = "https"): Uri =
+          parseExpectOk(Vector(":method" -> "GET", ":scheme" -> scheme, ":path" -> "/x?q=1", "host" -> host)).uri
+
+        uriFor("example.com") shouldBe Uri("https://example.com/x?q=1")
+        uriFor("EXAMPLE.com:8443") shouldBe Uri("https://example.com:8443/x?q=1")
+        // an explicit default port is kept as it is for ':authority'
+        uriFor("example.com:443") shouldBe parseExpectOk(Vector(
+          ":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com:443", ":path" -> "/x?q=1")).uri
+        uriFor("example.com:443").authority shouldBe Uri.Authority(Uri.Host("example.com"), 443)
+        uriFor("example.com:8080", scheme = "http") shouldBe Uri("http://example.com:8080/x?q=1")
+        uriFor("[2001:db8::1]:8443") shouldBe Uri("https://[2001:db8::1]:8443/x?q=1")
+        // an empty port is the same as no port (RFC 3986 section 3.2.3)
+        uriFor("example.com:") shouldBe Uri("https://example.com/x?q=1")
+      }
+
+      "keep the Host header that supplied the authority in the request headers" in {
+        val request =
+          parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "/", "host" -> "example.com"))
+        request.uri.authority shouldBe Uri.Authority(Uri.Host("example.com"))
+        request.header[headers.Host] shouldBe Some(headers.Host("example.com"))
+      }
+
+      "accept repeated Host headers without ':authority' only if they name the same host and port" in {
+        val base = Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "/")
+        parseExpectOk(base ++ Vector("host" -> "example.com", "host" -> "EXAMPLE.COM:443")).uri shouldBe
+        Uri("https://example.com/")
+        parseExpectError(base ++ Vector("host" -> "example.com", "host" -> "other.example.com")).summary shouldBe
+        "Malformed request: 'host' headers do not name the same host and port"
+        // an empty first Host header does not let a later one through
+        parseExpectError(base ++ Vector("host" -> "", "host" -> "example.com")).summary shouldBe
+        "Malformed request: 'host' headers do not name the same host and port"
+      }
+
+      "reject a request without ':authority' whose Host header is not a host and port" in {
+        for (host <- Seq("user@example.com", "example.com/path", "exa mple.com"))
+          parseExpectError(Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "/", "host" -> host))
+            .summary shouldBe "Malformed request: 'host' header is not a valid host and port"
+      }
+
+      "dispatch a request that has neither ':authority' nor a Host header with an empty authority, as before" in {
+        for (extra <- Seq(Vector.empty, Vector("host" -> "")))
+          parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":path" -> "/x") ++ extra)
+            .uri.authority shouldBe Uri.Authority.Empty
+      }
+
+      "not use the Host header when ':authority' is present" in {
+        parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "example.com", ":path" -> "/",
+          "host" -> "example.com:443")).uri shouldBe Uri("https://example.com/")
+        // an empty ':authority' is present too: it is neither compared nor replaced
+        parseExpectOk(Vector(":method" -> "GET", ":scheme" -> "https", ":authority" -> "", ":path" -> "/",
+          "host" -> "example.com")).uri.authority shouldBe Uri.Authority.Empty
+      }
+
       // 8.1.2.2.  Connection-Specific Header Fields
 
       // ...any message containing connection-specific header fields MUST
@@ -448,6 +504,18 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           ":path" -> "/",
           "connection" -> "foo",
           "foo" -> "bar"))
+      }
+
+      "treat a request with Keep-Alive, Proxy-Connection or Upgrade as malformed" in {
+        for (field <- Seq("keep-alive" -> "timeout=5", "proxy-connection" -> "keep-alive", "upgrade" -> "websocket")) {
+          val info = parseExpectError(Vector(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":authority" -> "example.com",
+            ":path" -> "/",
+            field))
+          info.summary shouldBe s"header field '${field._1}' is connection-specific and must not be used with HTTP/2"
+        }
       }
 
       "not accept TE with other values than 'trailers'" in {
@@ -611,7 +679,12 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
             ("www.ietf.org", "www.ietf.org", None),
             ("[2001:db8::7]", "2001:db8::7", None),
             ("192.0.2.16:80", "192.0.2.16", Some(80)),
-            ("example.com:8042", "example.com", Some(8042)))
+            ("example.com:8042", "example.com", Some(8042)),
+            // RFC 3986 section 3.2.3: port = *DIGIT, an empty port is the same as no port
+            ("example.com:", "example.com", None),
+            ("[2001:db8::7]:", "2001:db8::7", None),
+            (":", "", None),
+            ("example.com:0008042", "example.com", Some(8042)))
           forAll(authorities) {
             case (authority, host, optPort) =>
               val request: HttpRequest = parseExpectOk(
@@ -627,7 +700,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
 
         "reject an invalid ':authority'" in {
 
-          val authorities = Seq("?", " ", "@", ":")
+          val authorities = Seq("?", " ", "@", "::", "example.com:80:", "example.com:100000")
           forAll(authorities) { authority =>
             val info = parseExpectError(
               keyValuePairs = Vector(
@@ -639,6 +712,18 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
             info.summary should
             (include("http2-authority-pseudo-header").or(
               include("header field value must not start or end with whitespace")))
+          }
+        }
+
+        "reject an ':authority' with a port above 65535" in {
+          forAll(Seq("65536", "99999")) { port =>
+            val info = parseExpectError(
+              keyValuePairs = Vector(
+                ":method" -> "POST",
+                ":scheme" -> "https",
+                ":authority" -> s"example.com:$port",
+                ":path" -> "/"))
+            info.summary shouldEqual s"Invalid port $port"
           }
         }
       }
@@ -877,6 +962,16 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
         request.attribute(AttributeKeys.asteriskRequestTarget) shouldBe Some("*")
       }
 
+      "handle server-wide OPTIONS with an asterisk and the authority in a Host header" in {
+        val request = parseExpectOk(Vector(
+            ":method" -> "OPTIONS",
+            ":scheme" -> "http",
+            ":path" -> "*",
+            "host" -> "example.com"), settings = asteriskOptionsSettings)
+        request.uri shouldBe Uri("http://example.com")
+        request.attribute(AttributeKeys.asteriskRequestTarget) shouldBe Some("*")
+      }
+
       "reject an asterisk ':path' for methods other than OPTIONS even when server-wide OPTIONS is enabled" in {
         forAll(Seq("GET", "HEAD", "POST", "DELETE")) { method =>
           val info = parseExpectError(Vector(
@@ -1018,7 +1113,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
 
         request.method should ===(HttpMethods.GET)
         request.uri.scheme should ===("https")
-        request.uri.authority.host should ===(Uri.Host(""))
+        request.uri.authority.host should ===(Uri.Host("example.org"))
         request.uri.path should ===(Uri.Path./("resource"))
         request.uri.authority.port should ===(0)
         request.uri.authority.userinfo should ===("")
@@ -1043,7 +1138,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
 
         request.method should ===(HttpMethods.POST)
         request.uri.scheme should ===("https")
-        request.uri.authority.host should ===(Uri.Host(""))
+        request.uri.authority.host should ===(Uri.Host("example.org"))
         request.uri.path should ===(Uri.Path./("resource"))
         request.uri.authority.port should ===(0)
         request.uri.authority.userinfo should ===("")
@@ -1167,8 +1262,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       info.summary should ===("Malformed request: 'host' header does not match the ':authority' pseudo-header")
     }
 
-    // RFC 9110 section 7.2 with the port of RFC 3986 section 3.2.3: an empty port is valid and means no port. The
-    // modeled `Host` parser does not accept it, so the header stays a raw one.
+    // RFC 9110 section 7.2 with the port of RFC 3986 section 3.2.3: an empty port is valid and means no port.
     "accept a 'host' header with an empty port that matches ':authority'" in {
       val named: HttpRequest = parseExpectOk(
         keyValuePairs = Vector(
@@ -1181,7 +1275,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           "accept" -> "*/*"))
       named.uri.authority should ===(Uri.Authority(Uri.Host("example.org")))
       named.headers.map(_.lowercaseName) should ===(Seq("user-agent", "host", "accept"))
-      named.headers should contain(RawHeader("host", "example.org:"))
+      named.headers should contain(Host("example.org"))
 
       val defaultPort: HttpRequest = parseExpectOk(
         keyValuePairs = Vector(
@@ -1191,7 +1285,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           ":path" -> "/",
           "host" -> "Example.ORG:"))
       defaultPort.uri.authority should ===(Uri.Authority(Uri.Host("example.org"), 80))
-      defaultPort.headers should contain(RawHeader("host", "Example.ORG:"))
+      defaultPort.headers should contain(Host("example.org"))
 
       val ipv6: HttpRequest = parseExpectOk(
         keyValuePairs = Vector(
@@ -1201,7 +1295,7 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           ":path" -> "/",
           "host" -> "[0:0:0:0:0:0:0:1]:"))
       ipv6.uri.authority should ===(Uri.Authority(Uri.Host("[::1]")))
-      ipv6.headers should contain(RawHeader("host", "[0:0:0:0:0:0:0:1]:"))
+      ipv6.headers should contain(Host(Uri.Host("[0:0:0:0:0:0:0:1]")))
     }
 
     "reject a 'host' header with an empty port that does not match ':authority', or with a malformed port" in {
@@ -1329,6 +1423,16 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
           ":path" -> "/"), settings = ServerSettings(system).withRemoteAddressAttribute(true),
         attributes = HttpAttributes.remoteAddress(new InetSocketAddress(theAddress, 8080)))
       request.attributes(AttributeKeys.remoteAddress) should equal(RemoteAddress(theAddress, Some(8080)))
+    }
+
+    "not apply the HTTP/1 check for an empty header name to a field whose name starts with a colon" in {
+      // `parseHeaderPair` puts the field into the form of a header line for the HTTP/1 header parser, which rejects a
+      // line that starts with a colon. The client hands the fields of a trailer section over without filtering, so a
+      // pseudo-header field in it, such as `:grpc-status`, gets here: it still is parsed as it was before that check.
+      val headerParser = HttpHeaderParser(ServerSettings(system).parserSettings, log)
+      RequestParsing.parseHeaderPair(headerParser, ":grpc-status", "0") shouldBe RawHeader("", "grpc-status: 0")
+      // the second time the header parser finds the line start in its cache
+      RequestParsing.parseHeaderPair(headerParser, ":grpc-status", "1") shouldBe RawHeader("", "grpc-status: 1")
     }
   }
 }

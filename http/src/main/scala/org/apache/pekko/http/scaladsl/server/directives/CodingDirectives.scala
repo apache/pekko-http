@@ -82,7 +82,8 @@ trait CodingDirectives {
    * Decodes the incoming request using the given decoder. The built-in gzip decoder also accepts
    * a single modeled `x-gzip` coding.
    * Rejects an unsupported coding with an `UnsupportedRequestEncodingRejection`.
-   * Built-in decoders also reject a non-empty request with multiple modeled content codings.
+   * Built-in decoders also reject a non-empty request with multiple content codings, whether its
+   * `Content-Encoding` headers are modeled or raw.
    *
    * @group coding
    */
@@ -93,8 +94,9 @@ trait CodingDirectives {
         extractSettings.flatMap { settings =>
           val effectiveDecoder = decoder.withMaxBytesPerChunk(settings.decodeMaxBytesPerChunk)
           mapRequest { msg =>
-            Decoder.decodeMatchedRequest(effectiveDecoder, msg)
-              .transformEntityDataBytes(Flow[ByteString].mapError {
+            val decoded = Decoder.decodeMatchedRequest(effectiveDecoder, msg)
+            Decoder.transformEntityDataBytes(decoded,
+              Flow[ByteString].mapError {
                 case NonFatal(e) =>
                   IllegalRequestException(
                     StatusCodes.BadRequest,
@@ -111,13 +113,13 @@ trait CodingDirectives {
         }
       case _ if Decoder.isBuiltIn(decoder) =>
         val encoding = decoder.encoding
-        val singleModeledContentCoding: Directive0 = extractRequest.flatMap { request =>
+        val singleContentCoding: Directive0 = extractRequest.flatMap { request =>
           // Built-in request decoding removes the metadata after one transform. Reject a stack before it can be
           // decoded only in part. Explicit decoder calls can handle one layer at a time.
-          if (hasMultipleModeledContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
+          if (hasMultipleContentCodings(request.headers)) reject(UnsupportedRequestEncodingRejection(encoding))
           else pass
         }
-        val exact = requestEncodedWith(encoding) & singleModeledContentCoding
+        val exact = requestEncodedWith(encoding) & singleContentCoding
         if (encoding == HttpEncodings.gzip)
           exact | extractRequest.flatMap { request =>
             if (Decoder.hasSingleModeledGzipAlias(request)) pass else reject
@@ -189,13 +191,19 @@ object CodingDirectives extends CodingDirectives {
   import BasicDirectives._
   import RouteDirectives._
 
-  private def hasMultipleModeledContentCodings(headers: Seq[HttpHeader]): Boolean = {
+  // A raw Content-Encoding header counts like a modeled one, as it does for `HttpMessage.encoding`.
+  // A raw value without list members names no coding. Any other raw value that cannot be parsed counts as one.
+  private def hasMultipleContentCodings(headers: Seq[HttpHeader]): Boolean = {
     val iterator = headers.iterator
     var codings = 0
     while (codings < 2 && iterator.hasNext)
       iterator.next() match {
-        case header: `Content-Encoding` => codings += header.encodings.size
-        case _                          =>
+        case header: `Content-Encoding`                            => codings += header.encodings.size
+        case header if header.is(`Content-Encoding`.lowercaseName) =>
+          val value = header.value
+          if (!value.forall(c => c == ',' || c == ' ' || c == '\t'))
+            codings += `Content-Encoding`.parseFromValueString(value).fold(_ => 1, _.encodings.size)
+        case _ =>
       }
     codings > 1
   }

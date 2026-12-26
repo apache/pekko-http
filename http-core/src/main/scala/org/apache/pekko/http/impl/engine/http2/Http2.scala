@@ -21,7 +21,7 @@ import scala.util.control.NonFatal
 import scala.util.{ Failure, Success }
 
 import org.apache.pekko
-import pekko.Done
+import pekko.{ Done, NotUsed }
 import pekko.actor.{
   ActorSystem,
   ClassicActorSystemProvider,
@@ -51,7 +51,7 @@ import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
-import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
 import pekko.stream.{ IgnoreComplete, Materializer }
 import pekko.util.ByteString
 
@@ -104,15 +104,16 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       else if (connectionContext.isSecure) settings.defaultHttpsPort
       else settings.defaultHttpPort
 
-    val handlerWithErrorHandling = withErrorHandling(log, handler)
+    // Shared by connections that start as HTTP/2 and by those that upgrade to it from HTTP/1.1
+    val http2Handler: Flow[HttpRequest, HttpResponse, NotUsed] =
+      Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(
+        withErrorHandling(log, handler))(fm.executionContext)
 
     val http1: HttpImplementation =
-      Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handler, handlerWithErrorHandling,
-        settings, log))
+      Flow[HttpRequest].mapAsync(settings.pipeliningLimit)(handleUpgradeRequests(handler, http2Handler, settings, log))
         .joinMat(GracefulTerminatorStage(system, settings).atop(http.serverLayer(settings, log = log)))(Keep.right)
     val http2: HttpImplementation =
-      Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(handlerWithErrorHandling)(
-        system.dispatcher)
+      http2Handler
         .joinMat(Http2Blueprint.serverStackTls(settings, log, telemetry, Http().dateHeaderRendering))(Keep.right)
 
     val masterTerminator = new MasterServerTerminator(log)
@@ -184,7 +185,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
   private def handleUpgradeRequests(
       handler: HttpRequest => Future[HttpResponse],
-      handlerWithErrorHandling: HttpRequest => Future[HttpResponse],
+      http2Handler: Flow[HttpRequest, HttpResponse, NotUsed],
       settings: ServerSettings,
       log: LoggingAdapter): HttpRequest => Future[HttpResponse] = { req =>
     req.header[Upgrade] match {
@@ -197,13 +198,28 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         log.debug("Ignoring h2c upgrade of a request with a body, continuing with HTTP/1.1")
         handler(req)
 
+      // RFC 7540, section 3.2.1 and RFC 9110, section 7.8: the sender of `Upgrade` and `HTTP2-Settings` has to list
+      // both as connection options, so that an intermediary does not forward them. Without the options the fields may
+      // not come from the peer of this connection, which then does not expect HTTP/2 on it: such a request is not
+      // upgraded and is handled as a regular HTTP/1.1 request instead.
+      case Some(upgrade)
+          if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) && !hasUpgradeConnectionOptions(req) =>
+        log.debug("Ignoring h2c upgrade of a request without the connection options 'upgrade' and " +
+          "'http2-settings', continuing with HTTP/1.1")
+        handler(req)
+
       case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) =>
         log.debug("Got h2c upgrade request from HTTP/1.1 to HTTP2")
 
         // https://http2.github.io/http2-spec/#Http2SettingsHeader 3.2.1 HTTP2-Settings Header Field
         val upgradeSettings = req.headers.collect {
           case raw: RawHeader if raw.lowercaseName == Http2SettingsHeader.name =>
-            Http2SettingsHeader.parse(raw.value, log)
+            // A value that is not valid for a setting fails here, like a field that cannot be parsed. After the 101 it
+            // could only be reported as a connection error, as for a SETTINGS frame, and the request would be lost.
+            Http2SettingsHeader.parse(raw.value, log).map { settings =>
+              Http2Compliance.validateUpgradeSettings(settings)
+              settings
+            }
         }
 
         upgradeSettings match {
@@ -217,8 +233,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
               Flow[HttpRequest]
                 .watchTermination(Keep.right)
                 .prepend(injectedRequest)
-                .via(Http2Blueprint.handleWithStreamIdHeader(settings.http2Settings.maxConcurrentStreams)(
-                  handlerWithErrorHandling)(system.dispatcher))
+                .via(http2Handler)
                 // the settings from the header are injected into the blueprint as initial demuxer settings
                 .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry,
                   Http().dateHeaderRendering))(Keep.left))
@@ -231,7 +246,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                   UpgradeHeader,
                   UpgradeToOtherProtocolResponseHeader(serverLayer))))
           case Seq(Failure(e)) =>
-            log.warning("Failed to parse http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
+            log.warning("Invalid http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
             handler(req)
           // A server MUST NOT upgrade the connection to HTTP/2 if this header field
           // is not present or if more than one is present
@@ -244,6 +259,20 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
         handler(req)
     }
   }
+
+  /** Whether the `Connection` fields of the request, taken together, list both `upgrade` and `http2-settings`. */
+  private def hasUpgradeConnectionOptions(req: HttpRequest): Boolean = {
+    var upgrade = false
+    var http2Settings = false
+    req.headers.foreach {
+      case connection: Connection =>
+        upgrade ||= connection.hasUpgrade
+        http2Settings ||= connection.tokens.exists(_.equalsIgnoreCase(Http2SettingsHeader.name))
+      case _ =>
+    }
+    upgrade && http2Settings
+  }
+
   val ConnectionUpgradeHeader = Connection(List("upgrade"))
   val UpgradeHeader = Upgrade(List(UpgradeProtocol("h2c")))
 
@@ -277,7 +306,51 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
 
   def outgoingConnection(host: String, port: Int, connectionContext: HttpsConnectionContext,
       clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
-      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
+      : Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    joinClientStack(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
+        connectionAuthority(host, port, "https")),
+      clientTls(host, port, connectionContext),
+      host, port, clientConnectionSettings)
+
+  private[http2] def outgoingConnectionWithResult(host: String, port: Int, connectionContext: HttpsConnectionContext,
+      clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
+      : Flow[HttpRequest, Http2Blueprint.ClientResult, Future[OutgoingConnection]] = {
+    checkClientResultTelemetry()
+    joinClientStack(
+      Http2Blueprint.clientResultStack(
+        clientConnectionSettings, log, "https", connectionAuthority(host, port, "https")),
+      clientTls(host, port, connectionContext),
+      host, port, clientConnectionSettings)
+  }
+
+  def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] =
+    joinClientStack(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
+        connectionAuthority(host, port, "http")),
+      TLSPlacebo(),
+      host, port, clientConnectionSettings)
+
+  private[http2] def outgoingConnectionPriorKnowledgeWithResult(host: String, port: Int,
+      clientConnectionSettings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, Http2Blueprint.ClientResult, Future[OutgoingConnection]] = {
+    checkClientResultTelemetry()
+    joinClientStack(
+      Http2Blueprint.clientResultStack(
+        clientConnectionSettings, log, "http", connectionAuthority(host, port, "http")),
+      TLSPlacebo(),
+      host, port, clientConnectionSettings)
+  }
+
+  private def checkClientResultTelemetry(): Unit = {
+    // The existing SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
+    if (telemetry ne NoOpTelemetry)
+      throw new UnsupportedOperationException("HTTP/2 client results do not support custom telemetry")
+  }
+
+  private def clientTls(host: String, port: Int, connectionContext: HttpsConnectionContext)
+      : BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed] = {
     // TODO find an alternative way to do this
     def createEngine(): SSLEngine = {
       val engine = connectionContext.engineCreator(Some((host, port)))
@@ -286,32 +359,19 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       engine
     }
 
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
-      connectionAuthority(host, port, "https")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
-      Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLS(createEngine _, closing = TLSClosing.eagerClose))
-
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+    TLS(createEngine _, closing = TLSClosing.eagerClose)
   }
 
-  def outgoingConnectionPriorKnowledge(host: String, port: Int, clientConnectionSettings: ClientConnectionSettings,
-      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
-    val stack = Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
-      connectionAuthority(host, port, "http")).addAttributes(
-      prepareClientAttributes(host, port)).atop(
+  private def joinClientStack[Out](
+      clientStack: BidiFlow[HttpRequest, ByteString, ByteString, Out, NotUsed],
+      tls: BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed],
+      host: String, port: Int, settings: ClientConnectionSettings)
+      : Flow[HttpRequest, Out, Future[OutgoingConnection]] = {
+    val stack = clientStack.addAttributes(prepareClientAttributes(host, port)).atop(
       Http2Blueprint.unwrapTls).atop(
-      LogByteStringTools.logTLSBidiBySetting("client-plain-text",
-        clientConnectionSettings.logUnencryptedNetworkBytes)).atop(
-      TLSPlacebo())
-
-    stack.joinMat(clientConnectionSettings.transport.connectTo(host, port, clientConnectionSettings)(
-      system.classicSystem))(Keep.right)
-      .addAttributes(Http.cancellationStrategyAttributeForDelay(clientConnectionSettings.streamCancellationDelay))
+      LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes)).atop(tls)
+    stack.joinMat(settings.transport.connectTo(host, port, settings)(system.classicSystem))(Keep.right)
+      .addAttributes(Http.cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
   }
 
   // the port is left out when it is the scheme's default, as a `Host` header for the same target would leave it out

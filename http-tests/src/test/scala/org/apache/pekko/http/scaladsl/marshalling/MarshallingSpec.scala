@@ -322,6 +322,21 @@ class MarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll w
         }
       }
 
+      "no parts" in {
+        val expected = marshal(Multipart.FormData.Strict(Nil))
+        expected shouldEqual HttpEntity(
+          `multipart/form-data`.withBoundary(randomBoundaryValue).toContentType,
+          ByteString(s"\r\n--$randomBoundaryValue--"))
+
+        withClue("empty source: ") {
+          marshal(Multipart.FormData(Source.empty[Multipart.FormData.BodyPart])) shouldEqual expected
+        }
+        withClue("source that completes only after demand: ") {
+          val part = Multipart.FormData.BodyPart.Strict("name", HttpEntity("value"))
+          marshal(Multipart.FormData(Source(List(part, part)).filter(_ => false))) shouldEqual expected
+        }
+      }
+
       "two fields having a custom `Content-Disposition`" in {
         marshal(Multipart.FormData(Source(List(
           Multipart.FormData.BodyPart("attachment[0]",

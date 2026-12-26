@@ -31,7 +31,7 @@ private[parser] trait LinkHeader { this: Parser with CommonRules with CommonActi
   }
 
   def `link-value` = rule {
-    ws('<') ~ UriReference('>') ~ ws('>') ~ oneOrMore(ws(';') ~ `link-param`) ~> (sanitize(_)) ~> (LinkValue(_, _))
+    ws('<') ~ UriReference('>') ~ ws('>') ~ zeroOrMore(ws(';') ~ `link-param`) ~> (sanitize(_)) ~> (LinkValue(_, _))
   }
 
   // The title* model keeps the encoded ext-value (https://www.rfc-editor.org/rfc/rfc8187.html#section-3.2.1).

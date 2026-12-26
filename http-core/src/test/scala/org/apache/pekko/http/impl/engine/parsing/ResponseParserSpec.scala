@@ -69,6 +69,15 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         }
       }
 
+      "a response with a Host header that cannot be parsed" in new Test {
+        // Host has no meaning in a response, so the check of the request parser does not apply
+        val input = s"HTTP/1.1 200 OK${newLine}Host: api.exa mple.com${newLine}Content-Length: 0${newLine}${newLine}"
+        collectBlocking(rawParse(GET, input)) match {
+          case Seq(Right(response)) => response.headers shouldBe List(RawHeader("host", "api.exa mple.com"))
+          case other                => fail(s"Expected one parsed response, got $other")
+        }
+      }
+
       "status reason: normalize standard status reasons containing non-line-ending controls" in new Test {
         val controls = (0 to 31).filterNot(Set(9, 10, 13)) :+ 127
         controls.foreach { code =>
@@ -306,6 +315,16 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           java.nio.charset.StandardCharsets.ISO_8859_1)
         s"HTTP/1.1 200 OK${newLine}föo: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(
           HttpResponse(headers = List(RawHeader(name, "bar"))))
+        closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      "a response with an empty header name, when illegal header names are ignored" in new Test {
+        override def parserSettings: ParserSettings =
+          super.parserSettings.withIllegalResponseHeaderNameProcessingMode(
+            ParserSettings.IllegalResponseHeaderNameProcessingMode.Ignore)
+
+        s"HTTP/1.1 200 OK${newLine}: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(
+          HttpResponse(headers = List(RawHeader("", "bar"))))
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
@@ -674,6 +693,12 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       "an illegal status code" in new Test {
         Seq("HTTP/1", ".1 2000 Something") should generalMultiParseTo(Left(MessageStartError(
           400: StatusCode, ErrorInfo("Illegal response status code"))))
+      }
+
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-5
+      "a header with an empty name" in new Test {
+        s"HTTP/1.1 200 OK${newLine}: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseToError(
+          MessageStartError(BadRequest, ErrorInfo("Illegal empty header name")))
       }
 
       "a too-long response status reason" in new Test {

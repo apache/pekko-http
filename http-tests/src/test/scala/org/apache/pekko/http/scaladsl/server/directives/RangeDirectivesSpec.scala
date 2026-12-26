@@ -207,6 +207,58 @@ class RangeDirectivesSpec extends RoutingSpec with Inspectors with Inside {
       }
     }
 
+    "ignore a Range field that is repeated" in {
+      val route = wrs { complete("0123456789") }
+      def checkFullResponse(fields: HttpHeader*) =
+        Get().withHeaders(fields.toList) ~> route ~> check {
+          status shouldEqual OK
+          headers should contain(`Accept-Ranges`(RangeUnits.Bytes))
+          headers.exists(_.is("content-range")) shouldBe false
+          responseAs[String] shouldEqual "0123456789"
+        }
+
+      // Control: one field line is applied.
+      Get().withHeaders(Range(ByteRange(0, 4))) ~> route ~> check {
+        status shouldEqual PartialContent
+        responseAs[String] shouldEqual "01234"
+      }
+
+      checkFullResponse(Range(ByteRange(0, 4)), Range(ByteRange(5, 9)))
+      checkFullResponse(Range(ByteRange(0, 4)), Range(ByteRange(0, 4)))
+      // The combined field names a range unit that is not understood.
+      checkFullResponse(Range(ByteRange(0, 4)), RawHeader("Range", "items=5-9"))
+      checkFullResponse(RawHeader("Range", "items=5-9"), Range(ByteRange(0, 4)))
+      // Each line alone would be rejected.
+      checkFullResponse(Range(ByteRange(100, 200)), Range(ByteRange(300, 400)))
+      checkFullResponse(Range((0 to 20).map(i => ByteRange(i, i))), Range(ByteRange(0, 4)))
+    }
+
+    "ignore repeated Range field lines over HTTP/1.1 like the combined single line" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val seenRanges = new AtomicReference[List[HttpHeader]](Nil)
+      val route = extractRequest { request =>
+        seenRanges.set(request.headers.filter(_.is("range")).toList)
+        withRangeSupport { complete("0123456789") }
+      }
+
+      Get().withHeaders(RawHeader("Range", "bytes=0-4"), RawHeader("Range", "bytes=5-9")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        // Both lines are valid on their own, so the parser models both.
+        seenRanges.get() shouldBe List(Range(ByteRange(0, 4)), Range(ByteRange(5, 9)))
+        status shouldEqual OK
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "0123456789"
+      }
+
+      Get().withHeaders(RawHeader("Range", "bytes=0-4, bytes=5-9")) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        seenRanges.get().map(_.value) shouldBe List("bytes=0-4, bytes=5-9")
+        status shouldEqual OK
+        headers.exists(_.is("content-range")) shouldBe false
+        responseAs[String] shouldEqual "0123456789"
+      }
+    }
+
     "ignore Range on POST while serving the same byte range on GET over HTTP/1.1" in {
       implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
       val requested = RawHeader("Range", "bytes=1-3")

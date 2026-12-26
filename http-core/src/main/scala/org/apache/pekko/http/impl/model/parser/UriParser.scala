@@ -49,8 +49,8 @@ private[http] final class UriParser(
 
   def parseAbsoluteUri(): Uri =
     rule(`absolute-URI` ~ EOI).run() match {
-      case Right(_) => createUnsafe(_scheme, Authority(_host, _port, _userinfo), collapseDotSegments(_path),
-          _rawQueryString, _fragment)
+      case Right(_) => createUnsafe(_scheme, Authority(_host, normalizePort(_port, _scheme), _userinfo),
+          collapseDotSegments(_path), _rawQueryString, _fragment)
       case Left(error) => fail(error, "absolute URI")
     }
 
@@ -62,7 +62,9 @@ private[http] final class UriParser(
 
   def parseAndResolveUriReference(base: Uri): Uri =
     rule(`URI-reference` ~ EOI).run() match {
-      case Right(_)    => resolveUnsafe(_scheme, _userinfo, _host, _port, _path, _rawQueryString, _fragment, base)
+      case Right(_) =>
+        // the same port rule as for `Uri(reference).resolvedAgainst(base)`
+        resolveUnsafe(_scheme, _userinfo, _host, normalizePort(_port, _scheme), _path, _rawQueryString, _fragment, base)
       case Left(error) => fail(error, "URI reference")
     }
 
@@ -112,9 +114,16 @@ private[http] final class UriParser(
 
   def parseAuthority(): Authority =
     rule(authority ~ EOI).run() match {
-      case Right(_)    => Authority(_host, _port, _userinfo)
+      case Right(_)    => Authority(_host, validPort(), _userinfo)
       case Left(error) => fail(error, "authority")
     }
+
+  /**
+   * The parsed port for results that keep the port as it was written: an authority on its own has no scheme whose
+   * default port could be removed, and a request target is modeled as it was received. The `port` rule accepts up
+   * to five digits, so the value still has to be checked against the 16-bit range, as `createUriReference` does.
+   */
+  private def validPort(): Int = normalizePort(_port, "")
 
   def fail(error: ParseError, target: String): Nothing = {
     val formatter = new ErrorFormatter(showLine = false)
@@ -230,12 +239,16 @@ private[http] final class UriParser(
   /** A relaxed host rule to use in `parseHost` that also recognizes IPv6 address without the brackets. */
   def relaxedHost = rule { `IP-literal` | ipv6Host | ipv4Host | `reg-name` }
 
+  // RFC 3986 section 3.2.3: port = *DIGIT. An empty port is the same as no port, and leading zeros do not change
+  // the value. After the leading zeros at most five digits are read, as before, so the value is 99999 at most. This
+  // rule does not check that it is a 16-bit port number; that is up to the code that uses the parsed value.
   def port = rule {
-    DIGIT ~ run(setPort(lastChar - '0')) ~ optional(
-      DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
+    run(setPort(0)) ~ zeroOrMore('0') ~ optional(
+      DIGIT ~ run(setPort(lastChar - '0')) ~ optional(
         DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
           DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
-            DIGIT ~ run(setPort(10 * _port + lastChar - '0'))))))
+            DIGIT ~ run(setPort(10 * _port + lastChar - '0')) ~ optional(
+              DIGIT ~ run(setPort(10 * _port + lastChar - '0')))))))
   }
 
   def `IP-literal` = rule { '[' ~ ipv6Host ~ ']' } // IPvFuture not currently recognized
@@ -334,7 +347,7 @@ private[http] final class UriParser(
     rule(`request-target` ~ EOI).run() match {
       case Right(_) =>
         val path = if (_scheme.isEmpty) _path else collapseDotSegments(_path)
-        createUnsafe(_scheme, Authority(_host, _port, _userinfo), path, _rawQueryString, _fragment)
+        createUnsafe(_scheme, Authority(_host, validPort(), _userinfo), path, _rawQueryString, _fragment)
       case Left(error) => fail(error, "request-target")
     }
 
@@ -346,7 +359,7 @@ private[http] final class UriParser(
 
   def parseHttp2AuthorityPseudoHeader(): Uri.Authority =
     rule(`http2-authority-pseudo-header` ~ EOI).run() match {
-      case Right(_)    => Authority(_host, _port)
+      case Right(_)    => Authority(_host, validPort())
       case Left(error) => fail(error, "http2-authority-pseudo-header")
     }
 

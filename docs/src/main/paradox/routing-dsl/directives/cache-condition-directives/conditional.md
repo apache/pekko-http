@@ -37,6 +37,10 @@ usual default validator headers. See [RFC 9110, Section 13.2.1](https://www.rfc-
 Evaluation order is based on [RFC 9110, Section 13.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2).
 If no `eTag` is supplied, the directive skips its `If-Match` check. If no `lastModified` is supplied,
 it skips its `If-Unmodified-Since` and `If-Modified-Since` checks.
+`If-Match: *` matches any current representation, which a supplied `lastModified` shows to exist, so the
+directive then does not evaluate `If-Unmodified-Since`
+([RFC 9110, Section 13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4)). A concrete `If-Match`
+tag list cannot be evaluated without an `eTag`; `If-Unmodified-Since` is still checked in that case.
 Without an `eTag`, a concrete `If-None-Match` tag list cannot match, but for GET and HEAD it still takes
 precedence over `If-Modified-Since`. When `If-None-Match: *` is evaluated, a supplied `lastModified`
 indicates a current representation, so the directive returns `304 Not Modified` for GET and HEAD or
@@ -113,3 +117,10 @@ after any content negotiation, not the request URI alone. See
 
 The directive does not reparse raw conditional headers. For methods whose preconditions are evaluated,
 standalone wildcard and unavailable-validator handling are unchanged.
+
+### Repeated date fields
+
+`If-Modified-Since` and `If-Unmodified-Since` carry a single date. When a request has more than one field line
+of one of them, the lines form a list, and the directive ignores that field, as it ignores a single line with a
+list of dates. See RFC 9110, Sections [13.1.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.3)
+and [13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4).

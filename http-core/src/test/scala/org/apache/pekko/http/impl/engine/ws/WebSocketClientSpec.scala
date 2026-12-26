@@ -1845,6 +1845,52 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
           expectInvalidUpgradeResponseCause(
             "WebSocket server at ws://example.org/ws returned response that indicated that the given subprotocol was not supported. (client supported: v2, server supported: Some(v3))")
         }
+        // RFC 6455 section 4.2.2: the server selects a single subprotocol, in at most one response field
+        // (section 11.3.4); section 4.1: a response that does not conform fails the connection.
+        Seq(
+          "if two offered protocols were selected in one field" ->
+          (Seq("v2, v3"),
+            "response that selected more than one subprotocol: v2, v3."),
+          "if an offered and an unknown protocol were selected in one field" ->
+          (Seq("v2, v4"),
+            "response that selected more than one subprotocol: v2, v4."),
+          "if the offered protocols were selected in two fields" ->
+          (Seq("v2", "v3"),
+            "response with more than one `Sec-WebSocket-Protocol` header."),
+          "if the same protocol was selected in two fields" ->
+          (Seq("v2", "v2"),
+            "response with more than one `Sec-WebSocket-Protocol` header."),
+          "if an offered protocol was selected next to a field without a valid selection" ->
+          (Seq("v2", "v 3"),
+            "response with more than one `Sec-WebSocket-Protocol` header.")).foreach {
+          case (label, (selections, problem)) =>
+            label in new TestSetup with ClientProbes {
+              override protected def requestedSubProtocol: Option[String] = Some("v2, v3")
+
+              expectWireData(
+                """GET /ws HTTP/1.1
+                  |Upgrade: websocket
+                  |Connection: upgrade
+                  |Sec-WebSocket-Key: YLQguzhR2dR6y5M9vnA5mw==
+                  |Sec-WebSocket-Version: 13
+                  |Sec-WebSocket-Protocol: v2, v3
+                  |Host: example.org
+                  |User-Agent: pekko-http/test
+                  |
+                  |""")
+              sendWireData(ByteString(
+                "HTTP/1.1 101 Switching Protocols\r\n" +
+                "Upgrade: websocket\r\n" +
+                "Sec-WebSocket-Accept: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=\r\n" +
+                selections.map(selection => s"Sec-WebSocket-Protocol: $selection\r\n").mkString +
+                "Server: pekko-http/test\r\n" +
+                "Connection: upgrade\r\n" +
+                "\r\n"))
+
+              expectNetworkAbort()
+              expectInvalidUpgradeResponseCause(s"WebSocket server at ws://example.org/ws returned $problem")
+            }
+        }
       }
     }
   }

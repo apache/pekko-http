@@ -34,9 +34,9 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
       an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", id = Some("id\rid"))
     }
 
-    "throw an IllegalArgumentException if retry is not a positive number" in {
+    "throw an IllegalArgumentException if retry is negative" in {
       forAll("retry") { (n: Int) =>
-        whenever(n <= 0) {
+        whenever(n < 0) {
           an[IllegalArgumentException] should be thrownBy ServerSentEvent("data", n)
         }
       }
@@ -69,6 +69,10 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
     "return a data line and an id line" in {
       val event = ServerSentEvent("data", id = Some("id"))
       event.encode shouldBe ByteString.fromString("data:data\nid:id\n\n")
+    }
+
+    "return a retry line for a retry of zero" in {
+      ServerSentEvent("data", 0).encode shouldBe ByteString.fromString("data:data\nretry:0\n\n")
     }
 
     "return a data line and a retry line" in {

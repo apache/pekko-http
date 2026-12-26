@@ -217,9 +217,9 @@ private[http] object Http2FrameProbe extends Matchers {
         //   as a connection error (Section 5.4.1) of type PROTOCOL_ERROR.
         val payload = expectFramePayload(FrameType.GOAWAY, ByteFlag.Zero, streamId = 0)
         val reader = new ByteReader(payload)
-        val incomingLastStreamId = reader.readIntBE()
-        if (lastStreamId > 0) incomingLastStreamId should ===(lastStreamId)
-        (lastStreamId, ErrorCode.byId(reader.readIntBE()))
+        val incomingLastStreamId = reader.readIntBE() & 0x7FFFFFFF
+        if (lastStreamId >= 0) incomingLastStreamId should ===(lastStreamId)
+        (incomingLastStreamId, ErrorCode.byId(reader.readIntBE()))
       }
 
       @tailrec final def expectGOAWAYSkippingOtherFrames(): ErrorCode = {

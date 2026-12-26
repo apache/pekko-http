@@ -108,6 +108,33 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
         }
       }
     }
+    "DATA and PRIORITY frames on stream 0" should {
+      import Http2Protocol.{ Flags, FrameType }
+
+      // RFC 9113, sections 6.1 and 6.3: both frames must be associated with a stream, a stream identifier of 0x0 is a
+      // connection error of type PROTOCOL_ERROR. The PRIORITY payloads depend on stream 1, so that they are not
+      // rejected as a stream that depends on itself.
+      Seq(
+        ("DATA", FrameType.DATA, Flags.NO_FLAGS, ByteString("hello")),
+        ("DATA with END_STREAM", FrameType.DATA, Flags.END_STREAM, ByteString("hello")),
+        ("empty DATA", FrameType.DATA, Flags.NO_FLAGS, ByteString.empty),
+        ("DATA with padding", FrameType.DATA, Flags.PADDED, ByteString(2, 'a', 0, 0)),
+        ("PRIORITY", FrameType.PRIORITY, Flags.NO_FLAGS, ByteString(0, 0, 0, 1, 16)),
+        ("exclusive PRIORITY", FrameType.PRIORITY, Flags.NO_FLAGS, ByteString(0x80, 0, 0, 1, 16))).foreach {
+        case (name, frameType, flags, payload) =>
+          s"be rejected: $name" in {
+            val failure = parseFailure(FrameRenderer.renderFrame(frameType, flags, 0, payload))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
+
+      "be reported as a frame size error first when the PRIORITY frame also has the wrong length" in {
+        val failure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.PRIORITY, Flags.NO_FLAGS, 0, ByteString(0, 0, 0, 1)))
+        failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.FRAME_SIZE_ERROR
+      }
+    }
     "HEADERS and PUSH_PROMISE frames with padding" should {
       import Http2Protocol.{ Flags, FrameType }
 
@@ -188,6 +215,35 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
       "be accepted with a payload of exactly 4 octets" in {
         FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, ByteString(0, 0, 0, 1)) should
         parseTo(WindowUpdateFrame(1, 1))
+      }
+
+      // RFC 9113, section 6.9: the payload is one reserved bit followed by an unsigned 31-bit increment
+      "ignore the reserved bit before the increment" in {
+        for (streamId <- Seq(0, 1)) {
+          // The renderer never sets the reserved bit, so the frames do not render back to the same bytes.
+          FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+            ByteString(0x80, 0, 0, 1)) should parseTo(WindowUpdateFrame(streamId, 1), checkRendering = false)
+          FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, streamId,
+            ByteString(0xFF, 0xFF, 0xFF, 0xFF)) should
+          parseTo(WindowUpdateFrame(streamId, Int.MaxValue), checkRendering = false)
+        }
+      }
+
+      "reject an increment of 0 that has the reserved bit set" in {
+        val payload = ByteString(0x80, 0, 0, 0)
+        val connectionFailure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 0, payload))
+        connectionFailure shouldBe a[Http2Compliance.Http2ProtocolException]
+        connectionFailure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe
+        ErrorCode.PROTOCOL_ERROR
+        connectionFailure.getMessage shouldBe "WINDOW_UPDATE MUST be > 0, was: 0"
+
+        val streamFailure =
+          parseFailure(FrameRenderer.renderFrame(FrameType.WINDOW_UPDATE, Flags.NO_FLAGS, 1, payload))
+        streamFailure shouldBe a[Http2Compliance.Http2ProtocolStreamException]
+        streamFailure.asInstanceOf[Http2Compliance.Http2ProtocolStreamException].errorCode shouldBe
+        ErrorCode.PROTOCOL_ERROR
+        streamFailure.getMessage shouldBe "WINDOW_UPDATE MUST be > 0, was: 0"
       }
     }
     "HEADER frames" should {
@@ -544,6 +600,47 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
       Http2Protocol.FrameType.byId(-1).isEmpty shouldBe true
       Http2Protocol.FrameType.byId(0xA).isEmpty shouldBe true
       Http2Protocol.FrameType.byId(0xFF).isEmpty shouldBe true
+    }
+    "frames of an unknown type" should {
+      // an extension frame of type 0xf0 with a payload of 3 octets
+      def unknownFrame(streamId: Int): ByteString =
+        ByteString(0, 0, 3, 0xF0, 0, 0, 0, 0, streamId) ++ ByteString("abc")
+      def headers(endHeaders: Boolean): HeadersFrame =
+        HeadersFrame(1, endStream = true, endHeaders, ByteString("ab"), None)
+      def continuation(endHeaders: Boolean): ContinuationFrame = ContinuationFrame(1, endHeaders, ByteString("cd"))
+      val ping = PingFrame(ack = false, ByteString("abcdefgh"))
+      def render(frame: FrameEvent): ByteString = FrameRenderer.render(frame)
+
+      // RFC 9113, sections 4.1 and 5.5: frames of an unknown type are ignored and discarded
+      "be ignored outside of a field block" in {
+        parseToEvents(Seq(
+          unknownFrame(0) ++ render(headers(endHeaders = true)) ++ unknownFrame(1) ++ render(ping))) shouldBe
+        Seq(headers(endHeaders = true), ping)
+      }
+      "be ignored after a field block was completed by a CONTINUATION frame" in {
+        parseToEvents(Seq(
+          render(headers(endHeaders = false)) ++ render(continuation(endHeaders = true)) ++ unknownFrame(1) ++
+          render(ping))) shouldBe Seq(headers(endHeaders = false), continuation(endHeaders = true), ping)
+      }
+
+      // RFC 9113, section 5.5: extension frames in the middle of a field block are a connection error of type
+      // PROTOCOL_ERROR
+      Seq(
+        ("after a HEADERS frame without END_HEADERS", render(headers(endHeaders = false)), 1),
+        ("on another stream than the field block", render(headers(endHeaders = false)), 3),
+        ("on stream 0", render(headers(endHeaders = false)), 0),
+        ("between CONTINUATION frames",
+          render(headers(endHeaders = false)) ++ render(continuation(endHeaders = false)), 1),
+        ("after a PUSH_PROMISE frame without END_HEADERS",
+          render(PushPromiseFrame(1, endHeaders = false, 2, ByteString("ab"))), 1)).foreach {
+        case (name, fieldBlockStart, streamId) =>
+          s"be rejected in the middle of a field block: $name" in {
+            val failure = parseFailure(
+              fieldBlockStart ++ unknownFrame(streamId) ++ render(continuation(endHeaders = true)))
+            failure shouldBe a[Http2Compliance.Http2ProtocolException]
+            failure.asInstanceOf[Http2Compliance.Http2ProtocolException].errorCode shouldBe ErrorCode.PROTOCOL_ERROR
+          }
+      }
     }
     "PRIORITY_FRAME" in {
       b"""xxxxxxxx

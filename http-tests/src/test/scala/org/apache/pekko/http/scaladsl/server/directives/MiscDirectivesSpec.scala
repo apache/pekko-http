@@ -38,6 +38,22 @@ class MiscDirectivesSpec extends RoutingSpec {
         extractClientIP { echoComplete }
       } ~> check { responseAs[String] shouldEqual "2.3.4.5" }
     }
+    "extract from a received X-Forwarded-For header whose placeholder is written `Unknown`" in {
+      def received(value: String): HttpHeader = HttpHeader.parse("X-Forwarded-For", value) match {
+        case HttpHeader.ParsingResult.Ok(header, _) => header
+        case other                                  => fail(s"Unexpected $other")
+      }
+      // the address in front of the placeholder is used, not the next source
+      Get() ~> addHeaders(received("2.3.4.5, Unknown"), `X-Real-Ip`(remoteAddress("1.2.3.4"))) ~> {
+        extractClientIP { echoComplete }
+      } ~> check { responseAs[String] shouldEqual "2.3.4.5" }
+      // a leading placeholder is the first hop in either spelling
+      Seq("unknown, 2.3.4.5", "Unknown, 2.3.4.5").foreach { value =>
+        Get() ~> addHeaders(received(value), `X-Real-Ip`(remoteAddress("1.2.3.4"))) ~> {
+          extractClientIP { echoComplete }
+        } ~> check { responseAs[String] shouldEqual "unknown" }
+      }
+    }
     "extract from a X-Real-IP header" in {
       Get() ~> addHeader(`X-Real-Ip`(remoteAddress("1.2.3.4"))) ~> {
         extractClientIP { echoComplete }

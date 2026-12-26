@@ -320,6 +320,18 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally file.delete
     }
 
+    "return the whole file when the Range field is repeated" in {
+      val file = Files.createTempFile("pekkoHttpTest", null).toFile
+      try {
+        writeAllText("ABCDEFGHIJKLMNOPQRSTUVWXYZ", file)
+        Get().withHeaders(Range(ByteRange(0, 10)), Range(ByteRange(11, 20))) ~> getFromFile(file) ~> check {
+          status shouldEqual StatusCodes.OK
+          header[`Content-Range`] shouldEqual None
+          responseAs[String] shouldEqual "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        }
+      } finally file.delete
+    }
+
     "respect strong If-Range entity tags for a stable file" in {
       val file = Files.createTempFile("pekkoHttpTest", null).toFile
       try {
@@ -1079,10 +1091,77 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
         val body = responseAs[String]
         body should include("<title>Index of /base&lt;&amp;&quot;&#39;&gt;/nested/</title>")
         body should include("<h1>Index of /base&lt;&amp;&quot;&#39;&gt;/nested/</h1>")
-        body should include("""<a href="/base&lt;&amp;&quot;&#39;&gt;/">../</a>""")
+        // in a link `<`, `>` and `"` are percent-encoded; `&` and `'` are allowed in a path and are escaped
+        body should include("""<a href="/base%3C&amp;%22&#39;%3E/">../</a>""")
         body should include(
-          """<a href="/base&lt;&amp;&quot;&#39;&gt;/nested/&lt;b&gt;&amp;&quot;&#39;.txt">&lt;b&gt;&amp;&quot;&#39;.txt</a>""")
+          """<a href="/base%3C&amp;%22&#39;%3E/nested/%3Cb%3E&amp;%22&#39;.txt">&lt;b&gt;&amp;&quot;&#39;.txt</a>""")
         (body should not).include("<b>")
+      }
+    }
+
+    "percent-encode file names and paths in directory listing links" in {
+      // Supply the names without opening a path: `?` is not allowed in file names on every filesystem.
+      def entry(name: String, directory: Boolean = false) =
+        new File(name) {
+          override def getName: String = name
+          override def isDirectory: Boolean = directory
+          override def lastModified(): Long = 0L
+          override def length(): Long = 0L
+        }
+      val files = List("a#b.txt", "a?b.txt", "a%b.txt", "a%20b.txt", "a b.txt", "\u00e4&b.txt").map(entry(_)) :+
+        entry("d#1", directory = true)
+      val listing = DirectoryListing("/files/sub dir#1/100%/", isRoot = false, files = files)
+      implicit val marshaller = DirectoryListing.directoryMarshaller(renderVanityFooter = false)
+
+      Get() ~> complete(listing) ~> check {
+        val body = responseAs[String]
+        // the text is not percent-encoded
+        body should include("<h1>Index of /files/sub dir#1/100%/</h1>")
+        body should include("""<a href="/files/sub%20dir%231/">../</a>""")
+        body should include("""<a href="/files/sub%20dir%231/100%25/a%23b.txt">a#b.txt</a>""")
+        body should include("""<a href="/files/sub%20dir%231/100%25/a%3Fb.txt">a?b.txt</a>""")
+        body should include("""<a href="/files/sub%20dir%231/100%25/a%25b.txt">a%b.txt</a>""")
+        body should include("""<a href="/files/sub%20dir%231/100%25/a%2520b.txt">a%20b.txt</a>""")
+        body should include("""<a href="/files/sub%20dir%231/100%25/a%20b.txt">a b.txt</a>""")
+        body should include("<a href=\"/files/sub%20dir%231/100%25/%C3%A4&amp;b.txt\">\u00e4&amp;b.txt</a>")
+        body should include("""<a href="/files/sub%20dir%231/100%25/d%231/">d#1/</a>""")
+      }
+    }
+
+    "keep the percent-encoding of the matched path in directory listing links" in {
+      val listing = DirectoryListing("/my%20files/sub dir/", isRoot = false, files = Nil)
+      implicit val marshaller = DirectoryListing.directoryMarshaller(renderVanityFooter = false)
+
+      Get() ~> complete(listing) ~> check {
+        responseAs[String] should include("""<a href="/my%20files/">../</a>""")
+      }
+    }
+
+    "render directory listing links that lead to the listed files and directories" in {
+      // Only characters that are valid in file names on Windows, macOS and Linux.
+      val dir = Files.createTempDirectory("pekko-listing-links").toFile
+      val subDir = new File(dir, "sub #1%")
+      try {
+        subDir.mkdir() shouldEqual true
+        writeAllText("top", new File(dir, "a#b 100%.txt"))
+        writeAllText("nested", new File(subDir, "c#d %41.txt"))
+        val route = withSettings(settings)(pathPrefix("my files")(getFromBrowseableDirectory(dir.getAbsolutePath)))
+        def hrefs(body: String): List[String] = "<a href=\"([^\"]*)\">".r.findAllMatchIn(body).map(_.group(1)).toList
+
+        Get("/my%20files/") ~> route ~> check {
+          hrefs(responseAs[String]) shouldEqual List("/my%20files/sub%20%231%25/", "/my%20files/a%23b%20100%25.txt")
+        }
+        Get("/my%20files/a%23b%20100%25.txt") ~> route ~> check { responseAs[String] shouldEqual "top" }
+        Get("/my%20files/sub%20%231%25/")     ~> route ~> check {
+          hrefs(responseAs[String]) shouldEqual
+          List("/my%20files/", "/my%20files/sub%20%231%25/c%23d%20%2541.txt")
+        }
+        Get("/my%20files/sub%20%231%25/c%23d%20%2541.txt") ~> route ~> check { responseAs[String] shouldEqual "nested" }
+      } finally {
+        Option(subDir.listFiles()).foreach(_.foreach(_.delete()))
+        subDir.delete()
+        Option(dir.listFiles()).foreach(_.foreach(_.delete()))
+        dir.delete()
       }
     }
 

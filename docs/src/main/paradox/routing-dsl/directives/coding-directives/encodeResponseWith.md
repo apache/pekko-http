@@ -25,6 +25,10 @@ The response encoding is determined by the rules specified in [RFC 9110 §12.5.3
 
 If the `Accept-Encoding` header is missing then the response is encoded using the `first` encoder.
 
+When the response passed to the encoder uses HTTP/1.0, the encoder leaves strict and known-length
+streamed entities unchanged because HTTP/1.0 does not support chunked transfer encoding.
+Close-delimited responses can still be compressed.
+
 An explicitly empty `Accept-Encoding` header accepts no content coding. Include `NoCoding` among the offered encoders to return an unencoded response. If `NoCoding` is not offered, the directive rejects with `UnacceptedResponseEncodingRejection`; the default rejection handler returns `406 Not Acceptable`. This does not affect `encodeResponse`, which includes `NoCoding` by default.
 
 To opt a route into a custom content coding, create a Scala coder with `Coders.fromFlows` and pass it

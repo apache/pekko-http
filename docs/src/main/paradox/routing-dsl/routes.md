@@ -164,7 +164,7 @@ val route =
 @@@ div { .group-java }
 
 ```java
-import static org.apache.http.javadsl.server.Directives.*;
+import static org.apache.pekko.http.javadsl.server.Directives.*;
 
 Route route =
   directiveA(concat(() ->

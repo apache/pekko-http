@@ -39,8 +39,6 @@ public class HighLevelServerBindFailureExample {
           system.terminate();
           return null;
         });
-
-    system.terminate();
   }
 }
 // #binding-failure-high-level-example

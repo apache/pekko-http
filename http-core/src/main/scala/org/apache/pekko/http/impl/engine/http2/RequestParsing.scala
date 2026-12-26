@@ -126,10 +126,13 @@ private[http2] object RequestParsing {
 
         if (tlsSessionInfoHeader.isDefined) headers += tlsSessionInfoHeader.get
 
-        // A `host` header must identify the same entity as `:authority`:
-        // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
-        if (hostHeaders.nonEmpty && (authority ne null) && !authority.isEmpty)
-          checkHostMatchesAuthority(scheme, authority, hostHeaders)
+        val effectiveAuthority: Uri.Authority =
+          if (authority ne null) {
+            // A `host` header must identify the same entity as `:authority`:
+            // https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
+            if (hostHeaders.nonEmpty && !authority.isEmpty) checkHostMatchesAuthority(scheme, authority, hostHeaders)
+            authority
+          } else authorityWithoutPseudoHeader(scheme, hostHeaders)
 
         val (path, rawQueryString) = pathAndRawQuery
         val asterisk = path match {
@@ -143,8 +146,7 @@ private[http2] object RequestParsing {
             if (!serverSettings.http2Settings.acceptAsteriskOptions)
               parseError("Server-wide OPTIONS is disabled", ":path")
           }
-          val authorityOrDefault: Uri.Authority = if (authority == null) Uri.Authority.Empty else authority
-          Uri(scheme, authorityOrDefault, if (asterisk) Uri.Path.Empty else path, rawQueryString)
+          Uri(scheme, effectiveAuthority, if (asterisk) Uri.Path.Empty else path, rawQueryString)
         }
 
         method match {
@@ -153,7 +155,9 @@ private[http2] object RequestParsing {
             HttpRequest.verifyUri(targetUri)
             MethodNotImplemented(subStream.streamId, subStream.createEntity(contentLength, contentType))
           case supported: HttpMethod =>
-            val entity = subStream.createEntity(contentLength, contentType)
+            val entity =
+              subStream.createEntity(contentLength, contentType, serverSettings.parserSettings.maxContentLength,
+                contentLengthEnforced = true)
 
             // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
             // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
@@ -295,7 +299,7 @@ private[http2] object RequestParsing {
     // came out as "cafÃ©".
     val concHeaderLine = name + ": " + value + "\r\nx"
     try {
-      httpHeaderParser.parseHeaderLine(ByteString(concHeaderLine, StandardCharsets.ISO_8859_1))()
+      httpHeaderParser.parseHttp2HeaderLine(ByteString(concHeaderLine, StandardCharsets.ISO_8859_1))
       httpHeaderParser.resultHeader
     } catch {
       // the HTTP/1.1 parser reports a malformed field with its own, internal exception type, which nothing on the
@@ -329,44 +333,52 @@ private[http2] object RequestParsing {
    * dropping the default port of the scheme, so `example.com:443` and `example.com` match for `https`.
    *
    * A `Host` value with an empty port, such as `example.com:` or `[::1]:`, is allowed by RFC 9110 section 7.2 with
-   * the port grammar of RFC 3986 section 3.2.3, and means the same as no port. The modeled `Host` parser does not
-   * accept it and leaves it as a `RawHeader`, so it is compared here as a host without a port.
+   * the port grammar of RFC 3986 section 3.2.3, and means the same as no port. The modeled `Host` parser reads it
+   * as a host without a port.
    */
   private[http2] def checkHostMatchesAuthority(
-      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit = {
+      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader]): Unit =
+    checkHostMatches(scheme, authority, hostHeaders, "'host' header does not match the ':authority' pseudo-header")
+
+  private def checkHostMatches(
+      scheme: String, authority: Uri.Authority, hostHeaders: List[HttpHeader], mismatchSummary: String): Unit = {
     val authorityPort = Uri.normalizePort(authority.port, scheme)
     def matches(host: Uri.Host, port: Int): Boolean =
       host.equalsIgnoreCase(authority.host) && Uri.normalizePort(port, scheme) == authorityPort
-    def mismatch(): Nothing = parseError("'host' header does not match the ':authority' pseudo-header", "host")
+    def mismatch(): Nothing = parseError(mismatchSummary, "host")
 
     hostHeaders.foreach {
       case model.headers.Host(host, port) =>
         if (!matches(host, port)) mismatch()
-      // `host` is always modelled, so a raw header means its value did not parse. Only the empty-port form is still
-      // compared; any other value cannot be shown to match.
-      case raw: model.headers.RawHeader =>
-        hostWithEmptyPort(raw.value) match {
-          case OptionVal.Some(host) => if (!matches(host, 0)) mismatch()
-          case _                    => mismatch()
-        }
+      // `host` is always modelled, so a raw header means its value did not parse and cannot be shown to match.
       case _ => mismatch()
     }
   }
 
-  /** The host of a `Host` value of the form `host ":"`, which has an empty port. */
-  private def hostWithEmptyPort(value: String): OptionVal[Uri.Host] =
-    if (value.endsWith(":")) {
-      val host = value.substring(0, value.length - 1)
-      // what is left must be a host on its own: a colon is only allowed inside an IP literal
-      if ((host.startsWith("[") && host.endsWith("]")) || host.indexOf(':') < 0)
-        try {
-          val parsed = Uri.parseHttp2AuthorityPseudoHeader(host)
-          if (parsed.port == 0) OptionVal.Some(parsed.host) else OptionVal.None
-        } catch {
-          case _: IllegalUriException => OptionVal.None
-        }
-      else OptionVal.None
-    } else OptionVal.None
+  /**
+   * The authority of a request that has no `:authority` pseudo-header. A recipient must not use the `Host` header to
+   * determine the target URI if `:authority` is present (RFC 9113 section 8.3.1); without it, a `Host` header is the
+   * only authority information of the request (RFC 9110 section 7.2), as in a request that an intermediary
+   * translated from HTTP/1.1. The first `Host` header is used then, as for an HTTP/1.1 request with an origin-form
+   * target. Further `Host` headers have to name the same host and port.
+   *
+   * A request with neither `:authority` nor a non-empty `Host` header has an empty authority.
+   *
+   * @param hostHeaders the `host` headers of the request, most recent first
+   */
+  private[http2] def authorityWithoutPseudoHeader(scheme: String, hostHeaders: List[HttpHeader]): Uri.Authority =
+    if (hostHeaders.isEmpty) Uri.Authority.Empty
+    else {
+      val fromHost = hostHeaders.last match {
+        case model.headers.Host(host, port) => Uri.Authority(host, port)
+        // `host` is always modelled, so a raw header means its value did not parse.
+        case _ => parseError("'host' header is not a valid host and port", "host")
+      }
+
+      if (hostHeaders.tail.nonEmpty)
+        checkHostMatches(scheme, fromHost, hostHeaders, "'host' headers do not name the same host and port")
+      fromHost
+    }
 
   private[http2] def checkRequiredPseudoHeader(name: String, value: AnyRef): Unit =
     if (value eq null) protocolError(s"Mandatory pseudo-header '$name' missing")
@@ -380,6 +392,13 @@ private[http2] object RequestParsing {
       protocolError("Header 'Connection' must not be used with HTTP/2")
     case "transfer-encoding" =>
       protocolError("Header 'Transfer-Encoding' must not be used with HTTP/2")
+    // The other connection-specific fields of section 8.2.2 make the message malformed as well. They are reported
+    // as a malformed field of the one stream, like the field checks in `HeaderDecompression`, which also decodes
+    // responses and trailers: the message does not say "request", and a trailer section is still a stream error.
+    case name @ ("keep-alive" | "proxy-connection" | "upgrade") =>
+      throw new ParsingException(
+        ErrorInfo(s"header field '$name' is connection-specific and must not be used with HTTP/2")
+          .withErrorHeaderName(name)) with NoStackTrace
     case "te" =>
       if (httpHeader.value.compareToIgnoreCase("trailers") != 0)
         protocolError(s"Header 'TE' must not contain value other than 'trailers', value was '${httpHeader.value}")

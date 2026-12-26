@@ -131,6 +131,18 @@ trait CacheConditionDirectives {
           matched
         }
 
+        // Repeated field lines form a list (RFC 9110 section 5.2), which is not a single date.
+        def isRepeated(lowercaseName: String): Boolean = {
+          val fields = request.headers.iterator
+          var seen = false
+          while (fields.hasNext)
+            if (fields.next().is(lowercaseName)) {
+              if (seen) return true
+              seen = true
+            }
+          false
+        }
+
         def step1(): Route =
           header[`If-Match`] match {
             case Some(`If-Match`(im)) if eTag.isDefined =>
@@ -138,12 +150,18 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, im, weakComparison = false) ||
                 matchesAdditionalTagRanges("if-match", tag, weakComparison = false)
               if (matched) step3() else complete412()
+            case Some(`If-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
+              // The wildcard matches any current representation, which the modification date shows to exist,
+              // and If-Match takes precedence over If-Unmodified-Since.
+              step3()
             case _ => step2()
           }
         def step2(): Route =
           header[`If-Unmodified-Since`] match {
-            case Some(`If-Unmodified-Since`(ius)) if lastModified.isDefined && lastModified.get > ius => complete412()
-            case _                                                                                    => step3()
+            case Some(`If-Unmodified-Since`(ius))
+                if lastModified.isDefined && lastModified.get > ius && !isRepeated("if-unmodified-since") =>
+              complete412()
+            case _ => step3()
           }
         def step3(): Route =
           header[`If-None-Match`] match {
@@ -166,8 +184,10 @@ trait CacheConditionDirectives {
         def step4(): Route =
           if (isGetOrHead) {
             header[`If-Modified-Since`] match {
-              case Some(`If-Modified-Since`(ims)) if lastModified.isDefined && unmodified(ims) => complete304()
-              case _                                                                           => step5()
+              case Some(`If-Modified-Since`(ims))
+                  if lastModified.isDefined && unmodified(ims) && !isRepeated("if-modified-since") =>
+                complete304()
+              case _ => step5()
             }
           } else step5()
         def step5(): Route =

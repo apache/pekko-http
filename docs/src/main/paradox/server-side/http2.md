@@ -27,6 +27,14 @@ This lets a client start sending the body even when the server is configured to 
 entity before dispatching the request. Unlike HTTP/1.1, the application can send its final response
 without reading the entity and the client may already have received the interim response.
 
+## Informational (1xx) responses from a handler
+
+The response that a request handler returns is the final response of its HTTP/2 stream. An informational (1xx)
+status such as `103 Early Hints` is interim and cannot be the final response
+([RFC 9110, Section 15.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2)), and a handler cannot return
+a second response for the same request. If a handler completes an HTTP/2 request with a 1xx response, the server
+logs an error and sends `500 Internal Server Error` instead.
+
 ## Representation length in HEAD responses
 
 A `HEAD` response has no body. Its `Content-Length`, when present, describes the representation that a `GET`
@@ -93,6 +101,17 @@ request. A client therefore has to start with a request without a body (for
 example, an empty `OPTIONS` request) to switch to HTTP/2 before sending a
 request with a body, at the cost of a roundtrip.
 
+A request is not upgraded either, and is handled as a regular HTTP/1.1 request,
+unless it has exactly one `HTTP2-Settings` header field that can be decoded and
+whose settings have valid values
+([RFC 9113, Section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2)),
+for example a `SETTINGS_MAX_FRAME_SIZE` between 16384 and 16777215.
+
+The same applies to a request whose `Connection` header fields do not list both
+the `Upgrade` and the `HTTP2-Settings` connection option, which
+[RFC 7540, Section 3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1)
+requires the client to send: it is handled as a regular HTTP/1.1 request.
+
 #### Cleartext HTTP/2 with Prior Knowledge
 
 The other option is to connect and start communicating in HTTP/2 immediately.
@@ -106,8 +125,9 @@ For the optional response compression policy, see
 
 ## Malformed requests
 
-A request that is malformed, for example because a header field value contains a character that is not allowed or
-because it has more than one `content-length` header, is answered with a `400 Bad Request` response on its stream.
+A request that is malformed, for example because a header field value contains a character that is not allowed,
+because it has more than one `content-length` header or because it has a `Keep-Alive`, `Proxy-Connection` or
+`Upgrade` header, is answered with a `400 Bad Request` response on its stream.
 The connection and its other streams are not affected. If the client has not finished sending the request by the time
 that response has been sent, the server then resets the stream with an `RST_STREAM` frame of type `PROTOCOL_ERROR`, as
 described in [RFC 9113 section 8.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1.1), so that the client
@@ -132,14 +152,24 @@ The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a 
 with a `400 Bad Request` response if the `Host` header names a different host or port, as recommended by
 [RFC 9113 section 8.3.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1). Host names are compared ignoring
 case, IP addresses by value, and an empty port (as in `example.com:`) or a port equal to the default port of the scheme
-is the same as no port. A `Host` header whose value cannot be parsed otherwise is rejected as well. A `Host` header
-that passes the comparison remains available to the application in the request headers, as a modeled `Host` header
-unless it has an empty port, which is passed on as a raw header; it is not replaced with the value of `:authority`.
-A request without `:authority`, or with an empty one, is not compared.
+is the same as no port. A `Host` header whose value cannot be parsed is rejected as well. A `Host` header
+that passes the comparison remains available to the application in the request headers as a modeled `Host` header;
+it is not replaced with the value of `:authority`.
+A request with an empty `:authority` is not compared.
 
 This can affect clients that worked before. The Pekko HTTP client, for example, takes `:authority` from an absolute
 request URI and sends an explicit `Host` header unchanged next to it, so a request whose explicit `Host` header names
 a different host or port than its URI is now rejected.
+
+## Requests without `:authority`
+
+A request conveys its authority either in `:authority` or in a `Host` header
+([RFC 9110 section 7.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.2)); a request that an intermediary
+translated from HTTP/1.1 may only have the `Host` header. For a request without `:authority`, the URI is built from the
+`Host` header, which also stays in the request headers. A `Host` value that is not a host with an optional port, or
+several `Host` headers that name different hosts or ports, are rejected with a `400 Bad Request` response.
+
+A request that has neither `:authority` nor a non-empty `Host` header is dispatched with an empty URI authority.
 
 ## Flow-control window updates
 
@@ -208,6 +238,14 @@ A jitter is applied to the configured value for each connection (by default +/- 
 `pekko.http.server.http2.max-connection-age-jitter`), so that connections that were opened together are not
 all closed at the same time.
 
+If a client sends an HTTP/2 `GOAWAY` while the server is not already draining, the server starts a drain
+and sends its own `GOAWAY` with the highest incoming client stream ID recorded by that connection. This is an
+upper bound on the streams the server might have processed, not confirmation of application acceptance.
+Requests already accepted can finish their uploads and receive their complete responses before the connection closes.
+This drain has no time limit of its own. If `max-connection-age` is configured, the age and its grace period still
+apply to the connection, as does the deadline when the server binding is terminated.
+A client `GOAWAY` received during a drain neither triggers another `GOAWAY` nor restarts the drain.
+
 ## Trailing headers
 
 Like [HTTP/1.1 chunked transfer coding](https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1.2),
@@ -231,6 +269,8 @@ with their initial headers.
 
 Pekko HTTP renders outgoing HTTP/2 trailer field names in lowercase, as required by
 [RFC 9113, Section 8.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2). Field values are unchanged.
+Fields that are not allowed in a trailer section, such as `Content-Length` or `Host`, are not sent; see
+@ref[HttpEntity.Chunked](../common/http-model.md#httpentity).
 
 Having both a `trailingHeaders` attribute and a `LastChunk` element is not supported.
 

@@ -80,7 +80,8 @@ private[parser] trait SimpleHeaders {
   }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1
-  def age = rule { `delta-seconds` ~ EOI ~> (Age(_)) }
+  // Age is a singleton field. For a list-based value, use the first member and discard the others unchecked.
+  def age = rule { `delta-seconds` ~ optional(',' ~ zeroOrMore(ANY)) ~ EOI ~> (Age(_)) }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.1
   def allow = rule {
@@ -190,7 +191,9 @@ private[parser] trait SimpleHeaders {
   }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5
-  def `if-range` = rule { (`entity-tag` ~> (Left(_)) | `HTTP-date` ~> (Right(_))) ~ EOI ~> (`If-Range`(_)) }
+  def `if-range` = rule {
+    (`entity-tag` ~> (Left(_)) | (`HTTP-date` | zeroAsMinDate ~ OWS) ~> (Right(_))) ~ EOI ~> (`If-Range`(_))
+  }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4
   def `if-unmodified-since` = rule { `HTTP-date` ~ EOI ~> (`If-Unmodified-Since`(_)) }
@@ -237,7 +240,8 @@ private[parser] trait SimpleHeaders {
   def `strict-transport-security` = {
     def directives =
       rule(
-        ignoreCase("includesubdomains") ~ push(IncludeSubDomains)
+        // A longer directive name that only starts with `includeSubDomains` is an unrecognized directive.
+        ignoreCase("includesubdomains") ~ !CharacterClasses.tchar ~ push(IncludeSubDomains)
         | ignoreCase("max-age=") ~ `delta-seconds` ~> (MaxAge(_)))
     def ignoredDirective = rule {
       token ~ optional(ws("=") ~ word) ~> ((k: String, v: Option[String]) => IgnoredDirective(k + v.getOrElse("")))
@@ -263,8 +267,9 @@ private[parser] trait SimpleHeaders {
     }
 
     rule {
-      // Keep the existing unweighted path. Only TE interprets a following weight on a built-in coding.
-      listStart ~ oneOrMore(`transfer-coding` ~ !';' | weightedCompressionCoding).separatedBy(listSep) ~
+      // Only TE interprets a following weight on a built-in coding. It comes first, because `transfer-coding` would
+      // take the weight of a built-in coding as the parameter of an extension coding.
+      listStart ~ oneOrMore(weightedCompressionCoding ~ !';' | `transfer-coding` ~ !';').separatedBy(listSep) ~
       listEnd ~ EOI ~> (TE(_))
     }
   }
@@ -300,7 +305,10 @@ private[parser] trait SimpleHeaders {
   // https://www.rfc-editor.org/rfc/rfc7239.html#section-7.4
   def `x-forwarded-for` = {
     def addr =
-      rule { (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | "unknown" ~ push(RemoteAddress.Unknown) }
+      rule {
+        // The spelling of the `unknown` placeholder is not standardized, so match it case-insensitively.
+        (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | ignoreCase("unknown") ~ push(RemoteAddress.Unknown)
+      }
     rule { listStart ~ oneOrMore(addr).separatedBy(listSep) ~ listEnd ~ EOI ~> (`X-Forwarded-For`(_)) }
   }
 

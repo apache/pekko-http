@@ -410,6 +410,42 @@ class HttpServerSpec extends PekkoSpec(
       shutdownBlueprint()
     })
 
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2
+    "deliver the second message properly after an empty line that follows a Strict entity" in
+    assertAllStagesStopped(new TestSetup {
+      // some clients send an extra CRLF after the body of a request
+      send("""POST /strict HTTP/1.1
+             |Host: example.com
+             |Content-Length: 12
+             |
+             |abcdefghijkl
+             |""")
+
+      expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual
+      HttpRequest(
+        method = POST,
+        uri = "http://example.com/strict",
+        headers = List(Host("example.com")),
+        entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`, ByteString("abcdefghijkl")))
+
+      simpleResponse()
+
+      send("""GET /next HTTP/1.1
+             |Host: example.com
+             |
+             |""")
+
+      expectRequest().mapHeaders(_.filterNot(_.is("timeout-access"))) shouldEqual
+      HttpRequest(uri = "http://example.com/next", headers = List(Host("example.com")))
+
+      simpleResponse()
+
+      // an empty line and nothing after it: the connection ends between two requests, without an error response
+      requests.request(1)
+      send("\r\n")
+      shutdownBlueprint()
+    })
+
     "deliver the second message properly after a Strict entity" in assertAllStagesStopped(new TestSetup {
       send("""POST /strict HTTP/1.1
              |Host: example.com
@@ -798,6 +834,31 @@ class HttpServerSpec extends PekkoSpec(
       closeNetworkInput()
     })
 
+    "delimit a known-empty chunked response with a custom status code that does not allow an entity" in
+    assertAllStagesStopped(new TestSetup {
+      val entity = Chunked(ContentTypes.`application/octet-stream`, Source.empty)
+      try
+        // the last one is not the predefined 205
+        for (code <- List(299, 499, 205)) {
+          val status = StatusCodes.custom(code, "Custom", "", isSuccess = code < 300, allowsEntity = false)
+          // on one connection, which only works if the client can tell where each response ends
+          for (headers <- List(Nil, List(`Transfer-Encoding`(TransferEncodings.gzip)))) {
+            send("GET / HTTP/1.1\nHost: example.com\n\n")
+            expectRequest().method shouldBe GET
+            responses.sendNext(HttpResponse(status, headers = headers, entity = entity))
+            expectResponseWithWipedDate(
+              s"""HTTP/1.1 $code Custom
+                 |Server: pekko-http/test
+                 |Date: XXXX
+                 |Content-Type: application/octet-stream
+                 |Content-Length: 0
+                 |
+                 |""")
+          }
+        }
+      finally shutdownBlueprint()
+    })
+
     "respect the custom method's length policy for a known-empty chunked 205" in {
       val sized = HttpMethod.custom("RESET", safe = false, idempotent = true,
         requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = true)
@@ -825,6 +886,31 @@ class HttpServerSpec extends PekkoSpec(
         expectNetworkClose()
         closeNetworkInput()
       })
+    }
+
+    "close after a strict 205 or a strict entity when the custom method allows no Content-Length" in {
+      val unsized = HttpMethod.custom("CLEAR", safe = false, idempotent = true,
+        requestEntityAcceptance = RequestEntityAcceptance.Disallowed, contentLengthAllowed = false)
+      val cases = List(
+        HttpResponse(StatusCodes.ResetContent) ->
+        "HTTP/1.1 205 Reset Content\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n\n",
+        HttpResponse(entity = "done") ->
+        ("HTTP/1.1 200 OK\nServer: pekko-http/test\nDate: XXXX\nConnection: close\n" +
+        "Content-Type: text/plain; charset=UTF-8\n\ndone"))
+      for ((response, rendered) <- cases)
+        assertAllStagesStopped(new TestSetup {
+          override def settings = {
+            val s = super.settings
+            s.withParserSettings(s.parserSettings.withCustomMethods(unsized))
+          }
+
+          send("CLEAR / HTTP/1.1\nHost: example.com\n\n")
+          expectRequest().method shouldBe unsized
+          responses.sendNext(response)
+          expectResponseWithWipedDate(rendered)
+          expectNetworkClose()
+          closeNetworkInput()
+        })
     }
 
     "not emit entities when responding to HEAD requests if transparent-head-requests is enabled (with Strict)" in
@@ -1197,6 +1283,89 @@ class HttpServerSpec extends PekkoSpec(
         netOut.expectComplete()
         netIn.sendComplete()
         requests.expectError()
+      })
+
+    "produce a `100 Continue` response before a `101 Switching Protocols` response for a `Strict` entity" in
+    assertAllStagesStopped(
+      new TestSetup {
+        send(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |Upgrade: test
+            |Connection: upgrade
+            |Expect: 100-continue
+            |Content-Length: 16
+            |
+            |0123456789ABCDEF""")
+        inside(expectRequest()) {
+          case HttpRequest(POST, _, _, Strict(_, data), _) =>
+            data shouldEqual ByteString("0123456789ABCDEF")
+            netOut.expectNoBytes(50.millis.dilated)
+            responses.sendNext(switchingProtocolsResponse)
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: test
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            send("ping")
+            netOut.expectUtf8EncodedString("ping")
+        }
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
+    "produce only one `100 Continue` response before a `101 Switching Protocols` response if the request entity was requested" in
+    assertAllStagesStopped(
+      new TestSetup {
+        send(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |Upgrade: test
+            |Connection: upgrade
+            |Expect: 100-continue
+            |Content-Length: 16
+            |
+            |""")
+        inside(expectRequest()) {
+          case HttpRequest(POST, _, _, Default(ContentType(`application/octet-stream`, None), 16, data), _) =>
+            val dataProbe = TestSubscriber.manualProbe[ByteString]()
+            data.to(Sink.fromSubscriber(dataProbe)).run()
+            val dataSub = dataProbe.expectSubscription()
+            dataSub.request(2) // triggers `100 Continue` response
+            expectResponseWithWipedDate(
+              """HTTP/1.1 100 Continue
+                |Server: pekko-http/test
+                |Date: XXXX
+                |
+                |""")
+            send("0123456789ABCDEF")
+            dataProbe.expectNext(ByteString("0123456789ABCDEF"))
+            dataProbe.expectComplete()
+            responses.sendNext(switchingProtocolsResponse)
+            expectResponseWithWipedDate(
+              """HTTP/1.1 101 Switching Protocols
+                |Upgrade: test
+                |Server: pekko-http/test
+                |Date: XXXX
+                |Connection: upgrade
+                |
+                |""")
+            send("ping")
+            netOut.expectUtf8EncodedString("ping")
+        }
+
+        netIn.sendComplete()
+        netOut.expectComplete()
       })
 
     "not fail with 'Cannot pull port (ControllerStage.requestParsingIn) twice' for early response to `100 Continue` request (after 100-Continue has been sent)" in
@@ -1998,6 +2167,52 @@ class HttpServerSpec extends PekkoSpec(
         netOut.expectComplete()
       })
 
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-3
+    "reject HTTP/1.1 requests with an empty request target" in assertAllStagesStopped(
+      new TestSetup {
+        send("GET  HTTP/1.1\r\nHost: www.example.com\r\n\r\n")
+
+        requests.request(1)
+
+        expectResponseWithWipedDate(
+          """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 22
+           |
+           |Illegal request-target""")
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
+    // https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4
+    "reject HTTP/1.1 requests with an asterisk-form request target and a method other than OPTIONS" in
+    assertAllStagesStopped(
+      new TestSetup {
+        send("""GET * HTTP/1.1
+             |Host: www.example.com
+             |
+             |""")
+
+        requests.request(1)
+
+        expectResponseWithWipedDate(
+          """|HTTP/1.1 400 Bad Request
+           |Server: pekko-http/test
+           |Date: XXXX
+           |Connection: close
+           |Content-Type: text/plain; charset=UTF-8
+           |Content-Length: 22
+           |
+           |Illegal request-target""")
+
+        netIn.sendComplete()
+        netOut.expectComplete()
+      })
+
     "allow overriding the URI parsing error response" in assertAllStagesStopped(new TestSetup {
       override def settings: ServerSettings =
         super.settings.withParsingErrorHandler("org.apache.pekko.http.impl.engine.server.TestParsingErrorHandler$")
@@ -2131,6 +2346,15 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
   }
+
+  private def switchingProtocolsResponse: HttpResponse =
+    HttpResponse(
+      StatusCodes.SwitchingProtocols,
+      headers = List(
+        Upgrade(List(UpgradeProtocol("test"))),
+        Connection("upgrade"),
+        UpgradeToOtherProtocolResponseHeader(Flow[ByteString])))
+
   class TestSetup(maxContentLength: Int = -1) extends HttpServerTestSetupBase {
     implicit def system: ActorSystem = spec.system
     implicit def materializer: Materializer = spec.materializer

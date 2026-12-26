@@ -313,6 +313,20 @@ class UriSpec extends AnyWordSpec with Matchers {
       Path("abc") ?/ "def" shouldEqual Path("abc/def")
       Path("abc/") ?/ "def" shouldEqual Path("abc/def")
     }
+    "append a literal segment with `?/` whether or not the path ends with a slash" in {
+      for (segment <- Seq("a/b", "/a", "a/", "100%", "a%2Fb", "a b", "\u00e4"))
+        withClue(s"'$segment': ") {
+          val expected = "abc" :: Path.Slash(segment :: Empty)
+          Path("abc") ?/ segment shouldEqual expected
+          Path("abc/") ?/ segment shouldEqual expected
+          Path./ ?/ segment shouldEqual Path.Slash(segment :: Empty)
+          Empty ?/ segment shouldEqual Path.Slash(segment :: Empty)
+        }
+      (Path("/abc/") ?/ "a/b").toString shouldEqual "/abc/a%2Fb"
+      (Path("/abc/") ?/ "100%").toString shouldEqual "/abc/100%25"
+      Path("/abc") ?/ "" shouldEqual Path("/abc/")
+      Path("/abc/") ?/ "" shouldEqual Path("/abc/")
+    }
     "support the `dropChars` modifier" in {
       Path./.dropChars(0) shouldEqual Path./
       Path./.dropChars(1) shouldEqual Empty
@@ -766,7 +780,7 @@ class UriSpec extends AnyWordSpec with Matchers {
       // illegal userinfo
       the[IllegalUriException] thrownBy Uri("http://user:ö@host") shouldBe {
         IllegalUriException(
-          "Illegal URI reference: Invalid input 'ö', expected userinfo-char, pct-encoded, '@' or port (line 1, column 13)",
+          "Illegal URI reference: Invalid input 'ö', expected userinfo-char, pct-encoded, '@', port, path-abempty, '?', '#' or 'EOI' (line 1, column 13)",
           "http://user:ö@host\n" +
           "            ^")
       }
@@ -1024,6 +1038,41 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri.Authority.parse("user:p%40ssword@host").userinfo shouldEqual "user:p@ssword"
     }
 
+    "accept an empty port and leading zeros in a port" in {
+      // RFC 3986 section 3.2.3: port = *DIGIT, and an empty port is the same as no port
+      Uri("http://example.com:/foo") shouldEqual Uri("http://example.com/foo")
+      Uri("http://example.com:/foo").authority.port shouldEqual 0
+      Uri("http://example.com:/foo").toString shouldEqual "http://example.com/foo"
+      Uri("http://example.com:") shouldEqual Uri("http://example.com")
+      Uri("http://example.com:?q#f") shouldEqual Uri("http://example.com?q#f")
+      Uri("http://user@[::1]:/") shouldEqual Uri("http://user@[::1]/")
+      Uri("//example.com:/foo") shouldEqual Uri("//example.com/foo")
+
+      Uri("http://example.com:0008080/foo") shouldEqual Uri("http://example.com:8080/foo")
+      Uri("http://example.com:000080/foo") shouldEqual Uri("http://example.com/foo")
+      Uri("http://example.com:000000/foo").authority.port shouldEqual 0
+      Uri("http://example.com:" + "0" * 100 + "65535/").authority.port shouldEqual 65535
+
+      Uri.Authority.parse("example.com:") shouldEqual Uri.Authority(Uri.Host("example.com"))
+      Uri.Authority.parse("example.com:0008080") shouldEqual Uri.Authority(Uri.Host("example.com"), 8080)
+      Uri.parseAbsolute("http://example.com:/foo") shouldEqual Uri("http://example.com/foo")
+      Uri.parseHttpRequestTarget("http://example.com:0008080/foo") shouldEqual Uri("http://example.com:8080/foo")
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:") shouldEqual Uri.Authority(Uri.Host("example.com"))
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:0008080") shouldEqual
+      Uri.Authority(Uri.Host("example.com"), 8080)
+
+      // the value is still limited, with or without padding
+      for (illegal <- Seq("http://example.com:65536/", "http://example.com:00065536/", "http://example.com:100000/",
+          "http://example.com:0100000/", "http://example.com:80a/", "http://example.com:-1/",
+          "http://example.com:80:80/"))
+        withClue(illegal) { an[IllegalUriException] should be thrownBy Uri(illegal) }
+      an[IllegalUriException] should be thrownBy Uri.Authority.parse("example.com:0100000")
+      // the error points to the sixth digit after the leading zeros
+      (the[IllegalUriException] thrownBy Uri.parseHttp2AuthorityPseudoHeader(
+        "example.com:0100000")).info.summary shouldEqual
+      "Illegal http2-authority-pseudo-header: Invalid input '0', expected 'EOI' (line 1, column 19)"
+    }
+
     "properly render authority" in {
       Uri("http://localhost/test").authority.toString shouldEqual "localhost"
       Uri("http://example.com:80/test").authority.toString shouldEqual "example.com"
@@ -1031,6 +1080,65 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri("http://user@host").authority.toString shouldEqual "user@host"
       Uri("http://user:p%40ssword@host").authority.toString shouldEqual "user:p%40ssword@host"
       Uri("http://user:p%40ssword@host/test").toString shouldEqual "http://user:p%40ssword@host/test"
+    }
+
+    "reject a port above 65535 at every parser entry point" in {
+      val base = Uri("http://base/")
+      for (port <- Seq("65536", "99999")) {
+        def rejected(parse: => Any): Unit =
+          (the[IllegalUriException] thrownBy parse).getMessage shouldEqual s"Invalid port $port"
+
+        val absolute = s"http://example.com:$port/"
+        rejected(Uri(absolute))
+        rejected(Uri.parseAbsolute(absolute))
+        rejected(Uri.parseAndResolve(absolute, base))
+        rejected(Uri.parseAndResolve(s"//example.com:$port/", base))
+        rejected(Uri.Authority.parse(s"example.com:$port"))
+        rejected(Uri.parseHttpRequestTarget(absolute))
+        rejected(Uri.parseHttpRequestTarget(s"[::1]:$port"))
+        rejected(Uri.parseHttp2AuthorityPseudoHeader(s"example.com:$port"))
+      }
+
+      Uri.parseAbsolute("http://example.com:65535/").authority.port shouldEqual 65535
+      Uri.Authority.parse("example.com:65535").port shouldEqual 65535
+      Uri.parseHttpRequestTarget("http://example.com:65535/").authority.port shouldEqual 65535
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:65535").port shouldEqual 65535
+    }
+
+    "remove the default port of the scheme in parseAbsolute, parseAndResolve and resolvedAgainst as in Uri.apply" in {
+      val base = Uri("http://base/a/b")
+      for (uri <- Seq("http://example.com:80/x", "https://example.com:443/x", "ws://example.com:80/x",
+          "http://example.com:443/x", "https://example.com:80/x", "http://example.com:8080/x",
+          "http://example.com/x")) {
+        withClue(s"'$uri': ") {
+          Uri.parseAbsolute(uri) shouldEqual Uri(uri)
+          Uri.parseAndResolve(uri, base) shouldEqual Uri(uri).resolvedAgainst(base)
+        }
+      }
+      Uri.parseAbsolute("http://example.com:80/x").authority.port shouldEqual 0
+      Uri.parseAbsolute("http://example.com:80/x").toString shouldEqual "http://example.com/x"
+      Uri.parseAndResolve("https://example.com:443/x", base).toString shouldEqual "https://example.com/x"
+
+      // a network-path reference takes the scheme of the base, and the default port of that scheme is removed
+      for ((reference, baseUri, expected) <- Seq(
+          ("//example.com:80/x", "http://base/a/b", "http://example.com/x"),
+          ("//example.com:443/x", "https://base/a/b", "https://example.com/x"),
+          ("//example.com:80/x", "https://base/a/b", "https://example.com:80/x"),
+          ("//example.com:8080/x", "http://base/a/b", "http://example.com:8080/x"),
+          ("//example.com/x", "http://base:8080/a/b", "http://example.com/x"))) {
+        withClue(s"'$reference' against '$baseUri': ") {
+          Uri.parseAndResolve(reference, Uri(baseUri)) shouldEqual Uri(expected)
+          Uri(reference).resolvedAgainst(Uri(baseUri)) shouldEqual Uri(expected)
+          Uri.parseAndResolve(reference, Uri(baseUri)).toString shouldEqual expected
+        }
+      }
+      // without a scheme there is no default port to remove before the reference is resolved
+      Uri("//example.com:80/x").authority.port shouldEqual 80
+
+      // an authority on its own has no scheme, and a request target is kept as it was received
+      Uri.Authority.parse("example.com:80").port shouldEqual 80
+      Uri.parseHttpRequestTarget("http://example.com:80/x").authority.port shouldEqual 80
+      Uri.parseHttp2AuthorityPseudoHeader("example.com:80").port shouldEqual 80
     }
 
     "keep the specified authority port" in {

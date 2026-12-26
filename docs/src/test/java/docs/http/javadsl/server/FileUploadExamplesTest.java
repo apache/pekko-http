@@ -121,8 +121,8 @@ public class FileUploadExamplesTest extends JUnitJupiterRouteTest {
                                   (String) map.get("title"),
                                   (String) map.get("author")));
 
-                  // when processing have finished create a response for the user
-                  return onSuccess(allParts, x -> complete("ok!"));
+                  // when processing and the DB call have finished create a response for the user
+                  return onSuccess(done, x -> complete("ok!"));
                 }));
     // #simple-upload
 

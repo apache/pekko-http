@@ -42,6 +42,10 @@ If the selected coding for a cacheable response depends on `Accept-Encoding`, in
 
 Responses are not decoded automatically on the client-side.
 
+Built-in and flow-based decoders leave responses unchanged when the status code forbids a body.
+For example, a `304 Not Modified` response can carry a `Content-Encoding` header describing the cached
+representation, so the decoder preserves that header.
+
 @scala[`Coders.decodeMessage`]@java[`Coder.decodeResponse`] decodes a response with the coder that matches its `Content-Encoding`
 header. Coding names are matched case-insensitively. For a single `x-gzip` response coding, a supplied decoder named
 `x-gzip` takes precedence over the fallback to a supplied `gzip` decoder. Both `gzip` and `x-gzip` can also be selected
@@ -60,3 +64,11 @@ or use another built-in coder. The chosen coder must match the last coding liste
 which is the outermost layer. Decoding removes that coding only. If another coding remains, the body is still
 encoded and the remaining `Content-Encoding` values are preserved, whether they arrived in one field or several.
 If the chosen coder does not match, the response is returned unchanged.
+
+When a built-in or flow-based decoder decodes a request or response, it removes any explicitly supplied
+`Content-Length` header because that length describes the encoded entity. The decoded length may be unknown
+until the stream completes. In the same way, an encoder removes an explicitly supplied `Content-Length` header from
+a request or response that it encodes.
+
+HTTP/1.0 does not support chunked entities, so decoding an HTTP/1.0 message that has a known length changes how it is
+represented: a decoded request becomes an HTTP/1.1 request, and a decoded response becomes close-delimited.

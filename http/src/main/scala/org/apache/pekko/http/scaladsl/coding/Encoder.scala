@@ -33,6 +33,8 @@ trait Encoder {
 
   /**
    * Encodes a message unless it already declares a Content-Encoding, including an application-provided raw header.
+   * HTTP/1.0 messages with a known entity length are left unchanged.
+   * Encoding removes any explicit Content-Length header because it describes the entity before it was encoded.
    */
   def encodeMessage(message: HttpMessage): message.Self =
     Encoder.encodeMessageWithFlow(message, encoding, messageFilter)(singleUseEncoderFlow())
@@ -66,9 +68,13 @@ object Encoder {
       encoding: => HttpEncoding,
       messageFilter: HttpMessage => Boolean)(
       flow: => Graph[FlowShape[ByteString, ByteString], ?]): message.Self =
-    if (messageFilter(message) && !message.headers.exists(isContentEncodingHeader))
+    // Encoding a known-length entity would produce a chunked entity,
+    // which HTTP/1.0 does not support.
+    if (message.protocol == HttpProtocols.`HTTP/1.0` && message.entity.contentLengthOption.isDefined)
+      message.self
+    else if (messageFilter(message) && !message.headers.exists(isContentEncodingHeader))
       message.transformEntityDataBytes(Flow.fromGraph(flow)).withHeaders(
-        `Content-Encoding`(encoding) +: message.headers)
+        `Content-Encoding`(encoding) +: message.headers.filterNot(isContentLengthHeader))
     else message.self
 
   val DefaultFilter: HttpMessage => Boolean = {
@@ -83,6 +89,12 @@ object Encoder {
    * Shared by `Encoder.encodeMessage` and `Decoder.decodeMessage` to keep both sides consistent.
    */
   private[coding] val isContentEncodingHeader: HttpHeader => Boolean = _.is(`Content-Encoding`.lowercaseName)
+
+  /**
+   * Matches a `Content-Length` header by name, so that a `RawHeader` is treated like the modeled header.
+   * An explicit one no longer describes the entity after `Encoder.encodeMessage` or `Decoder.decodeMessage`.
+   */
+  private[coding] val isContentLengthHeader: HttpHeader => Boolean = _.is(`Content-Length`.lowercaseName)
 }
 
 /** A stateful object representing ongoing compression. */

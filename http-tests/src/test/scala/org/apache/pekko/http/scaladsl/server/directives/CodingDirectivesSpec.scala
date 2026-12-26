@@ -40,7 +40,7 @@ import pekko.http.scaladsl.model.headers.{ Trailer => TrailerHeader, _ }
 import pekko.http.scaladsl.model.headers.HttpEncodings._
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.testkit.RouteTestTimeout
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.scaladsl.{ Flow, Sink, Source, Tcp }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -293,6 +293,58 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
           response.header[`Accept-Encoding`].map(_.encodings) shouldBe
           Some(Seq(HttpEncodingRange(gzip), identity.withQValue(0f)))
           invoked.get() shouldBe false
+        }
+      }
+    }
+
+    "reject multiple request codings in raw Content-Encoding headers without entering the inner route" in {
+      val layered = Deflate.encodeAsync(helloGzipped).awaitResult(3.seconds.dilated)
+      // A raw header reaches a route from an application, or from the wire if its value could not be parsed.
+      val cases = List[(Decoder, List[HttpHeader])](
+        Gzip -> List(RawHeader("Content-Encoding", "gzip, deflate")),
+        Gzip.withMaxBytesPerChunk(1024) -> List(RawHeader("Content-Encoding", "gzip, deflate")),
+        Gzip -> List(RawHeader("Content-Encoding", "gzip"), RawHeader("Content-Encoding", "deflate")),
+        Gzip -> List(`Content-Encoding`(gzip), RawHeader("Content-Encoding", "deflate")),
+        Deflate -> List(RawHeader("Content-Encoding", "gzip"), `Content-Encoding`(deflate)),
+        Gzip -> List(RawHeader("Content-Encoding", "gzip"), RawHeader("Content-Encoding", "@")))
+
+      for ((decoder, fields) <- cases) withClue(s"${decoder.encoding.value} decoder, $fields: ") {
+        val invoked = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val inner: Route = context => {
+          invoked.set(true)
+          context.complete("accepted")
+        }
+
+        Post("/", layered).withHeaders(fields) ~> Route.seal(decodeRequestWith(decoder) { inner }) ~> check {
+          status shouldBe UnsupportedMediaType
+          response.header[`Accept-Encoding`].map(_.encodings) shouldBe
+          Some(Seq(HttpEncodingRange(decoder.encoding), identity.withQValue(0f)))
+          invoked.get() shouldBe false
+        }
+      }
+
+      // The default decoders are alternatives as well, not a pipeline.
+      Post("/", layered) ~> RawHeader("Content-Encoding", "gzip, deflate") ~> decodeRequest {
+        echoRequestContent
+      } ~> check {
+        rejections.collect { case r: UnsupportedRequestEncodingRejection => r.supported } should not be empty
+      }
+    }
+
+    "decode a single request coding next to a raw Content-Encoding header without codings" in {
+      // A received `Content-Encoding` field without codings is kept as a raw header and adds no coding.
+      val cases = List[List[HttpHeader]](
+        List(`Content-Encoding`(gzip), RawHeader("Content-Encoding", "")),
+        List(RawHeader("Content-Encoding", " "), `Content-Encoding`(gzip)),
+        List(RawHeader("Content-Encoding", "gzip"), RawHeader("Content-Encoding", "")),
+        List(RawHeader("Content-Encoding", "gzip, "), RawHeader("Content-Encoding", ",")))
+
+      for (fields <- cases) withClue(s"$fields: ") {
+        Post("/", helloGzipped).withHeaders(fields) ~> Route.seal(decodeRequestWith(Gzip) {
+          echoRequestContent
+        }) ~> check {
+          status shouldBe OK
+          responseAs[String] shouldEqual "Hello"
         }
       }
     }
@@ -1187,6 +1239,52 @@ class CodingDirectivesSpec extends RoutingSpec with Inside {
           }
         }
       }
+    }
+  }
+
+  "request decoding over HTTP/1.0" should {
+    "decode a gzipped request with a Content-Length and send a close-delimited response over TCP" in {
+      val route = decodeRequest {
+        extractRequest { request =>
+          complete(HttpEntity.Chunked.fromData(`application/octet-stream`, request.entity.dataBytes))
+        }
+      }
+      val binding = Http().newServerAt("localhost", 0).bind(route).awaitResult(3.seconds.dilated)
+      try {
+        val head = ByteString(
+          s"POST / HTTP/1.0\r\nHost: localhost\r\nContent-Encoding: gzip\r\nContent-Length: ${helloGzipped.size}\r\n\r\n")
+        val response = Source.single(head ++ helloGzipped)
+          .concat(Source.maybe[ByteString])
+          .via(Tcp().outgoingConnection(binding.localAddress))
+          .runFold(ByteString.empty)(_ ++ _)
+          .awaitResult(3.seconds.dilated)
+          .utf8String
+        response should startWith("HTTP/1.1 200 OK\r\n")
+        response should include("Connection: close\r\n")
+        (response should not).include("Transfer-Encoding")
+        response should endWith("\r\n\r\nHello")
+      } finally binding.unbind().awaitResult(3.seconds.dilated)
+    }
+
+    "reject corrupt gzip content" in {
+      Post("/", "not gzip").withProtocol(HttpProtocols.`HTTP/1.0`) ~> `Content-Encoding`(gzip) ~>
+      decodeRequest { echoRequestContent }                         ~> check {
+        status shouldEqual BadRequest
+        responseAs[String] shouldEqual "The request's encoding is corrupt"
+      }
+    }
+
+    "accept a custom decoder that keeps the request's protocol and entity length" in {
+      val coding = HttpEncoding.custom("example-codec")
+      val decoder = new Decoder {
+        def encoding = coding
+        def maxBytesPerChunk = Decoder.MaxBytesPerChunkDefault
+        def withMaxBytesPerChunk(maxBytesPerChunk: Int): Decoder = this
+        def decoderFlow = Flow[ByteString]
+        override def decodeMessage(message: HttpMessage): message.Self = message.removeHeader("Content-Encoding")
+      }
+      Post("/", "Hello").withProtocol(HttpProtocols.`HTTP/1.0`) ~> `Content-Encoding`(coding) ~>
+      decodeRequestWith(decoder) { echoRequestContent }         ~> check { responseAs[String] shouldEqual "Hello" }
     }
   }
 

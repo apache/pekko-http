@@ -28,7 +28,7 @@ import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
-import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, RawHeader }
+import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, Host, RawHeader }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy, StreamSubscriptionTimeoutTerminationMode }
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -58,6 +58,28 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
   override def failOnSevereMessages: Boolean = true
 
   "The Http/2 server implementation" should {
+    "answer with a 500 instead of ending the stream with an informational response from the handler"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        network.sendRequest(1, HttpRequest(uri = "https://www.example.com/index"))
+        user.expectRequest()
+        EventFilter.error(start = "HTTP/2 request handler completed a request with the informational response",
+          occurrences = 1).intercept {
+          user.emitResponse(1,
+            HttpResponse(StatusCodes.EarlyHints, headers = List(RawHeader("link", "</style.css>; rel=preload"))))
+          // a HEADERS frame with END_STREAM is the final response of the stream, so it must not carry a 1xx status
+          val pairs = network.expectDecodedResponseHEADERSPairs(1, endStream = true)
+          pairs.head shouldBe (":status" -> "500")
+          pairs.map(_._1) should not contain "link"
+        }
+
+        // the connection is still usable
+        network.sendRequest(3, HttpRequest(uri = "https://www.example.com/next"))
+        user.expectRequest().uri.path.toString shouldBe "/next"
+        user.emitResponse(3, HttpResponse(entity = "ok"))
+        network.expectDecodedResponseHEADERSPairs(3, endStream = false).head shouldBe (":status" -> "200")
+        network.expectDATA(3, endStream = true, ByteString("ok"))
+      })
+
     "answer a malformed header field with a 400 on its stream and keep the connection" should {
       abstract class MalformedHeaderSetup extends TestSetup with RequestResponseProbes {
         def badRequestThenStillUsable(streamId: Int, headerPairs: Seq[(String, String)]): Unit = {
@@ -84,6 +106,10 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
       "for a value containing CR LF".inAssertAllStagesStopped(new MalformedHeaderSetup {
         badRequestThenStillUsable(1, request("x-a" -> "foo\r\nx-b: bar"))
       })
+      for (field <- Seq("keep-alive" -> "timeout=5", "proxy-connection" -> "keep-alive", "upgrade" -> "websocket"))
+        s"for the connection-specific field ${field._1}".inAssertAllStagesStopped(new MalformedHeaderSetup {
+          badRequestThenStillUsable(1, request(field))
+        })
       "for a value containing NUL".inAssertAllStagesStopped(new MalformedHeaderSetup {
         // before the fix this failed the decompression stage and took the whole connection down
         badRequestThenStillUsable(1, request("x-a" -> "foo\u0000bar"))
@@ -211,26 +237,39 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         })
     }
 
+    "dispatch a request without ':authority' with the authority of its host header".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":path" -> "/no-authority?q=1",
+            "host" -> "www.example.com:8443")))
+        val request = user.expectRequest()
+        request.uri shouldBe Uri("https://www.example.com:8443/no-authority?q=1")
+        request.header[headers.Host] shouldBe Some(headers.Host("www.example.com", 8443))
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")
+      })
+
     "dispatch a request whose host header has an empty port and otherwise matches :authority".inAssertAllStagesStopped(
       new TestSetup with RequestResponseProbes {
-        // the modeled `Host` parser does not accept the empty port and logs that it keeps the header as a raw one
-        EventFilter.warning(pattern = "Illegal header: Illegal 'host' header:.*", occurrences = 1).intercept {
-          network.sendHEADERS(1, endStream = true, endHeaders = true,
-            network.encodeHeaderPairs(Seq(
-              ":method" -> "GET",
-              ":scheme" -> "https",
-              ":path" -> "/empty-port",
-              ":authority" -> "www.example.com",
-              "user-agent" -> "test",
-              "host" -> "www.example.com:",
-              "accept" -> "*/*")))
+        // the modeled `Host` parser reads the empty port as no port, so nothing is logged
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq(
+            ":method" -> "GET",
+            ":scheme" -> "https",
+            ":path" -> "/empty-port",
+            ":authority" -> "www.example.com",
+            "user-agent" -> "test",
+            "host" -> "www.example.com:",
+            "accept" -> "*/*")))
 
-          val request = user.expectRequest()
-          request.uri shouldBe Uri("https://www.example.com/empty-port")
-          // the header is passed on as it was received, at its position
-          request.headers.map(_.lowercaseName) shouldBe Seq("user-agent", "host", "accept")
-          request.headers should contain(RawHeader("host", "www.example.com:"))
-        }
+        val request = user.expectRequest()
+        request.uri shouldBe Uri("https://www.example.com/empty-port")
+        // the header is passed on at its position
+        request.headers.map(_.lowercaseName) shouldBe Seq("user-agent", "host", "accept")
+        request.headers should contain(Host("www.example.com"))
 
         user.emitResponse(1, HttpResponse())
         network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")
@@ -629,6 +668,37 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           user.emitResponse(streamId, HPackSpecExamples.FirstResponse)
           val headerPayload = network.expectHeaderBlock(1)
           headerPayload shouldBe HPackSpecExamples.C61FirstResponseWithHuffman
+        })
+
+      "reject an unknown extension frame in the middle of a field block (5.5)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
+          user.requestIn.request(1)
+
+          network.sendHEADERS(1, endStream = true, endHeaders = false, headerBlock.take(8))
+          // a frame of the unknown type 0xf0 on stream 1, with one octet of payload
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+          network.sendCONTINUATION(1, endHeaders = true, headerBlock.drop(8))
+
+          val (_, errorCode) = network.expectGOAWAY(0) // the request was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+          // the request is not handed to the application: the connection fails without delivering it
+          user.requestIn.expectError()
+        })
+
+      "ignore an unknown extension frame between requests (5.5)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
+
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+          network.sendHEADERS(1, endStream = true, endHeaders = false, headerBlock.take(8))
+          network.sendCONTINUATION(1, endHeaders = true, headerBlock.drop(8))
+          network.sendBytes(ByteString(0, 0, 1, 0xF0, 0, 0, 0, 0, 1, 0))
+
+          user.expectRequest().uri shouldBe Uri("http://www.example.com/")
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
         })
 
       "assemble a GET request from a padded HEADERS frame and its CONTINUATION".inAssertAllStagesStopped(
@@ -2362,6 +2432,50 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("0" * 512001))) // more than default `incoming-stream-level-buffer-size = 512kB`
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
           })
+        "reset the stream if WINDOW_UPDATE frames received before the response overflow its flow-control window"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // without collecting, the request has been dispatched with a streamed entity
+            if (minCollectStrictEntityBytes == 0) entityDataIn.ensureSubscription()
+
+            // Sent as raw frames, since the test side's window tracking would reject them. The first increment takes
+            // the window to its maximum of 2^31-1, which is allowed.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+            network.expectNoBytes(100.millis)
+            // RFC 9113, section 6.9.1: an increment that takes the window above 2^31-1 is a stream error of type
+            // FLOW_CONTROL_ERROR. The sum of the two increments does not fit into an Int.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            if (minCollectStrictEntityBytes == 0) entityDataIn.expectError()
+
+            // the reset closed the stream, the connection carries on
+            val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+            network.sendRequest(3, nextRequest)
+            user.expectRequest() shouldBe nextRequest
+            user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+          })
+        "give back the connection-level credit of request data dropped when early WINDOW_UPDATE frames overflow"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // The data sent below takes up more than half of this connection-level buffer, so the server only grants
+            // connection-level credit again once that data has stopped counting as buffered. With one concurrent
+            // stream, `min-collect-strict-entity-size` may be larger than that data, which keeps it collected.
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(
+                _.withIncomingConnectionLevelBufferSize(100000).withMaxConcurrentStreams(1)
+                  .withMinCollectStrictEntitySize(if (minCollectStrictEntityBytes == 0) 0 else 80000))
+
+            // without collecting, the request is dispatched, but its entity is not read: the data stays buffered
+            if (minCollectStrictEntityBytes == 0) user.expectRequest()
+            (1 to 4).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("0" * 15000)))
+
+            // one increment that is too much on top of the initial window; the RST_STREAM is the next frame
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+            // the dropped data does not stay reserved, so the peer gets its whole connection window back
+            network.expectWindowUpdate()
+            network.remainingWindowForIncomingDataOnConnection shouldEqual 100000
+          })
         "not send a response on a stream that was reset for exceeding its stream-level window"
           .inAssertAllStagesStopped(new WaitingForRequestData {
             override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMaxFrameSize(1024 * 1024))
@@ -2497,8 +2611,144 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
             entityDataIn.expectError().getMessage should include("does not match its content-length")
           })
+        // `max-content-length` is attached to a request entity with a declared content-length, as it is for HTTP/1.1
+        abstract class WaitingForRequestDataWithSizeLimit(declaredLength: Option[Long]) extends WaitingForRequestData {
+          override def settings: ServerSettings = super.settings.mapParserSettings(_.withMaxContentLength(4))
+          override lazy val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",
+            entity = declaredLength match {
+              case Some(length) => HttpEntity(ContentTypes.`application/octet-stream`, length, Source.empty)
+              case None         => HttpEntity.Empty
+            },
+            protocol = HttpProtocols.`HTTP/2.0`)
+        }
+        "fail the entity stream of a request whose declared content-length exceeds max-content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+            entityDataIn.expectError() match {
+              case EntityStreamSizeException(limit, _) => limit shouldBe 4
+              case other                               => fail(s"Expected an EntityStreamSizeException but got $other")
+            }
+            network.expectWindowUpdate() // the first DATA on the connection tops up the connection-level window
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
+          })
+        // The realistic upload: the entity fails while the peer is still sending the request. The stream must stay
+        // usable for the response, which is what tells the peer that the request was too large.
+        abstract class OpenRequestOverSizeLimit(declaredLength: Long = 6L)
+            extends WaitingForRequestDataWithSizeLimit(Some(declaredLength)) {
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          // the declared length is checked against the limit before any of the data is passed on
+          entityDataIn.expectError() shouldBe EntityStreamSizeException(4, Some(declaredLength))
+          // the buffered data was released, so its connection-level credit comes back (and the first DATA on the
+          // connection tops up the connection-level window)
+          network.expectWindowUpdate()
+
+          def expectPingAck(): Unit = {
+            val pingData = ByteString("12345678")
+            network.sendFrame(PingFrame(ack = false, pingData))
+            network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+          }
+        }
+        "send the response to an open request whose declared content-length exceeds max-content-length, then reset the stream with NO_ERROR"
+          .inAssertAllStagesStopped(new OpenRequestOverSizeLimit {
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+
+            // DATA the peer sent before it saw the RST_STREAM does not fail the connection
+            network.sendDATA(TheStreamId, endStream = true, ByteString("def"))
+            expectPingAck()
+          })
+        "send a response with content to an open request whose declared content-length exceeds max-content-length, then reset the stream with NO_ERROR"
+          .inAssertAllStagesStopped(new OpenRequestOverSizeLimit {
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge, entity = "too large"))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = false) should contain(":status" -> "413")
+            network.expectDATA(TheStreamId, endStream = true, ByteString("too large"))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "drop the rest of a request over max-content-length and not reset the stream if the peer ends the request before the response"
+          .inAssertAllStagesStopped(new OpenRequestOverSizeLimit {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("def"))
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
+            // a PING is answered ahead of other frames, so its ACK directly after the response shows that no
+            // RST_STREAM was sent for the stream
+            expectPingAck()
+          })
+        "send the response to an open request that goes over a limit set by the application while its data is read, then reset the stream with NO_ERROR"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+
+            // `entityDataIn` would read the entity with the configured limit, so it is not used here
+            val limited = ByteStringSinkProbe()
+            user.expectRequest().entity.withSizeLimit(5).dataBytes.runWith(limited.sink)
+            limited.expectBytes(ByteString("abc"))
+            network.pollForWindowUpdates(10.millis)
+
+            // the limit is crossed by a frame that does not end the request
+            network.sendDATA(TheStreamId, endStream = false, ByteString("def"))
+            limited.expectError() shouldBe EntityStreamSizeException(5, None)
+
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            network.expectDecodedResponseHEADERSPairs(TheStreamId, endStream = true) should contain(":status" -> "413")
+            network.expectRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          })
+        "reset an open request over max-content-length with FLOW_CONTROL_ERROR if the peer overruns the stream window"
+          // declares more than the stream window, so that the window is overrun before the content-length is
+          .inAssertAllStagesStopped(new OpenRequestOverSizeLimit(declaredLength = 1000000L) {
+            // dropped data of an abandoned entity does not replenish the stream-level window
+            network.sendWindowFullOfData(TheStreamId)
+            // sent as a raw frame: the test's window tracking does not let it overrun the window
+            network.sendFrame(DataFrame(TheStreamId, endStream = false, ByteString("x")))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+            // the stream is closed in both directions (RFC 9113, section 5.1): the response is not sent on it
+            user.emitResponse(TheStreamId, HttpResponse(StatusCodes.ContentTooLarge))
+            // and DATA the peer sent before it saw the RST_STREAM does not fail the connection
+            network.sendFrame(DataFrame(TheStreamId, endStream = true, ByteString("def")))
+            network.pollForWindowUpdates(100.millis)
+            expectPingAck()
+          })
+        "let the application lift the limit of a request entity with a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+
+            // `entityDataIn` would read the entity with the configured limit, so it is not used here
+            val unlimited = ByteStringSinkProbe()
+            user.expectRequest().entity.withoutSizeLimit.dataBytes.runWith(unlimited.sink)
+            unlimited.expectBytes(ByteString("abcdef"))
+            unlimited.expectComplete()
+          })
+        "pass on a request entity whose declared content-length is within max-content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(4L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcd"))
+            entityDataIn.expectBytes(ByteString("abcd"))
+            entityDataIn.expectComplete()
+          })
+        "let the application raise the limit of a request entity with a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(Some(6L)) {
+            network.sendDATA(TheStreamId, endStream = true, ByteString("abcdef"))
+
+            // `entityDataIn` would read the entity with the configured limit, so it is not used here
+            val raised = ByteStringSinkProbe()
+            user.expectRequest().entity.withSizeLimit(6).dataBytes.runWith(raised.sink)
+            raised.expectBytes(ByteString("abcdef"))
+            raised.expectComplete()
+          })
+        "not apply max-content-length to a request entity without a declared content-length"
+          .inAssertAllStagesStopped(new WaitingForRequestDataWithSizeLimit(None) {
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+            entityDataIn.expectBytes(ByteString("abcdef"))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("ghijkl"))
+            entityDataIn.expectBytes(ByteString("ghijkl"))
+            entityDataIn.expectComplete()
+          })
         "reset the stream if it ends before a content-length of Long.MaxValue is reached"
           .inAssertAllStagesStopped(new WaitingForRequestData {
+            // the declared length is far over the default max-content-length, which would fail the entity at once
+            override def settings: ServerSettings =
+              super.settings.mapParserSettings(_.withMaxContentLength(Long.MaxValue))
             override lazy val request = HttpRequest(method = HttpMethods.POST, uri = "https://example.com/upload",
               entity = HttpEntity(ContentTypes.`application/octet-stream`, Long.MaxValue, Source.empty),
               protocol = HttpProtocols.`HTTP/2.0`)
@@ -2855,6 +3105,46 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           val (_, errorCode) = network.expectGOAWAY(TheStreamId)
           errorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR
           network.expectComplete()
+        })
+
+      "reset a stream whose WINDOW_UPDATE frames overflow its window before an outgoing stream is created"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          // Sent as raw frames, since the test side's window tracking would reject them. The first increment takes
+          // the window to its maximum of 2^31-1, which is allowed. The sum of the two does not fit into an Int.
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+          network.expectNoBytes(100.millis)
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+
+          // the reset closed the stream: the response is dropped, the next frames belong to the next request
+          user.emitResponse(TheStreamId, HttpResponse(entity = "too late"))
+          val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+          network.sendRequest(3, nextRequest)
+          user.expectRequest() shouldBe nextRequest
+          user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+          network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+        })
+
+      "reset a stream whose WINDOW_UPDATE overflows its window when the WINDOW_UPDATE arrives, not with the response"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          // one increment that is valid by itself, but too much on top of the initial window of 65535
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+        })
+
+      "accept a WINDOW_UPDATE of 2^31-1 before an outgoing stream is created if the initial window size is 0"
+        .inAssertAllStagesStopped(new WaitingForResponseSetup {
+          network.sendSETTING(SettingIdentifier.SETTINGS_INITIAL_WINDOW_SIZE, 0)
+          network.expectSettingsAck()
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+          network.updateFromServerWindows(TheStreamId, _ => Int.MaxValue)
+
+          user.emitResponse(TheStreamId,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              ByteString("ok"))))
+          network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+            ":status" -> "200")
+          network.expectDATA(TheStreamId, endStream = true, ByteString("ok"))
         })
 
       "dequeue a buffered stream when SETTINGS_INITIAL_WINDOW_SIZE makes its window negative".inAssertAllStagesStopped(
@@ -3455,6 +3745,19 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
         })
 
+      "ignore the reserved bit of a WINDOW_UPDATE increment (6.9)".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          // reserved bit set, increment 1: on the connection and on a stream
+          network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 0, ByteString(0x80, 0, 0, 1))
+          network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          network.sendFrame(FrameType.WINDOW_UPDATE, ByteFlag.Zero, 1, ByteString(0x80, 0, 0, 1))
+
+          // neither frame is an error: the connection and the stream still work
+          user.expectRequest()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+        })
+
       "reject connection-level WINDOW_UPDATE that would overflow the flow-control window with FLOW_CONTROL_ERROR"
         .inAssertAllStagesStopped(
           new TestSetup with RequestResponseProbes {
@@ -3853,16 +4156,50 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectGOAWAY()
           network.expectComplete()
         })
+      "reject DATA on stream 0 with connection-level PROTOCOL_ERROR (6.1)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          network.sendFrame(FrameType.DATA, Flags.END_STREAM, 0, ByteString("hello"))
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
+      "reject PRIORITY on stream 0 with connection-level PROTOCOL_ERROR (6.3)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          // depends on stream 1, so that the frame is not rejected as a stream that depends on itself
+          network.sendPRIORITY(0, exclusiveFlag = false, streamDependency = 1, weight = 16)
+          val (_, errorCode) = network.expectGOAWAY()
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
       "reject incoming frames on already half-closed substream" in pending
 
-      "reject even-numbered client-initiated substreams" in pending /* new SimpleRequestResponseRoundtripSetup {
-        network.sendHEADERS(2, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
-        network.expectGOAWAY()
-        // after GOAWAY we expect graceful completion after x amount of time
-        // TODO: completion logic, wait?!
-        expectGracefulCompletion()
-      }
-       */
+      "reject even-numbered client-initiated substreams with connection-level PROTOCOL_ERROR (5.1.1)"
+        .inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
+          user.requestIn.request(1)
+          network.sendHEADERS(2, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          val (_, errorCode) = network.expectGOAWAY(0) // the stream was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+          // the request is not handed to the application: the connection fails without delivering it
+          user.requestIn.expectError()
+        })
+      "reject an even-numbered substream that follows a client-initiated one (5.1.1)".inAssertAllStagesStopped(
+        new SimpleRequestResponseRoundtripSetup {
+          network.sendHEADERS(1, endStream = true, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          user.expectRequest()
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+
+          network.sendHEADERS(2, endStream = true, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "GET",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/even")))
+          val (_, errorCode) = network.expectGOAWAY(1) // stream 2 was not processed
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+        })
 
       "reject all other frames while waiting for CONTINUATION frames" in pending
 
@@ -3982,6 +4319,148 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
     }
     "support graceful shutdown" should {
+      "acknowledge a client GOAWAY and close an idle connection".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          user.requestIn.ensureSubscription()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          val (lastStreamId, errorCode) = network.expectGOAWAY(0)
+          lastStreamId shouldBe 0
+          errorCode shouldBe ErrorCode.NO_ERROR
+          expectGracefulCompletion()
+        })
+      "drain a client request after its GOAWAY and flush the response trailers".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequestHEADERS(1, HttpRequest(method = HttpMethods.POST), endStream = false)
+          val request = user.expectRequest()
+          val body = ByteStringSinkProbe(request.entity.dataBytes)
+
+          // The client has not accepted any server-initiated streams; that does not exclude request 1.
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          network.sendDATA(1, endStream = true, ByteString("request"))
+          body.expectUtf8EncodedString("request")
+          body.expectComplete()
+          val credit = network.expect[WindowUpdateFrame]()
+          credit.streamId shouldBe 0
+
+          val response = HttpEntity.Chunked(
+            ContentTypes.`application/octet-stream`,
+            Source(List(HttpEntity.Chunk("response"), HttpEntity.LastChunk(trailer = Seq(RawHeader("x-end", "done"))))))
+          user.emitResponse(1, HttpResponse(entity = response))
+          network.expectDecodedHEADERS(1, endStream = false)
+          network.expectDATA(1, endStream = false, ByteString("response"))
+          network.expectDecodedHEADERS(1).headers shouldBe Seq(RawHeader("x-end", "done"))
+          expectGracefulCompletion()
+        })
+      "refuse a new stream opened after a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendRequest(3, HttpRequest())
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1)
+          expectGracefulCompletion()
+        })
+      "not apply max-connection-age-grace to requests in flight after a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val default = super.settings
+            default.withHttp2Settings(
+              default.http2Settings.withMaxConnectionAge(Duration.Inf).withMaxConnectionAgeGrace(100.millis))
+          }
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // well past the grace period, the request in flight can still be answered
+          network.expectNoBytes(400.millis)
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
+        })
+      "still apply max-connection-age and its grace period after a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = {
+            val default = super.settings
+            default.withHttp2Settings(
+              default.http2Settings.withMaxConnectionAge(1.second).withMaxConnectionAgeGrace(100.millis))
+          }
+
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // the request is never answered, so the connection is closed without a second GOAWAY
+          network.expectComplete()
+        })
+      "apply the deadline of a termination that follows a client GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // the request is never answered, so the connection is closed at the deadline without a second GOAWAY
+          val terminated = serverTerminator.terminate(100.millis)
+          network.expectComplete()
+          terminated.futureValue
+        })
+      "ignore a repeated client GOAWAY without sending a second GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectNoBytes(100.millis)
+
+          user.emitResponse(1, HttpResponse())
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
+        })
+      "keep the deadline of a termination in progress when a client GOAWAY arrives".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          val terminated = serverTerminator.terminate(300.millis)
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          // the request is never answered, so only the deadline of the termination closes the connection
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR, ByteString.empty))
+          network.expectComplete()
+          terminated.futureValue
+        })
+      "also drain when a client sends a non-NO_ERROR GOAWAY".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          network.sendRequest(1, HttpRequest())
+          user.expectRequest()
+
+          network.sendFrame(GoAwayFrame(0, ErrorCode.PROTOCOL_ERROR, ByteString.empty))
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+          network.sendRequest(3, HttpRequest())
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+
+          user.emitResponse(1, HttpResponse(entity = HttpEntity.Empty))
+          network.expectDecodedHEADERS(1).status shouldBe StatusCodes.OK
+          expectGracefulCompletion()
+        })
       "close when the last request whose entity was cancelled is answered during graceful shutdown".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
           network.sendRequestHEADERS(1, HttpRequest(), endStream = false)

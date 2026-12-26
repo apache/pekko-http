@@ -208,7 +208,10 @@ final class HttpCookie private (
 
   def withDomain(domain: String): HttpCookie = copy(domain = Some(domain))
   def withPath(path: String): HttpCookie = copy(path = Some(path))
+
+  /** A value of zero or less means that the cookie has already expired (RFC 6265 section 5.2.2). */
   def withMaxAge(maxAge: Long): HttpCookie = copy(maxAge = Some(maxAge))
+
   def withSecure(secure: Boolean): HttpCookie = copy(secure = secure)
   def withHttpOnly(httpOnly: Boolean): HttpCookie = copy(httpOnly = httpOnly)
 

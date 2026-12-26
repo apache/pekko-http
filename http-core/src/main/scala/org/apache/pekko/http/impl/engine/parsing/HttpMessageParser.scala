@@ -290,6 +290,12 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
             parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, ch, clh, cth, isChunked, e100c, hh = true)
           else failMessageStart("HTTP message must not contain more than one Host header")
 
+        // `host` is always modelled as well, so a RawHeader is a `Host` whose value failed to parse. It must not pass
+        // as an ordinary header next to a valid `Host`: RFC 9112, section 3.2 requires a 400 for an invalid value as
+        // well as for a second `Host`, and another hop might pick the other one of the two.
+        case h: RawHeader if !isResponseParser && h.lowercaseName == "host" =>
+          failMessageStart("Illegal `Host` header value")
+
         case h: Expect =>
           parseHeaderLines(input, lineEnd, headers += h, headerCount + 1, ch, clh, cth, isChunked, e100c = true, hh)
 

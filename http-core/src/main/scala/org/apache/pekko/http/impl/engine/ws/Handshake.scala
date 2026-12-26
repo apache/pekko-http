@@ -69,13 +69,14 @@ private[http] object Handshake {
       def hasAllRequiredWebsocketUpgradeHeaders: Boolean = {
         // single-pass through the headers list while collecting all needed requirements
         // this way we avoid scanning the requirements list 3 times (as we would with collect/find)
+        // Each requirement has its own bit, so that a repeated header cannot stand in for a missing one.
         val it = headers.iterator
         var requirementsMet = 0
-        val targetRequirements = 3
+        val targetRequirements = 7
         while (it.hasNext && (requirementsMet != targetRequirements)) it.next() match {
-          case u: Upgrade                 => if (u.hasWebSocket) requirementsMet += 1
-          case c: Connection              => if (c.hasUpgrade) requirementsMet += 1
-          case v: `Sec-WebSocket-Version` => if (v.hasVersion(CurrentWebSocketVersion)) requirementsMet += 1
+          case u: Upgrade                 => if (u.hasWebSocket) requirementsMet |= 1
+          case c: Connection              => if (c.hasUpgrade) requirementsMet |= 2
+          case v: `Sec-WebSocket-Version` => if (v.hasVersion(CurrentWebSocketVersion)) requirementsMet |= 4
           case _                          => // continue...
         }
         requirementsMet == targetRequirements
@@ -317,7 +318,14 @@ private[http] object Handshake {
         // RFC 6455 section 4.1 item 5: fail if the server selects an extension the client didn't offer.
         // The client implements no extensions itself; one the caller offered through `extraHeaders` is accepted.
         check(r => extensionNames(r.headers).forall(offeredExtensions.contains))(identity,
-          _ => "response with an unsupported WebSocket extension.")
+          _ => "response with an unsupported WebSocket extension.") &&
+        // RFC 6455 sections 4.2.2 and 11.3.4: a response has at most one `Sec-WebSocket-Protocol` field. Section 4.1:
+        // a response that does not conform to the server's handshake fails the connection.
+        check(_.headers.count(_.is(`Sec-WebSocket-Protocol`.lowercaseName)))(_ <= 1,
+          _ => "response with more than one `Sec-WebSocket-Protocol` header.") &&
+        // RFC 6455 section 4.2.2: the server selects a single subprotocol.
+        check(_.header[`Sec-WebSocket-Protocol`].fold(Seq.empty[String])(_.protocols))(_.size <= 1,
+          selected => s"response that selected more than one subprotocol: ${selected.mkString(", ")}.")
 
       expectations(response) match {
         case None =>

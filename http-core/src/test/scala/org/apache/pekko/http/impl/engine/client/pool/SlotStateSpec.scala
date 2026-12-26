@@ -22,7 +22,15 @@ import pekko.http.impl.engine.client.pool.SlotState._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.ContentTypes
 import pekko.http.scaladsl.model.HttpEntity
-import pekko.http.scaladsl.model.{ headers, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{
+  headers,
+  HttpHeader,
+  HttpMethods,
+  HttpRequest,
+  HttpResponse,
+  StatusCode,
+  StatusCodes
+}
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
 import pekko.stream.scaladsl.Source
 import pekko.testkit.PekkoSpec
@@ -137,6 +145,32 @@ class SlotStateSpec extends PekkoSpec {
       state should be(Idle(Duration.Inf))
     }
 
+    "close the connection after the response if the request had a `Connection: close` header" in {
+      def stateAfterResponse(requestHeaders: HttpHeader*): SlotState = {
+        val context = new MockSlotContext(system.log)
+        val request = RequestContext(HttpRequest(headers = requestHeaders.toList), Promise[HttpResponse](), 0)
+        var state: SlotState = Unconnected
+        state = context.expectOpenConnection {
+          state.onPreConnect(context)
+        }
+        state = state.onNewRequest(context, request)
+        state = state.onConnectionAttemptSucceeded(context, outgoingConnection)
+        state = state.onRequestDispatched(context)
+        // the server does not say that it is going to close the connection
+        state = state.onResponseReceived(context, HttpResponse())
+        state = state.onResponseDispatchable(context)
+        state = state.onResponseEntitySubscribed(context)
+        state.onResponseEntityCompleted(context)
+      }
+
+      stateAfterResponse(headers.Connection("close")) should be(ToBeClosed)
+      stateAfterResponse(headers.Connection("x-other"), headers.Connection("Close")) should be(ToBeClosed)
+      stateAfterResponse(headers.RawHeader("Connection", "x-other, close")) should be(ToBeClosed)
+      stateAfterResponse(headers.Connection("keep-alive")) should be(Idle(Duration.Inf))
+      stateAfterResponse(headers.RawHeader("Connection", "x-close")) should be(Idle(Duration.Inf))
+      stateAfterResponse() should be(Idle(Duration.Inf))
+    }
+
     "finish sending the request and then close the connection after an early successful response" in {
       val context = new MockSlotContext(system.log)
       var state = earlyResponseCompleted(context, HttpResponse())
@@ -165,6 +199,26 @@ class SlotStateSpec extends PekkoSpec {
     "close the connection right away after an early response that closes the connection" in {
       earlyResponseCompleted(new MockSlotContext(system.log),
         HttpResponse(headers = headers.Connection("close") :: Nil)) should be(ToBeClosed)
+    }
+
+    "not reuse a connection that closes because a request with `Expect: 100-continue` was rejected" in {
+      def afterResponse(status: StatusCode): SlotState = {
+        val context = new MockSlotContext(system.log)
+        val request = RequestContext(
+          HttpRequest(HttpMethods.PUT, headers = headers.Expect.`100-continue` :: Nil, entity = "test"),
+          Promise[HttpResponse](), 0)
+        var state: SlotState = context.expectOpenConnection(Unconnected.onNewRequest(context, request))
+        state = state.onConnectionAttemptSucceeded(context, outgoingConnection)
+        state = state.onRequestDispatched(context)
+        state = state.onResponseReceived(context, HttpResponse(status))
+        state = state.onResponseDispatchable(context)
+        state = state.onResponseEntitySubscribed(context)
+        state.onResponseEntityCompleted(context)
+      }
+
+      afterResponse(StatusCodes.ExpectationFailed) should be(ToBeClosed)
+      afterResponse(StatusCodes.Unauthorized) should be(ToBeClosed)
+      afterResponse(StatusCodes.OK) should be(Idle(Duration.Inf))
     }
   }
 

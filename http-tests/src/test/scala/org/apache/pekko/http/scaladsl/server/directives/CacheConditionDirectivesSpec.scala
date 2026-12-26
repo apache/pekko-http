@@ -344,6 +344,58 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       statusFor(`If-None-Match`(tag), `If-None-Match`(old), rawNoneMatch) shouldEqual NotModified
     }
 
+    "ignore If-Modified-Since and If-Unmodified-Since when the field is repeated" in {
+      def statusFor(request: HttpRequest, fields: HttpHeader*): StatusCode =
+        request.withHeaders(fields.toList) ~> taggedAndTimestamped ~> check { status }
+      val staleUnmodifiedSince = `If-Unmodified-Since`(timestamp - 1000)
+
+      // Controls: one field line decides.
+      statusFor(Get(), ifModifiedSince) shouldEqual NotModified
+      statusFor(Put(), staleUnmodifiedSince) shouldEqual PreconditionFailed
+
+      statusFor(Get(), ifModifiedSince, ifModifiedSince) shouldEqual OK
+      statusFor(Get(), ifModifiedSince, `If-Modified-Since`(timestamp - 1000)) shouldEqual OK
+      statusFor(Head(), ifModifiedSince, ifModifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, staleUnmodifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, ifUnmodifiedSince) shouldEqual OK
+      statusFor(Get(), staleUnmodifiedSince, staleUnmodifiedSince) shouldEqual OK
+
+      // A line that was not modeled still makes the field a list.
+      statusFor(Get(), ifModifiedSince, RawHeader("If-Modified-Since", "yesterday")) shouldEqual OK
+      statusFor(Get(), RawHeader("If-Modified-Since", "yesterday"), ifModifiedSince) shouldEqual OK
+      statusFor(Put(), staleUnmodifiedSince, RawHeader("If-Unmodified-Since", "yesterday")) shouldEqual OK
+
+      // The other fields are still evaluated.
+      statusFor(Get(), ifModifiedSince, ifModifiedSince, `If-None-Match`(tag)) shouldEqual NotModified
+      statusFor(Put(), ifModifiedSince, ifModifiedSince, staleUnmodifiedSince) shouldEqual PreconditionFailed
+      statusFor(Put(), staleUnmodifiedSince, staleUnmodifiedSince, `If-Match`(EntityTag("old"))) shouldEqual
+      PreconditionFailed
+    }
+
+    "ignore repeated If-Modified-Since field lines over HTTP/1.1" in {
+      implicit val routeTimeout: RouteTestTimeout = RouteTestTimeout(5.seconds.dilated)
+      val lastModified = DateTime(2024, 6, 3)
+      val date = "Mon, 03 Jun 2024 00:00:00 GMT"
+      val route = extractRequest { parsed =>
+        // Both lines are valid dates on their own, so the parser models both.
+        parsed.headers.collect { case h: `If-Modified-Since` => h.date } shouldBe List(lastModified, lastModified)
+        conditional(lastModified) { complete("Current report") }
+      }
+
+      Get("/report").withHeaders(RawHeader("If-Modified-Since", date)) ~!> conditional(lastModified) {
+        complete("Current report")
+      } ~> check {
+        status shouldEqual NotModified
+      }
+      Get("/report").withHeaders(RawHeader("If-Modified-Since", date),
+        RawHeader("If-Modified-Since", date)) ~!> route ~> check {
+        response.protocol shouldEqual HttpProtocols.`HTTP/1.1`
+        status shouldEqual OK
+        header[`Last-Modified`] shouldBe Some(`Last-Modified`(lastModified))
+        responseAs[String] shouldEqual "Current report"
+      }
+    }
+
     "apply repeated modeled tag lists on GET, HEAD, and PUT" in {
       val unrelated = EntityTagRange(EntityTag("previous"), EntityTag("older"))
       val strongMatch = EntityTagRange(EntityTag("another"), tag)
@@ -841,11 +893,62 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore an If-Unmodified-Since or If-Modified-Since value of `0`, which is not an HTTP-date" in {
+      // RFC 9110 sections 13.1.3 and 13.1.4: such a field is ignored. Use the header as the parser models it.
+      def parsed(name: String): HttpHeader = HttpHeader.parse(name, "0") match {
+        case HttpHeader.ParsingResult.Ok(header, _) => header
+        case other                                  => fail(s"Unexpected parsing result $other")
+      }
+      for (request <- Seq(Get(), Put())) {
+        request ~> addHeader(parsed("If-Unmodified-Since")) ~> taggedAndTimestamped ~> check {
+          status shouldEqual OK
+        }
+        request ~> addHeader(parsed("If-Unmodified-Since")) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+        }
+        request ~> addHeader(parsed("If-Modified-Since")) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+        }
+      }
+      // a valid date before the modification date still fails the precondition
+      Put() ~> `If-Unmodified-Since`(DateTime.MinValue) ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
     "ignore If-Unmodified-Since if If-Match is defined" in {
       Put() ~> `If-Match`(tag) ~> `If-Unmodified-Since`(timestamp - 1000) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
       }
       Put() ~> `If-Match`(EntityTag("old")) ~> ifModifiedSince ~> taggedAndTimestamped ~> check {
+        status shouldEqual PreconditionFailed
+      }
+    }
+
+    "ignore If-Unmodified-Since if If-Match is `*` and no ETag was supplied" in {
+      val stale = `If-Unmodified-Since`(timestamp - 1000)
+
+      // Control: without If-Match the date decides.
+      Put() ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      Put() ~> `If-Match`.`*` ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual OK
+        headers shouldEqual Nil
+      }
+      Get() ~> `If-Match`.`*` ~> stale ~> timestampedOnly ~> check {
+        status shouldEqual OK
+        headers should contain theSameElementsAs List(`Last-Modified`(timestamp))
+      }
+      // The later steps still run.
+      Get() ~> `If-Match`.`*` ~> stale ~> ifModifiedSince ~> timestampedOnly ~> check {
+        status shouldEqual NotModified
+      }
+      Put() ~> `If-Match`.`*` ~> stale ~> `If-None-Match`.`*` ~> timestampedOnly ~> check {
+        status shouldEqual PreconditionFailed
+      }
+      // A concrete tag list cannot be evaluated without an ETag, so the date still decides.
+      Put() ~> `If-Match`(EntityTag("v1")) ~> stale ~> timestampedOnly ~> check {
         status shouldEqual PreconditionFailed
       }
     }

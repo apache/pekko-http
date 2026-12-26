@@ -149,11 +149,12 @@ private[http] class HttpResponseRendererFactory(
           import ctx.response._
           val noEntity = entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD
 
-          // RFC 9112 section 6.1 prohibits transfer coding on 204 responses, even for HEAD.
-          // Keep this change to bodyless 204s. Simply removing the header from a custom status
-          // that allows content would leave its body framing inconsistent. Other statuses,
-          // including informational responses, are not changed by this check.
-          val omitTransferEncoding = noEntity && status.intValue == StatusCodes.NoContent.intValue
+          // RFC 9112 section 6.1 prohibits transfer coding on 1xx and 204 responses, even for HEAD.
+          // Keep this change to bodyless responses. Simply removing the header from a custom status
+          // that allows content would leave its body framing inconsistent. Other statuses are not
+          // changed by this check.
+          val omitTransferEncoding =
+            noEntity && (status.intValue < 200 || status.intValue == StatusCodes.NoContent.intValue)
 
           def renderStatusLine(): Unit =
             protocol match {
@@ -177,7 +178,31 @@ private[http] class HttpResponseRendererFactory(
             (!entity.isKnownEmpty || ctx.requestMethod == HttpMethods.HEAD) &&
             (ctx.requestProtocol == `HTTP/1.1`)
 
-          def renderHeaders(headers: Seq[HttpHeader], alwaysClose: Boolean = false): Unit = {
+          // RFC 9112 section 6.2 forbids Content-Length in a message with Transfer-Encoding, so a transfer coding
+          // that the application adds to an entity with a known length takes the place of the length. HTTP/1.0
+          // exchanges, which have no transfer codings, are not changed here.
+          def transferCodingReplacesLength = protocol == `HTTP/1.1` && ctx.requestProtocol == `HTTP/1.1`
+
+          // Whether the response has a body section (RFC 9112 section 6.3), which a HEAD request merely leaves out:
+          // every response but a 2xx to CONNECT and those with a 1xx, 204 or 304 status code.
+          def hasBodySection = {
+            val code = status.intValue
+            code >= 200 && code != StatusCodes.NoContent.intValue && code != StatusCodes.NotModified.intValue &&
+            !(code < 300 && ctx.requestMethod == HttpMethods.CONNECT)
+          }
+
+          // RFC 9112 section 6.1 then needs chunked as the final transfer coding, unless the connection is closed
+          // after the response. This applies to every response with a body section. A chunked entity that is known
+          // to be empty is rendered without chunks otherwise, so it is included here.
+          def chunkedReplacesLength =
+            transferCodingReplacesLength && (!entity.isChunked || entity.isKnownEmpty) && !entity.isCloseDelimited &&
+            hasBodySection
+
+          // Returns whether a transfer coding was rendered that takes the place of the Content-Length.
+          // `closeWithoutLength` asks to close after a body that is not framed by chunks, see
+          // `closeInsteadOfContentLength`.
+          def renderHeaders(headers: Seq[HttpHeader], alwaysClose: Boolean = false,
+              closeWithoutLength: Boolean = false): Boolean = {
             var connHeader: Connection = null
             var serverSeen: Boolean = false
             var transferEncodingSeen: Boolean = false
@@ -209,7 +234,7 @@ private[http] class HttpResponseRendererFactory(
                     "explicit `Content-Type` header is not allowed. Set `HttpResponse.entity.contentType` instead.")
 
                 case x: `Transfer-Encoding` if omitTransferEncoding =>
-                  suppressionWarning(log, x, "`Transfer-Encoding` is not allowed on a 204 response.")
+                  suppressionWarning(log, x, "`Transfer-Encoding` is not allowed on a 1xx or 204 response.")
 
                 case x: `Transfer-Encoding` =>
                   x.withChunkedPeeled match {
@@ -217,7 +242,8 @@ private[http] class HttpResponseRendererFactory(
                       suppressionWarning(log, x)
                     case Some(te) =>
                       // if the user applied some custom transfer-encoding we need to keep the header
-                      render(if (mustRenderTransferEncodingChunkedHeader) te.withChunked else te)
+                      render(
+                        if (mustRenderTransferEncodingChunkedHeader || chunkedReplacesLength) te.withChunked else te)
                       transferEncodingSeen = true
                   }
 
@@ -251,6 +277,8 @@ private[http] class HttpResponseRendererFactory(
             closeIf {
               // if we are prohibited to keep-alive by the spec
               alwaysClose ||
+              // chunks delimit the body as a length does, so only a body without both ends with the connection
+              (closeWithoutLength && !(transferEncodingSeen && chunkedReplacesLength)) ||
               // an explicit client close or a forced close from the controller cannot be overridden
               ctx.closeRequested.wasForced ||
               // an implicit HTTP/1.0 close can still be overridden
@@ -287,6 +315,8 @@ private[http] class HttpResponseRendererFactory(
             }
             if (mustRenderTransferEncodingChunkedHeader && !transferEncodingSeen)
               r ~~ `Transfer-Encoding` ~~ ChunkedBytes ~~ CrLf
+
+            transferEncodingSeen && transferCodingReplacesLength
           }
 
           // RFC 9112 section 6.3 rule 1 exempts responses to HEAD requests from body framing, so a Content-Length
@@ -297,10 +327,25 @@ private[http] class HttpResponseRendererFactory(
           def renderContentLengthHeader(contentLength: Long) =
             if (ctx.requestMethod.contentLengthAllowed(status) &&
               (contentLength > 0 || ctx.requestMethod != HttpMethods.HEAD) &&
-              // RFC 9110 section 8.6 forbids this field on an empty 204 even when the method allows it.
-              !(noEntity && status.intValue == StatusCodes.NoContent.intValue))
+              !omitContentLengthForStatus)
               r ~~ ContentLengthBytes ~~ contentLength ~~ CrLf
             else r
+
+          // A method can forbid Content-Length for a response that still has a body section (RFC 9112 section 6.3),
+          // which is every response but the ones to HEAD, a 2xx to CONNECT and those with a 1xx, 204 or 304 status
+          // code. Without a length the body, even an empty one, ends where the connection ends, so the connection
+          // has to be closed after it, unless a transfer coding of the application has it framed by chunks.
+          def closeInsteadOfContentLength: Boolean =
+            !ctx.requestMethod.contentLengthAllowed(status) && ctx.requestMethod != HttpMethods.HEAD && hasBodySection
+
+          // RFC 9110 section 8.6 forbids Content-Length on a 1xx or 204 response even when the method allows it. On a
+          // 304 the field states the length of the selected representation, which an empty entity does not know, so
+          // only the zero that such an entity would add is left out there.
+          def omitContentLengthForStatus: Boolean = {
+            val code = status.intValue
+            if (code == StatusCodes.NotModified.intValue) entity.isKnownEmpty
+            else noEntity && (code < 200 || code == StatusCodes.NoContent.intValue)
+          }
 
           def headersAndEntity(entityBytes: => Source[ByteString, Any]): StrictOrStreamed =
             if (noEntity) {
@@ -312,6 +357,15 @@ private[http] class HttpResponseRendererFactory(
                 entityBytes)
             }
 
+          // frames an entity with a known length, or one known to be empty, by chunks, see `chunkedReplacesLength`
+          def headersAndChunkedEntity(entityBytes: Source[ByteString, Any]): StrictOrStreamed =
+            if (ctx.requestMethod == HttpMethods.HEAD) headersAndEntity(entityBytes)
+            else
+              // also for an empty entity, which is then the last chunk alone
+              HeadersAndStreamedEntity(
+                r.asByteString,
+                HttpEntity.Chunked.fromData(entity.contentType, entityBytes).chunks.via(ChunkTransformer.flow))
+
           @tailrec def completeResponseRendering(entity: ResponseEntity): StrictOrStreamed =
             entity match {
               case HttpEntity.Strict(_, data) =>
@@ -322,31 +376,37 @@ private[http] class HttpResponseRendererFactory(
                       case _                         => headers
                     }
                   else headers
-                renderHeaders(headersToRender)
+                val transferCoded = renderHeaders(headersToRender, closeWithoutLength = closeInsteadOfContentLength)
                 renderEntityContentType(r, entity)
-                renderContentLengthHeader(data.length) ~~ CrLf
+                (if (transferCoded) r else renderContentLengthHeader(data.length)) ~~ CrLf
 
-                val finalBytes = {
-                  if (!noEntity)
-                    if (data.size < r.remainingCapacity) (r ~~ data).asByteString
-                    else r.asByteString ++ data
-                  else
-                    r.asByteString
-                }
+                if (transferCoded && chunkedReplacesLength && ctx.requestMethod != HttpMethods.HEAD)
+                  headersAndChunkedEntity(Source.single(data))
+                else {
+                  val finalBytes = {
+                    if (!noEntity)
+                      if (data.size < r.remainingCapacity) (r ~~ data).asByteString
+                      else r.asByteString ++ data
+                    else
+                      r.asByteString
+                  }
 
-                Strict {
-                  closeMode match {
-                    case SwitchToOtherProtocol(handler) =>
-                      ResponseRenderingOutput.SwitchToOtherProtocol(finalBytes, handler)
-                    case _ => ResponseRenderingOutput.HttpData(finalBytes)
+                  Strict {
+                    closeMode match {
+                      case SwitchToOtherProtocol(handler) =>
+                        ResponseRenderingOutput.SwitchToOtherProtocol(finalBytes, handler)
+                      case _ => ResponseRenderingOutput.HttpData(finalBytes)
+                    }
                   }
                 }
 
               case HttpEntity.Default(_, contentLength, data) =>
-                renderHeaders(headers)
+                val transferCoded = renderHeaders(headers, closeWithoutLength = closeInsteadOfContentLength)
                 renderEntityContentType(r, entity)
-                renderContentLengthHeader(contentLength) ~~ CrLf
-                headersAndEntity(data.via(CheckContentLengthTransformer.flow(contentLength)))
+                (if (transferCoded) r else renderContentLengthHeader(contentLength)) ~~ CrLf
+                val checked = data.via(CheckContentLengthTransformer.flow(contentLength))
+                if (transferCoded && chunkedReplacesLength) headersAndChunkedEntity(checked)
+                else headersAndEntity(checked)
 
               case HttpEntity.CloseDelimited(_, data) =>
                 renderHeaders(headers, alwaysClose = ctx.requestMethod != HttpMethods.HEAD)
@@ -357,9 +417,11 @@ private[http] class HttpResponseRendererFactory(
                 if (ctx.requestProtocol == `HTTP/1.0`)
                   completeResponseRendering(HttpEntity.CloseDelimited(contentType, chunks.map(_.data)))
                 else {
-                  renderHeaders(headers)
+                  val transferCoded = renderHeaders(headers)
                   renderEntityContentType(r, entity) ~~ CrLf
-                  headersAndEntity(chunks.via(ChunkTransformer.flow))
+                  // only for an entity that is known to be empty, which otherwise gets no chunk at all
+                  if (transferCoded && chunkedReplacesLength) headersAndChunkedEntity(Source.empty)
+                  else headersAndEntity(chunks.via(ChunkTransformer.flow))
                 }
             }
 

@@ -372,6 +372,15 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         "Illegal character '/' in header name")
     }
 
+    "produce an error message for lines with an empty header name" in new TestSetup() {
+      // RFC 9110 section 5.1: a field name is a token, which has at least one character
+      for (line <- Seq(s": close${newLine}x", s":${newLine}x", s":close${newLine}x", s"::${newLine}x"))
+        (the[ParsingException] thrownBy parseLine(line) should have).message("Illegal empty header name")
+      // still rejected when it is not the first header line that the parser sees
+      parseLine(s"X-A: a${newLine}x")
+      (the[ParsingException] thrownBy parseLine(s": close${newLine}x") should have).message("Illegal empty header name")
+    }
+
     "ignore illegal headers when configured to ignore them" in new TestSetup(
       parserSettings = createParserSettings(
         actorSystem = system,
@@ -379,6 +388,7 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       parseLine(s" Connection: close${newLine}x")
       parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
+      parseLine(s": close${newLine}x")._2 shouldEqual RawHeader("", "close")
     }
 
     "ignore illegal headers when configured to ignore and warn about them" in new TestSetup(
@@ -388,6 +398,7 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       parseLine(s" Connection: close${newLine}x")
       parseLine(s"Connection : close${newLine}x")
       parseLine(s"Connec/tion: close${newLine}x")
+      parseLine(s": close${newLine}x")._2 shouldEqual RawHeader("", "close")
     }
 
     "produce an error message for lines with a too-long header name" in new TestSetup() {

@@ -280,6 +280,28 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
           Multipart.General.BodyPart.Strict(HttpEntity(`application/octet-stream`,
             ByteString("second part, explicitly typed"))))
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"a preamble that contains the boundary in lines with another line end ($entityName)" in {
+          // RFC 2046, section 5.1.1: the preamble is to be ignored, the first boundary line tells the line end in use
+          val otherLineFeed = if (lineFeed == "\n") "\r\n" else "\n"
+          for (preambleLine <- Seq("the boundary is XYZABC", "the boundary line is --XYZABC")) {
+            val bytes = ByteString(
+              preambleLine + otherLineFeed +
+              """more preamble
+                |--XYZABC
+                |Age: 12
+                |
+                |first
+                |--XYZABC--""".stripMarginWithNewline(lineFeed))
+            withClue(s"preamble line '$preambleLine': ") {
+              Unmarshal(buildEntity(`multipart/mixed`.withBoundary("XYZABC"), bytes)).to[Multipart.General] should
+              haveParts(
+                Multipart.General.BodyPart.Strict(HttpEntity(ContentTypes.`text/plain(UTF-8)`, "first"),
+                  List(Age(12))))
+            }
+          }
+        }
+      }
       "a boundary with spaces" in {
         Unmarshal(HttpEntity(
           `multipart/mixed`.withBoundary("simple boundary"),
@@ -397,6 +419,25 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
                        |just preamble text""".stripMarginWithNewline(lineFeed))))
             .to[Multipart.General].failed, 1.second.dilated).getMessage shouldEqual "Unexpected end of multipart entity"
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"a part that the entity ends in ($entityName)" in {
+          val unexpectedEnd = ParsingException("Unexpected end of multipart entity")
+          def failure(body: String) =
+            Await.result(
+              Unmarshal(buildEntity(`multipart/mixed`.withBoundary("XYZABC"), ByteString(body)))
+                .to[Multipart.General]
+                .flatMap(_.toStrict(1.second.dilated)).failed,
+              1.second.dilated)
+
+          // too short to tell it from the start of a boundary
+          failure(s"--XYZABC$lineFeed${lineFeed}short") shouldEqual unexpectedEnd
+          failure(s"--XYZABC$lineFeed${lineFeed}a part that is longer than a boundary line") shouldEqual unexpectedEnd
+          // the last line of the part ends in another line end than the one in use
+          val otherLineFeed = if (lineFeed == "\n") "\r" else "\n"
+          failure(s"--XYZABC${lineFeed}Content-Type: text/csv$lineFeed${lineFeed}1,2,3,4,5,6,7,8,9" +
+            s"$otherLineFeed--XYZABC--") shouldEqual unexpectedEnd
+        }
+      }
       "more parts than the configured limit" in {
         implicit val parserSettings: ParserSettings = ParserSettings(system).withMaxPartCount(2)
         val singlePart =
@@ -501,6 +542,18 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
             .to[Multipart.General]
             .flatMap(_.toStrict(1.second.dilated)).failed,
           1.second.dilated).getMessage shouldEqual "Illegal character ' ' in header name"
+      }
+      "a body part header with an empty name" in {
+        Await.result(
+          Unmarshal(HttpEntity(
+            `multipart/form-data`.withBoundary("-"),
+            ByteString("""---
+                       |: no name
+                       |
+                       |content
+                       |-----""".stripMarginWithNewline(lineFeed))))
+            .to[Multipart.General].failed,
+          1.second.dilated).getMessage shouldEqual "Illegal empty header name"
       }
       "a boundary with a trailing space" in {
         Await.result(
