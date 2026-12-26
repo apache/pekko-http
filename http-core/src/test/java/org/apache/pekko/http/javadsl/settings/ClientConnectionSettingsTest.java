@@ -87,6 +87,28 @@ public class ClientConnectionSettingsTest {
   }
 
   @Test
+  public void testConfigureHpackNeverIndexedHeaders() {
+    String config =
+        "pekko.http.client.http2.hpack-never-indexed-headers = [\"X-Client-Key\"]\n"
+            + "pekko.http.server.http2.hpack-never-indexed-headers = [\"X-Server-Key\"]";
+    ClientConnectionSettings client = ClientConnectionSettings.create(config);
+    Http2ClientSettings clientHttp2 = client.getHttp2Settings();
+    assertEquals(Set.of("x-client-key"), clientHttp2.getHpackNeverIndexedHeaders());
+    clientHttp2 = clientHttp2.withHpackNeverIndexedHeaders(Set.of("X-Other-Key"));
+    assertEquals(
+        Set.of("x-other-key"),
+        client.withHttp2Settings(clientHttp2).getHttp2Settings().getHpackNeverIndexedHeaders());
+
+    ServerSettings server = ServerSettings.create(config);
+    Http2ServerSettings serverHttp2 = server.getHttp2Settings();
+    assertEquals(Set.of("x-server-key"), serverHttp2.getHpackNeverIndexedHeaders());
+    serverHttp2 = serverHttp2.withHpackNeverIndexedHeaders(Set.of("X-Other-Key"));
+    assertEquals(
+        Set.of("x-other-key"),
+        server.withHttp2Settings(serverHttp2).getHttp2Settings().getHpackNeverIndexedHeaders());
+  }
+
+  @Test
   public void testCreateWithActorSystem() {
     ActorSystem sys = ActorSystem.create("test");
     try {

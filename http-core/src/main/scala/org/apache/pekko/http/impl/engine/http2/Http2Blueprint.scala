@@ -231,8 +231,8 @@ private[http] object Http2Blueprint {
         Some((settings, masterHttpHeaderParser)))) atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings.maxHeaderListSize,
-        settings.http2Settings.hpackPolicyOptions, acceptUnregisteredRequestMethods = true,
-        initialRemoteSettings = initialDemuxerSettings)
+        settings.http2Settings.hpackPolicyOptions, settings.http2Settings.hpackNeverIndexedHeaders,
+        acceptUnregisteredRequestMethods = true, initialRemoteSettings = initialDemuxerSettings)
 
     val http2Settings = settings.http2Settings
     val frameTypesForThrottle = getFrameTypesForThrottle(http2Settings.frameTypeThrottleFrameTypes)
@@ -309,7 +309,7 @@ private[http] object Http2Blueprint {
       else BidiFlow.identity[FrameEvent, FrameEvent]
     FrameLogger.logFramesIfEnabled(http2Settings.logFrames).atop( // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, http2Settings.maxHeaderListSize,
-        http2Settings.hpackPolicyOptions)).atop(
+        http2Settings.hpackPolicyOptions, http2Settings.hpackNeverIndexedHeaders)).atop(
       possibleThrottle).atop(
       framingClient(log, http2Settings.maxFrameSize)).atop(
       errorHandling(log)).atop(
@@ -476,17 +476,18 @@ private[http] object Http2Blueprint {
    */
   def hpackCoding(masterHttpHeaderParser: HttpHeaderParser, parserSettings: ParserSettings, maxHeaderListSize: Int)
       : BidiFlow[FrameEvent, FrameEvent, FrameEvent, FrameEvent, NotUsed] =
-    hpackCoding(masterHttpHeaderParser, parserSettings, maxHeaderListSize, None)
+    hpackCoding(masterHttpHeaderParser, parserSettings, maxHeaderListSize, None, Set.empty)
 
   private def hpackCoding(
       masterHttpHeaderParser: HttpHeaderParser,
       parserSettings: ParserSettings,
       maxHeaderListSize: Int,
       policy: Option[HpackPolicyOptions],
+      neverIndexedHeaders: Set[String],
       acceptUnregisteredRequestMethods: Boolean = false,
       initialRemoteSettings: Seq[Setting] = Nil): BidiFlow[FrameEvent, FrameEvent, FrameEvent, FrameEvent, NotUsed] =
     BidiFlow.fromFlows(
-      Flow[FrameEvent].via(HeaderCompression.withPolicy(policy, initialRemoteSettings)),
+      Flow[FrameEvent].via(HeaderCompression.withPolicy(policy, initialRemoteSettings, neverIndexedHeaders)),
       Flow[FrameEvent].via(new HeaderDecompression(masterHttpHeaderParser, parserSettings, maxHeaderListSize,
         acceptUnregisteredRequestMethods)))
 

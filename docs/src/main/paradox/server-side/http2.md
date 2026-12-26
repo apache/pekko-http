@@ -122,6 +122,8 @@ For this reason the approach is known as HTTP/2 with
 
 For the optional response compression policy, see
 @ref[HPACK dynamic table insertion](../client-side/http2.md#hpack-dynamic-table-insertion).
+To send response fields such as `set-cookie` as never-indexed literals, see
+@ref[HPACK never-indexed fields](../client-side/http2.md#hpack-never-indexed-fields).
 
 ## Malformed requests
 

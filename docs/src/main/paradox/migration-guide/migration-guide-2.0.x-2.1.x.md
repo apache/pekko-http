@@ -276,6 +276,7 @@ All of the new settings except `pekko.http.parsing.strict-line-parsing` default 
 | `pekko.http.server.http2.accept-asterisk-options` | `off` | Accept server-wide `OPTIONS *` requests |
 | `pekko.http.client.http2.send-asterisk-options` | `off` | Send `OPTIONS *` for an `OPTIONS` URI without path or query |
 | `pekko.http.server.http2.hpack-no-index-headers`, `pekko.http.client.http2.hpack-no-index-headers` | `[]` | Header names that are not added to the HPACK dynamic table |
+| `pekko.http.server.http2.hpack-never-indexed-headers`, `pekko.http.client.http2.hpack-never-indexed-headers` | `[]` | Header names that are sent as HPACK never-indexed literals |
 | `pekko.http.client.http2.expose-zero-length-response-trailers` | `off` | Expose trailers of responses with `Content-Length: 0` |
 | `pekko.http.server.websocket.close-timeout`, `pekko.http.client.websocket.close-timeout` | `3s` | Wait for a graceful WebSocket close |
 | `pekko.http.client.websocket.opening-timeout` | `infinite` | Wait for the opening handshake response |

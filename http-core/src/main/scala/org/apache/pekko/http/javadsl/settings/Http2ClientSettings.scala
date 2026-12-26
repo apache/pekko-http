@@ -27,6 +27,22 @@ import pekko.http.scaladsl
 trait Http2ClientSettings { self: scaladsl.settings.Http2ClientSettings.Http2ClientSettingsImpl =>
 
   /**
+   * The names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, in lower case. None by default.
+   *
+   * @since 2.1.0
+   */
+  def getHpackNeverIndexedHeaders: java.util.Set[String] = self.hpackNeverIndexedHeaders.asJava
+
+  /**
+   * Sets the names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, replacing the names
+   * that were set before. Names match case-insensitively. This takes precedence over the HPACK indexing policy.
+   *
+   * @since 2.1.0
+   */
+  def withHpackNeverIndexedHeaders(names: java.util.Set[String]): Http2ClientSettings =
+    self.withHpackNeverIndexedHeaders(names.asScala.toSet)
+
+  /**
    * Returns the effective outbound HPACK indexing policy, including a policy derived from configured header names.
    * If neither a policy nor header names are configured, returns an empty Optional.
    *

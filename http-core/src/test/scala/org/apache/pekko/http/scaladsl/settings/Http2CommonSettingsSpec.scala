@@ -69,6 +69,46 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       client.internalSettings shouldBe empty
     }
 
+    "read, set and copy the names of never-indexed headers separately for client and server" in {
+      Http2ServerSettings(system).hpackNeverIndexedHeaders shouldBe empty
+      Http2ClientSettings(system).hpackNeverIndexedHeaders shouldBe empty
+
+      val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
+      val server = Http2ServerSettings(
+        """pekko.http.server.http2.hpack-never-indexed-headers = ["X-Server-Key", "x-server-key", ":Path"]""")
+      server.hpackNeverIndexedHeaders shouldBe Set("x-server-key", ":path")
+      server.hpackPolicyOptions shouldBe empty
+      val changedServer = server.withHpackIndexingPolicy(policy).withMaxConcurrentStreams(50)
+      changedServer.hpackNeverIndexedHeaders shouldBe Set("x-server-key", ":path")
+      val replacedServer = changedServer.withHpackNeverIndexedHeaders(Set("X-Other-Key"))
+      replacedServer.hpackNeverIndexedHeaders shouldBe Set("x-other-key")
+      replacedServer.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+
+      val client = Http2ClientSettings(
+        """pekko.http.client.http2.hpack-never-indexed-headers = ["X-Client-Key"]""")
+      client.hpackNeverIndexedHeaders shouldBe Set("x-client-key")
+      client.hpackPolicyOptions shouldBe empty
+      val changedClient = client.withHpackIndexingPolicy(policy).withMaxConcurrentStreams(50)
+      changedClient.hpackNeverIndexedHeaders shouldBe Set("x-client-key")
+      val replacedClient = changedClient.withHpackNeverIndexedHeaders(Set("X-Other-Key"))
+      replacedClient.hpackNeverIndexedHeaders shouldBe Set("x-other-key")
+      replacedClient.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+    }
+
+    "reject never-indexed header names that cannot match an HTTP/2 field" in {
+      for (name <- Seq("", "x key", ":unknown", "x-k\u00eby"))
+        withClue(s"[$name]: ") {
+          val fromSettings = Seq[() => Any](
+            () => Http2ServerSettings(s"""pekko.http.server.http2.hpack-never-indexed-headers = ["$name"]"""),
+            () => Http2ClientSettings(s"""pekko.http.client.http2.hpack-never-indexed-headers = ["$name"]"""),
+            () => Http2ServerSettings(system).withHpackNeverIndexedHeaders(Set(name)),
+            () => Http2ClientSettings(system).withHpackNeverIndexedHeaders(Set(name)))
+          fromSettings.foreach { create =>
+            the[IllegalArgumentException].thrownBy(create()).getMessage should include("hpack-never-indexed-headers")
+          }
+        }
+    }
+
     "preserve the released server constructor and positional copy" in {
       import Http2ServerSettings.Http2ServerSettingsImpl
 
@@ -85,11 +125,12 @@ class Http2CommonSettingsSpec extends PekkoSpec {
 
       initial.maxConcurrentStreams shouldBe 31
       initial.internalSettings shouldBe Some(marker)
+      initial.hpackNeverIndexedHeaders shouldBe empty
       initial.acceptAsteriskOptions shouldBe false
       initial.hpackPolicyOptions shouldBe empty
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
-      val configured = initial.withAcceptAsteriskOptions(true)
+      val configured = initial.withAcceptAsteriskOptions(true).withHpackNeverIndexedHeaders(Set("x-key"))
         .withHpackIndexingPolicy(policy).asInstanceOf[Http2ServerSettingsImpl]
       // A method value of the released arity cannot use the new copy with a default policy argument.
       val releasedCopy: Function19[Int, Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
@@ -108,6 +149,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
 
       copied.maxConcurrentStreams shouldBe 32
       copied.internalSettings shouldBe Some(marker)
+      copied.hpackNeverIndexedHeaders shouldBe Set("x-key")
       copied.acceptAsteriskOptions shouldBe true
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
     }
@@ -129,10 +171,12 @@ class Http2CommonSettingsSpec extends PekkoSpec {
 
       initial.maxConcurrentStreams shouldBe 37
       initial.internalSettings shouldBe Some(marker)
+      initial.hpackNeverIndexedHeaders shouldBe empty
       initial.hpackPolicyOptions shouldBe empty
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
-      val configured = initial.withHpackIndexingPolicy(policy).asInstanceOf[Http2ClientSettingsImpl]
+      val configured = initial.withHpackNeverIndexedHeaders(Set("x-key"))
+        .withHpackIndexingPolicy(policy).asInstanceOf[Http2ClientSettingsImpl]
       // A method value of the released arity cannot use the new copy with a default policy argument.
       val releasedCopy: Function21[Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
         FiniteDuration, Int, Duration, Double, FiniteDuration, FiniteDuration, FiniteDuration, Set[String],
@@ -151,6 +195,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
 
       copied.maxConcurrentStreams shouldBe 38
       copied.internalSettings shouldBe Some(marker)
+      copied.hpackNeverIndexedHeaders shouldBe Set("x-key")
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
     }
 

@@ -944,6 +944,36 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               }
             })
 
+      for (programmatic <- List(false, true))
+        s"send never-indexed request headers for names set ${if (programmatic) "in code" else "in config"}"
+          .inAssertAllStagesStopped(
+            new TestSetup with NetProbes {
+              override def settings: ClientConnectionSettings =
+                super.settings.withHttp2Settings(
+                  if (programmatic)
+                    super.settings.http2Settings.withHpackNeverIndexedHeaders(Set("X-Synthetic-Key", ":path"))
+                  else Http2ClientSettings(
+                    """pekko.http.client.http2.hpack-never-indexed-headers = ["X-Synthetic-Key", ":path"]"""))
+
+              val selected = "x-synthetic-key"
+              val normal = "x-label"
+              val request = HttpRequest(uri = "https://www.example.com/",
+                headers = List(
+                  RawHeader("X-Synthetic-Key", "key-value"),
+                  RawHeader(normal, "stable-label")))
+              val fields = new Http2FrameProbe.IndexedHeaderProbe(Set(selected, normal))
+
+              for (streamId <- List(1, 3)) {
+                user.emitRequest(request)
+                fields.read(network.expectHeaderBlock(streamId)) shouldBe Map(
+                  selected -> ("key-value" -> false),
+                  normal -> ("stable-label" -> (streamId == 3)))
+                fields.neverIndexed shouldBe Set(selected, ":path")
+                network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "204")))
+                user.expectResponse().status shouldBe StatusCodes.NoContent
+              }
+            })
+
       "acknowledge change to SETTINGS_HEADER_TABLE_SIZE in next HEADER frame".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
           network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 8192)

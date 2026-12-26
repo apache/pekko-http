@@ -133,11 +133,17 @@ private[http] object Http2FrameProbe extends Matchers {
   final class IndexedHeaderProbe(names: Set[String]) {
     private val decoder = new pekko.http.shaded.com.twitter.hpack.Decoder(8192, 4096)
     private val marker = new Object
+    private var neverIndexedNames = Set.empty[String]
+
+    /** Names of all fields that the last block carried as never-indexed literals (RFC 7541 section 6.2.3). */
+    def neverIndexed: Set[String] = neverIndexedNames
 
     def read(block: ByteString): Map[String, (String, Boolean)] = {
       val seen = Map.newBuilder[String, (String, Boolean)]
+      neverIndexedNames = Set.empty
       decoder.decode(block.asInputStream,
-        (name: String, value: String, cached: AnyRef, _: Boolean) => {
+        (name: String, value: String, cached: AnyRef, neverIndexed: Boolean) => {
+          if (neverIndexed) neverIndexedNames += name
           if (names.contains(name)) {
             seen += name -> (value -> (cached eq marker))
             marker
