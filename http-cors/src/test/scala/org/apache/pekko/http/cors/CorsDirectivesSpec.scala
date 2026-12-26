@@ -418,6 +418,45 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
       }
     }
 
+    "reject pre-flight requests with request fields that cannot be parsed" in {
+      val unparseableMethod = RawHeader("Access-Control-Request-Method", "BAD METHOD")
+      val unparseableHeaders = RawHeader("Access-Control-Request-Headers", "X-Custom, Bad Header")
+      for (requestFields <- Seq(
+          Seq(unparseableMethod),
+          Seq(unparseableHeaders),
+          Seq(`Access-Control-Request-Method`(GET), unparseableHeaders)))
+        Options().withHeaders(Origin(exampleOrigin) +: requestFields) ~> {
+          route(referenceSettings)
+        } ~> check {
+          rejection shouldBe CorsRejection(CorsRejection.Malformed)
+        }
+
+      // only an OPTIONS request can be a pre-flight request
+      Get().withHeaders(Origin(exampleOrigin), unparseableMethod) ~> {
+        route(referenceSettings)
+      } ~> check {
+        responseAs[String] shouldBe actual
+      }
+    }
+
+    "reject pre-flight requests with request fields that cannot be parsed when read from a connection" in {
+      val timeout = 3.seconds.dilated
+      val sealedRoute = handleRejections(corsRejectionHandler) { route(referenceSettings) }
+      val binding = Await.result(Http().newServerAt("127.0.0.1", 0).bind(sealedRoute), timeout)
+      try {
+        for (requestFields <- Seq(
+            Seq(RawHeader("Access-Control-Request-Method", "BAD METHOD")),
+            Seq(`Access-Control-Request-Method`(GET),
+              RawHeader("Access-Control-Request-Headers", "X-Custom, Bad Header")))) {
+          val request = HttpRequest(OPTIONS, s"http://127.0.0.1:${binding.localAddress.getPort}/",
+            Origin(exampleOrigin) +: requestFields)
+          val response = Await.result(Http().singleRequest(request).flatMap(_.toStrict(timeout)), timeout)
+          response.status shouldBe StatusCodes.BadRequest
+          response.entity shouldBe HttpEntity("CORS: malformed request")
+        }
+      } finally Await.result(binding.unbind(), timeout)
+    }
+
     "reject pre-flight requests with multiple origins" in {
       val settings = referenceSettings.withAllowGenericHttpRequests(false)
       Options() ~> Origin(exampleOrigin, exampleOrigin) ~> `Access-Control-Request-Method`(GET) ~> {
