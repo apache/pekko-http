@@ -1311,6 +1311,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: deliver the responses that an HTTP/2 connection has received in full when the connection ends while its
   cancellation is held back by `stream-cancellation-delay`. Such responses were lost, and an unread response entity
   ended early without an error ([PR2468](https://github.com/apache/pekko-http/pull/2468)).
+* When a stream is reset because the entity being sent on it failed, fail the incoming entity of that stream as
+  well. On a server, and on a direct client connection, a consumer of that entity was not notified, and reading its
+  buffered data after the reset failed the whole connection with all its other streams. A client response that has
+  been received completely stays readable ([PR2467](https://github.com/apache/pekko-http/pull/2467)).
 * Server: apply the `SETTINGS_HEADER_TABLE_SIZE` that a client announces in the `HTTP2-Settings` field of an `h2c`
   upgrade request to the HPACK encoder. The first response was encoded against the default table size
   ([PR2476](https://github.com/apache/pekko-http/pull/2476)).
