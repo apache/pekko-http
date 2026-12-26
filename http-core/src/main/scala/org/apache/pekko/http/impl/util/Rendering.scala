@@ -170,7 +170,28 @@ private[http] trait Rendering {
   def ~~(bytes: Array[Byte]): this.type
   def ~~(bytes: ByteString): this.type
 
-  def ~~(f: Float): this.type = this ~~ Rendering.floatFormat.format(f)
+  /**
+   * Renders a quality value, the only kind of `Float` in the header model, with one to three digits after the
+   * decimal point (RFC 9110, section 12.4.2). A value that is not 0 or 1 is never rounded to 0 or 1, as that would
+   * change its meaning: 0 means "not acceptable". Such a value renders as `0.001` or `0.999`.
+   */
+  def ~~(f: Float): this.type =
+    if (f >= 0f && f <= 1f) {
+      // The product of a float and 1000 is exact as a double. Ties round to even, like `floatFormat`.
+      var thousandths = Math.rint(f * 1000.0).toInt
+      if (thousandths == 0 && f > 0f) thousandths = 1
+      else if (thousandths == 1000 && f < 1f) thousandths = 999
+      if (thousandths == 1000) this ~~ '1' ~~ '.' ~~ '0'
+      else {
+        this ~~ '0' ~~ '.' ~~ ('0' + thousandths / 100).toChar
+        val rest = thousandths % 100
+        if (rest != 0) {
+          this ~~ ('0' + rest / 10).toChar
+          if (rest % 10 != 0) this ~~ ('0' + rest % 10).toChar
+        }
+        this
+      }
+    } else this ~~ Rendering.floatFormat.format(f)
   def ~~(d: Double): this.type = this ~~ d.toString
 
   def ~~(i: Int): this.type = this ~~ i.toLong

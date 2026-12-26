@@ -579,6 +579,30 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       parsed shouldBe HttpHeader.ParsingResult.Ok(expected, Nil)
     }
 
+    "weights with more than three decimals keep their meaning when rendered" in {
+      // RFC 9110 section 12.4.2: 0 means "not acceptable" and a sender generates at most three decimals
+      "Accept-Language: en;q=0.0004, de;q=0.9999, fr;q=0" =!=
+        `Accept-Language`(Language("en").withQValue(0.0004f), Language("de").withQValue(0.9999f),
+          Language("fr").withQValue(0f)).renderedTo("en;q=0.001, de;q=0.999, fr;q=0.0")
+      "Accept: text/html;q=0.0004, text/*;q=0.9999" =!=
+        Accept(`text/html`.withQValue(0.0004f), `text/*`.withQValue(0.9999f))
+          .renderedTo("text/html;q=0.001, text/*;q=0.999")
+      "Accept-Charset: UTF-8;q=0.0004, *;q=0.9999" =!=
+        `Accept-Charset`(`UTF-8`.withQValue(0.0004f), HttpCharsetRange.`*`.withQValue(0.9999f))
+          .renderedTo("UTF-8;q=0.001, *;q=0.999")
+      "Accept-Encoding: gzip;q=0.0004, *;q=0.9999" =!=
+        `Accept-Encoding`(gzip.withQValue(0.0004f), HttpEncodingRange.`*`.withQValue(0.9999f))
+          .renderedTo("gzip;q=0.001, *;q=0.999")
+
+      // a second recipient sees the same acceptability and still a weight below 1
+      val rendered = `Accept-Language`(Language("en").withQValue(0.0004f), Language("de").withQValue(0.9999f)).value
+      val HttpHeader.ParsingResult.Ok(reparsed: `Accept-Language`, Nil) = HttpHeader.parse("Accept-Language", rendered)
+      reparsed.languages.map(_.qValue) shouldEqual Seq(0.001f, 0.999f)
+
+      // the smallest weight, which `RequestContext.withAcceptAll` adds to a request, must stay acceptable
+      Accept(MediaRanges.`*/*;q=MIN`).value shouldEqual "*/*;q=0.001"
+    }
+
     "case-insensitive content negotiation weights" in {
       for (key <- Seq("q", "Q")) {
         s"Accept: text/plain;Format=flowed;$key=0.5, text/*;$key=0.4" =!=
