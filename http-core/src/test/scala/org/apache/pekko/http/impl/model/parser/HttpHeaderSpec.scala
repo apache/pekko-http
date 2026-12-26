@@ -457,6 +457,15 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
           .renderedTo("sid=x; Expires=Wed, 01 Jan 1800 00:00:00 GMT; Path=/")
     }
 
+    "ignore an unknown SameSite and an empty Domain after them" in {
+      for (attribute <- Seq("SameSite=Bogus", "Domain="))
+        withClue(s"$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; Expires=06 Nov 1994 08:49:37; $attribute; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(
+            `Set-Cookie`(HttpCookie("sid", "x", expires = Some(expected), path = Some("/"))), Nil)
+        }
+    }
+
     "keep the validation of the date shapes" in {
       for (date <- Seq("Mon, 06 Nov 1994 08:49:37 GMT", "Sun, 31 Nov 1994 08:49:37 GMT", "Mon Nov 06 08:49:37 1994",
           "Mon, 06 Nov 1994 08:49:37 GMT ", "Mon, 06 NovemberX 1994 08:49:37 GMT");
@@ -469,11 +478,10 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
     "do not hide an attribute after them that is not valid" in {
       // such an attribute makes the header raw, with and without Expires and whatever the Expires value is
-      for (attribute <- Seq("SameSite=Bogus", "Domain=exa_mple.com");
-        expires <- Seq("", "Expires=garbage; ", "Expires=06 Nov 1994 08:49:37; ",
+      for (expires <- Seq("", "Expires=garbage; ", "Expires=06 Nov 1994 08:49:37; ",
           "Expires=Sun, 06 Nov 1994 08:49:37 GMT; "))
-        withClue(s"$expires$attribute: ") {
-          HttpHeader.parse("Set-Cookie", s"sid=x; $expires$attribute") match {
+        withClue(s"${expires}Domain=exa_mple.com: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; ${expires}Domain=exa_mple.com") match {
             case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
             case other                                             => fail(s"Expected a raw header with errors, got $other")
           }
@@ -860,6 +868,38 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       // an earlier valid Max-Age is kept
       "Set-Cookie: sid=x; Max-Age=60; Max-Age=abc" =!=
         `Set-Cookie`(HttpCookie("sid", "x", maxAge = Some(60))).renderedTo("sid=x; Max-Age=60")
+    }
+
+    "Set-Cookie SameSite with an unknown value counts as absent without losing the other attributes" in {
+      for (sameSite <- Seq("Laxx", "Lax Strict", "undefined", "\"Lax\"", ""))
+        withClue(s"SameSite=$sameSite: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; SameSite=$sameSite; Path=/; HttpOnly") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"sid=x; Path=/; SameSite=$sameSite") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"))), Nil)
+        }
+      // the last attribute counts
+      "Set-Cookie: sid=x; SameSite=Strict; SameSite=Wrong" =!=
+        `Set-Cookie`(HttpCookie("sid", "x")).renderedTo("sid=x")
+      "Set-Cookie: sid=x; SameSite=Wrong; SameSite= Strict ; Secure" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", secure = true).withSameSite(SameSite.Strict))
+          .renderedTo("sid=x; Secure; SameSite=Strict")
+    }
+
+    "Set-Cookie Domain with an empty value counts as absent without losing the other attributes" in {
+      for (domain <- Seq("Domain=", "domain= "))
+        withClue(s"'$domain': ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; $domain; Path=/; HttpOnly") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"sid=x; Path=/; $domain") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", path = Some("/"))), Nil)
+        }
+      // the last attribute counts
+      "Set-Cookie: sid=x; Domain=example.com; Domain=; Secure; Partitioned" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", secure = true).withPartitioned(true))
+          .renderedTo("sid=x; Secure; Partitioned")
+      "Set-Cookie: sid=x; Domain=; Domain=example.com" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", domain = Some("example.com"))).renderedTo("sid=x; Domain=example.com")
     }
 
     "Allow" in {
@@ -2068,9 +2108,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       "Set-Cookie: name=123; SameSite=NONE" =!=
         `Set-Cookie`(HttpCookie("name", "123").withSameSite(SameSite.None)).renderedTo("name=123; SameSite=None")
       "Set-Cookie: name=123; SameSite=Wrong" =!=
-        ErrorInfo(
-          "Illegal HTTP header 'Set-Cookie': Invalid input 'W', expected OWS or same-site-value (line 1, column 20)",
-          "name=123; SameSite=Wrong\n                   ^")
+        `Set-Cookie`(HttpCookie("name", "123")).renderedTo("name=123")
       "Set-Cookie: name=123" =!=
         `Set-Cookie`(HttpCookie("name", "123").withSameSite(SameSite("Wrong"))).renderedTo("name=123")
 
@@ -2127,7 +2165,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
 
       "Set-Cookie: lang=; domain=----" =!=
         ErrorInfo(
-          "Illegal HTTP header 'Set-Cookie': Invalid input '-', expected OWS or domain-value (line 1, column 15)",
+          "Illegal HTTP header 'Set-Cookie': Invalid input '-', expected OWS, domain-value, [;] or 'EOI' (line 1, column 15)",
           "lang=; domain=----\n              ^")
 
       // extra examples from play

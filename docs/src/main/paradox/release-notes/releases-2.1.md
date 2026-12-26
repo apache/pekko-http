@@ -567,7 +567,7 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   the attributes after `Expires` are parsed. Before, such a cookie got `DateTime.MinValue` as its expiry and lost the
   attributes after `Expires`, or the header was kept as a `RawHeader`. A value without a date still gives
   `DateTime.MinValue`. As the attributes after it are parsed now, a header with such an `Expires` value and a later
-  attribute that is not valid, like `SameSite=Bogus`, is a `RawHeader`, as it is without `Expires`; before, it was
+  attribute that is not valid, like `Domain=exa_mple.com`, is a `RawHeader`, as it is without `Expires`; before, it was
   modeled as an expired cookie
   ([#2252](https://github.com/apache/pekko-http/issues/2252), [PR2486](https://github.com/apache/pekko-http/pull/2486)).
 
@@ -678,6 +678,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   the next source. Now it uses the first member, which is `unknown` if the header starts with the placeholder, as for
   the lowercase spelling ([#2374](https://github.com/apache/pekko-http/issues/2374),
   [PR2551](https://github.com/apache/pekko-http/pull/2551)).
+
+* An unknown `SameSite` value, such as `SameSite=Wrong`, and an empty `Domain` value in a received `Set-Cookie`
+  header are now ignored, and the other attributes of the cookie are kept. Before, the whole header was kept as a
+  `RawHeader`. If one of these attributes is there more than once, the last one counts, so an unknown or empty value
+  there means no such attribute ([#2346](https://github.com/apache/pekko-http/issues/2346),
+  [PR2565](https://github.com/apache/pekko-http/pull/2565)).
 
 #### Routing and coding changes
 

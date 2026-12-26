@@ -104,7 +104,7 @@ final class HttpCookie private (
       sameSite: Option[SameSite]) =
     this(name, value, expires, maxAge, domain, path, secure, httpOnly, extension, sameSite, false)
 
-  private[headers] def copy(
+  private[http] def copy(
       name: String = this.name,
       value: String = this.value,
       expires: Option[DateTime] = this.expires,

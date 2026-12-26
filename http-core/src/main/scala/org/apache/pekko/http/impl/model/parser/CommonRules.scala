@@ -446,8 +446,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     longNumberCappedAtIntMaxValue | '-' ~ longNumberCappedAtIntMaxValue ~> ((seconds: Long) => -seconds)
   }
 
+  // An empty value counts as no attribute, and the last attribute counts, as for SameSite below and in browsers.
   def `domain-av` = rule {
-    ignoreCase("domain=") ~ OWS ~ `domain-value` ~> { (c: HttpCookie, domainName: String) => c.withDomain(domainName) }
+    ignoreCase("domain=") ~ OWS ~
+    (`domain-value`       ~> { (c: HttpCookie, domainName: String) => c.withDomain(domainName) }
+    | &(anyOf(";") | EOI) ~> { (c: HttpCookie) => c.copy(domain = None) })
   }
 
   // https://tools.ietf.org/html/rfc1034#section-3.5 relaxed by https://tools.ietf.org/html/rfc1123#section-2
@@ -465,14 +468,15 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     capture(zeroOrMore(`av-octet`)) ~ OWS
   }
 
+  // RFC 6265bis §5.6.7: an unknown value counts as "Default", which is the same as no attribute.
   def `same-site-av` = rule {
     ignoreCase("samesite=") ~ OWS ~ `same-site-value` ~> { (c: HttpCookie, sameSiteValue: String) =>
-      c.withSameSite(sameSite = SameSite(sameSiteValue))
+      c.withSameSite(sameSite = SameSite(sameSiteValue.trim))
     }
   }
 
   def `same-site-value` = rule {
-    capture(ignoreCase("lax") | ignoreCase("strict") | ignoreCase("none")) ~ OWS
+    capture(zeroOrMore(`av-octet`)) ~ OWS
   }
 
   def `secure-av` = rule {
