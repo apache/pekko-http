@@ -697,6 +697,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A `416 Range Not Satisfiable` response for a resource of unknown length no longer carries a `Content-Range`
   header with a made-up length ([PR1831](https://github.com/apache/pekko-http/pull/1831)).
 
+* For a `QUERY` with `Range` and `If-Range` headers, the `conditional` directive now evaluates `If-Range`. The inner
+  route sees only the `Range` header if the entity tag in `If-Range` strongly matches the supplied `ETag`, and no
+  `Range` header otherwise. The new directive
+  @ref[withQueryRangeSupport](../routing-dsl/directives/range-directives/withQueryRangeSupport.md) relies on this
+  ([PR1858](https://github.com/apache/pekko-http/pull/1858)).
+
 * The built-in `deflate` decoder now fails with `ZipException` at end of input if the active
   zlib-wrapped member has not finished. This applies when decoding requests or responses.
   The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE

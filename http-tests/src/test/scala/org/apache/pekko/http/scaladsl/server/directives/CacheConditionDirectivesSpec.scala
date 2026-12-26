@@ -1169,6 +1169,28 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "keep the Range of a QUERY only if the If-Range has the strong ETag of the selected result" in {
+      val range = Range(ByteRange(0, 10))
+      val other = `If-Range`(EntityTag("other"))
+      val date = `If-Range`(timestamp)
+      def remaining(selected: Directive0, ifRange: `If-Range`): Seq[HttpHeader] = {
+        val seen = new java.util.concurrent.atomic.AtomicReference[Seq[HttpHeader]]
+        HttpRequest(HttpMethods.QUERY, headers = List(ifRange, range)) ~> selected {
+          extractRequest { request =>
+            seen.set(request.headers)
+            completeOk
+          }
+        } ~> check { status shouldEqual OK }
+        seen.get()
+      }
+
+      remaining(conditional(tag, timestamp), `If-Range`(tag)) shouldEqual Seq(range)
+      remaining(conditional(tag, timestamp), other) shouldEqual Seq(other)
+      remaining(conditional(timestamp), other) shouldEqual Seq(other)
+      // The date is equal, but it is not known to be a strong validator.
+      remaining(conditional(tag, timestamp), date) shouldEqual Seq(date)
+    }
+
     "ignore Range when only the opaque tag matches If-Range over HTTP/1.1" in {
       val partial = withRangeSupport { complete("ABCDEFGHIJ") }
       val strongRoute = conditional(EntityTag("resume-v1")) { partial }

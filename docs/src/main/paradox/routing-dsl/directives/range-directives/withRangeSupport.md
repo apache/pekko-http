@@ -42,7 +42,7 @@ length of the selected representation is known.
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 
-This directive is transparent to non-`GET` requests.
+This directive is transparent to non-`GET` requests. See @ref[withQueryRangeSupport](withQueryRangeSupport.md) for `QUERY`.
 
 A `Range` field that is sent as more than one field line is ignored, like a single line with the combined value:
 the full response is sent. This also holds when only one of the lines names a range unit other than `bytes`.

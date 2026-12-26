@@ -203,6 +203,16 @@ trait CacheConditionDirectives {
                 else innerRouteWithRangeHeaderFilteredOut
               case _ => step6()
             }
+          else if (method == QUERY && header[Range].isDefined)
+            header[`If-Range`] match {
+              case Some(ifRange @ `If-Range`(Left(tag))) if eTag.exists(matches(_, tag, weakComparison = false)) =>
+                // `withQueryRangeSupport` applies Range only if no If-Range is left.
+                mapRequest(_.mapHeaders(_.filterNot(_ == ifRange)))(step6())
+              case Some(_) =>
+                // RFC 9110 section 13.1.5: a date has to be a strong validator, which is not known here.
+                innerRouteWithRangeHeaderFilteredOut
+              case None => step6()
+            }
           else step6()
         def step6(): Route =
           if (method == PUT)

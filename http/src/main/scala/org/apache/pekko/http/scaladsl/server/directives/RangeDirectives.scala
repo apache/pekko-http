@@ -15,11 +15,13 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.server.RouteResult.Complete
+import pekko.http.scaladsl.util.FastFuture._
 import pekko.stream.OverflowStrategy
 import pekko.stream.SourceShape
 import pekko.stream.scaladsl._
@@ -49,7 +51,29 @@ trait RangeDirectives {
    *
    * @group range
    */
-  def withRangeSupport: Directive0 =
+  def withRangeSupport: Directive0 = byteRangeSupport(forQuery = false)
+
+  /**
+   * Answers QUERY requests with an `Accept-Ranges: bytes` header and converts HttpResponses coming back from its inner
+   * route into partial responses if the initial request contained a valid `Range` request header. The ranges apply to
+   * the query result, not to the content of the request, and may be coalesced.
+   * This directive is transparent to non-QUERY requests.
+   * Rejects requests with unsatisfiable ranges `UnsatisfiableRangeRejection`.
+   * Rejects requests with too many expected ranges before it runs the inner route.
+   * A result of unknown length is sent completely.
+   *
+   * Note: a request with `If-Range` gets a partial response only if this directive is on the *inside* of a
+   * `conditional(...)` directive whose strong entity tag matches. Otherwise the complete result is sent.
+   *
+   * @see [[https://www.rfc-editor.org/rfc/rfc10008.html#section-2.8]]
+   *
+   * @since 2.1.0
+   * @group range
+   */
+  @ApiMayChange
+  def withQueryRangeSupport: Directive0 = byteRangeSupport(forQuery = true)
+
+  private def byteRangeSupport(forQuery: Boolean): Directive0 =
     extractRequestContext.flatMap { ctx =>
       val settings = ctx.settings
       implicit val log = ctx.log
@@ -136,23 +160,27 @@ trait RangeDirectives {
         case _                  => None
       }
 
+      def completeWithRanges(ranges: Seq[ByteRange], response: HttpResponse, entity: UniversalEntity): Route = { ctx =>
+        import response.headers
+        val length = entity.contentLength
+        ranges.filter(satisfiable(length)) match {
+          case Nil              => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
+          case _ if length == 0 =>
+            // An empty representation has no byte interval to send.
+            ctx.complete(response)
+          case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
+          case satisfiableRanges     =>
+            ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
+        }
+      }
+
       def applyRanges(ranges: Seq[ByteRange]): Directive0 =
         extractRequestContext.flatMap { ctx =>
           mapRouteResultWithPF {
-            case Complete(response @ HttpResponse(OK, headers, entity, _)) =>
+            case Complete(response @ HttpResponse(OK, _, entity, _)) =>
               universal(entity) match {
-                case Some(entity) =>
-                  val length = entity.contentLength
-                  ranges.filter(satisfiable(length)) match {
-                    case Nil              => ctx.reject(UnsatisfiableRangeRejection(ranges, length))
-                    case _ if length == 0 =>
-                      // An empty representation has no byte interval to send.
-                      ctx.complete(response)
-                    case Seq(satisfiableRange) => ctx.complete(rangeResponse(satisfiableRange, entity, length, headers))
-                    case satisfiableRanges     =>
-                      ctx.complete((PartialContent, headers, multipartRanges(satisfiableRanges, entity)))
-                  }
-                case None =>
+                case Some(entity) => completeWithRanges(ranges, response, entity)(ctx)
+                case None         =>
                   // Ranges not supported for Chunked or CloseDelimited responses
                   ctx.reject(UnsatisfiableRangeRejection(ranges, -1)) // FIXME: provide better error
               }
@@ -172,18 +200,43 @@ trait RangeDirectives {
         false
       }
 
+      def applyRangesToQueryResult(ranges: Seq[ByteRange]): Directive0 =
+        mapRouteResultWithPF {
+          // Range is ignored for a result of unknown length, as RFC 9110 section 14.2 permits.
+          case Complete(response @ HttpResponse(OK, _, entity: UniversalEntity, _)) =>
+            completeWithRanges(ranges, response, entity)(ctx).fast.map {
+              case Complete(completed) => Complete(completed.withAttributes(response.attributes))
+              case rejected            =>
+                // The result was already selected. Cancel its stream, nobody will read it.
+                if (!entity.isStrict) entity.dataBytes.runWith(Sink.cancelled)(ctx.materializer)
+                rejected
+            }(ctx.executionContext)
+        }
+
       def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
         if (ctx.request.method == HttpMethods.GET) {
           val range = ctx.request.header[Range]
           if (range.isDefined && isRepeatedRangeField(ctx.request)) None else range
         } else None
 
-      extract(rangeHeaderOfGetRequests).flatMap {
-        case Some(Range(RangeUnits.Bytes, ranges)) =>
-          if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
-          else reject(TooManyRangesRejection(rangeCountLimit))
-        case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
-      }
+      if (!forQuery)
+        extract(rangeHeaderOfGetRequests).flatMap {
+          case Some(Range(RangeUnits.Bytes, ranges)) =>
+            if (ranges.size <= rangeCountLimit) applyRanges(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
+            else reject(TooManyRangesRejection(rangeCountLimit))
+          case _ => MethodDirectives.get & RangeDirectives.respondWithAcceptByteRangesHeader | pass
+        }
+      else if (ctx.request.method != HttpMethods.QUERY) pass
+      else
+        ctx.request.header[Range] match {
+          // `conditional` removes an If-Range that is true. Any other If-Range means that Range has to be ignored.
+          case Some(Range(RangeUnits.Bytes, ranges))
+              if !isRepeatedRangeField(ctx.request) && !ctx.request.headers.exists(_.is("if-range")) =>
+            if (ranges.size <= rangeCountLimit)
+              applyRangesToQueryResult(ranges) & RangeDirectives.respondWithAcceptByteRangesHeader
+            else reject(TooManyRangesRejection(rangeCountLimit))
+          case _ => RangeDirectives.respondWithAcceptByteRangesHeader
+        }
     }
 }
 
