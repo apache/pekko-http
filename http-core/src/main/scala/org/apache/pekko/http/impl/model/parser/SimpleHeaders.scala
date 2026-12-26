@@ -80,7 +80,8 @@ private[parser] trait SimpleHeaders {
   }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1
-  def age = rule { `delta-seconds` ~ EOI ~> (Age(_)) }
+  // Age is a singleton field. For a list-based value, use the first member and discard the others unchecked.
+  def age = rule { `delta-seconds` ~ optional(',' ~ zeroOrMore(ANY)) ~ EOI ~> (Age(_)) }
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.1
   def allow = rule {
