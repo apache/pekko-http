@@ -405,7 +405,8 @@ final case class `Access-Control-Request-Method`(method: HttpMethod) extends jm.
 // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1
 object Age extends ModeledCompanion[Age]
 final case class Age(deltaSeconds: Long) extends jm.headers.Age with ResponseHeader {
-  def renderValue[R <: Rendering](r: R): r.type = r ~~ deltaSeconds
+  // An age computed from a date is negative if the clocks differ. RFC 9111 section 4.2.3 takes 0 for it.
+  def renderValue[R <: Rendering](r: R): r.type = r ~~ math.max(0L, deltaSeconds)
   protected def companion = Age
 }
 
