@@ -387,17 +387,120 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "cookie expiry month token prefixes retain the fallback for incomplete dates" in {
-    for (date <- Seq(
-        "Tue, 12 MarchExtra 2024 10:20:30 GMT trailing",
-        "Sat, 31 FebruaryExtra 2024 10:20:30 GMT trailing",
-        "Tue Mar9 12 10:20:60 2024 trailing")) {
+  "cookie expiry dates with more tokens after a date shape use the cookie-date token algorithm" in {
+    def cookie(expires: DateTime) = HttpCookie("sid", "value", expires = Some(expires), path = Some("/"))
+    for ((date, expected) <- Seq(
+        "Tue, 12 MarchExtra 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        "Tue, 12 Mar 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        "Tue Mar 12 10:20:30 2024 trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        // the day name is not validated either, as the value is not a date shape up to the end of the attribute
+        "Mon, 12 Mar 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        "Mon, 12 March 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        "Mon Mar 12 10:20:30 2024 trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
+        "Sat, 31 Feb 2024 10:20:30 GMT trailing" -> DateTime.MinValue,
+        // no such date, and no such time: the cookie counts as expired, and the next attribute is kept
+        "Sat, 31 FebruaryExtra 2024 10:20:30 GMT trailing" -> DateTime.MinValue,
+        "Tue Mar9 12 10:20:60 2024 trailing" -> DateTime.MinValue)) {
       HttpHeader.parse("Set-Cookie", s"sid=value; Expires=$date; Path=/") match {
         case HttpHeader.ParsingResult.Ok(h: `Set-Cookie`, errors) =>
           errors shouldBe empty
-          h.cookie shouldBe HttpCookie("sid", "value", expires = Some(DateTime.MinValue))
-        case other => fail(s"Expected the existing fallback for an incomplete date, got $other")
+          h.cookie shouldBe cookie(expected)
+        case other => fail(s"Expected a modeled Set-Cookie for $date, got $other")
       }
+    }
+  }
+
+  "cookie expiry dates in the token form of RFC 6265 section 5.1.1" - {
+    val expected = DateTime(1994, 11, 6, 8, 49, 37)
+
+    "are modeled with the attributes after them" in {
+      for (date <- Seq(
+          "06 Nov 1994 08:49:37 GMT", // no day name
+          "6 Nov 1994 08:49:37 GMT",
+          "Sun,06 Nov 1994 08:49:37 GMT", // no space after the comma
+          "Sun, 06/Nov/1994 08:49:37 GMT", // other delimiters
+          "Sun, 06.Nov.1994 08:49:37",
+          "Sun, 06 Nov 1994 08:49:37", // no zone
+          "Sun, 06 Nov 1994 08:49:37 PST", // the zone is not interpreted
+          "Sun, 06 Nov 1994 08:49:37 +0000",
+          "Sunday 06-nov-94 08:49:37 gmt",
+          "Nov 6 1994 08:49:37", // any order
+          "1994 Nov 6 08:49:37",
+          "08:49:37 6 November 1994",
+          "Sun Nov 6 08:49:37 1994",
+          "Sun, 6th Nov 1994 8:49:37 GMT",
+          "(Sun) 06 Nov 1994 [08:49:37]"))
+        withClue(s"Expires=$date: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; Expires=$date; Path=/; HttpOnly") shouldEqual
+          HttpHeader.ParsingResult.Ok(
+            `Set-Cookie`(HttpCookie("sid", "x", expires = Some(expected), path = Some("/"), httpOnly = true)), Nil)
+          HttpHeader.parse("Set-Cookie", s"sid=x; Expires=$date") shouldEqual
+          HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "x", expires = Some(expected))), Nil)
+        }
+      "Set-Cookie: sid=x; Expires=06 Nov 1994 08:49:37 GMT; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", expires = Some(expected), path = Some("/")))
+          .renderedTo("sid=x; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Path=/")
+    }
+
+    "count as expired without a date, and keep the attributes after them" in {
+      for (date <- Seq("xxxx", "", "tomorrow", "06 Nov 1994", "08:49:37", "Nov 1994 08:49:37", "06 11 1994 08:49:37",
+          "32 Nov 1994 08:49:37", "31 Nov 1994 08:49:37", "29 Feb 1995 08:49:37", "06 Nov 1994 24:49:37",
+          "06 Nov 1994 08:60:37", "06 Nov 1994 08:49:60", "06 Nov 1600 08:49:37", "06 Nov 1700 08:49:37",
+          "06 Nov 19945 08:49:37", "06 Nov 1994 08:49:375", "1994-11-06T08:49:37Z", "06 N\u00f6v 1994 08:49:37"))
+        withClue(s"Expires=$date: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; Expires=$date; Path=/") shouldEqual
+          HttpHeader.ParsingResult.Ok(
+            `Set-Cookie`(HttpCookie("sid", "x", expires = Some(DateTime.MinValue), path = Some("/"))), Nil)
+        }
+      "Set-Cookie: sid=x; Expires=0; Path=/" =!=
+        `Set-Cookie`(HttpCookie("sid", "x", expires = Some(DateTime.MinValue), path = Some("/")))
+          .renderedTo("sid=x; Expires=Wed, 01 Jan 1800 00:00:00 GMT; Path=/")
+    }
+
+    "keep the validation of the date shapes" in {
+      for (date <- Seq("Mon, 06 Nov 1994 08:49:37 GMT", "Sun, 31 Nov 1994 08:49:37 GMT", "Mon Nov 06 08:49:37 1994",
+          "Mon, 06 Nov 1994 08:49:37 GMT ", "Mon, 06 NovemberX 1994 08:49:37 GMT");
+        attributes <- Seq("; Path=/", ""))
+        HttpHeader.parse("Set-Cookie", s"sid=x; Expires=$date$attributes") match {
+          case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+          case other                                             => fail(s"Expected an unmodeled invalid cookie date with errors, got $other")
+        }
+    }
+
+    "do not hide an attribute after them that is not valid" in {
+      // such an attribute makes the header raw, with and without Expires and whatever the Expires value is
+      for (attribute <- Seq("SameSite=Bogus", "Domain=exa_mple.com");
+        expires <- Seq("", "Expires=garbage; ", "Expires=06 Nov 1994 08:49:37; ",
+          "Expires=Sun, 06 Nov 1994 08:49:37 GMT; "))
+        withClue(s"$expires$attribute: ") {
+          HttpHeader.parse("Set-Cookie", s"sid=x; $expires$attribute") match {
+            case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+            case other                                             => fail(s"Expected a raw header with errors, got $other")
+          }
+        }
+    }
+
+    "follow the rules for each kind of token" in {
+      import CommonRules.cookieDateFromTokens
+      cookieDateFromTokens("06 Nov 1994 08:49:37") shouldEqual expected
+      // the first token of each kind counts
+      cookieDateFromTokens("06 Nov Dec 1994 1995 08:49:37 09:00:00") shouldEqual expected
+      // a second number of one or two digits is the year, once the day is known
+      cookieDateFromTokens("06 Nov 94 08:49:37") shouldEqual expected
+      cookieDateFromTokens("06 07 Nov 1994 08:49:37") shouldEqual DateTime(2007, 11, 6, 8, 49, 37)
+      cookieDateFromTokens("06 Nov 69 08:49:37") shouldEqual DateTime(2069, 11, 6, 8, 49, 37)
+      cookieDateFromTokens("06 Nov 70 08:49:37") shouldEqual DateTime(1970, 11, 6, 8, 49, 37)
+      cookieDateFromTokens("06 Nov 00 08:49:37") shouldEqual DateTime(2000, 11, 6, 8, 49, 37)
+      cookieDateFromTokens("06 Nov 9999 23:59:59") shouldEqual DateTime(9999, 11, 6, 23, 59, 59)
+      cookieDateFromTokens("29 Feb 2024 0:0:0") shouldEqual DateTime(2024, 2, 29)
+      // a token may go on after the part that counts
+      cookieDateFromTokens("06th NOVEMBER 1994AD 08:49:37h") shouldEqual expected
+      cookieDateFromTokens("\t06\tNov\t1994\t08:49:37\t") shouldEqual expected
+      // letters outside ASCII do not match a month
+      cookieDateFromTokens("06 \u017fep 1994 08:49:37") shouldEqual DateTime.MinValue
+      cookieDateFromTokens("06 Nov 199 08:49:37") shouldEqual DateTime.MinValue
+      cookieDateFromTokens("") shouldEqual DateTime.MinValue
+      cookieDateFromTokens(":: 1: :1 1:1 1:1: 12") shouldEqual DateTime.MinValue
     }
   }
 
