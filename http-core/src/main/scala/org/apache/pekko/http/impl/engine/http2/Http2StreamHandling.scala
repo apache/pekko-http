@@ -728,8 +728,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * response announces nothing either: one that ends the stream is malformed, which `ResponseParsing` reports as a
      * connection error once it sees the END_STREAM flag.
      */
-    private def announcedResponseLength(frame: ParsedHeadersFrame): Long =
-      if (headRequestStreamIds.contains(frame.streamId) || contentFreeResponseAllowsTrailers(frame).isDefined ||
+    private def announcedResponseLength(frame: ParsedHeadersFrame, contentFree: Boolean): Long =
+      if (contentFree || headRequestStreamIds.contains(frame.streamId) ||
         isInformationalResponse(frame)) -1L
       else declaredContentLength(frame)
 
@@ -764,11 +764,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
-          val noContentAllowsTrailers = if (isServer || endStream) None else contentFreeResponseAllowsTrailers(frame)
+          // Looked up once, as it scans the field block.
+          val contentFree = if (isServer) None else contentFreeResponseAllowsTrailers(frame)
+          val noContentAllowsTrailers = if (endStream) None else contentFree
           val contentLength =
             if (isServer) declaredContentLength(frame)
-            else if (noContentAllowsTrailers.isDefined) -1L
-            else announcedResponseLength(frame)
+            else announcedResponseLength(frame, contentFree.isDefined)
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
           // informational field block, not the start of the final response substream.
