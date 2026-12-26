@@ -87,6 +87,39 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "Sec-WebSocket-Key should" - {
+    // RFC 6455 section 4.1: the key is a base64-encoded (RFC 4648 section 4) 16-byte value
+    "be valid for 16 base64-encoded bytes" in {
+      `Sec-WebSocket-Key`("dGhlIHNhbXBsZSBub25jZQ==").isValid shouldBe true
+      `Sec-WebSocket-Key`(new Array[Byte](16)).isValid shouldBe true
+      `Sec-WebSocket-Key`(Array.fill[Byte](16)(-1)).isValid shouldBe true
+    }
+    "not be valid for anything else" in {
+      Seq(
+        "not!base64!", // 9 alphabet characters: the previous decoder returned null
+        "not base64",
+        "",
+        "=",
+        "====",
+        "dGhlIHNhbXBsZSBub25jZQ", // 16 bytes without padding
+        "dGhlIHNhbXBsZSBub25jZQ=", // 16 bytes with one padding character
+        "dGhlIHNhbXBsZSBub25jZQ===",
+        "dGhl!HNhbXBsZSBub25jZQ==", // a character outside the alphabet
+        "dGhl\r\nIHNhbXBsZSBub25jZQ==", // 16 bytes with a line break
+        "dG=lIHNhbXBsZSBub25jZQ==", // padding in the middle
+        "dGhlIHNhbXBsZSBub25j-_==", // base64url alphabet
+        "dGhlIHNhbXBsZSBub25jZ\u0151==", // not ASCII
+        "dGhlIHNhbXBsZSBub24=", // 14 bytes
+        "dGhlIHNhbXBsZSBub25jZTE=", // 17 bytes
+        "c2Zxb3JpbmgyMzA5dGpoMDIzOWdlcm5vZ2luCg==" // 29 bytes
+      ).foreach { key =>
+        withClue(s"[$key]: ") {
+          `Sec-WebSocket-Key`(key).isValid shouldBe false
+        }
+      }
+    }
+  }
+
   "ModeledCompanion should" - {
     "provide parseFromValueString method" - {
       "successful parse run" in {
