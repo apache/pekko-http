@@ -48,6 +48,13 @@ private object ServerSentEventParser {
 
     private var retry = Option.empty[Int]
 
+    // Whether `id` and `retry` were set by the event that is being collected and so are part of `_size`. They are not
+    // when they are kept from an earlier event that was not dispatched, see `resetDataAndType`.
+    private var idCounted = false
+
+    private var retryCounted = false
+
+    // The size of the event that is being collected, which is what `max-event-size` limits.
     private var _size = 0
 
     def appendData(value: String): Unit = appendData(value, Data.length + 1)
@@ -70,15 +77,17 @@ private object ServerSentEventParser {
     }
 
     def setId(value: String): Unit = {
-      val oldSize = id.fold(0)(3 + _.length)
+      val oldSize = if (idCounted) id.fold(0)(3 + _.length) else 0
       _size += 3 + value.length - oldSize
       id = Some(value)
+      idCounted = true
     }
 
     def setRetry(value: Int, length: Int): Unit = {
-      val oldSize = retry.fold(0)(6 + _.toString.length)
+      val oldSize = if (retryCounted) retry.fold(0)(6 + _.toString.length) else 0
       _size += 6 + length - oldSize
       retry = Some(value)
+      retryCounted = true
     }
 
     def hasData: Boolean =
@@ -99,6 +108,20 @@ private object ServerSentEventParser {
       eventType = None
       id = None
       retry = None
+      idCounted = false
+      retryCounted = false
+      _size = 0
+    }
+
+    // Ends an event that is not dispatched. Its data and type are dropped. Its id and retry still take effect in an
+    // event stream, so they are kept and reported with the next event that is dispatched. They are not counted
+    // towards the size of that event: the limit applies to each event as it is received, so a kept field cannot
+    // make an event oversized. What is kept is one id and one retry, each of which was within the limit itself.
+    def resetDataAndType(): Unit = {
+      data = Vector.empty[String]
+      eventType = None
+      idCounted = false
+      retryCounted = false
       _size = 0
     }
   }
@@ -179,13 +202,21 @@ private final class ServerSentEventParser(
               materializer.system.deadLetters ! OversizedSseEvent(event)
               pull(in)
           }
-          builder.reset()
+          // A skipped event is not dispatched, so the id and retry that were read up to here stay for the next event
+          // that is, as for an event without data. A truncated event is dispatched and has reported them.
+          oversizedStrategy match {
+            case OversizedSseStrategy.LogAndSkip | OversizedSseStrategy.DeadLetter => builder.resetDataAndType()
+            case _                                                                 => builder.reset()
+          }
         } else if (line.isEmpty) { // An event is terminated with a new line. Complete what has been collected and publish.
           if (builder.shouldEmit(emitEmptyEvents)) {
             val event = builder.build()
             push(out, event)
-          } else pull(in)
-          builder.reset()
+            builder.reset()
+          } else {
+            builder.resetDataAndType()
+            pull(in)
+          }
         } else { // Size is under limit. keep building event
           line match {
             case Id                          => builder.setId("")

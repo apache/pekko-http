@@ -351,6 +351,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   unchanged, and recognized methods unsupported by a route continue to use normal routing rejections.
   See @ref[Request methods](../server-side/http2.md#request-methods).
 
+* The SSE event stream parser no longer drops the `id` and `retry` fields of an event that is not dispatched (an
+  event without `data`, a heartbeat that is filtered, or an oversized event that is skipped with `log-and-skip` or
+  `dead-letter`). They are reported with the next dispatched event, unless that event has such a field itself, and
+  do not count towards its `max-event-size`. Before, a block such as `id: 42` or `retry: 3000` on its own was lost.
+
 * For GET routes using `conditional` with range support and a known `Last-Modified`, a date-form `If-Range`
   with a different date now leaves the full response intact. Previously a later date could select a partial
   response. Prefer a strong entity tag for range revalidation.
