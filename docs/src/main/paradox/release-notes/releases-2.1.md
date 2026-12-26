@@ -137,11 +137,6 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   taken to end after its header section. A 2xx response still does
   ([PR2389](https://github.com/apache/pekko-http/pull/2389)).
 
-* A received `Age` field with a list-based value, such as `Age: 5, 10`, is now modeled as `Age` with its first member.
-  The other members are discarded, as [RFC 9111 §5.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1)
-  recommends for a cache. Before, such a field was kept as a `RawHeader`
-  ([#2236](https://github.com/apache/pekko-http/issues/2236)).
-
 * The HTTP/1 renderers now also leave out a header whose rendered name or value contains a control character other
   than HTAB, or DEL, and a `RawHeader` or custom header whose name is empty or not a token. Before, only CR, LF and NUL
   were checked. A warning is logged as for those. A chunk extension with such a character is left out as well
@@ -201,6 +196,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upgrade request carried `Expect: 100-continue` and its entity was not streamed, as RFC 9110 section 7.8 requires.
   Before, such a request was answered with the 101 response alone. A declined upgrade still gets only its final
   response ([PR2514](https://github.com/apache/pekko-http/pull/2514)).
+
+* The HTTP/1 server now ignores one empty line (CRLF) before a request line, as
+  [RFC 9112 §2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2) recommends for clients that send an extra
+  CRLF after a request body. Before, such a request was answered with `501 Not Implemented`. More than one empty
+  line is still rejected, and a bare LF counts as the empty line only with `strict-line-parsing = off`
+  ([#2247](https://github.com/apache/pekko-http/issues/2247), [PR2529](https://github.com/apache/pekko-http/pull/2529)).
 
 * The HTTP/1 response renderer no longer adds `Content-Length: 0` to an empty 1xx or 304 response. This only changes
   responses to `CONNECT` and to custom methods created without a `contentLengthAllowed` rule; for the other methods
@@ -593,6 +594,22 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   with `400 Bad Request`; only the error text differs
   ([#2356](https://github.com/apache/pekko-http/issues/2356), [PR2507](https://github.com/apache/pekko-http/pull/2507)).
 
+* A received `Age` field with a list-based value, such as `Age: 5, 10`, is now modeled as `Age` with its first member.
+  The other members are discarded, as [RFC 9111 §5.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1)
+  recommends for a cache. Before, such a field was kept as a `RawHeader`
+  ([#2236](https://github.com/apache/pekko-http/issues/2236), [PR2524](https://github.com/apache/pekko-http/pull/2524)).
+
+* The names of days and months and the `GMT` zone in a received HTTP-date are now matched without regard to ASCII
+  case, as [RFC 9111 §4.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-4.2) recommends for cache recipients.
+  Before, `Date: wed, 13 jul 2011 08:12:31 gmt` was kept as a `RawHeader`, and the same value in `Expires` was modeled
+  as already expired. Rendered dates are unchanged ([#2238](https://github.com/apache/pekko-http/issues/2238),
+  [PR2525](https://github.com/apache/pekko-http/pull/2525)).
+
+* A quality value that is neither 0 nor 1 is no longer rendered as `0.0` or `1.0`. A weight below `0.0005`, such as
+  a parsed `q=0.0004`, now renders as `0.001`, and a weight of `0.9995` or more as `0.999`. Before, rounding to three
+  decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
+  ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line
@@ -917,6 +934,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([PR2476](https://github.com/apache/pekko-http/pull/2476)).
 * Send all the `CONTINUATION` frames of a header block that is larger than the frame size, also when no more frames
   follow it. The peer could get a header block without `END_HEADERS` ([PR2498](https://github.com/apache/pekko-http/pull/2498)).
+
+* Ignore the reserved bit of the window size increment in an HTTP/2 `WINDOW_UPDATE` frame, as RFC 9113 section 6.9
+  requires. A positive increment with that bit set was read as a negative number and rejected, with a `GOAWAY` on
+  stream 0 and a `RST_STREAM` on other streams ([PR2523](https://github.com/apache/pekko-http/pull/2523)).
 
 #### WebSocket
 

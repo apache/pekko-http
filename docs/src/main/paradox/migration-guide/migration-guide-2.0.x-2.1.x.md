@@ -66,9 +66,11 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   [PR2488](https://github.com/apache/pekko-http/pull/2488), [PR2506](https://github.com/apache/pekko-http/pull/2506)).
 * More received header values are modeled and no longer a `RawHeader`: a `Set-Cookie` header with a negative
   `Max-Age`, a `Link` header with a link-value without parameters, an `X-Forwarded-For` header with `unknown` in
-  another case such as `Unknown`, and a `Host` header with an empty port such as `example.com:`
+  another case such as `Unknown`, a `Host` header with an empty port such as `example.com:`, an `Age` header with
+  a list of values, which is modeled with the first one, and an HTTP-date with day, month or `GMT` in another case
   ([PR2487](https://github.com/apache/pekko-http/pull/2487), [PR2548](https://github.com/apache/pekko-http/pull/2548),
-  [PR2551](https://github.com/apache/pekko-http/pull/2551), [PR2503](https://github.com/apache/pekko-http/pull/2503)).
+  [PR2551](https://github.com/apache/pekko-http/pull/2551), [PR2503](https://github.com/apache/pekko-http/pull/2503),
+  [PR2524](https://github.com/apache/pekko-http/pull/2524), [PR2525](https://github.com/apache/pekko-http/pull/2525)).
 * A status code can only be created with a value from 100 to 999. `StatusCodes.custom` throws an
   `IllegalArgumentException` for other values ([PR2544](https://github.com/apache/pekko-http/pull/2544)).
 * `Uri.parseAbsolute` and `Uri.parseAndResolve` remove the default port of the scheme, as `Uri.apply` does, so
