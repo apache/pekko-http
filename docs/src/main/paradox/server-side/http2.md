@@ -27,6 +27,14 @@ This lets a client start sending the body even when the server is configured to 
 entity before dispatching the request. Unlike HTTP/1.1, the application can send its final response
 without reading the entity and the client may already have received the interim response.
 
+## Informational (1xx) responses from a handler
+
+The response that a request handler returns is the final response of its HTTP/2 stream. An informational (1xx)
+status such as `103 Early Hints` is interim and cannot be the final response
+([RFC 9110, Section 15.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.2)), and a handler cannot return
+a second response for the same request. If a handler completes an HTTP/2 request with a 1xx response, the server
+logs an error and sends `500 Internal Server Error` instead.
+
 ## Representation length in HEAD responses
 
 A `HEAD` response has no body. Its `Content-Length`, when present, describes the representation that a `GET`

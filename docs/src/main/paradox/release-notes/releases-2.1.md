@@ -475,6 +475,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   empty `data` or `data:` field is still treated as a heartbeat and filtered by default unless
   `emit-empty-events` is enabled; partial events produced by `oversized-event-handling = "truncate"` are
   unchanged. See @ref[Server-Sent Events Support](../common/sse-support.md).
+
+* An informational (1xx) response that a request handler returns for an HTTP/2 request is now answered with
+  `500 Internal Server Error`, and an error is logged. Before, it was sent as the final `HEADERS` frame of the stream,
+  which [RFC 9113 §8.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1) defines as malformed. See the
+  @ref[HTTP/2 server documentation](../server-side/http2.md)
+  ([#2397](https://github.com/apache/pekko-http/issues/2397)).
 * The SSE event stream parser now ignores an `id` field whose value contains U+0000 NULL, and an `event` field
   with an empty value now resets the event type that was set earlier in the same event, as the
   [WHATWG Server-Sent Events specification](https://html.spec.whatwg.org/multipage/server-sent-events.html#event-stream-interpretation)
