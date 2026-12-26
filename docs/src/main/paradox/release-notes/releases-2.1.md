@@ -309,6 +309,12 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   The stream may already have delivered decoded chunks before this terminal failure. Raw DEFLATE
   and `gzip` decoding are unchanged by this check ([PR1916](https://github.com/apache/pekko-http/pull/1916)).
 
+* A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
+  requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
+  `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line
+  that a recipient cannot parse. Other values now throw an `IllegalArgumentException`
+  ([#2338](https://github.com/apache/pekko-http/issues/2338)).
+
 * On server WebSocket upgrades, Pekko HTTP renders the generated `Sec-WebSocket-Accept` response
   header exactly once, even if response processing changes the header list. Application changes
   to `Sec-WebSocket-Protocol`, `Sec-WebSocket-Extensions`, and other headers are not affected

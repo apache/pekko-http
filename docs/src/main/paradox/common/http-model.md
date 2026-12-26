@@ -623,7 +623,9 @@ well-known status codes, however sometimes you may need to use a custom one (or 
 Custom status reasons may be empty and may contain horizontal tabs, printable ASCII and ISO-8859-1
 characters above DEL, as specified by RFC 9112 section 4. Other control characters, DEL and characters
 outside the ISO-8859-1 range are rejected with `IllegalArgumentException` at construction, including
-when copying a status code. For an unregistered status code, HTTP/1.1 drops invalid characters from the
+when copying a status code. A status code value must have exactly three digits (100 to 999), as the status line
+requires (RFC 9112 section 4); other values are rejected with `IllegalArgumentException` as well.
+For an unregistered status code, HTTP/1.1 drops invalid characters from the
 received reason; HTTP/2 has no reason phrase and uses an empty string. Both clients preserve an unknown
 three-digit code in the 100–599 range and interpret it according to its class (RFC 9110 section 15).
 If a code is not predefined, both use the configured reason and entity semantics when a custom status is registered.
