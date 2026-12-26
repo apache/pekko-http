@@ -737,6 +737,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A range request with a suffix range for a representation that is known to be empty is answered with the
   original empty `200 OK` response, without `Content-Range`, instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
 
+* The `conditional` directive now revalidates the selected result of a `QUERY` request as for `GET` and `HEAD`:
+  a matching `If-None-Match` returns `304 Not Modified` instead of `412 Precondition Failed`, and
+  `If-Modified-Since` is now evaluated, per
+  [RFC 10008 §2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6). `If-Match` and
+  `If-Unmodified-Since` are evaluated as before.
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md)
+  ([PR2059](https://github.com/apache/pekko-http/pull/2059)).
+
 * `conditional`: `If-Unmodified-Since` is now compared with `Last-Modified` only. A date that is ahead of the
   server clock no longer fails the precondition by itself, so a `PUT` that used to be answered with
   `412 Precondition Failed` can now reach its handler ([PR2184](https://github.com/apache/pekko-http/pull/2184)).
