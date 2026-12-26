@@ -41,6 +41,12 @@ class UriSpec extends AnyWordSpec with Matchers {
       Host("30.0.0.0") shouldEqual IPv4Host("30.0.0.0")
     }
 
+    "recognize an IPv4 host immediately followed by a query or fragment" in {
+      Uri("http://192.0.2.1?x=y").authority.host.isIPv4 shouldBe true
+      Uri("http://192.0.2.1#abc").authority.host.isIPv4 shouldBe true
+      Uri("http://192.0.2.1.example?x=y").authority.host shouldEqual NamedHost("192.0.2.1.example")
+    }
+
     "support inetAddresses round-trip for Inet4Addresses" in {
       def roundTrip(ip: String): Unit = {
         val inetAddr = InetAddress.getByName(ip)

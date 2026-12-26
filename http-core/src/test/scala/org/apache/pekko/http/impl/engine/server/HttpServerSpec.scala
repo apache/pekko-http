@@ -2145,6 +2145,20 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
 
+    "accept an absolute-form request with a query immediately after an IPv4 host" in
+    assertAllStagesStopped(new TestSetup {
+      send("""GET http://192.0.2.1?x=y HTTP/1.1
+             |Host: 192.0.2.1
+             |
+             |""")
+
+      val uri = expectRequest().uri
+      uri.authority.host shouldEqual Uri.IPv4Host("192.0.2.1")
+      uri.rawQueryString shouldEqual Some("x=y")
+      simpleResponse()
+      shutdownBlueprint()
+    })
+
     "reject HTTP/1.1 requests with Host header that doesn't match absolute request target authority" in
     assertAllStagesStopped(
       new TestSetup {

@@ -92,7 +92,7 @@ private[http] object CharacterClasses {
   val DIGIT04 = CharPredicate('0' to '4')
   val DIGIT05 = CharPredicate('0' to '5')
   def DIGIT19 = CharPredicate.Digit19
-  val colonSlashEOI = CharPredicate(':', '/', org.parboiled2.EOI)
+  val hostEnd = CharPredicate(':', '/', '?', '#', org.parboiled2.EOI)
   val `date-sep` = CharPredicate("""- """)
 
   require(`qdtext-base`.isMaskBased) // make sure we didn't introduce any non-7bit-chars by accident which

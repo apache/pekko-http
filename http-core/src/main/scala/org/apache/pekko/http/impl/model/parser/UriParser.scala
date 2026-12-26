@@ -253,7 +253,7 @@ private[http] final class UriParser(
 
   def `IP-literal` = rule { '[' ~ ipv6Host ~ ']' } // IPvFuture not currently recognized
 
-  def ipv4Host = rule { capture(`ip-v4-address`) ~ &(colonSlashEOI) ~> ((b, a) => _host = IPv4Host(b, a)) }
+  def ipv4Host = rule { capture(`ip-v4-address`) ~ &(hostEnd) ~> ((b, a) => _host = IPv4Host(b, a)) }
   def ipv6Host = rule { capture(`ip-v6-address`) ~> ((b, a) => setHost(IPv6Host(b, a))) }
 
   def `reg-name` = rule(
