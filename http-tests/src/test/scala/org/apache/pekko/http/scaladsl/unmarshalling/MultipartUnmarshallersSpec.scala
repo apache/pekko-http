@@ -637,6 +637,17 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
             .to[Multipart.General].failed,
           1.second.dilated).getMessage shouldEqual "Illegal empty header name"
       }
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"a Content-Type without a boundary parameter ($entityName)" in {
+          val entity = buildEntity(ContentType(`multipart/form-data`), ByteString("--XYZABC--"))
+          val message = "Content-Type with a multipart media type must have a 'boundary' parameter"
+
+          Await.result(Unmarshal(entity).to[Multipart.General].failed, 1.second.dilated) shouldEqual
+          ParsingException(message)
+          Await.result(Unmarshal(entity).to[Multipart.FormData].failed, 1.second.dilated) shouldEqual
+          ParsingException(message)
+        }
+      }
       "a boundary with a trailing space" in {
         Await.result(
           Unmarshal(HttpEntity(`multipart/mixed`.withBoundary("simple boundary "), ByteString.empty))
