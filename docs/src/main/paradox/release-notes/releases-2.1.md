@@ -403,6 +403,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   For example, a valid `Expires` date no longer falls back to an already-expired value.
   Cookie expiry parsing and canonical date rendering are unchanged.
 
+* A received `Link` header with a link-value that has no parameters, such as `Link: <http://example.com/>`, is now
+  modeled, as the grammar of [RFC 8288 §3](https://www.rfc-editor.org/rfc/rfc8288.html#section-3) allows. Before,
+  the whole header was kept as a `RawHeader`, including its other link-values. The model could already create and
+  render such a value ([#2359](https://github.com/apache/pekko-http/issues/2359)).
+
 * An incoming HTTP `Date` with a positive UTC leap second is modeled as the preceding representable
   second on the same day (for example, `23:59:60` becomes `23:59:59`).
 
