@@ -75,7 +75,12 @@ private[http] object OutgoingConnectionBlueprint {
       val renderingContextCreation = b.add {
         Flow[HttpRequest].map { request =>
           val sendEntityTrigger =
-            request.headers.collectFirst { case headers.Expect.`100-continue` => Promise[NotUsed]().future }
+            request.headers.collectFirst {
+              case headers.Expect.`100-continue` =>
+                val gate = Promise[NotUsed]().future
+                Http1ExpectContinueAttempt.captureNativeGate(request, gate)
+                gate
+            }
           RequestRenderingContext(request, hostHeader, sendEntityTrigger)
         }
       }

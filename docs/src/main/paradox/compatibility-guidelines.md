@@ -72,6 +72,9 @@ Java
 
 Scala
 :   ```scala
+    org.apache.pekko.http.ExpectContinuePolicy
+    org.apache.pekko.http.ExpectContinueRetryContext
+    org.apache.pekko.http.scaladsl.HttpExt#singleRequestWithExpectContinueRetry
     org.apache.pekko.http.scaladsl.ClientTransport
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsClient
     org.apache.pekko.http.scaladsl.ConnectionContext#httpsServer
@@ -104,6 +107,9 @@ Scala
 
 Java
 :   ```java
+    org.apache.pekko.http.ExpectContinuePolicy
+    org.apache.pekko.http.ExpectContinueRetryContext
+    org.apache.pekko.http.javadsl.Http#singleRequestWithExpectContinueRetry
     org.apache.pekko.http.javadsl.ClientTransport
     org.apache.pekko.http.javadsl.ConnectionContext#httpsClient
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer

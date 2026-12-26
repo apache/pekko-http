@@ -25,8 +25,9 @@ import scala.util.{ Success, Try }
 
 import org.apache.pekko
 import pekko.actor._
-import pekko.annotation.{ DoNotInherit, InternalApi, InternalStableApi }
+import pekko.annotation.{ ApiMayChange, DoNotInherit, InternalApi, InternalStableApi }
 import pekko.event.LoggingAdapter
+import pekko.http.ExpectContinuePolicy
 import pekko.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import pekko.http.impl.engine.client._
 import pekko.http.impl.engine.http2.Http2
@@ -609,6 +610,41 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
     catch {
       case e: IllegalUriException => FastFuture.failed(e)
     }
+
+  /**
+   * Creates a reusable request function with optional HTTP/1.1 recovery from an early 417.
+   *
+   * Only idempotent requests to the given HTTP or HTTPS origin (scheme, host and effective port)
+   * with one explicit modeled `Expect: 100-continue` field and a nonempty strict entity are
+   * eligible. If the response to such a request is a final 417 that arrived before the body was
+   * released, and the policy permits recovery, the request is sent once more without that field.
+   * A request's [[pekko.http.ExpectContinuePolicy.attributeKey]] may narrow but cannot enable or
+   * widen the configured policy.
+   *
+   * Every request and the retry use [[singleRequest]], with its connection pool, settings and
+   * instrumentation. The positive `retryBudget` starts when recovery is selected. It bounds disposal
+   * of the replaced response and the wait for the response to the retry. It does not bound the wait
+   * for the first response or consumption of the returned response's entity.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def singleRequestWithExpectContinueRetry(
+      retryOrigin: Uri,
+      policy: ExpectContinuePolicy,
+      retryBudget: FiniteDuration,
+      connectionContext: HttpsConnectionContext = defaultClientHttpsContext,
+      settings: ConnectionPoolSettings = defaultConnectionPoolSettings,
+      log: LoggingAdapter = system.log): HttpRequest => Future[HttpResponse] = {
+    java.util.Objects.requireNonNull(retryOrigin, "retryOrigin")
+    java.util.Objects.requireNonNull(policy, "policy")
+    java.util.Objects.requireNonNull(retryBudget, "retryBudget")
+    java.util.Objects.requireNonNull(connectionContext, "connectionContext")
+    java.util.Objects.requireNonNull(settings, "settings")
+    java.util.Objects.requireNonNull(log, "log")
+    Http1ExpectContinueExecutor.wrap(singleRequest(_, connectionContext, settings, log), retryOrigin, policy,
+      retryBudget, log)(systemMaterializer)
+  }
 
   /**
    * Constructs a [[pekko.http.scaladsl.Http.WebSocketClientLayer]] stage using the configured default [[pekko.http.scaladsl.settings.ClientConnectionSettings]],
