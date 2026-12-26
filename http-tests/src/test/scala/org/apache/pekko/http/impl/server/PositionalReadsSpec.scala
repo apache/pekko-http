@@ -26,6 +26,7 @@ import scala.jdk.CollectionConverters._
 import org.apache.pekko
 import pekko.http.impl.util.PekkoSpecWithMaterializer
 import pekko.http.scaladsl.model._
+import pekko.http.scaladsl.server.RangeResource
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.testkit.scaladsl.StreamTestKit.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.TestSink
@@ -37,10 +38,10 @@ class PositionalReadsSpec extends PekkoSpecWithMaterializer {
   private val low = ContentRange(2, 4, content.size)
 
   /** Records every call. `supply` is the source for a read, by default exactly the requested bytes. */
-  private class TestReader(supply: (Long, Long) => Source[ByteString, Any] = slice) extends PositionalReads.Reader {
+  private class TestReader(supply: (Long, Long) => Source[ByteString, Any] = slice) extends RangeResource.Reader {
     val calls = new ConcurrentLinkedQueue[String]
     val threads = new ConcurrentLinkedQueue[String]
-    def open(): Future[PositionalReads.Reader] = {
+    def open(): Future[RangeResource.Reader] = {
       record("open")
       Future.successful(this)
     }
@@ -63,7 +64,7 @@ class PositionalReadsSpec extends PekkoSpecWithMaterializer {
   private def slice(offset: Long, length: Long): Source[ByteString, Any] =
     Source.single(content.slice(offset.toInt, (offset + length).toInt))
 
-  private def body(ranges: ContentRange.Default*)(open: () => Future[PositionalReads.Reader]): Source[ByteString, Any] =
+  private def body(ranges: ContentRange.Default*)(open: () => Future[RangeResource.Reader]): Source[ByteString, Any] =
     PositionalReads.multipart(ContentTypes.`text/plain(UTF-8)`, ranges, open).toEntity("sep").dataBytes
 
   "PositionalReads.multipart" should {
@@ -130,8 +131,7 @@ class PositionalReadsSpec extends PekkoSpecWithMaterializer {
     }
 
     "fail when the reader cannot be opened" in assertAllStagesStopped {
-      def failureOf(open: () => Future[PositionalReads.Reader]) =
-        body(high)(open).runWith(Sink.ignore).failed.futureValue
+      def failureOf(open: () => Future[RangeResource.Reader]) = body(high)(open).runWith(Sink.ignore).failed.futureValue
       failureOf(() => Future.failed(new IOException("closed"))).getMessage shouldEqual "closed"
       failureOf(() => throw new IOException("closed")).getMessage shouldEqual "closed"
     }
@@ -152,7 +152,7 @@ class PositionalReadsSpec extends PekkoSpecWithMaterializer {
 
     "close a reader that arrives after the body was cancelled" in {
       val reader = new TestReader
-      val opening = Promise[PositionalReads.Reader]()
+      val opening = Promise[RangeResource.Reader]()
       val started = Promise[Unit]()
       assertAllStagesStopped {
         val out = body(high) { () =>

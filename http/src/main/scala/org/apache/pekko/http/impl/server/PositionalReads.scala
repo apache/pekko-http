@@ -32,6 +32,7 @@ import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.rendering.BodyPartRenderer
 import pekko.http.scaladsl.model._
+import pekko.http.scaladsl.server.RangeResource.Reader
 import pekko.stream.{ ActorAttributes, Attributes, Outlet, SourceShape, StreamDetachedException }
 import pekko.stream.scaladsl.Source
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
@@ -40,18 +41,10 @@ import pekko.util.ByteString
 /**
  * INTERNAL API
  *
- * Response bodies that read byte ranges by position. All ranges of one body come from one [[PositionalReads.Reader]].
+ * Response bodies that read byte ranges by position. All ranges of one body come from one reader.
  */
 @InternalApi
 private[http] object PositionalReads {
-
-  trait Reader {
-
-    /** Supplies the `length` bytes at `offset`. The source is cancelled after the last of these bytes. */
-    def read(offset: Long, length: Long): Source[ByteString, Any]
-
-    def close(): Unit
-  }
 
   /** Reads through one file handle. All calls can block. */
   final class FileReader(path: Path) extends Reader {
@@ -67,6 +60,9 @@ private[http] object PositionalReads {
 
     override def close(): Unit = channel.close()
   }
+
+  def bytes(offset: Long, length: Long, open: () => Future[Reader]): Source[ByteString, NotUsed] =
+    Source.fromGraph(new BodyStage(Seq(Read(offset, length)), open))
 
   /** The marshaller still negotiates the media type and selects the boundary. */
   def multipart(

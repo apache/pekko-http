@@ -16,9 +16,23 @@ package directives
 
 import java.util.function.Supplier
 
-import org.apache.pekko.http.scaladsl.server.{ Directives => D }
+import org.apache.pekko
+import pekko.annotation.ApiMayChange
+import pekko.http.scaladsl.server.{ Directives => D }
 
 abstract class RangeDirectives extends PathDirectives {
+
+  /**
+   * Completes GET requests with the bytes of the given resource. A `Range` request reads only the selected ranges, with
+   * the same limits, coalescing, part order and rejections as `withRangeSupport`. The validators of the resource are
+   * evaluated as by `conditional`.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def getFromRangeResource(resource: RangeResource): Route = RouteAdapter {
+    D.getFromRangeResource(resource.delegate)
+  }
 
   /**
    * Answers GET requests with an `Accept-Ranges: bytes` header and converts HttpResponses coming back from its inner

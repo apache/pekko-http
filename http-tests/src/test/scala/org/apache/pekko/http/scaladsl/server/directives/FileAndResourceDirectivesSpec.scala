@@ -532,6 +532,33 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       }
     }
 
+    "read a single range by position through one channel when request order is configured" in {
+      val stored = ByteString("ABCDEFGHIJKLMNOPQRSTUVWXYZ".repeat(16384))
+      val first = 65537
+      // More than the stream buffers, so that the channel is still open after the first bytes.
+      val last = 393215
+      withRecordedChannels(stored) { (file, channels) =>
+        val route = mapSettings(_ => fileRangeSettings(preserveOrder = true))(getFromFile(file))
+        // `check` would read the entity to its end before it can be tested.
+        val response = Route.toFunction(route).apply(Get() ~> addHeader(Range(ByteRange(first, last)))).futureValue
+        response.status shouldEqual StatusCodes.PartialContent
+        response.header[`Content-Range`] shouldEqual Some(`Content-Range`(ContentRange(first, last, stored.size)))
+        response.entity.contentLengthOption shouldEqual Some(last - first + 1L)
+        channels.isEmpty shouldBe true
+        assertAllStagesStopped {
+          val out = response.entity.dataBytes.runWith(TestSink[ByteString]())
+          val firstBytes = out.requestNext()
+          channels.size() shouldBe 1
+          // A positional read leaves the position of the channel where it was.
+          channels.element().position() shouldBe 0L
+          val otherBytes = out.toStrict(testKitSettings.DefaultTimeout.duration)
+          otherBytes.fold(firstBytes)(_ ++ _) shouldEqual stored.slice(first, last + 1)
+        }
+        channels.size() shouldBe 1
+        channels.element().isOpen shouldBe false
+      }
+    }
+
     "fail the response and close the channel when the file is truncated before an ordered range is read" in {
       val stored = ByteString("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
       withRecordedChannels(stored) { (file, channels) =>
