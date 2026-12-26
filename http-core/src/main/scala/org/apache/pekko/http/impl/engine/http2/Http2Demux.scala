@@ -126,7 +126,7 @@ private[http2] class Http2ServerDemux(
     upgraded: Boolean,
     requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
     extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true) {
-  // We don't provide access to incoming trailing request headers on the server side
+  // Request trailers do not go through the entity's outlet, see `IncomingStreamBuffer.requestTrailers`.
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
   override def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = requestParser match {
@@ -746,7 +746,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (!isServer)
           bufferedSubStreamOutput.push(new Http2ClientResponseSubStream(
             initialHeaders, Right(source), correlationAttributes, buffer.clientResponseBodyRecipient))
-        else super.dispatchStreamingSubstream(initialHeaders, source, correlationAttributes, buffer)
+        else
+          bufferedSubStreamOutput.push(Http2SubStream(
+            initialHeaders, OptionVal.None, Right(source), correlationAttributes, buffer.requestTrailers))
 
       override def dispatchClientStreamFailure(frame: RstStreamFrame,
           correlationAttributes: Map[AttributeKey[?], ?]): Unit = {

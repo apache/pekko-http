@@ -812,6 +812,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2 client: opt in to sending server-wide `OPTIONS *` requests with
   `pekko.http.client.http2.send-asterisk-options` ([PR1732](https://github.com/apache/pekko-http/pull/1732)).
 * A typed `Content-Language` header model ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
+* HTTP/2 servers now expose trailers on streamed `Chunked` request entities. If the parser exposes trailer fields,
+  on normal completion the chunk stream delivers them in a `LastChunk` after the body, in received order and
+  separate from the initial request headers. Consume the chunk stream rather than the byte-only body stream to
+  read trailers. Strict and known-empty request entities do not expose them.
+  See @ref[HTTP/2 trailing headers](../server-side/http2.md#trailing-headers)
+  ([PR1797](https://github.com/apache/pekko-http/pull/1797)).
 * WebSocket client: the close code and reason sent when the outgoing messages complete normally can be set
   with `WebSocketSettings.withClientCompletionClose`. The default stays `1000` without a reason ([PR1830](https://github.com/apache/pekko-http/pull/1830)).
 * HTTP/2 client: `http2WithResult()` and `http2WithPriorKnowledgeAndResult()` on `OutgoingConnectionBuilder`

@@ -1818,6 +1818,42 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedResponseHEADERSPairs(5).toMap should contain(":status" -> "200")
       })
 
+    "fail a streamed request and stop its response on a malformed END_STREAM trailer without closing the connection"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+        private def requestHeaders(method: String, path: String): ByteString = network.encodeHeaderPairs(Seq(
+          ":method" -> method,
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> path))
+
+        network.sendHEADERS(1, endStream = false, endHeaders = true, requestHeaders("POST", "/upload"))
+        val upload = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+        // The response is already being sent when the trailer section arrives.
+        val responseBody = TestPublisher.probe[ByteString]()
+        user.emitResponse(1,
+          HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+            Source.fromPublisher(responseBody))))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "200")
+
+        network.sendDATA(1, endStream = false, ByteString("chunk"))
+        upload.expectBytes(ByteString("chunk"))
+        network.expectWindowUpdate() // of the connection
+        network.expectWindowUpdate() // of the stream
+        // RFC 9113 sections 8.1.1 and 8.3: pseudo-headers in a trailer section are malformed.
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq("x-upload-result" -> "complete", ":path" -> "/bad-trailer")))
+        network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+        upload.expectError() shouldBe an[EntityStreamException]
+        responseBody.expectCancellation()
+
+        network.sendHEADERS(3, endStream = true, endHeaders = true, requestHeaders("GET", "/ok"))
+        user.expectRequest().uri shouldBe Uri("https://example.com/ok")
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+      })
+
     "reject mid-stream HEADERS without END_STREAM with GOAWAY while collecting a strict request"
       .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
         override def settings: ServerSettings =
