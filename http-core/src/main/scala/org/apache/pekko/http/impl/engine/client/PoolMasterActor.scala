@@ -15,6 +15,7 @@ package org.apache.pekko.http.impl.engine.client
 
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.{ Failure, Success, Try }
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.Done
@@ -170,7 +171,14 @@ private[http] final class PoolMasterActor extends Actor with ActorLogging {
           // Pool is being shutdown. When this is done, start the pool again.
           shutdownCompletedPromise.future.onComplete(_ => self ! s)(context.dispatcher)
         case None =>
-          startPoolInterface(poolId)(materializer)
+          // Building the pool runs code of the `ClientTransport`. If that throws, this actor must not be restarted,
+          // because it would forget all the other pools.
+          try startPoolInterface(poolId)(materializer)
+          catch {
+            case NonFatal(ex) =>
+              log.error(ex, "connection pool for {} could not be started",
+                PoolInterface.PoolLogSource.genString(poolId))
+          }
       }
 
     // Send a request to a pool. If needed, the pool will be started or restarted.
@@ -183,7 +191,8 @@ private[http] final class PoolMasterActor extends Actor with ActorLogging {
           // request will recreate the pool).
           shutdownCompletedPromise.future.foreach(_ => self ! s)(context.dispatcher)
         case None =>
-          startPoolInterface(poolId)(materializer).request(request, responsePromise)
+          try startPoolInterface(poolId)(materializer).request(request, responsePromise)
+          catch { case NonFatal(ex) => responsePromise.tryFailure(ex) }
       }
 
     // Shutdown a pool and signal its termination.
