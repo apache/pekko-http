@@ -1096,6 +1096,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Jackson: the features of the default mapper can be set in the config of `pekko-http-jackson` and
   `pekko-http-jackson3`, and `Jackson.mapperBuilder()` returns a builder with the setup of the module
   ([PR2560](https://github.com/apache/pekko-http/pull/2560)).
+* Java API: the `Expect`, `If-Range` and `Upgrade` headers have classes in `javadsl.model.headers` (`Expect`,
+  `IfRange`, `Upgrade` and `UpgradeProtocol`), so Java code can create them and read them by type
+  ([PR2538](https://github.com/apache/pekko-http/pull/2538)).
 
 ### Bug Fixes
 
