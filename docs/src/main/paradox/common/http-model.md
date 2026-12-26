@@ -415,11 +415,14 @@ should still avoid generating tags with backslashes for compatibility with older
 When parsing an obsolete RFC 850 HTTP date, Pekko HTTP interprets its two-digit year against the current UTC
 time: if the resolved time would be more than 50 years ahead, it uses the preceding century, as specified in
 [RFC 9110, Section 5.6.7](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.7). This does not change
-the two-digit year rule for `Set-Cookie` expiry dates. In its supported `Set-Cookie` expiry date formats, Apache Pekko
-HTTP recognizes the month by the first three letters of its date token, case-insensitively, as specified in
-[RFC 6265, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1). For example,
-`Sep`, `Sept`, and `September` all mean September. Other HTTP dates are unchanged. Disabling modeled header parsing
-(`modeled-header-parsing = off`) skips cookie modeling and exposes a raw header.
+the two-digit year rule for `Set-Cookie` expiry dates.
+
+Pekko HTTP reads the expiry date of a `Set-Cookie` header with the algorithm of
+[RFC 6265, Section 5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1). It looks for a time, a day, a month
+and a year in any order and skips everything else, such as the day name and the time zone. The month is recognized by
+its first three letters, case-insensitively. For example, `Sep`, `Sept`, and `September` all mean September. If the value
+has no valid date, `expires` is `DateTime.MinValue`, so the cookie counts as expired. These rules do not apply to HTTP
+dates. Disabling modeled header parsing (`modeled-header-parsing = off`) skips cookie modeling and exposes a raw header.
 
 Pekko HTTP matches modeled `Cache-Control` directive names case-insensitively, as specified in
 [RFC 9111, Section 5.2](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2).

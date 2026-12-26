@@ -108,7 +108,9 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     val leapSecond = "Sat, 31 Dec 2016 23:59:60 GMT"
     for (name <- Seq("Last-Modified", "If-Modified-Since", "If-Unmodified-Since", "If-Range"))
       assertRejected(name, leapSecond)
-    assertRejected("Set-Cookie", s"a=b; Expires=$leapSecond")
+    // The cookie-date algorithm has no leap seconds, and a cookie without a valid date counts as expired.
+    HttpHeader.parse("Set-Cookie", s"a=b; Expires=$leapSecond") shouldBe
+    HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("a", "b", expires = Some(DateTime.MinValue))), Nil)
   }
 
   "model a positive UTC leap second in Expires as the preceding second" in {
@@ -345,7 +347,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
-  "cookie expiry month token prefixes work in the supported date shapes" in {
+  "cookie expiry month token prefixes work in the date formats of RFC 6265 and HTTP" in {
     val expected = DateTime(2024, 3, 12, 10, 20, 30)
     for (date <- Seq(
         "Tue, 12 March 2024 10:20:30 GMT",
@@ -369,31 +371,58 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         .renderedTo("sid=value; Expires=Thu, 24 Sep 2026 20:48:10 GMT")
   }
 
-  "report invalid recognized cookie dates with or without a month suffix" in {
-    val dates = Seq(
-      "Sat, 31 Feb 2024 10:20:30 GMT" -> "Sat, 31 FebruaryExtra 2024 10:20:30 GMT",
-      "Mon, 12 Mar 2024 10:20:30 GMT" -> "Mon, 12 MarchExtra 2024 10:20:30 GMT",
-      "Tue, 12 Mar 2024 24:20:30 GMT" -> "Tue, 12 Mar9 2024 24:20:30 GMT",
-      "Tue Mar 12 10:20:60 2024" -> "Tue Mar9 12 10:20:60 2024",
-      "Saturday, 31-Feb-24 10:20:30 GMT" -> "Saturday, 31-FebruaryExtra-24 10:20:30 GMT")
-    for ((short, extended) <- dates; date <- Seq(short, extended); attributes <- Seq("", "; Path=/; HttpOnly")) {
-      val value = s"sid=value; Expires=$date$attributes"
-      HttpHeader.parse("Set-Cookie", value) match {
-        case HttpHeader.ParsingResult.Ok(header: RawHeader, errors) =>
-          header.value shouldBe value
-          errors should not be empty
-        case other => fail(s"Expected the original Set-Cookie with parsing errors, got $other")
-      }
+  "cookie expiry dates with a wrong day name or without a valid date keep the cookie and its other attributes" in {
+    val march12 = DateTime(2024, 3, 12, 10, 20, 30)
+    val expired = DateTime.MinValue
+    for {
+      (date, expected) <- Seq(
+        // the day name is not looked at
+        "Tue, 12 Mar 2024 10:20:30 GMT" -> march12,
+        "Mon, 12 Mar 2024 10:20:30 GMT" -> march12,
+        "Mon, 12 MarchExtra 2024 10:20:30 GMT" -> march12,
+        "Monday, 12-Mar-24 10:20:30 GMT" -> march12,
+        "Mon Mar 12 10:20:30 2024" -> march12,
+        // no such day, hour or second
+        "Sat, 31 Feb 2024 10:20:30 GMT" -> expired,
+        "Sat, 31 FebruaryExtra 2024 10:20:30 GMT" -> expired,
+        "Saturday, 31-Feb-24 10:20:30 GMT" -> expired,
+        "Tue, 12 Mar 2024 24:20:30 GMT" -> expired,
+        "Tue Mar 12 10:20:60 2024" -> expired)
+      padding <- Seq("", " ")
+      attributes <- Seq(false, true)
+    } withClue(s"Expires=$date$padding, attributes=$attributes: ") {
+      val value = s"sid=value; Expires=$date$padding" + (if (attributes) "; Path=/; HttpOnly" else "")
+      HttpHeader.parse("Set-Cookie", value) shouldEqual
+      HttpHeader.ParsingResult.Ok(
+        `Set-Cookie`(HttpCookie("sid", "value", expires = Some(expected),
+          path = if (attributes) Some("/") else None, httpOnly = attributes)), Nil)
     }
   }
 
-  "cookie expiry dates with more tokens after a date shape use the cookie-date token algorithm" in {
+  "cookie expiry asctime dates give the same result with a one-digit and a two-digit day" in {
+    val nov6 = DateTime(1994, 11, 6, 8, 49, 37)
+    for {
+      (weekday, time, expected) <- Seq(
+        ("Sun", "08:49:37", nov6),
+        ("Mon", "08:49:37", nov6), // the wrong weekday
+        ("Sun", "24:49:37", DateTime.MinValue))
+      // the standard form pads the day with a second space, which HttpHeader.parse turns into a single one
+      day <- Seq("06", " 6", "6")
+    } withClue(s"$weekday Nov $day $time 1994: ") {
+      val header = `Set-Cookie`(HttpCookie("a", "b", expires = Some(expected), path = Some("/")))
+      val value = s"a=b; Expires=$weekday Nov $day $time 1994; Path=/"
+      HttpHeader.parse("Set-Cookie", value) shouldEqual HttpHeader.ParsingResult.Ok(header, Nil)
+      // as a message parser passes the value on, without that normalization
+      HeaderParser.parseFull("set-cookie", value) shouldEqual HeaderParser.Success(header)
+    }
+  }
+
+  "cookie expiry dates with more tokens after them are read by their first tokens" in {
     def cookie(expires: DateTime) = HttpCookie("sid", "value", expires = Some(expires), path = Some("/"))
     for ((date, expected) <- Seq(
         "Tue, 12 MarchExtra 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
         "Tue, 12 Mar 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
         "Tue Mar 12 10:20:30 2024 trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
-        // the day name is not validated either, as the value is not a date shape up to the end of the attribute
         "Mon, 12 Mar 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
         "Mon, 12 March 2024 10:20:30 GMT trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
         "Mon Mar 12 10:20:30 2024 trailing" -> DateTime(2024, 3, 12, 10, 20, 30),
@@ -466,16 +495,6 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         }
     }
 
-    "keep the validation of the date shapes" in {
-      for (date <- Seq("Mon, 06 Nov 1994 08:49:37 GMT", "Sun, 31 Nov 1994 08:49:37 GMT", "Mon Nov 06 08:49:37 1994",
-          "Mon, 06 Nov 1994 08:49:37 GMT ", "Mon, 06 NovemberX 1994 08:49:37 GMT");
-        attributes <- Seq("; Path=/", ""))
-        HttpHeader.parse("Set-Cookie", s"sid=x; Expires=$date$attributes") match {
-          case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
-          case other                                             => fail(s"Expected an unmodeled invalid cookie date with errors, got $other")
-        }
-    }
-
     "do not hide an attribute after them that is not valid" in {
       // such an attribute makes the header raw, with and without Expires and whatever the Expires value is
       for (expires <- Seq("", "Expires=garbage; ", "Expires=06 Nov 1994 08:49:37; ",
@@ -531,15 +550,10 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       Expires(DateTime.MinValue).renderedTo("Wed, 01 Jan 1800 00:00:00 GMT")
   }
 
-  "cookie expiry time-width retains numeric and weekday validation" in {
-    for (date <- Seq("Sun, 06 Nov 1994 24:0:0 GMT", "Sun, 06 Nov 1994 8:60:0 GMT",
-        "Sun, 06 Nov 1994 8:9:60 GMT", "Mon, 06 Nov 1994 8:9:7 GMT",
-        "Mon, 06 Nov 1994 08:09:07 GMT")) {
-      HttpHeader.parse("Set-Cookie", s"sid=value; Expires=$date") match {
-        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
-        case other                                             => fail(s"Expected an unmodeled invalid cookie date with errors, got $other")
-      }
-    }
+  "cookie expiry dates with one-digit times out of range are not valid dates" in {
+    for (time <- Seq("24:0:0", "8:60:0", "8:9:60"))
+      HttpHeader.parse("Set-Cookie", s"sid=value; Expires=Sun, 06 Nov 1994 $time GMT") shouldEqual
+      HttpHeader.ParsingResult.Ok(`Set-Cookie`(HttpCookie("sid", "value", expires = Some(DateTime.MinValue))), Nil)
   }
 
   "The HTTP header model must correctly parse and render the headers" - {
@@ -2155,9 +2169,10 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
         `Set-Cookie`(HttpCookie("lang", "", expires = Some(DateTime(2014, 12, 13, 0, 42, 55)), maxAge = Some(12345)))
           .renderedTo("lang=; Expires=Sat, 13 Dec 2014 00:42:55 GMT; Max-Age=12345")
 
+      // the weekday is not looked at
       "Set-Cookie: lang=; Expires=Mon, 13 Dec 2014 00:42:55 GMT; Max-Age=12345" =!=
-        ErrorInfo("Illegal HTTP header 'Set-Cookie': Illegal weekday in date 2014-12-13T00:42:55",
-          "is 'Mon' but should be 'Sat'")
+        `Set-Cookie`(HttpCookie("lang", "", expires = Some(DateTime(2014, 12, 13, 0, 42, 55)), maxAge = Some(12345)))
+          .renderedTo("lang=; Expires=Sat, 13 Dec 2014 00:42:55 GMT; Max-Age=12345")
 
       "Set-Cookie: lang=; Expires=xxxx" =!=
         `Set-Cookie`(HttpCookie("lang", "", expires = Some(DateTime.MinValue)))

@@ -283,7 +283,8 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
       } finally responses.cancel()
     }
 
-    "recognize cookie expiry month suffixes and retain raw invalid dates" in Utils.assertAllStagesStopped {
+    "recognize cookie expiry month suffixes and model cookies with invalid expiry dates as expired" in
+    Utils.assertAllStagesStopped {
       val host = "127.0.0.1"
       val timeout = 5.seconds.dilated
       // Apache Ranger emitted this expiry date with the en_GB locale (RANGER-5836).
@@ -315,12 +316,16 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
             path = Some("/docs"), httpOnly = true),
           headers.HttpCookie("full", "valid", expires = Some(DateTime(2024, 3, 13, 13, 16, 4))),
           headers.HttpCookie("abbr", "valid", expires = Some(DateTime(2024, 3, 15, 8, 12, 45))),
+          // 31 February does not exist: a cookie without a valid date counts as expired and keeps its other attributes
+          headers.HttpCookie("invalid", "one", expires = Some(DateTime.MinValue),
+            path = Some("/docs"), httpOnly = true),
           // more tokens after the date: the cookie-date token algorithm takes the date and keeps the path
           headers.HttpCookie("suffix", "invalid", expires = Some(DateTime(2024, 3, 12, 10, 20, 30)),
-            path = Some("/docs")))
+            path = Some("/docs")),
+          headers.HttpCookie("invalid", "two", expires = Some(DateTime.MinValue),
+            path = Some("/docs"), httpOnly = true))
         modeled.head.value shouldBe "sid=prefs; Expires=Thu, 24 Sep 2026 20:48:10 GMT; Path=/docs; HttpOnly"
-        response.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe
-        List(invalidExtended, invalidCanonical)
+        response.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe empty
 
         val raw = receive(defaults.withParserSettings(defaults.parserSettings.withModeledHeaderParsing(false)))
         raw.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe fields

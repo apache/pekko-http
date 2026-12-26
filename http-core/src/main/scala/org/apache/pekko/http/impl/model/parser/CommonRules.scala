@@ -129,8 +129,6 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // §13.1.4), so the shared rules must not model it. If-Range keeps its existing result: a validator that cannot match.
   def zeroAsMinDate: Rule1[DateTime] = rule { '0' ~ push(DateTime.MinValue) }
 
-  // `cookie-IMF-fixdate` below is a copy of this rule for cookie Expires dates: keep the two in sync when
-  // the date shape changes.
   private def `IMF-fixdate`(leapSecondPolicy: LeapSecondPolicy): Rule1[DateTime] = rule {
     (`day-name-l` | `day-name`) ~ ", " ~ (date1 | date2) ~ ' ' ~ `time-of-day` ~ ' ' ~ `GMT-or-UTC` ~> {
       (wkday, day, month, year, hour, min, sec) =>
@@ -359,78 +357,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
     ignoreCase("expires=") ~ OWS ~ `cookie-expires-date` ~> { (c: HttpCookie, dt: DateTime) => c.withExpires(dt) }
   }
 
-  // Cookie receivers accept one or two digits per time component and interpret dates as UTC (RFC 6265, section 5.1.1).
-  // Keep this separate from HTTP-date. A value that is one of the date shapes up to the end of the attribute keeps
-  // the validation of that shape, including the day name: each shape rule tests for the end of the attribute before
-  // it validates. The cookie shapes include the HTTP-date shapes that were tried here before. Any other value goes
-  // through the cookie-date token algorithm of that section. A cookie without a date in the value, such as `0`,
-  // counts as expired, as before. The value ends at the `;` of the next attribute, which is not part of it.
+  // Not an HTTP-date: a cookie date is read with the algorithm of RFC 6265 §5.1.1, which takes the tokens it knows in
+  // any order and skips the others, such as the day name and the time zone. A value without a valid date, such as `0`,
+  // stands for an expired cookie. The value ends at the `;` of the next attribute, which is not part of it.
   def `cookie-expires-date`: Rule1[DateTime] = rule {
-    (`cookie-IMF-fixdate` | `cookie-asctime-date` | cookieImfDate(true) | cookieAsctimeDate(true) |
-    capture(zeroOrMore(noneOf(";"))) ~> ((value: String) => cookieDateFromTokens(value))) ~ OWS
-  }
-
-  def `cookie-time-of-day` = rule { (digit2 | digit) ~ ':' ~ (digit2 | digit) ~ ':' ~ (digit2 | digit) }
-
-  // Accept complete English names as well as abbreviations in cookie month tokens (RFC 6265, section 5.1.1).
-  // This is a compatibility extension of the supported date shapes, not the full cookie-date token algorithm.
-  private def `cookie-month`: Rule1[Int] = rule {
-    ignoreCase("jan") ~ optional(ignoreCase("uary")) ~ push(1) |
-    ignoreCase("feb") ~ optional(ignoreCase("ruary")) ~ push(2) |
-    ignoreCase("mar") ~ optional(ignoreCase("ch")) ~ push(3) |
-    ignoreCase("apr") ~ optional(ignoreCase("il")) ~ push(4) |
-    ignoreCase("may") ~ push(5) |
-    ignoreCase("jun") ~ optional(ignoreCase("e")) ~ push(6) |
-    ignoreCase("jul") ~ optional(ignoreCase("y")) ~ push(7) |
-    ignoreCase("aug") ~ optional(ignoreCase("ust")) ~ push(8) |
-    ignoreCase("sep") ~ optional(ignoreCase("tember")) ~ push(9) |
-    ignoreCase("oct") ~ optional(ignoreCase("ober")) ~ push(10) |
-    ignoreCase("nov") ~ optional(ignoreCase("ember")) ~ push(11) |
-    ignoreCase("dec") ~ optional(ignoreCase("ember")) ~ push(12)
-  }
-
-  // RFC 6265 §5.1.1 identifies the month by the first three letters. Try an additional
-  // non-delimiter suffix only after existing date forms fail so their error handling stays intact.
-  private def cookieMonthSuffix(extended: Boolean): Rule0 =
-    if (extended) rule { oneOrMore(ALPHANUM | ':' | `obs-text`) } else rule { MATCH }
-
-  // Check that the date shape is complete, up to the end of the attribute, before running calendar and weekday
-  // validation. Once recognized, a shape reports validation errors. Otherwise the token algorithm reads the value.
-  private def cookieExpiryBoundary: Rule0 = rule { &(OWS ~ (anyOf(";") | EOI)) }
-
-  // Keep cookie-date1/2/3 in sync with date1/2/3 above, including the two-digit year mapping.
-  // Only the month rule differs.
-  private def `cookie-date1`(extended: Boolean) = rule {
-    day ~ `date-sep` ~ `cookie-month` ~ cookieMonthSuffix(extended) ~ `date-sep` ~ year
-  }
-
-  private def `cookie-date2`(extended: Boolean) = rule {
-    day ~ '-' ~ `cookie-month` ~ cookieMonthSuffix(extended) ~ '-' ~
-    (digit2 ~> (y => if (y <= 69) y + 2000 else y + 1900))
-  }
-
-  private def `cookie-date3`(extended: Boolean) =
-    rule { `cookie-month` ~ cookieMonthSuffix(extended) ~ ' ' ~ (digit2 | ' ' ~ digit) }
-
-  // Copy of `IMF-fixdate` with cookie-specific month names, time width and the `-0000` zone.
-  def `cookie-IMF-fixdate`: Rule1[DateTime] = cookieImfDate(false)
-
-  private def cookieImfDate(extended: Boolean) = rule {
-    (`day-name-l` | `day-name`) ~ ", " ~
-    (`cookie-date1`(extended) | `cookie-date2`(extended)) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~
-    (`GMT-or-UTC` | "-0000") ~ cookieExpiryBoundary ~> {
-      (wkday, day, month, year, hour, min, sec) => createDateTime(year, month, day, hour, min, sec, wkday)
-    }
-  }
-
-  // Like `parseAsctimeDate`, but with cookie-specific month names, time width and an optional ` -0000` zone.
-  def `cookie-asctime-date`: Rule1[DateTime] = cookieAsctimeDate(false)
-
-  private def cookieAsctimeDate(extended: Boolean) = rule {
-    `day-name` ~ ' ' ~ `cookie-date3`(extended) ~ ' ' ~ `cookie-time-of-day` ~ ' ' ~ year ~
-    optional(" -0000") ~ cookieExpiryBoundary ~> {
-      (wkday, month, day, hour, min, sec, year) => createDateTime(year, month, day, hour, min, sec, wkday)
-    }
+    capture(zeroOrMore(noneOf(";"))) ~> ((value: String) => cookieDateFromTokens(value))
   }
 
   // RFC 6265 §5.2.2: the value is an optional `-` followed by digits. Zero or less means that the cookie has already
@@ -659,7 +590,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
       min: Int,
       sec: Int,
       wkday: Int,
-      leapSecondPolicy: LeapSecondPolicy = RejectLeapSecond): DateTime = {
+      leapSecondPolicy: LeapSecondPolicy): DateTime = {
     val isLeapSecond = sec == 60 && leapSecondPolicy != RejectLeapSecond && hour == 23 && min == 59 &&
       year >= 1972 && day == YearMonth.of(year, month).lengthOfMonth
     // Validate the weekday on the original calendar date, before possibly advancing into the next day.

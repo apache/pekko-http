@@ -574,14 +574,16 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([#2237](https://github.com/apache/pekko-http/issues/2237), [PR2483](https://github.com/apache/pekko-http/pull/2483)).
 
 * The `Expires` attribute of a received `Set-Cookie` header is now read with the cookie-date algorithm of
-  [RFC 6265 §5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1) when it is not one of the date
-  shapes known before: a date without a day name, with other delimiters or with further tokens gets its date, and
-  the attributes after `Expires` are parsed. Before, such a cookie got `DateTime.MinValue` as its expiry and lost the
-  attributes after `Expires`, or the header was kept as a `RawHeader`. A value without a date still gives
-  `DateTime.MinValue`. As the attributes after it are parsed now, a header with such an `Expires` value and a later
-  attribute that is not valid, like `Domain=exa_mple.com`, is a `RawHeader`, as it is without `Expires`; before, it was
-  modeled as an expired cookie
-  ([#2252](https://github.com/apache/pekko-http/issues/2252), [PR2486](https://github.com/apache/pekko-http/pull/2486)).
+  [RFC 6265 §5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1), which does not look at the day name or
+  the time zone: a date without a day name or with a wrong one, with other delimiters or with further tokens gets its
+  date, and the attributes after `Expires` are parsed. Before, such a cookie got `DateTime.MinValue` as its expiry and
+  lost the attributes after `Expires`, or the header was kept as a `RawHeader`. A value without a date gives
+  `DateTime.MinValue` as before, and now also a date or time that does not exist, such as `31 Feb` or the hour 24, for
+  which the header was a `RawHeader`. As the attributes after it are parsed now, a header with a value without a date
+  and a later attribute that is not valid, like `Domain=exa_mple.com`, is a `RawHeader`, as it is without `Expires`;
+  before, it was modeled as an expired cookie
+  ([#2252](https://github.com/apache/pekko-http/issues/2252), [#2370](https://github.com/apache/pekko-http/issues/2370),
+  [PR2486](https://github.com/apache/pekko-http/pull/2486), [PR2511](https://github.com/apache/pekko-http/pull/2511)).
 
 * A received `Set-Cookie` header with a negative `Max-Age`, such as `Max-Age=-1`, is now modeled, with the negative
   value in `HttpCookie.maxAge`. A `Max-Age` that is not a number is ignored and the other attributes are kept. Both
