@@ -354,8 +354,26 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
 
       "a response with no reason phrase and no trailing space" in new Test {
         s"""HTTP/1.1 404${newLine}Content-Length: 0${newLine}${newLine}""".stripMargin should parseTo(HEAD,
-          HttpResponse(NotFound))
+          HttpResponse(NotFound).addAttribute(AttributeKeys.representationContentLength, 0L))
         closeAfterResponseCompletion shouldEqual Seq(false)
+      }
+
+      for (method <- Seq(GET, HEAD, QUERY)) {
+        for (length <- Seq(0L, 123L))
+          s"a 304 response to ${method.value} with Content-Length $length as an empty entity with metadata" in
+          new Test {
+            val expected = HttpResponse(NotModified).addAttribute(AttributeKeys.representationContentLength, length)
+
+            for (framing <- Seq("", "Transfer-Encoding: chunked\n", s"Content-Length: $length\n"))
+              s"HTTP/1.1 304 Not Modified\nContent-Length: $length\n$framing\n" should parseTo(method, expected)
+            closeAfterResponseCompletion shouldEqual Seq(false, false, false)
+          }
+
+        s"a 304 response to ${method.value} without Content-Length as an empty entity without metadata" in new Test {
+          for (framing <- Seq("", "Transfer-Encoding: chunked\n"))
+            s"HTTP/1.1 304 Not Modified\n$framing\n" should parseTo(method, HttpResponse(NotModified))
+          closeAfterResponseCompletion shouldEqual Seq(false, false)
+        }
       }
 
       if (mode == "CRLF") {
@@ -769,6 +787,14 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
           |
           |""" should parseToError(MessageStartError(BadRequest,
           ErrorInfo("A chunked response must not contain a Content-Length header")))
+      }
+
+      "a 304 response with a conflicting or illegal Content-Length" in new Test {
+        "HTTP/1.1 304 Not Modified\nContent-Length: 7\nContent-Length: 8\n\n" should parseToError(
+          MessageStartError(BadRequest, ErrorInfo("HTTP message must not contain more than one Content-Length header")))
+        for (illegal <- Seq("-1", "7, 8", "abc"))
+          s"HTTP/1.1 304 Not Modified\nContent-Length: $illegal\n\n" should parseToError(
+            MessageStartError(BadRequest, ErrorInfo("Illegal `Content-Length` header value")))
       }
 
       "an HTTP/1.0 response with a Transfer-Encoding header" in new Test {
