@@ -121,7 +121,10 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
                   // status model can't carry (controls other than HTAB, and DEL) instead of failing the response.
                   val reason = asciiString(input, reasonStartIdx, reasonEndIdx)
                     .filter(c => c == '\t' || (c >= ' ' && c != '\u007f'))
-                  StatusCodes.custom(code, reason)
+                  if (code < 600) StatusCodes.custom(code, reason)
+                  // RFC 9110 section 15: process a response with an invalid status code as if it had a 5xx status
+                  // code. A code below 100 is not kept, since the model can't render it with three digits.
+                  else StatusCodes.custom(code, reason, defaultMessage = "", isSuccess = false, allowsEntity = true)
                 } catch {
                   case NonFatal(_) => badStatusCodeSpecific(code)
                 }

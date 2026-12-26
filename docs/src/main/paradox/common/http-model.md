@@ -631,6 +631,8 @@ three-digit code in the 100–599 range and interpret it according to its class 
 If a code is not predefined, both use the configured reason and entity semantics when a custom status is registered.
 HTTP/2 applies custom registrations only within 100–599; a registration outside that range does not make it a valid HTTP/2 status.
 For compatibility, the HTTP/1.1 parser still honors explicitly registered three-digit status values outside that range.
+The HTTP/1.1 client also accepts an unregistered code in the 600–999 range. It preserves the code and processes the
+response like a 5xx response, as a failure that can carry content (RFC 9110 section 15). A code below 100 is rejected.
 
 The Scala and Java examples below use `777` and therefore demonstrate HTTP/1.1 compatibility only.
 To register a custom final status for HTTP/2, use a non-predefined code in the 200–599 range.

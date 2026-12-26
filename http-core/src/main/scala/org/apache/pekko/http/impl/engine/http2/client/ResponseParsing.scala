@@ -115,8 +115,8 @@ private[http2] object ResponseParsing {
 
         case ("content-type", contentTypeValue: ContentType) =>
           if (contentType.isEmpty)
-            rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength, seenRegularHeader,
-              headers)
+            rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength,
+              seenRegularHeader = true, headers)
           else
             malformedResponse("HTTP message must not contain more than one content-type header")
 
@@ -124,8 +124,8 @@ private[http2] object ResponseParsing {
           if (contentType.isEmpty) {
             val contentTypeValue =
               ContentType.parse(ct).getOrElse(malformedResponse(s"Invalid content-type: '$ct'"))
-            rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength, seenRegularHeader,
-              headers)
+            rec(remainingHeaders.tail, status, OptionVal.Some(contentTypeValue), contentLength,
+              seenRegularHeader = true, headers)
           } else malformedResponse("HTTP message must not contain more than one content-type header")
 
         case ("content-length", length: String) =>
@@ -133,7 +133,7 @@ private[http2] object ResponseParsing {
             val contentLengthValue = RequestParsing.parseContentLength(length)
             if (contentLengthValue < 0)
               malformedResponse(s"content-length must be a non-negative number of at most ${Long.MaxValue}")
-            rec(remainingHeaders.tail, status, contentType, contentLengthValue, seenRegularHeader, headers)
+            rec(remainingHeaders.tail, status, contentType, contentLengthValue, seenRegularHeader = true, headers)
           } else malformedResponse("HTTP message must not contain more than one content-length header")
 
         case (name, _) if name.startsWith(':') =>

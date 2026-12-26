@@ -13,12 +13,22 @@
 
 package org.apache.pekko.http.scaladsl.model.headers
 
-import org.apache.pekko.http.impl.util.{ Rendering, ValueRenderable }
+import java.util.Optional
 
-final case class UpgradeProtocol(name: String, version: Option[String] = None) extends ValueRenderable {
+import scala.jdk.OptionConverters._
+
+import org.apache.pekko
+import pekko.http.impl.util.{ Rendering, ValueRenderable }
+import pekko.http.javadsl.{ model => jm }
+
+final case class UpgradeProtocol(name: String, version: Option[String] = None) extends jm.headers.UpgradeProtocol
+    with ValueRenderable {
   def render[R <: Rendering](r: R): r.type = {
     r ~~ name
     version.foreach(v => r ~~ '/' ~~ v)
     r
   }
+
+  /** Java API */
+  def getVersion: Optional[String] = version.toJava
 }

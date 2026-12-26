@@ -26,7 +26,7 @@ import pekko.annotation.InternalApi
 import pekko.http.IllegalRequestContext
 import ParserOutput._
 import pekko.http.impl.engine.server.HttpAttributes
-import pekko.http.impl.engine.ws.Handshake
+import pekko.http.impl.engine.ws.{ Handshake, UpgradeToWebSocketLowLevel }
 import pekko.http.impl.model.parser.{ CharacterClasses, UriParser }
 import pekko.http.impl.util.ByteStringParserInput
 import pekko.http.impl.util.HttpConstants._
@@ -288,8 +288,12 @@ private[http] final class HttpRequestParser(
 
             val requestStart =
               if (method == HttpMethods.GET) {
-                Handshake.Server.websocketUpgrade(headers, hostHeaderPresent, websocketSettings,
-                  headerParser.log) match {
+                // RFC 6455 section 4.2.1: the opening handshake is "an HTTP/1.1 or higher GET request".
+                val websocketUpgrade: OptionVal[UpgradeToWebSocketLowLevel] =
+                  if (protocol == HttpProtocols.`HTTP/1.1`)
+                    Handshake.Server.websocketUpgrade(headers, hostHeaderPresent, websocketSettings, headerParser.log)
+                  else OptionVal.None
+                websocketUpgrade match {
                   case OptionVal.Some(upgrade) =>
                     RequestStart(method, uri, protocol, attributes.updated(AttributeKeys.webSocketUpgrade, upgrade),
                       upgrade :: allHeaders0, createEntity, continueExpectationActive, closeAfterResponseCompletion)

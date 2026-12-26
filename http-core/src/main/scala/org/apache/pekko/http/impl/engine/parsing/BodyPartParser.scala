@@ -55,8 +55,9 @@ private[http] final class BodyPartParser(
 
   sealed trait StateResult // phantom type for ensuring soundness of our parsing method setup
 
-  // the longest boundary line, from the line end before it to the line end or the two dashes after the boundary
-  private val maxBoundaryLineLength = "\r\n--".length + boundary.length + 2
+  // the longest boundary line, from the line end before it to the line end after the transport padding, or to the
+  // two dashes after the boundary
+  private val maxBoundaryLineLength = "\r\n--".length + boundary.length + maxTransportPaddingLength + 2
 
   // TODO: prevent re-priming header parser from scratch
   private val headerParser = HttpHeaderParser(settings, log)
@@ -134,8 +135,9 @@ private[http] final class BodyPartParser(
           eolConfiguration = eolConfiguration.defineOnce(input)
           if (eolConfiguration.isBoundary(input, 0)) {
             val ix = eolConfiguration.boundaryLength
-            if (eolConfiguration.isEndOfLine(input, ix))
-              parsePartHeaderLines(input, ix + eolConfiguration.eolLength)
+            val lineEnd = skipTransportPadding(input, ix)
+            if (eolConfiguration.isEndOfLine(input, lineEnd))
+              parsePartHeaderLines(input, lineEnd + eolConfiguration.eolLength)
             else if (doubleDash(input, ix)) setShouldTerminate()
             else parsePreamble(input)
           } else parsePreamble(input)
@@ -146,8 +148,8 @@ private[http] final class BodyPartParser(
       /**
        * Looks for the first boundary line. The preamble is dropped, so only its last bytes, which may be the start of a
        * boundary line, are searched again with the next read. They are enough whichever line end is in use: a
-       * boundary line with CRLF is as long as `maxBoundaryLineLength`, one with LF is shorter, and `defineOnce` sees the
-       * line that settles the line end before it is searched for.
+       * boundary line with CRLF is at most as long as `maxBoundaryLineLength`, one with LF is shorter, and `defineOnce`
+       * sees the line that settles the line end before it is searched for.
        *
        * Until the line end is known the search is for CRLF. With LF line ends that misses a closing delimiter before
        * the first boundary line, as `defineOnce` does not go by a closing delimiter, so the dropped bytes are checked
@@ -162,8 +164,9 @@ private[http] final class BodyPartParser(
           try {
             @tailrec def rec(index: Int): StateResult = {
               val needleEnd = eolConfiguration.boyerMoore.nextIndex(input, index) + eolConfiguration.needle.length
-              if (eolConfiguration.isEndOfLine(input, needleEnd))
-                parsePartHeaderLines(input, needleEnd + eolConfiguration.eolLength)
+              val lineEnd = skipTransportPadding(input, needleEnd)
+              if (eolConfiguration.isEndOfLine(input, lineEnd))
+                parsePartHeaderLines(input, lineEnd + eolConfiguration.eolLength)
               else if (doubleDash(input, needleEnd)) setShouldTerminate()
               else rec(needleEnd)
             }
@@ -231,7 +234,7 @@ private[http] final class BodyPartParser(
             } else {
               // only go on once it is known how the boundary line ends, there is no way back below
               val ix = lineStart + eolConfiguration.boundaryLength
-              if (!eolConfiguration.isEndOfLine(input, ix)) doubleDash(input, ix)
+              if (!eolConfiguration.isEndOfLine(input, skipTransportPadding(input, ix))) doubleDash(input, ix)
               BoundaryHeader
             }
           } catch {
@@ -248,13 +251,15 @@ private[http] final class BodyPartParser(
                 HttpEntity.empty(contentType)
               }))
             val ix = lineStart + eolConfiguration.boundaryLength
-            if (eolConfiguration.isEndOfLine(input, ix)) {
+            val boundaryLineEnd = skipTransportPadding(input, ix)
+            if (eolConfiguration.isEndOfLine(input, boundaryLineEnd)) {
               // an empty part; the boundary starts another one, so it counts towards the limit as well and its
               // header state starts empty. We must not route this through `parsePartHeaderLines`: the
               // self-recursive call below is what keeps this method tail-recursive, and a mutual recursion here
               // would risk the stack overflow the trampoline in `parseEntity` guards against.
               if (startPart())
-                parseHeaderLines(input, ix + eolConfiguration.eolLength, ListBuffer[HttpHeader](), 0, None)
+                parseHeaderLines(input, boundaryLineEnd + eolConfiguration.eolLength, ListBuffer[HttpHeader](), 0,
+                  None)
               else failMaxPartCount()
             } else if (doubleDash(input, ix)) setShouldTerminate()
             else fail("Illegal multipart boundary in message content")
@@ -299,34 +304,44 @@ private[http] final class BodyPartParser(
                   StreamUtils.cancelSource(rest)(materializer)
                   HttpEntity.Strict(ct, bytes)
                 }))
-          })(input: ByteString, offset: Int): StateResult =
+          })(input: ByteString, offset: Int): StateResult = {
+        // where the boundary starts of which it is not known yet whether it makes up a boundary line
+        var undecidedBoundary = Int.MaxValue
         try {
           @tailrec def rec(index: Int): StateResult = {
             val currentPartEnd = eolConfiguration.boyerMoore.nextIndex(input, index)
             def emitFinalChunk() = emitFinalPartChunk(headers, contentType, input.slice(offset, currentPartEnd))
             val needleEnd = currentPartEnd + eolConfiguration.needle.length
-            if (eolConfiguration.isEndOfLine(input, needleEnd)) {
+            undecidedBoundary = currentPartEnd
+            val lineEnd = skipTransportPadding(input, needleEnd)
+            if (eolConfiguration.isEndOfLine(input, lineEnd)) {
               emitFinalChunk()
               // Need to trampoline here, otherwise we have a mutual tail recursion between parseHeaderLines and
               // parseEntity that is not tail-call optimized away and may lead to stack overflows on big chunks of data
               // containing many parts.
-              trampoline(parsePartHeaderLines(input, needleEnd + eolConfiguration.eolLength))
+              trampoline(parsePartHeaderLines(input, lineEnd + eolConfiguration.eolLength))
             } else if (doubleDash(input, needleEnd)) {
               emitFinalChunk()
               setShouldTerminate()
-            } else rec(needleEnd)
+            } else {
+              undecidedBoundary = Int.MaxValue
+              rec(needleEnd)
+            }
           }
           rec(offset)
         } catch {
           case NotEnoughDataException =>
-            // we cannot emit all input bytes since the end of the input might be the start of the next boundary
-            val emitEnd = input.length - eolConfiguration.needle.length - eolConfiguration.eolLength
+            // we cannot emit all input bytes since the end of the input might be the start of the next boundary, or
+            // the transport padding of a boundary that started before that
+            val emitEnd =
+              math.min(undecidedBoundary, input.length - eolConfiguration.needle.length - eolConfiguration.eolLength)
             if (emitEnd > offset) {
               emitPartChunk(headers, contentType, input.slice(offset, emitEnd))
               val simpleEmit: (List[HttpHeader], ContentType, ByteString) => Unit = (_, _, bytes) => emit(bytes)
               continue(input.drop(emitEnd), 0)(parseEntity(null, null, simpleEmit, simpleEmit))
             } else continue(input, offset)(parseEntity(headers, contentType, emitPartChunk, emitFinalPartChunk))
         }
+      }
 
       def emit(bytes: ByteString): Unit = if (bytes.nonEmpty) emit(EntityPart(bytes))
 
@@ -396,6 +411,26 @@ private[http] final class BodyPartParser(
 private[http] object BodyPartParser {
   // http://tools.ietf.org/html/rfc2046#section-5.1.1
   val boundaryChar = CharPredicate.Digit ++ CharPredicate.Alpha ++ "'()+_,-./:=? "
+
+  /**
+   * How much transport padding, that is spaces and tabs between the boundary and the line end, a boundary line may
+   * have. RFC 2046, section 5.1.1 lets message transports add such padding and does not limit it, while composers
+   * must not generate it. The limit is a choice of this parser. It is needed, as the parser has to keep a boundary
+   * and its padding until the line end shows that it is a boundary line.
+   */
+  val maxTransportPaddingLength = 78
+
+  private def isTransportPadding(byte: Byte): Boolean = byte == SPACE_BYTE || byte == '\t'
+
+  /**
+   * The index of the first byte at or after `offset` that is not transport padding. It is the index of a byte of
+   * padding when there is more of it than `maxTransportPaddingLength`, so that no line end is found there.
+   */
+  def skipTransportPadding(input: ByteString, offset: Int): Int = {
+    @tailrec def rec(ix: Int): Int =
+      if (ix - offset < maxTransportPaddingLength && isTransportPadding(byteAt(input, ix))) rec(ix + 1) else ix
+    rec(offset)
+  }
 
   private object BoundaryHeader extends HttpHeader {
     def renderInRequests = false
@@ -494,15 +529,16 @@ private[http] object BodyPartParser {
       @tailrec def findBoundary(offset: Int): Byte = {
         val index = byteString.indexOfSlice(dashBoundaryBytes, offset)
         if (index != -1) {
-          val newIndex = index + dashBoundaryBytes.length
-          if (startsLine(index))
+          if (startsLine(index)) {
+            // the line end follows the transport padding, if there is any
+            val newIndex = skipTransportPadding(byteString, index + dashBoundaryBytes.length)
             byteAt(byteString, newIndex) match {
               case CR_BYTE =>
                 if (byteAt(byteString, newIndex + 1) == LF_BYTE) CR_BYTE else findBoundary(index + 1)
               case LF_BYTE => LF_BYTE
               case _       => findBoundary(index + 1)
             }
-          else findBoundary(index + 1)
+          } else findBoundary(index + 1)
         } else 0
       }
       try findBoundary(0)

@@ -120,6 +120,10 @@ The strict text is available from @scala[`TextMessage.Strict`]@java[`TextMessage
 For streamed messages @scala[`BinaryMessage.Streamed`]@java[`BinaryMessage.getStreamedData`] and @scala[`TextMessage.Streamed`]@java[`TextMessage.getStreamedText`] will be used.
 In these cases the data is provided as a @apidoc[Source[ByteString, \_]] for binary and @apidoc[Source[String, \_]] for text messages.
 
+The data of each incoming message has to be consumed to make place for new messages. If the source of a streamed
+message is not run, the messages that follow it are not delivered. To ignore a message, drain its data, for example
+with @scala[`Sink.ignore`]@java[`Sink.ignore()`].
+
 ## singleWebSocketRequest
 
 `singleWebSocketRequest` takes a @apidoc[WebSocketRequest] and a flow it will connect to the source and

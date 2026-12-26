@@ -315,7 +315,9 @@ class ClientServerSpec extends ClientServerSpecBase(http2 = false) {
             path = Some("/docs"), httpOnly = true),
           headers.HttpCookie("full", "valid", expires = Some(DateTime(2024, 3, 13, 13, 16, 4))),
           headers.HttpCookie("abbr", "valid", expires = Some(DateTime(2024, 3, 15, 8, 12, 45))),
-          headers.HttpCookie("suffix", "invalid", expires = Some(DateTime.MinValue)))
+          // more tokens after the date: the cookie-date token algorithm takes the date and keeps the path
+          headers.HttpCookie("suffix", "invalid", expires = Some(DateTime(2024, 3, 12, 10, 20, 30)),
+            path = Some("/docs")))
         modeled.head.value shouldBe "sid=prefs; Expires=Thu, 24 Sep 2026 20:48:10 GMT; Path=/docs; HttpOnly"
         response.headers.collect { case h: headers.RawHeader if h.is("set-cookie") => h.value } shouldBe
         List(invalidExtended, invalidCanonical)

@@ -19,14 +19,16 @@ import scala.concurrent.duration._
 import org.apache.pekko
 import pekko.http.caching.scaladsl.{ CachingSettings, LfuCacheSettings }
 import pekko.http.impl.util._
-import pekko.http.scaladsl.model.{ HttpResponse, Uri }
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpResponse, Uri }
 import pekko.http.scaladsl.model.HttpMethods.GET
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.server.{ ExceptionHandler, RequestContext, RouteResult }
+import pekko.http.scaladsl.server.{ ExceptionHandler, RequestContext, RouteResult, ValidationRejection }
 import pekko.http.scaladsl.server.Directives._
 import pekko.http.scaladsl.testkit.ScalatestRouteTest
+import pekko.stream.scaladsl.Source
 import pekko.testkit._
+import pekko.util.ByteString
 
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
@@ -65,6 +67,48 @@ class CachingDirectivesSpec extends AnyWordSpec with Matchers with ScalatestRout
     }
     "return the cached response also for HttpFailures on GETs" in {
       Get() ~> errorService ~> check { response shouldEqual HttpResponse(501) }
+    }
+    "replay a response regardless of its Cache-Control and Set-Cookie headers" in {
+      // The directive memoizes the route result as it is: the headers of the response are not interpreted.
+      for (directive <- Seq(`no-store`, `no-cache`, `private`())) {
+        var i = 0
+        val route = cache(routeCache, simpleKeyer) {
+          complete {
+            i += 1
+            HttpResponse(entity = i.toString,
+              headers = List(`Cache-Control`(directive),
+                `Set-Cookie`(HttpCookie("sid", i.toString))))
+          }
+        }
+        for (_ <- 1 to 2)
+          Get() ~> route ~> check {
+            responseAs[String] shouldEqual "1"
+            header[`Set-Cookie`] shouldEqual Some(`Set-Cookie`(HttpCookie("sid", "1")))
+          }
+        i shouldEqual 1
+      }
+    }
+    "replay the rejections of the inner route" in {
+      var i = 0
+      val route = cache(routeCache, simpleKeyer) {
+        i += 1
+        reject(ValidationRejection(i.toString))
+      }
+      for (_ <- 1 to 2)
+        Get() ~> route ~> check { rejection shouldEqual ValidationRejection("1") }
+    }
+    "read the entity of a streamed response again for each request it is replayed to" in {
+      val materializations = new java.util.concurrent.atomic.AtomicInteger
+      val route = cache(routeCache, simpleKeyer) {
+        complete(HttpEntity(ContentTypes.`text/plain(UTF-8)`,
+          Source.lazySource { () =>
+            materializations.incrementAndGet()
+            Source.single(ByteString("streamed"))
+          }))
+      }
+      for (_ <- 1 to 2)
+        Get() ~> route ~> check { responseAs[String] shouldEqual "streamed" }
+      materializations.get() shouldEqual 2
     }
     "not cache responses for PUTs" in {
       Put() ~> countingService ~> check { responseAs[String] shouldEqual "2" }

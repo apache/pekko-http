@@ -58,13 +58,18 @@ object CacheDirective {
 object CacheDirectives {
   import CacheDirective._
 
+  // RFC 9111 section 1.2.2: delta-seconds is a non-negative integer. A computed value can be negative, for example the
+  // remaining lifetime of an entry that has expired. No time is left then, so it is rendered as 0.
+  private def renderDeltaSeconds(r: Rendering, name: String, deltaSeconds: Long): r.type =
+    r ~~ name ~~ '=' ~~ math.max(0L, deltaSeconds)
+
   /**
    * For a fuller description of the use case, see
    * https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1.1 and
    * https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.1
    */
   final case class `max-age`(deltaSeconds: Long) extends RequestDirective with ResponseDirective with ValueRenderable {
-    def render[R <: Rendering](r: R): r.type = r ~~ productPrefix ~~ '=' ~~ deltaSeconds
+    def render[R <: Rendering](r: R): r.type = renderDeltaSeconds(r, productPrefix, deltaSeconds)
   }
 
   /**
@@ -73,7 +78,7 @@ object CacheDirectives {
    */
   final case class `max-stale`(deltaSeconds: Option[Long]) extends RequestDirective with ValueRenderable {
     def render[R <: Rendering](r: R): r.type = deltaSeconds match {
-      case Some(s) => r ~~ productPrefix ~~ '=' ~~ s
+      case Some(s) => renderDeltaSeconds(r, productPrefix, s)
       case None    => r ~~ productPrefix
     }
   }
@@ -83,7 +88,7 @@ object CacheDirectives {
    * https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.1.3
    */
   final case class `min-fresh`(deltaSeconds: Long) extends RequestDirective with ValueRenderable {
-    def render[R <: Rendering](r: R): r.type = r ~~ productPrefix ~~ '=' ~~ deltaSeconds
+    def render[R <: Rendering](r: R): r.type = renderDeltaSeconds(r, productPrefix, deltaSeconds)
   }
 
   /**
@@ -161,7 +166,7 @@ object CacheDirectives {
    * https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2.10
    */
   final case class `s-maxage`(deltaSeconds: Long) extends ResponseDirective with ValueRenderable {
-    def render[R <: Rendering](r: R): r.type = r ~~ productPrefix ~~ '=' ~~ deltaSeconds
+    def render[R <: Rendering](r: R): r.type = renderDeltaSeconds(r, productPrefix, deltaSeconds)
   }
 
   /** https://tools.ietf.org/html/rfc8246 */

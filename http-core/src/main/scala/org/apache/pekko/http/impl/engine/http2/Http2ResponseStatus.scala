@@ -29,6 +29,8 @@ private[http2] object Http2ResponseStatus {
   // Classify only a complete three-digit status; HTTP-layer parsing still validates the field section.
   def isInformational(code: String): Boolean = isInformational(parseValidCode(code))
 
+  def isFinal(code: String): Boolean = parseValidCode(code) >= 200
+
   def isContentFreeFinal(code: String, customStatusCodes: Int => Option[StatusCode]): Boolean = {
     val parsed = parseValidCode(code)
     parsed >= 200 && lookupRegistered(parsed, customStatusCodes).exists(!_.allowsEntity)

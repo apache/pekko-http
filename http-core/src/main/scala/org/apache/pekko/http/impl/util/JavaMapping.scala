@@ -311,6 +311,7 @@ private[http] object JavaMapping {
   implicit object LinkValue extends Inherited[jm.headers.LinkValue, sm.headers.LinkValue]
   implicit object ProductVersion extends Inherited[jm.headers.ProductVersion, sm.headers.ProductVersion]
   implicit object RangeUnit extends Inherited[jm.headers.RangeUnit, sm.headers.RangeUnit]
+  implicit object UpgradeProtocol extends Inherited[jm.headers.UpgradeProtocol, sm.headers.UpgradeProtocol]
 
   implicit object WsMessage extends JavaMapping[jm.ws.Message, sm.ws.Message] {
     def toScala(javaObject: J): WsMessage.S = javaObject.asScala

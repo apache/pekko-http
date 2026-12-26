@@ -347,6 +347,27 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
         closeAfterResponseCompletion shouldEqual Seq(false)
       }
 
+      "a response with a status code above 599" in new Test {
+        // RFC 9110 section 15: process a response with an invalid status code as if it had a 5xx status code.
+        // The parser preserves the original numeric status code.
+        for (statusLine <- Seq("612 FOO", "612 ", "612", "600 ", "999 Request denied")) {
+          val body = "result"
+          val input = s"HTTP/1.1 $statusLine${newLine}Content-Length: ${body.length}${newLine}${newLine}$body"
+
+          collectBlocking(rawParse(GET, input)) match {
+            case Seq(Right(response)) =>
+              response.status.intValue shouldBe statusLine.take(3).toInt
+              response.status.reason shouldBe statusLine.drop(4)
+              response.status.isSuccess shouldBe false
+              response.status.isFailure shouldBe true
+              response.status.isRedirection shouldBe false
+              response.entity shouldBe HttpEntity(ByteString(body))
+            case other => fail(s"Expected one parsed response for [$statusLine], got $other")
+          }
+        }
+        closeAfterResponseCompletion shouldEqual Seq.fill(5)(false)
+      }
+
       "a response with a missing reason phrase" in new Test {
         s"HTTP/1.1 404 ${newLine}Content-Length: 0${newLine}${newLine}" should parseTo(HttpResponse(NotFound))
         closeAfterResponseCompletion shouldEqual Seq(false)
@@ -699,6 +720,18 @@ abstract class ResponseParserSpec(mode: String, newLine: String) extends PekkoSp
       "a header with an empty name" in new Test {
         s"HTTP/1.1 200 OK${newLine}: bar${newLine}Content-Length: 0${newLine}${newLine}" should parseToError(
           MessageStartError(BadRequest, ErrorInfo("Illegal empty header name")))
+      }
+
+      "a status code below 100" in new Test {
+        for (code <- Seq("000", "007", "099"))
+          Seq(s"HTTP/1.1 $code Something${newLine}Content-Length: 0${newLine}${newLine}") should generalRawMultiParseTo(
+            Left(MessageStartError(400: StatusCode, ErrorInfo("Illegal response status code: " + code.toInt))))
+      }
+
+      "a status code that is not three digits" in new Test {
+        for (code <- Seq("200a", "20X", "6120", "61", "6 2", "-12"))
+          Seq(s"HTTP/1.1 $code Something${newLine}Content-Length: 0${newLine}${newLine}") should generalRawMultiParseTo(
+            Left(MessageStartError(400: StatusCode, ErrorInfo("Illegal response status code"))))
       }
 
       "a too-long response status reason" in new Test {

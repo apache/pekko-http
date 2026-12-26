@@ -34,7 +34,16 @@ object CachingDirectives {
 
   /**
    * Wraps its inner Route with caching support using the given [[pekko.http.caching.scaladsl.Cache]] implementation and
-   * keyer function.
+   * keyer function. Requests that forbid caching, see `cachingProhibited`, bypass the cache.
+   *
+   * The result of the inner route, a response or a rejection, is stored as it is and is replayed for every later
+   * request with the same key. The directive memoizes route results, it is not an HTTP cache: the headers of the
+   * response are not interpreted. A response with `Cache-Control: no-store`, `no-cache` or `private`, a response
+   * with a `Set-Cookie` header and an error response are stored and replayed like any other. Let the keyer skip
+   * requests whose responses must not be shared, or keep such routes outside of this directive.
+   *
+   * The entity of a stored response is read again for each request it is replayed to. Routes producing streaming
+   * responses whose entity can be read only once cannot be wrapped with this directive.
    *
    * Use [[pekko.japi.JavaPartialFunction]] to build the `keyer`.
    */
@@ -63,7 +72,16 @@ object CachingDirectives {
 
   /**
    * Wraps its inner Route with caching support using the given `Cache` implementation and
-   * keyer function. Note that routes producing streaming responses cannot be wrapped with this directive.
+   * keyer function.
+   *
+   * The result of the inner route, a response or a rejection, is stored as it is and is replayed for every later
+   * request with the same key. The directive memoizes route results, it is not an HTTP cache: the headers of the
+   * response are not interpreted. A response with `Cache-Control: no-store`, `no-cache` or `private`, a response
+   * with a `Set-Cookie` header and an error response are stored and replayed like any other. Let the keyer skip
+   * requests whose responses must not be shared, or keep such routes outside of this directive.
+   *
+   * The entity of a stored response is read again for each request it is replayed to. Routes producing streaming
+   * responses whose entity can be read only once cannot be wrapped with this directive.
    */
   def alwaysCache[K](cache: Cache[K, RouteResult], keyer: PartialFunction[RequestContext, K], inner: Supplier[Route]) =
     RouteAdapter {

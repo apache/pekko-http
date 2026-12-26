@@ -42,7 +42,9 @@ length of the selected representation is known.
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 
-This directive is transparent to non-`GET` requests.
+This directive is transparent to non-`GET` requests. When a listener dispatches a `HEAD` request as a
+`GET`, the route still sees the original `Range` and `If-Range` headers, but the built-in directives do
+not apply them. A `HEAD` that would otherwise get `200 OK` does not become a `206 Partial Content` response.
 
 A `Range` field that is sent as more than one field line is ignored, like a single line with the combined value:
 the full response is sent. This also holds when only one of the lines names a range unit other than `bytes`.

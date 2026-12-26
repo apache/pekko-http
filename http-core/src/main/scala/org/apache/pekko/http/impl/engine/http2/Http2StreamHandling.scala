@@ -62,6 +62,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       correlationAttributes: Map[AttributeKey[?], ?]): Boolean = false
   def dispatchClientLocalReset(streamId: Int, code: ErrorCode, correlationAttributes: Map[AttributeKey[?], ?]): Unit =
     ()
+  def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
+      excluded: Boolean): Boolean = false
   def isClientResultAware: Boolean = false
   def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
@@ -502,17 +504,31 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     result
   }
 
+  /**
+   * Whether `state` belongs to a request without a dispatched response that this connection cannot report on its own.
+   * A response already dispatched to the application owns the rest of its outcome through its entity.
+   * Streams above the effective retirement boundary cannot have been processed. At a subsequent clean EOF,
+   * a stream within that boundary may have been processed.
+   */
+  private def unreportedClientRequest(streamId: Int, state: StreamState, excluded: Boolean): Boolean = {
+    def unreported(attributes: Map[AttributeKey[?], ?]): Boolean =
+      !dispatchClientRetirementFailure(streamId, attributes, excluded)
+
+    state match {
+      case s: OpenSendingData                     => unreported(s.correlationAttributes)
+      case s: HalfClosedLocalWaitingForPeerStream => unreported(s.correlationAttributes)
+      case s: CollectingIncomingData              => unreported(s.correlationAttributes)
+      case _                                      => false
+    }
+  }
+
   /** Remove only requests beyond the accepted boundary. Never replay their application sources. */
   def rejectClientRequestsAfter(lastStreamId: Int): Boolean = {
     var unanswered = false
     streamStates.keysIterator.filter(_ > lastStreamId).toVector.foreach { id =>
       updateState(id.toInt,
         state => {
-          state match {
-            case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream | _: CollectingIncomingData =>
-              unanswered = true
-            case _ =>
-          }
+          if (unreportedClientRequest(id.toInt, state, excluded = true)) unanswered = true
           state.shutdown()
           Closed
         }, "rejectClientRequest")
@@ -529,7 +545,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def clientUploadsFinished: Boolean = !streamStates.valuesIterator.exists(_.isInstanceOf[Sending])
 
-  /** Retain only complete incoming client entities and report whether a request had no final response. */
+  /** Retain only complete incoming client entities and report whether a request was left without a response. */
   def retainCompletedClientEntities(): Boolean = {
     var unanswered = false
     streamStates.keys.toVector.foreach { id =>
@@ -539,10 +555,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           case receiving: ReceivingDataWithBuffer if receiving.hasCompletedResponseToDrain =>
             receiving.finishSendingForClientReadClosed()
           case state =>
-            state match {
-              case _: OpenSendingData | _: HalfClosedLocalWaitingForPeerStream => unanswered = true
-              case _                                                           =>
-            }
+            if (unreportedClientRequest(id.toInt, state, excluded = false)) unanswered = true
             state.shutdown()
             Closed
         }, "retainCompletedClientEntities")
@@ -629,11 +642,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
    *   * HalfClosedLocalWaitingForPeerStream -> HalfClosedLocal: on receiving response HEADERS with endStream = false
    *   * HalfClosedLocalWaitingForPeerStream -> Closed: on receiving response HEADERS with endStream = true
    *   * HalfClosedLocal -> Closed: on receiving response DATA with endStream = true
-   *   * OpenSendingData -> OpenReceivingNoContent: on receiving content-free (204/205/304) HEADERS without END_STREAM
+   *   * OpenSendingData -> OpenReceivingNoContent: on receiving content-free (HEAD or 204/205/304) HEADERS without END_STREAM
    *   * HalfClosedLocalWaitingForPeerStream -> HalfClosedLocalReceivingNoContent: same, after the upload ended
    *   * OpenReceivingNoContent -> HalfClosedLocalReceivingNoContent: on ending the upload before the response wire end
-   *   * OpenReceivingNoContent -> HalfClosedRemoteSendingData: on receiving the empty response DATA with END_STREAM
-   *   * HalfClosedLocalReceivingNoContent -> Closed: on receiving the empty response DATA with END_STREAM
+   *   * OpenReceivingNoContent -> HalfClosedRemoteSendingData: on receiving the empty response DATA (or HEAD trailer) with END_STREAM
+   *   * HalfClosedLocalReceivingNoContent -> Closed: on receiving the empty response DATA (or HEAD trailer) with END_STREAM
    *   * Open -> HalfClosedLocal: on sending out request DATA with endStream = true
    *   * Open -> HalfClosedRemoteSendingData: on receiving response DATA with endStream = true before request has been fully sent out (uncommon)
    *   * HalfClosedRemoteSendingData -> Closed: on sending out request DATA with endStream = true
@@ -681,25 +694,42 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * A final response whose status forbids content (`allowsEntity == false`), e.g. 204, 205 or 304. Such a response can
-     * end in a later empty DATA frame. Informational (1xx) responses are not final and are excluded.
+     * For a final response that carries no content, returns whether a trailing HEADERS frame is permitted:
+     * - `Some(false)` when the status itself forbids content (`allowsEntity == false`, e.g. 204, 205 or 304);
+     * - `Some(true)` for a final response to a HEAD request (RFC 9110 section 9.3.2) whose status otherwise allows
+     *   content and optional trailers (RFC 9113 section 8.1);
+     * - `None` otherwise (including informational 1xx responses and missing/duplicate `:status` blocks, which fall
+     *   through to `ResponseParsing`).
      */
-    protected def isContentFreeFinalResponse(frame: ParsedHeadersFrame): Boolean =
-      frame.keyValuePairs.exists {
-        case (":status", status: String) =>
-          isContentFreeFinalStatus(status)
-        case _ => false
+    protected def contentFreeResponseAllowsTrailers(frame: ParsedHeadersFrame): Option[Boolean] =
+      if (frame.headerParseErrorDetails.isDefined) None
+      else {
+        var status: String = null
+        var duplicateStatus = false
+        val it = frame.keyValuePairs.iterator
+        while (it.hasNext && !duplicateStatus) {
+          it.next() match {
+            case (":status", value: String) =>
+              if (status eq null) status = value
+              else duplicateStatus = true
+            case _ =>
+          }
+        }
+        if ((status eq null) || duplicateStatus) None
+        else if (isContentFreeFinalStatus(status)) Some(false)
+        else if (headRequestStreamIds.contains(frame.streamId) && Http2ResponseStatus.isFinal(status)) Some(true)
+        else None
       }
 
     /**
      * The number of DATA bytes the `content-length` of a response announces, or -1 if it announces none. The
      * `content-length` of a response to HEAD and of a 304 describes the content a GET would have received (RFC 9110
-     * section 8.6), and the other statuses without content are handled by `ReceivingNoContent`. An informational (1xx)
+     * section 8.6), and all content-free final responses are handled by `ReceivingNoContent`. An informational (1xx)
      * response announces nothing either: one that ends the stream is malformed, which `ResponseParsing` reports as a
      * connection error once it sees the END_STREAM flag.
      */
-    private def announcedResponseLength(frame: ParsedHeadersFrame): Long =
-      if (headRequestStreamIds.contains(frame.streamId) || isContentFreeFinalResponse(frame) ||
+    private def announcedResponseLength(frame: ParsedHeadersFrame, contentFree: Boolean): Long =
+      if (contentFree || headRequestStreamIds.contains(frame.streamId) ||
         isInformationalResponse(frame)) -1L
       else declaredContentLength(frame)
 
@@ -719,7 +749,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         nextStateEmpty: StreamState,
         nextStateStream: IncomingStreamBuffer => StreamState,
         correlationAttributes: Map[AttributeKey[?], ?] = Map.empty,
-        noContentState: Option[StreamState] = None): StreamState =
+        noContentState: Boolean => Option[StreamState] = _ => None): StreamState =
       event match {
         case frame: ParsedHeadersFrame if !isServer && !frame.endStream && frame.keyValuePairs.exists {
               case (":status", status: String) =>
@@ -734,7 +764,12 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
         case frame @ ParsedHeadersFrame(streamId, endStream, _, _, _) =>
           if (isServer && isHeadRequest(frame)) headRequestStreamIds += streamId
-          val contentLength = if (isServer) declaredContentLength(frame) else announcedResponseLength(frame)
+          // Looked up once, as it scans the field block.
+          val contentFree = if (isServer) None else contentFreeResponseAllowsTrailers(frame)
+          val noContentAllowsTrailers = if (endStream) None else contentFree
+          val contentLength =
+            if (isServer) declaredContentLength(frame)
+            else announcedResponseLength(frame, contentFree.isDefined)
           if (!endStream && contentLength >= 0) remainingContentLength.update(streamId, contentLength)
           // Resolve the expectation before collecting or exposing any entity data. It is an
           // informational field block, not the start of the final response substream.
@@ -759,15 +794,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           } else if (endStream) {
             dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
             nextStateEmpty
-          } else if (noContentState.isDefined && isContentFreeFinalResponse(frame)) {
-            // A content-free response can end in a later empty DATA frame. Expose its known-empty entity now,
-            // but keep the wire stream alive until END_STREAM, without creating an unconsumed entity source.
-            dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
-            noContentState.get
-          } else if (settings.minCollectStrictEntitySize > 0)
-            CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
-          else
-            dispatchStream(streamId, frame, correlationAttributes, nextStateStream)
+          } else {
+            noContentAllowsTrailers.flatMap(noContentState) match {
+              case Some(noContent) =>
+                // A content-free response can end in a later empty DATA frame (or, for HEAD, a trailing HEADERS frame).
+                // Expose its known-empty entity now, but keep the wire stream alive until END_STREAM, without creating
+                // an unconsumed entity source.
+                dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
+                noContent
+              case None =>
+                if (settings.minCollectStrictEntitySize > 0)
+                  CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
+                else
+                  dispatchStream(streamId, frame, correlationAttributes, nextStateStream)
+            }
+          }
 
         case x => receivedUnexpectedFrame(x)
       }
@@ -994,7 +1035,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     override def handle(event: StreamFrameEvent): StreamState = event match {
       case _: ParsedHeadersFrame =>
         expectIncomingStream(event, HalfClosedRemoteSendingData(outStream), Open(_, outStream), correlationAttributes,
-          Some(OpenReceivingNoContent(outStream)))
+          allowTrailers => Some(OpenReceivingNoContent(outStream, allowTrailers)))
       case w: WindowUpdateFrame =>
         handleWindowUpdate(w)
       case r: RstStreamFrame =>
@@ -1024,20 +1065,28 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         Closed
       case _ =>
         expectIncomingStream(event, Closed, HalfClosedLocal(_), correlationAttributes,
-          Some(HalfClosedLocalReceivingNoContent(event.streamId)))
+          allowTrailers => Some(HalfClosedLocalReceivingNoContent(event.streamId, allowTrailers)))
     }
   }
 
-  /** Receives the wire termination of a content-free (204/205/304) response whose known-empty entity has already been delivered. */
+  /** Receives the wire termination of a content-free (HEAD or 204/205/304) response whose known-empty entity has already been delivered. */
   sealed abstract class ReceivingNoContent extends ReceivingData { self: Product =>
     protected def streamId: Int
+    protected def allowTrailers: Boolean
     protected def afterRemoteEnd: StreamState
     protected def outstandingStreamWindow: Int
     protected def withStreamWindow(window: Int): StreamState
 
+    private def closeAbruptly(): StreamState = {
+      shutdown()
+      multiplexer.dequeueOutStream(streamId)
+      Closed
+    }
+
     private def rejectContent(): StreamState = {
       shutdown()
       multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      multiplexer.dequeueOutStream(streamId)
       Closed
     }
 
@@ -1054,15 +1103,23 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       }
     }
 
-    override protected def onTrailer(frame: ParsedHeadersFrame): StreamState = rejectContent()
-    override protected def onRstStreamFrame(frame: RstStreamFrame): StreamState = {
-      shutdown()
-      Closed
-    }
+    override protected def onTrailer(frame: ParsedHeadersFrame): StreamState =
+      if (!allowTrailers) rejectContent()
+      else if (!frame.endStream) {
+        pushGOAWAY(ErrorCode.PROTOCOL_ERROR, "Got unexpected mid-stream HEADERS frame")
+        closeAbruptly()
+      } else {
+        // RFC 9113 section 8.1 allows an optional trailing HEADERS frame with END_STREAM on a HEAD response;
+        // its known-empty entity was already delivered on the initial HEADERS frame, so drop the trailer fields.
+        // `handle` has already reset the stream if the trailer section is malformed.
+        afterRemoteEnd
+      }
+    override protected def onRstStreamFrame(frame: RstStreamFrame): StreamState = closeAbruptly()
   }
 
   case class HalfClosedLocalReceivingNoContent(
       streamId: Int,
+      allowTrailers: Boolean,
       outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingNoContent {
     override protected def afterRemoteEnd: StreamState = Closed
     override protected def withStreamWindow(window: Int): StreamState = copy(outstandingStreamWindow = window)
@@ -1071,13 +1128,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   case class OpenReceivingNoContent(
       outStream: OutStream,
+      allowTrailers: Boolean,
       outstandingStreamWindow: Int = Http2Protocol.InitialWindowSize) extends ReceivingNoContent with Sending {
     override protected def streamId: Int = outStream.streamId
     override protected def afterRemoteEnd: StreamState = HalfClosedRemoteSendingData(outStream)
     override protected def withStreamWindow(window: Int): StreamState = copy(outstandingStreamWindow = window)
     override protected def incrementWindow(delta: Int): StreamState = increaseWindow(delta)
     override def handleOutgoingEnded(): StreamState =
-      HalfClosedLocalReceivingNoContent(streamId, outstandingStreamWindow)
+      HalfClosedLocalReceivingNoContent(streamId, allowTrailers, outstandingStreamWindow)
   }
 
   sealed abstract class ReceivingData extends StreamState { self: Product =>
@@ -1831,14 +1889,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           val reported = dispatchClientUploadFailure(streamId, ex, waiting.correlationAttributes)
           if (reported) cancelStream()
           reported
-        case receiving: Open
-            if isClientResultAware && (receiving.outStream eq this) && !receiving.buffer.isDone =>
+        case receiving: Open if (receiving.outStream eq this) && !receiving.buffer.isDone =>
           cancelStream()
           val buffer = receiving.buffer
-          // Final headers already created the request's result. Only its unfinished entity can fail.
-          if (!buffer.receivedEndStream) buffer.failFromLocalUpload(ex)
+          // The RST_STREAM also ends the incoming side of the stream, so whoever reads its entity has to be told.
+          // A server fails the request entity even if the request has been received completely: its response is the
+          // outcome of the exchange, and that has failed. The request data that is still buffered is released, as
+          // on the other paths where a server ends a stream early (see `retireRequestStream`).
+          if (isServer || !buffer.receivedEndStream) buffer.failFromLocalUpload(ex)
           else {
-            // An already parsed or still queued response may expose this complete entity.
+            // A complete response is an outcome that does not depend on the rest of the request (RFC 9113, section
+            // 8.1), so the application can still read a response that has already been received completely.
             updateState(streamId, _ => DrainingCompletedClientResponse(buffer), "handleOutgoingFailed")
             return
           }

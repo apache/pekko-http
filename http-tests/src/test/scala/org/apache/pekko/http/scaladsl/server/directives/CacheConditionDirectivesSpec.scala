@@ -17,12 +17,16 @@ package directives
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.http.impl.util._
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.StatusCodes._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.testkit.RouteTestTimeout
+import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.testkit._
+import pekko.util.ByteString
 
 class CacheConditionDirectivesSpec extends RoutingSpec {
 
@@ -195,6 +199,73 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "revalidate selected QUERY results over HTTP/1.1 with tag conditions taking precedence" in {
+      val selectedDate = DateTime(2025, 3, 1, 12, 0, 0)
+      val resultCalls = new java.util.concurrent.atomic.AtomicInteger(0)
+      def report(tag: Option[EntityTag]): Route = query {
+        entity(as[String]) { payload =>
+          val completeResult = complete(s"results for $payload")
+          val result: Route = context => {
+            val _ = resultCalls.incrementAndGet()
+            completeResult(context)
+          }
+          // The fixed query payload has these selected-result validators.
+          conditional(tag, Some(selectedDate)) { result }
+        }
+      }
+      val dateOnly = report(None)
+      val tagged = report(Some(EntityTag("current")))
+      def request(conditions: HttpHeader*): HttpRequest =
+        HttpRequest(
+          method = HttpMethods.QUERY,
+          uri = Uri("/report"),
+          headers = List(`If-Modified-Since`(selectedDate)) ++ conditions,
+          entity = HttpEntity(ContentTypes.`text/plain(UTF-8)`, "north zone"))
+
+      request() ~!> dateOnly ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe NotModified
+        header[`Last-Modified`].map(_.value) shouldBe Some("Sat, 01 Mar 2025 12:00:00 GMT")
+        responseEntity.isKnownEmpty shouldBe true
+        resultCalls.get() shouldBe 0
+      }
+
+      request(`If-None-Match`(EntityTag("previous"))) ~!> dateOnly ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        status shouldBe OK
+        responseAs[String] shouldBe "results for north zone"
+        header[`Last-Modified`].map(_.value) shouldBe Some("Sat, 01 Mar 2025 12:00:00 GMT")
+        resultCalls.get() shouldBe 1
+      }
+
+      request(`If-None-Match`(EntityTag("current"))) ~!> tagged ~> check {
+        response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+        // RFC 10008 §2.6: a matching conditional QUERY revalidation is a 304, like GET (not 412).
+        status shouldBe NotModified
+        responseEntity.isKnownEmpty shouldBe true
+        resultCalls.get() shouldBe 1
+      }
+    }
+
+    "evaluate QUERY If-Unmodified-Since against the result and prefer If-Match" in {
+      val selectedDate = DateTime(2025, 3, 1, 12, 0, 0)
+      val beforeResult = `If-Unmodified-Since`(selectedDate - 1000)
+      val afterResult = `If-Unmodified-Since`(DateTime(2099, 3, 1, 12, 0, 0))
+      val request = HttpRequest(method = HttpMethods.QUERY, entity = HttpEntity("north zone"))
+      val dateOnly = conditional(selectedDate) { completeOk }
+      val weaklyTagged = conditional(EntityTag("current", weak = true), selectedDate) { completeOk }
+
+      request.withHeaders(beforeResult) ~> dateOnly ~> check {
+        status shouldBe PreconditionFailed
+      }
+      request.withHeaders(afterResult) ~> dateOnly ~> check {
+        status shouldBe OK
+      }
+      request.withHeaders(beforeResult, `If-Match`.`*`) ~> weaklyTagged ~> check {
+        status shouldBe OK
+      }
+    }
+
     "return OK for non-matching resources" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> taggedAndTimestamped ~> check {
         status shouldEqual OK
@@ -308,7 +379,8 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       val nonMatchingLater = `If-None-Match`(EntityTagRange(EntityTag("another"), EntityTag("different")))
 
       request.withHeaders(first, later) ~> route ~> check {
-        status shouldEqual PreconditionFailed
+        // RFC 10008 §2.6: a matching conditional QUERY revalidates like GET, with 304.
+        status shouldEqual NotModified
       }
       request.withHeaders(first, nonMatchingLater) ~> route ~> check {
         status shouldEqual OK
@@ -322,7 +394,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
       for (additional <- List[HttpHeader](ifModifiedSince, note)) {
         request.withHeaders(first, later, additional) ~> route ~> check {
-          status shouldEqual PreconditionFailed
+          status shouldEqual NotModified
         }
       }
     }
@@ -1083,6 +1155,61 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "ignore Range and If-Range for transparent HEAD without removing either request header" in {
+      val observed = TestProbe()
+      val range = Range(ByteRange(2, 4))
+      val stale = `If-Range`(EntityTag("old"))
+      val route = get {
+        conditional(tag) {
+          withRangeSupport {
+            extractRequest { request =>
+              observed.ref ! ((request.method, request.header[Range], request.header[`If-Range`]))
+              complete("ABCDEFGHIJ")
+            }
+          }
+        }
+      }
+
+      val host = "127.0.0.1"
+      val timeout = 3.seconds.dilated
+      val settings = ServerSettings(system).withEnableHttp2(false).withTransparentHeadRequests(true)
+      val handler = Route.toFunction(route)
+      val binding = Http().newServerAt(host, 0).withSettings(settings)
+        .bind(handler).awaitResult(timeout)
+      val path = "/revision"
+
+      try {
+        val requests = List(
+          HttpRequest(HttpMethods.HEAD, path, headers = List(range)),
+          HttpRequest(HttpMethods.HEAD, path, headers = List(range, stale)),
+          HttpRequest(HttpMethods.GET, path, headers = List(range)),
+          HttpRequest(HttpMethods.GET, path, headers = List(range, stale)))
+
+        val responses = Source(requests)
+          .via(Http().connectionTo(host).toPort(binding.localAddress.getPort).http())
+          .mapAsync(1) { response =>
+            response.protocol shouldBe HttpProtocols.`HTTP/1.1`
+            response.header[`Accept-Ranges`] shouldBe Some(`Accept-Ranges`(RangeUnits.Bytes))
+            response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).map { body =>
+              (response.status, response.entity.contentLengthOption, response.header[`Content-Range`].map(_.value),
+                body.utf8String)
+            }
+          }
+          .runWith(Sink.seq)
+
+        responses.awaitResult(timeout) shouldBe Seq(
+          (OK, Some(10L), None, ""),
+          (OK, Some(10L), None, ""),
+          (PartialContent, Some(3L), Some("bytes 2-4/10"), "CDE"),
+          (OK, Some(10L), None, "ABCDEFGHIJ"))
+
+        observed.expectMsg((HttpMethods.GET, Some(range), None))
+        observed.expectMsg((HttpMethods.GET, Some(range), Some(stale)))
+        observed.expectMsg((HttpMethods.GET, Some(range), None))
+        observed.expectMsg((HttpMethods.GET, None, Some(stale)))
+      } finally binding.terminate(1.second.dilated).awaitResult(timeout)
+    }
+
     "not filter out a `Range` header if `If-Range` does match the ETag" in {
       Get() ~> `If-Range`(tag) ~> Range(ByteRange(0, 10)) ~> {
         (conditional(tag, timestamp) & optionalHeaderValueByType(Range)) { echoComplete }
@@ -1153,6 +1280,25 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "treat `If-Match` on QUERY like on GET if the ETag is omitted" in {
+      val stale = `If-Unmodified-Since`(timestamp - 1000)
+      for (method <- List(HttpMethods.GET, HttpMethods.QUERY)) withClue(s"${method.value}: ") {
+        HttpRequest(method = method, headers = List(`If-Match`(EntityTag("old")))) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+          headers should contain theSameElementsAs (List(`Last-Modified`(timestamp)))
+        }
+        // A concrete tag list is skipped, so the date still decides.
+        HttpRequest(method = method, headers = List(`If-Match`(EntityTag("old")), stale)) ~> timestampedOnly ~> check {
+          status shouldEqual PreconditionFailed
+        }
+        // The wildcard needs no ETag and takes precedence over the date.
+        HttpRequest(method = method, headers = List(`If-Match`.`*`, stale)) ~> timestampedOnly ~> check {
+          status shouldEqual OK
+          headers should contain theSameElementsAs (List(`Last-Modified`(timestamp)))
+        }
+      }
+    }
+
     "ignore `If-None-Match` if the ETag is omitted" in {
       Get() ~> `If-None-Match`(EntityTag("old")) ~> timestampedOnly ~> check {
         status shouldEqual OK
@@ -1160,7 +1306,7 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
-    for (method <- List(HttpMethods.GET, HttpMethods.HEAD)) {
+    for (method <- List(HttpMethods.GET, HttpMethods.HEAD, HttpMethods.QUERY)) {
       s"ignore If-Modified-Since for ${method.value} with a concrete If-None-Match but no ETag" in {
         val request = HttpRequest(method = method, headers = List(`If-None-Match`(EntityTag("old")), ifModifiedSince))
         request ~> timestampedOnly ~> check {
@@ -1172,6 +1318,14 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       s"honor If-Modified-Since for ${method.value} without an If-None-Match or ETag" in {
         HttpRequest(method = method, headers = List(ifModifiedSince)) ~> timestampedOnly ~> check {
           status shouldEqual NotModified
+          header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
+        }
+      }
+
+      s"ignore a future If-Modified-Since for ${method.value}" in {
+        val future = `If-Modified-Since`(DateTime.now + 1.day.toMillis)
+        HttpRequest(method = method, headers = List(future)) ~> timestampedOnly ~> check {
+          status shouldEqual OK
           header[`Last-Modified`] shouldEqual Some(`Last-Modified`(timestamp))
         }
       }

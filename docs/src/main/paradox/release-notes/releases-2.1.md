@@ -210,6 +210,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
   ([#2337](https://github.com/apache/pekko-http/issues/2337), [PR2543](https://github.com/apache/pekko-http/pull/2543)).
 
+* The HTTP/1.1 client now accepts a response whose status code is an unregistered value from 600 to 999. The
+  response keeps its code and is delivered as a failure that can carry content, as
+  [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15) recommends for an invalid status code.
+  Before, such a response failed the request with "Illegal response status code". Codes below 100 are still rejected,
+  and HTTP/2 is unchanged
+  ([#2417](https://github.com/apache/pekko-http/issues/2417), [PR2557](https://github.com/apache/pekko-http/pull/2557)).
+
 #### HTTP/2 changes
 
 * The HTTP/2 client now stops sending requests on a connection when the server sends a graceful `GOAWAY` frame.
@@ -303,6 +310,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   frames. Requests without a body are upgraded as before
   ([PR2376](https://github.com/apache/pekko-http/pull/2376)).
 
+* The HTTP/2 client now delivers every final response to a `HEAD` request with a known-empty strict entity. Before, a
+  response whose `HEADERS` frame did not end the stream had a chunked entity, with the fields of a trailer section in
+  its `LastChunk`. Such trailer fields are now dropped, and `DATA` with content after a `HEAD` response resets the
+  stream with `PROTOCOL_ERROR`. The client also rejects a `:status` pseudo-header that follows `content-type` or
+  `content-length`, as it already did after any other header field. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#malformed-response-trailers)
+  ([PR2426](https://github.com/apache/pekko-http/pull/2426)).
+
 * The HTTP/2 client now completes a request whose stream the server resets before the response headers, with a
   generated `503 Service Unavailable` response for `REFUSED_STREAM` and `502 Bad Gateway` for other error codes.
   Before, such a reset was treated as a connection error (`GOAWAY(PROTOCOL_ERROR)`) if the request had been sent
@@ -318,6 +333,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   handlers to another dispatcher for bindings with a materializer on its own dispatcher, and for applications that
   set `pekko.stream.materializer.dispatcher`. Nothing changes for bindings that use the system materializer while
   that setting has its default value ([PR2470](https://github.com/apache/pekko-http/pull/2470)).
+
+* A received HTTP/2 `SETTINGS_MAX_FRAME_SIZE` outside of 2^14 to 2^24-1, or a `SETTINGS_ENABLE_PUSH` other than 0 or 1,
+  now fails the connection with a `GOAWAY` frame of type `PROTOCOL_ERROR` instead of being acknowledged, as
+  [RFC 9113 §6.5.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.5.2) requires. A client also does this when
+  a server sends `SETTINGS_ENABLE_PUSH` with the value 1. Before, an out-of-range frame size was used for outgoing
+  frames
+  ([#2229](https://github.com/apache/pekko-http/issues/2229), [PR2471](https://github.com/apache/pekko-http/pull/2471)).
 
 * An HTTP/2 `HEADERS` frame that opens a stream which the peer cannot open now fails the connection with a `GOAWAY`
   frame of type `PROTOCOL_ERROR`, as [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)
@@ -423,6 +445,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A streamed WebSocket text message that contains an unpaired U+DFFF now fails its stream with an
   `IllegalArgumentException`, as the other unpaired low surrogates already did. It was sent as the bytes
   `ED BF BF`, which are not valid UTF-8 ([PR2491](https://github.com/apache/pekko-http/pull/2491)).
+
+* The server no longer offers a WebSocket upgrade for an HTTP/1.0 request
+  ([RFC 6455 §4.2.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.1) requires HTTP/1.1 or higher and a
+  `Host` header). Before, a WebSocket route answered such a request with `101 Switching Protocols` but the connection
+  was not switched to WebSocket. Now it is an ordinary request, which `handleWebSocketMessages` rejects with
+  `400 Bad Request`. A reverse proxy has to forward WebSocket handshakes with HTTP/1.1; for nginx before 1.29.7 this
+  needs `proxy_http_version 1.1` ([PR2540](https://github.com/apache/pekko-http/pull/2540)).
 
 * Periodic WebSocket keep-alive data (`WebSocketSettings.withPeriodicKeepAliveData`) of more than 125 bytes, the
   payload limit of control frames in RFC 6455 section 5.5, now fails the WebSocket stream with an
@@ -532,6 +561,16 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   a cookie's `Expires=0` and `If-Range: 0` are modeled as before
   ([#2237](https://github.com/apache/pekko-http/issues/2237), [PR2483](https://github.com/apache/pekko-http/pull/2483)).
 
+* The `Expires` attribute of a received `Set-Cookie` header is now read with the cookie-date algorithm of
+  [RFC 6265 §5.1.1](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.1.1) when it is not one of the date
+  shapes known before: a date without a day name, with other delimiters or with further tokens gets its date, and
+  the attributes after `Expires` are parsed. Before, such a cookie got `DateTime.MinValue` as its expiry and lost the
+  attributes after `Expires`, or the header was kept as a `RawHeader`. A value without a date still gives
+  `DateTime.MinValue`. As the attributes after it are parsed now, a header with such an `Expires` value and a later
+  attribute that is not valid, like `SameSite=Bogus`, is a `RawHeader`, as it is without `Expires`; before, it was
+  modeled as an expired cookie
+  ([#2252](https://github.com/apache/pekko-http/issues/2252), [PR2486](https://github.com/apache/pekko-http/pull/2486)).
+
 * A received `Set-Cookie` header with a negative `Max-Age`, such as `Max-Age=-1`, is now modeled, with the negative
   value in `HttpCookie.maxAge`. A `Max-Age` that is not a number is ignored and the other attributes are kept. Both
   follow [RFC 6265 §5.2.2](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.2.2). Before, the whole header
@@ -543,6 +582,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `HttpOnly=1` sets the flag, as [RFC 6265 §5.2.5](https://www.rfc-editor.org/rfc/rfc6265.html#section-5.2.5) and
   §5.2.6 describe. Before, such a header was kept as a `RawHeader`
   ([#2346](https://github.com/apache/pekko-http/issues/2346), [PR2488](https://github.com/apache/pekko-http/pull/2488)).
+
+* The multipart parser now accepts spaces and tabs between the boundary and the line end of a delimiter line, the
+  transport padding of [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), up to 78 bytes.
+  Before, a padded first delimiter line was read as preamble, so that the entity failed or had no parts, and a padded
+  delimiter line after a part became content of that part
+  ([#2267](https://github.com/apache/pekko-http/issues/2267), [PR2492](https://github.com/apache/pekko-http/pull/2492)).
 
 * The multipart parser now takes the line end in use (CRLF or LF) from the first boundary line only, that is `--` and
   the boundary at the start of a line. Before, the boundary string anywhere in the preamble decided it, so a preamble
@@ -622,6 +667,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   the whole header was kept as a `RawHeader`, including its other link-values. The model could already create and
   render such a value ([#2359](https://github.com/apache/pekko-http/issues/2359),
   [PR2548](https://github.com/apache/pekko-http/pull/2548)).
+
+* Unmarshalling a multipart entity whose `Content-Type` has no `boundary` parameter now fails with a
+  `ParsingException`, like other malformed multipart input. Before, it failed with a plain `RuntimeException` with
+  the same message
+  ([#2373](https://github.com/apache/pekko-http/issues/2373), [PR2550](https://github.com/apache/pekko-http/pull/2550)).
 
 * The `unknown` placeholder in a received `X-Forwarded-For` header is now matched without regard to case. Before,
   a member such as `Unknown` made the whole header a `RawHeader`, so `extractClientIP` skipped the header and used
@@ -715,9 +765,21 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `200 OK` rather than `406 Not Acceptable` if no alternative matches the `Accept` `charset` parameter.
   `ContentNegotiator.qValueFor`, how open marshallers choose a charset, and the defaults for the separate
   `Accept-Charset` header are unchanged ([PR2013](https://github.com/apache/pekko-http/pull/2013)).
+* With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
+  for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
+  listener is unchanged ([RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2))
+  ([PR2025](https://github.com/apache/pekko-http/pull/2025)).
 
 * A range request with a suffix range for a representation that is known to be empty is answered with the
   original empty `200 OK` response, without `Content-Range`, instead of a partial response ([PR2048](https://github.com/apache/pekko-http/pull/2048)).
+
+* The `conditional` directive now revalidates the selected result of a `QUERY` request as for `GET` and `HEAD`:
+  a matching `If-None-Match` returns `304 Not Modified` instead of `412 Precondition Failed`, and
+  `If-Modified-Since` is now evaluated, per
+  [RFC 10008 §2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6). `If-Match` and
+  `If-Unmodified-Since` are evaluated as before.
+  See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md)
+  ([PR2059](https://github.com/apache/pekko-http/pull/2059)).
 
 * `conditional`: `If-Unmodified-Since` is now compared with `Last-Modified` only. A date that is ahead of the
   server clock no longer fails the precondition by itself, so a `PUT` that used to be answered with
@@ -826,6 +888,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
+* HTTP/2 client: after a graceful `GOAWAY`, the flows with per-request results above fail each request that is left
+  without a response on its own. `GoAwayExcludedStreamException` means that the server has not processed the
+  request, `GoAwayUncertainStreamException` that it may have. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md)
+  ([PR2076](https://github.com/apache/pekko-http/pull/2076)).
 
 ### Bug Fixes
 
@@ -1002,6 +1069,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalStateException` or the parts after it did not arrive ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
 * Multipart: render a streamed message without any parts with only the closing boundary, as a strict one. The entity
   was empty, or never completed ([PR2457](https://github.com/apache/pekko-http/pull/2457)).
+* `Age` and the `max-age`, `max-stale`, `min-fresh` and `s-maxage` cache directives: render a negative number of
+  seconds, such as a computed lifetime that has already ended, as `0` and not as a value like `-1` that is not
+  allowed there. The model keeps the value that the application set
+  ([PR2526](https://github.com/apache/pekko-http/pull/2526)).
 
 #### Routing and coding
 

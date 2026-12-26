@@ -34,8 +34,12 @@ object WebSocketClientFlow {
       Sink.foreach[Message] {
         case message: TextMessage.Strict =>
           println(message.text)
-        case _ =>
-        // ignore other message types
+        case message: TextMessage =>
+          // a streamed message has to be consumed, otherwise the incoming messages stall
+          message.textStream.runFold("")(_ + _).foreach(println)
+        case message: BinaryMessage =>
+          // ignore binary messages but drain content to avoid the stream being clogged
+          message.dataStream.runWith(Sink.ignore)
       }
 
     // send this as a message over the WebSocket

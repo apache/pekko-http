@@ -44,6 +44,23 @@ class BodyPartParserSpec extends AnyWordSpec with Matchers {
         undefined.defineOnce(bytes("preamble\n--XYZABC\r\n")) shouldEqual crlf
       }
 
+      s"go by the line end after the transport padding of the first boundary line ($layout)" in {
+        undefined.defineOnce(bytes("--XYZABC \t\r\nAge: 12")) shouldEqual crlf
+        undefined.defineOnce(bytes("--XYZABC\t \nAge: 12")) shouldEqual lf
+        undefined.defineOnce(bytes(s"--XYZABC${" " * maxTransportPaddingLength}\nAge: 12")) shouldEqual lf
+        undefined.defineOnce(bytes(s"--XYZABC${" " * (maxTransportPaddingLength + 1)}\n--XYZABC\r\n")) shouldEqual crlf
+      }
+
+      s"go by a boundary line with transport padding only at the start of a line ($layout)" in {
+        undefined.defineOnce(bytes("XYZABC \nnote --XYZABC\t\n--XYZABC \t\r\n")) shouldEqual crlf
+        undefined.defineOnce(bytes("XYZABC \r\nnote --XYZABC \r\n--XYZABC\t\n")) shouldEqual lf
+        undefined.defineOnce(bytes("XYZABC \r\nnote --XYZABC \r\n")) shouldEqual undefined
+        undefined.defineOnce(bytes("--XYZABC \nAge: 12"), entityStart = false) shouldEqual undefined
+        undefined.defineOnce(bytes("--XYZABC \n--XYZABC\t\r\n"), entityStart = false) shouldEqual crlf
+        // only padding after the boundary: the first line is a boundary line, the line end is its own
+        undefined.defineOnce(bytes("--XYZABC \n--XYZABC\r\n")) shouldEqual lf
+      }
+
       s"skip boundaries that no line end follows ($layout)" in {
         // other bytes than a line end after the boundary, a closing delimiter, and a boundary that is only a prefix
         val skipped = "--XYZABCD\n--XYZABC x\n--XYZABC\r \n--XYZABC--\n--XYZAB\n"
@@ -64,7 +81,8 @@ class BodyPartParserSpec extends AnyWordSpec with Matchers {
       }
 
       s"stay undefined while the line end is not known ($layout)" in {
-        for (input <- Seq("", "--XYZAB", "--XYZABC", "--XYZABC\r", "--XYZABC--\r\n", "preamble\r\n"))
+        for (input <- Seq("", "--XYZAB", "--XYZABC", "--XYZABC\r", "--XYZABC \t", "--XYZABC \r", "--XYZABC--\r\n",
+            "preamble\r\n"))
           undefined.defineOnce(bytes(input)) shouldEqual undefined
       }
     }

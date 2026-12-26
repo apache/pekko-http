@@ -26,8 +26,9 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.{ Http, HttpConnectionContext }
 import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
+import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.{ ActorAttributes, Materializer }
-import pekko.stream.scaladsl.{ Source, Tcp }
+import pekko.stream.scaladsl.{ Flow, Source, Tcp }
 import pekko.stream.testkit.TestPublisher
 import pekko.util.ByteString
 
@@ -401,6 +402,33 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       headers should include("HTTP/1.1 101 Switching Protocols")
       headers should include("Upgrade: h2c")
       headers should include("Connection: upgrade")
+    }
+  }
+
+  // An upgrade request with an invalid value is declined before the connection is switched, see above. The HTTP/2 layer
+  // checks its initial settings as well, because it applies them like the settings of a SETTINGS frame.
+  "The HTTP/2 server layer of an upgraded connection" should {
+    for ((name, setting) <- Seq(
+        "SETTINGS_MAX_FRAME_SIZE = 100" -> Setting(SETTINGS_MAX_FRAME_SIZE, 100),
+        "SETTINGS_ENABLE_PUSH = 2" -> Setting(SETTINGS_ENABLE_PUSH, 2))) {
+      s"close the connection with PROTOCOL_ERROR for initial settings with $name" in {
+        val frameProbe = Http2FrameProbe()
+        // set up like `Http2Ext.handleUpgradeRequests` does: the upgrade request goes to the handler as stream 1
+        Flow[HttpRequest]
+          .prepend(Source.single(HttpRequest().addAttribute(Http2.streamId, 1)))
+          .via(Http2Blueprint.handleWithStreamIdHeader(1)(_ =>
+            Future.successful(HttpResponse(status = StatusCodes.ImATeapot)))(system.dispatcher))
+          .join(Http2Blueprint.serverStack(ServerSettings(system), system.log,
+            Seq(Setting(SETTINGS_MAX_CONCURRENT_STREAMS, 100), setting, Setting(SETTINGS_HEADER_TABLE_SIZE, 4096)),
+            upgraded = true, NoOpTelemetry, Http().dateHeaderRendering))
+          .join(Flow.fromSinkAndSource(frameProbe.sink, Source.maybe[ByteString]))
+          .run()
+
+        // the GOAWAY is the first frame: no SETTINGS frame and no response on stream 1 with the invalid value in use
+        val (_, errorCode) = frameProbe.expectGOAWAY()
+        errorCode shouldBe Http2Protocol.ErrorCode.PROTOCOL_ERROR
+        frameProbe.plainDataProbe.expectComplete()
+      }
     }
   }
 

@@ -56,7 +56,8 @@ private[http] object Handshake {
         log: LoggingAdapter): OptionVal[UpgradeToWebSocketLowLevel] = {
 
       // notes on Headers that re REQUIRE to be present here:
-      // - Host header is validated in general HTTP logic
+      // - Host header: general HTTP logic rejects an HTTP/1.1 request without one and reports here
+      //   whether one is present
       // - Origin header is optional and, if required, should be validated
       //   on higher levels (routing, application logic)
       //
@@ -82,7 +83,7 @@ private[http] object Handshake {
         requirementsMet == targetRequirements
       }
 
-      if (hasAllRequiredWebsocketUpgradeHeaders) {
+      if (hostHeaderPresent && hasAllRequiredWebsocketUpgradeHeaders) {
         val key = HttpHeader.fastFind(classOf[`Sec-WebSocket-Key`], headers)
         if (key.isDefined && key.get.isValid) {
           // Request offers can span multiple field lines (RFC 6455 section 11.3.4).

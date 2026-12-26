@@ -94,8 +94,9 @@ trait MultipartUnmarshallers {
         }
         boundaryParam match {
           case None =>
+            // a malformed message, which is reported like the other failures to parse a multipart entity
             FastFuture.failed(
-              new RuntimeException("Content-Type with a multipart media type must have a 'boundary' parameter"))
+              ParsingException("Content-Type with a multipart media type must have a 'boundary' parameter"))
           case Some(boundary) =>
             import BodyPartParser._
             val effectiveParserSettings =

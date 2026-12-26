@@ -21,6 +21,9 @@
 
 Like @ref[cache](cache.md) but disregards a `Cache-Control` request header.
 
+As with @ref[cache](cache.md), the response headers are not interpreted and the stored route result
+is replayed as it is.
+
 ## Example
 
 Scala
