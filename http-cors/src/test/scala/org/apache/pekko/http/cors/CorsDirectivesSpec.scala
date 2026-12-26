@@ -70,7 +70,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`.*)
       }
     }
@@ -86,29 +86,30 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         val request = origin.fold(Get())(o => Get().withHeaders(o))
         request ~> route(referenceSettings.withAllowCredentials(allowCredentials)) ~> check {
           response.status shouldBe exampleStatus
-          response.headers.filter(_.is("vary")).flatMap(_.value.split(',').map(_.trim.toLowerCase)) should
-          contain("origin")
+          response.headers.filter(_.is("vary")) shouldBe Seq(Vary("Origin"))
         }
       }
     }
 
     for {
-      (varyValues, expectOriginAdded) <- Seq(
-        (Seq("Accept-Encoding"), true),
-        (Seq("origin"), false),
-        (Seq("*"), false),
-        (Seq("Accept-Encoding, oRiGiN"), false),
-        (Seq("Accept-Encoding", "Origin"), false),
-        (Seq("Accept-Encoding", "*"), false))
+      (existing, expectOriginAdded) <- Seq(
+        (Seq(RawHeader("Vary", "Accept-Encoding")), true),
+        (Seq(RawHeader("Vary", "origin")), false),
+        (Seq(RawHeader("Vary", "*")), false),
+        (Seq(RawHeader("Vary", "Accept-Encoding, oRiGiN")), false),
+        (Seq(RawHeader("Vary", "Accept-Encoding"), RawHeader("Vary", "Origin")), false),
+        (Seq(RawHeader("Vary", "Accept-Encoding"), RawHeader("Vary", "*")), false),
+        (Seq(Vary("Accept-Encoding"), RawHeader("vary", "Accept")), true),
+        (Seq(Vary("Accept-Encoding"), RawHeader("vary", "oRiGiN")), false),
+        (Seq(Vary("*"), RawHeader("Vary", "Accept-Encoding")), false),
+        (Seq(Vary("Origin"), RawHeader("Vary", "bad name")), true),
+        (Seq(Vary("*"), RawHeader("Vary", "bad name")), true),
+        (Seq(RawHeader("Vary", "bad name, Origin")), true))
     } {
-      s"preserve existing Vary fields $varyValues without duplicating Origin or wildcard" in {
-        val existing = varyValues.map(RawHeader("Vary", _))
+      s"preserve $existing and add a modeled Vary: Origin only when needed" in {
         Get() ~> Origin(exampleOrigin) ~> route(referenceSettings, existing) ~> check {
-          val varyHeaders = response.headers.filter(_.is("vary"))
-          varyHeaders should contain allElementsOf existing
-          val fields = varyHeaders.flatMap(_.value.split(',').map(_.trim.toLowerCase))
-          if (expectOriginAdded) fields should contain("origin")
-          else varyHeaders shouldBe existing
+          val expected = if (expectOriginAdded) Vary("Origin") +: existing else existing
+          response.headers.filter(_.is("vary")) shouldBe expected
         }
       }
     }
@@ -116,7 +117,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
     "vary a completed alternative inside cors" in {
       Get() ~> cors(referenceSettings) { reject ~ complete(actual) } ~> check {
         responseAs[String] shouldBe actual
-        response.headers should contain(RawHeader("Vary", "Origin"))
+        response.headers should contain(Vary("Origin"))
       }
     }
 
@@ -136,7 +137,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         // Existing response headers are untouched, including the CORS-related ones.
-        response.headers shouldBe RawHeader("Vary", "Origin") +: responseHeaders
+        response.headers shouldBe Vary("Origin") +: responseHeaders
       }
     }
 
@@ -157,7 +158,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(exampleOrigin),
           `Access-Control-Allow-Credentials`(true))
       }
@@ -183,7 +184,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
       } ~> check {
         status shouldBe StatusCodes.OK
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`.`null`,
           `Access-Control-Allow-Methods`(settings.allowedMethods),
           `Access-Control-Max-Age`(1800),
@@ -208,7 +209,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`.`null`,
           `Access-Control-Allow-Credentials`(true))
       }
@@ -225,7 +226,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(subdomainOrigin),
           `Access-Control-Allow-Credentials`(true))
       }
@@ -239,7 +240,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers shouldBe Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`.*)
       }
     }
@@ -253,7 +254,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers shouldBe Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(exampleOrigin),
           `Access-Control-Expose-Headers`(exposedHeaders),
           `Access-Control-Allow-Credentials`(true))
@@ -277,7 +278,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(exampleOrigin),
           `Access-Control-Expose-Headers`("X-good"),
           `Access-Control-Allow-Credentials`(true),
@@ -293,7 +294,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         response.entity shouldBe HttpEntity.Empty
         status shouldBe StatusCodes.OK
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(exampleOrigin),
           `Access-Control-Allow-Methods`(settings.allowedMethods),
           `Access-Control-Max-Age`(1800),
@@ -361,7 +362,7 @@ class CorsDirectivesSpec extends AnyWordSpec with Matchers with Directives with 
         responseAs[String] shouldBe actual
         response.status shouldBe exampleStatus
         response.headers should contain theSameElementsAs Seq(
-          RawHeader("Vary", "Origin"),
+          Vary("Origin"),
           `Access-Control-Allow-Origin`(exampleOrigin),
           `Access-Control-Allow-Credentials`(true))
       }

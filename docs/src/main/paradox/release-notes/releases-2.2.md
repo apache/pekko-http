@@ -26,3 +26,7 @@
   Use `Vary.combined(response)` or `Vary.combined(headers)` to combine modeled and raw lines.
   If any line is malformed, the result is `None` in Scala or `Optional.empty()` in Java.
   Treat this as a cache miss ([PR2379](https://github.com/apache/pekko-http/pull/2379)).
+
+* The `cors` directive now adds `Vary: Origin` as a modeled `Vary` header. It preserves existing
+  modeled and raw lines. If any `Vary` line is malformed, the directive adds `Vary: Origin` even
+  when `Origin` or `*` is already present ([PR2379](https://github.com/apache/pekko-http/pull/2379)).
