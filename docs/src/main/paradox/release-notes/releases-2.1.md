@@ -944,6 +944,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   request, `GoAwayUncertainStreamException` that it may have. See the
   @ref[HTTP/2 client documentation](../client-side/http2.md)
   ([PR2076](https://github.com/apache/pekko-http/pull/2076), [PR2566](https://github.com/apache/pekko-http/pull/2566)).
+* Jackson: the features of the default mapper can be set in the config of `pekko-http-jackson` and
+  `pekko-http-jackson3`, and `Jackson.mapperBuilder()` returns a builder with the setup of the module
+  ([PR2560](https://github.com/apache/pekko-http/pull/2560)).
 
 ### Bug Fixes
 

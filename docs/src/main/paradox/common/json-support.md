@@ -55,7 +55,90 @@ If you want to control the setup of the `ObjectMapper` yourself, you can build y
 using the Jackson APIs. There are methods in `org.apache.pekko.http.javadsl.marshallers.jackson.Jackson`
 that can take an `ObjectMapper` instance as input instead of having `pekko-http-jackson` build one for you.
 
-Refer to @github[this file](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) in the sources for the complete example.
+A mapper that you build from scratch has none of the setup that the Jackson modules of Pekko HTTP apply to their
+default mapper. That setup comes from the `pekko.http.marshallers.jackson` config (`pekko.http.marshallers.jackson3`
+for `pekko-http-jackson3`): the stream constraints, the buffer recycler pool and, since 2.1.0, Jackson features.
+There are two ways to change the setup without losing the rest of it.
+
+**Jackson features in the config.** Each of these sections takes the names of the constants of a Jackson feature
+enum, set to `on` or `off`. The section names are the same as in
+@extref[pekko-serialization-jackson](pekko-docs:serialization-jackson.html):
+
+| Section | Jackson enum | Module |
+|---|---|---|
+| `serialization-features` | `SerializationFeature` | both |
+| `deserialization-features` | `DeserializationFeature` | both |
+| `mapper-features` | `MapperFeature` | both |
+| `enum-features` | `EnumFeature` | both |
+| `datetime-features` | `DateTimeFeature` | `pekko-http-jackson3` |
+| `stream-read-features` | `StreamReadFeature` | both |
+| `stream-write-features` | `StreamWriteFeature` | both |
+| `json-read-features` | `JsonReadFeature` | both |
+| `json-write-features` | `JsonWriteFeature` | both |
+| `json-parser-features` | `JsonParser.Feature` | `pekko-http-jackson` |
+| `json-generator-features` | `JsonGenerator.Feature` | `pekko-http-jackson` |
+
+Features that are not listed keep the Jackson default, and an unknown name fails the creation of the mapper. The
+settings apply to the default mapper, that is to the methods that take no mapper, such as `Jackson.marshaller()` and
+`Jackson.unmarshaller(MyType.class)`. They are read with `ConfigFactory.load()`, so put them in your
+`application.conf`. A config that is only passed to the `ActorSystem` is not used.
+
+`pekko-http-jackson` writes the properties of an object in alphabetical order by default, as its reference config
+enables `MapperFeature.SORT_PROPERTIES_ALPHABETICALLY`. To write them without sorting them, switch the feature off in
+your `application.conf`:
+
+```
+pekko.http.marshallers.jackson {
+  mapper-features {
+    SORT_PROPERTIES_ALPHABETICALLY = off
+  }
+}
+```
+
+Without sorting, a record is written in the order of its components. For other classes the order is not guaranteed,
+as the JVM does not guarantee the order of the methods that Jackson finds, so use `@JsonPropertyOrder` where you need
+a fixed order.
+
+The settings of `pekko-http-jackson3` are under `pekko.http.marshallers.jackson3`. Sorting alphabetically is the
+default of Jackson 3, but it writes the properties that are constructor parameters first, in the order of the
+parameters. A record is therefore written in the order of its components, and switching
+`SORT_PROPERTIES_ALPHABETICALLY` off does not change that. To write records in alphabetical order, as
+`pekko-http-jackson` does by default, switch off `MapperFeature.SORT_CREATOR_PROPERTIES_FIRST`:
+
+```
+pekko.http.marshallers.jackson3 {
+  mapper-features {
+    SORT_CREATOR_PROPERTIES_FIRST = off
+  }
+}
+```
+
+The reference config of `pekko-http-jackson3` enables `DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES`, which you
+can switch off under `deserialization-features`.
+
+**A preconfigured mapper builder.** For a mapper that differs from the default one, or for settings that are not
+features, such as registering a Jackson module, use `Jackson.mapperBuilder()` (available in both modules since 2.1.0).
+It returns a new `JsonMapper.Builder` that already has the setup from the config, so what you change on it takes
+precedence. Pass the builder to the methods that create a marshaller or an unmarshaller:
+
+```java
+Marshaller<Pet, RequestEntity> marshaller =
+    Jackson.marshaller(
+        Jackson.mapperBuilder().disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY));
+```
+
+Each of these calls creates a mapper of its own, so changing the builder afterwards does not affect a marshaller or
+an unmarshaller that was created from it. To share one mapper between a marshaller and an unmarshaller, build it
+yourself and pass it to the methods that take an `ObjectMapper`:
+
+```java
+JsonMapper mapper =
+    Jackson.mapperBuilder().disable(MapperFeature.SORT_PROPERTIES_ALPHABETICALLY).build();
+Marshaller<Pet, RequestEntity> marshaller = Jackson.marshaller(mapper);
+Unmarshaller<HttpEntity, Pet> unmarshaller = Jackson.unmarshaller(mapper, Pet.class);
+```
+
+Refer to @github[this file](/http-tests/src/main/java/org/apache/pekko/http/javadsl/server/examples/petstore/PetStoreExample.java) in the sources for the complete Pet Store example.
 
 We also now support Jackson v3. 
 
