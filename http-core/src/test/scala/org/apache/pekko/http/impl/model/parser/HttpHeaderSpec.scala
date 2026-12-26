@@ -345,6 +345,39 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "cookie expiry asctime dates with a one-digit day" in {
+    val expected =
+      `Set-Cookie`(HttpCookie("a", "b", expires = Some(DateTime(1994, 11, 6, 8, 49, 37)), path = Some("/")))
+    val canonical = "a=b; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Path=/"
+    // HttpHeader.parse turns the space padding before the day into a single space
+    for (date <- Seq("Sun Nov  6 08:49:37 1994", "Sun Nov 6 08:49:37 1994", "Sun Nov 06 08:49:37 1994",
+        "Sun Nov  6 8:49:37 1994", "Sun Nov 6 8:49:37 1994 -0000", "Sun November 6 08:49:37 1994",
+        "Sun Nov9 6 08:49:37 1994"))
+      withClue(s"Expires=$date: ") {
+        HttpHeader.parse("Set-Cookie", s"a=b; Expires=$date; Path=/") match {
+          case HttpHeader.ParsingResult.Ok(header: `Set-Cookie`, errors) =>
+            errors shouldBe empty
+            header shouldEqual expected
+            header.value shouldEqual canonical
+          case other => fail(s"Expected a modeled Set-Cookie, got $other")
+        }
+      }
+    // the same values as a message parser passes them on, without that normalization
+    HeaderParser.parseFull("set-cookie", "a=b; Expires=Sun Nov  6 08:49:37 1994; Path=/") shouldEqual
+    HeaderParser.Success(expected)
+    HeaderParser.parseFull("set-cookie", "a=b; Expires=Sun Nov 6 08:49:37 1994; Path=/") shouldEqual
+    HeaderParser.Success(expected)
+    "Set-Cookie: a=b; Expires=Wed Nov 16 08:49:37 1994" =!=
+      `Set-Cookie`(HttpCookie("a", "b", expires = Some(DateTime(1994, 11, 16, 8, 49, 37))))
+        .renderedTo("a=b; Expires=Wed, 16 Nov 1994 08:49:37 GMT")
+    // a recognized date is still validated
+    for (date <- Seq("Mon Nov 6 08:49:37 1994", "Sun Nov 6 24:49:37 1994", "Thu Nov 0 08:49:37 1994"))
+      HttpHeader.parse("Set-Cookie", s"a=b; Expires=$date; Path=/") match {
+        case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+        case other                                             => fail(s"Expected an unmodeled invalid cookie date with errors, got $other")
+      }
+  }
+
   "cookie expiry month token prefixes work in the supported date shapes" in {
     val expected = DateTime(2024, 3, 12, 10, 20, 30)
     for (date <- Seq(

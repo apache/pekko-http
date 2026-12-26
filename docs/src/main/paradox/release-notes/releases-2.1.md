@@ -615,6 +615,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   with `400 Bad Request`; only the error text differs
   ([#2356](https://github.com/apache/pekko-http/issues/2356), [PR2507](https://github.com/apache/pekko-http/pull/2507)).
 
+* The `Expires` attribute of a `Set-Cookie` header now accepts an `asctime` date with a one-digit day, such as
+  `Sun Nov  6 08:49:37 1994`, also after `HttpHeader.parse` has turned the two spaces before the day into one. Before,
+  the cookie was modeled with `DateTime.MinValue` as its expiry and the attributes after `Expires` were dropped
+  ([#2370](https://github.com/apache/pekko-http/issues/2370), [PR2511](https://github.com/apache/pekko-http/pull/2511)).
+
 * A received `Age` field with a list-based value, such as `Age: 5, 10`, is now modeled as `Age` with its first member.
   The other members are discarded, as [RFC 9111 §5.1](https://www.rfc-editor.org/rfc/rfc9111.html#section-5.1)
   recommends for a cache. Before, such a field was kept as a `RawHeader`
