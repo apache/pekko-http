@@ -834,6 +834,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([PR1636](https://github.com/apache/pekko-http/pull/1636)).
 * HTTP/2 client: opt in to reading the trailers of a response that declares `Content-Length: 0` with
   `pekko.http.client.http2.expose-zero-length-response-trailers` ([PR1692](https://github.com/apache/pekko-http/pull/1692)).
+* HTTP/1.1 server: a binding can opt in to upgrades to a custom protocol for `OPTIONS` requests without a body, with
+  `Http().newServerAt(interface, port, protocols)` and `Http1ProtocolUpgrade`. See
+  @ref[the low-level server API](../server-side/low-level-api.md#custom-http1-upgrade). This API is
+  `@ApiMayChange` ([PR1705](https://github.com/apache/pekko-http/pull/1705)).
 * HTTP/2 client: opt in to sending server-wide `OPTIONS *` requests with
   `pekko.http.client.http2.send-asterisk-options` ([PR1732](https://github.com/apache/pekko-http/pull/1732)).
 * A typed `Content-Language` header model ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
