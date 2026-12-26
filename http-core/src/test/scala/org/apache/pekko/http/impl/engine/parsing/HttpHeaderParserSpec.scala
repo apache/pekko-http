@@ -250,8 +250,14 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     }
 
     "trim surrounding optional whitespace without collapsing spaces inside a raw field value" in new TestSetup() {
+      val plainLine = s"X-Label:  spring  menu  $newLine"
+      parseLine(plainLine + newLine) shouldEqual (plainLine.length -> RawHeader("X-Label", "spring  menu"))
+
       val fieldLine = s"X-Label: \t spring  menu \t $newLine"
       parseLine(fieldLine + newLine) shouldEqual (fieldLine.length -> RawHeader("X-Label", "spring  menu"))
+
+      val blankLine = s"X-Label:   $newLine"
+      parseLine(blankLine + newLine) shouldEqual (blankLine.length -> RawHeader("X-Label", ""))
     }
 
     "trim surrounding optional whitespace from modeled WebSocket handshake fields" in new TestSetup() {
@@ -281,6 +287,10 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
     "parse and cache a header with UTF8 chars in the value after an incomplete line" in new TestSetup() {
       a[NotEnoughDataException.type] should be thrownBy parseLineFromBytes(
         ByteString(s"3-UTF8-Bytes: The €").dropRight(1))
+
+      val headerLine = ByteString(s"3-UTF8-Bytes: The €  $newLine")
+      parseLineFromBytes(headerLine ++ ByteString(newLine)) shouldEqual
+      (headerLine.length -> RawHeader("3-UTF8-Bytes", "The €"))
 
       parseAndCache(s"4-UTF8-Bytes: Surrogate pairs: \uD801\uDC1B\uD801\uDC04\uD801\uDC1B!${newLine}x")() shouldEqual
       RawHeader("4-UTF8-Bytes", "Surrogate pairs: \uD801\uDC1B\uD801\uDC04\uD801\uDC1B!")
@@ -345,6 +355,14 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       // RFC 9110, section 5.5: DEL (0x7F) is a control character too, it is neither VCHAR nor obs-text
       for (line <- Seq(s"X-A: a\u007fb${newLine}x", s"X-A: \u007f${newLine}x", s"Accept: text/\u007fplain${newLine}x"))
         (the[ParsingException] thrownBy parseLine(line) should have).message(
+          "Illegal character '\\u007f' in header value")
+    }
+
+    "reject DEL at either end of a header value that has surrounding whitespace" in new TestSetup() {
+      // Trimming removes the whitespace around a value, it must not remove a DEL there. The lines with a tab are
+      // assembled in a StringBuilder, the others are read directly from the input.
+      for (value <- Seq("  \u007fa  ", "  a\u007f  ", "  \u007f  ", " \t\u007fa \t", " \ta\u007f\t "))
+        (the[ParsingException] thrownBy parseLine(s"X-A:$value${newLine}x") should have).message(
           "Illegal character '\\u007f' in header value")
     }
 
