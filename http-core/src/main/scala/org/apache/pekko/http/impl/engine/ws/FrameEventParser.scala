@@ -17,8 +17,9 @@ import java.lang.invoke.MethodHandles
 import java.nio.ByteOrder
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.annotation.InternalApi
-import pekko.stream.Attributes
+import pekko.stream.{ Attributes, FlowShape, Graph }
 import pekko.stream.impl.io.ByteStringParser
 import pekko.util.ByteString
 
@@ -53,6 +54,9 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
   import ByteStringParser._
 
   override def createLogic(attr: Attributes) = new ParsingLogic {
+    private val maxPayloadLength = FrameEventParserStage.maxPayloadLength(attr)
+    private var closeReceived = false
+
     startWith(ReadFrameHeader)
 
     trait Step extends ParseStep[FrameEvent] {
@@ -85,10 +89,17 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
           if (maskBit) Some(reader.readIntBE())
           else None
 
+        val opcode = Opcode.forCode(op.toByte)
+        // The limit is for data frames. The FrameHandler rejects a control frame of more than 125 bytes as a protocol
+        // error, and discards all that the peer sends after its Close.
+        if (opcode == Opcode.Close) closeReceived = true
+        else if (length > maxPayloadLength && !opcode.isControl && !closeReceived)
+          throw new FramePayloadLimitExceeded(length, maxPayloadLength)
+
         def isFlagSet(mask: Int): Boolean = (flags & mask) != 0
         val header =
           FrameHeader(
-            Opcode.forCode(op.toByte),
+            opcode,
             mask,
             length,
             fin = isFlagSet(FIN_MASK),
@@ -172,4 +183,16 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
   }
 
   override def toString: String = "FrameEventParser"
+}
+
+@InternalApi
+private[ws] object FrameEventParserStage {
+  private final case class MaxPayloadLength(value: Long) extends Attributes.Attribute
+
+  def withPayloadLimit(maxPayloadLength: Long): Graph[FlowShape[ByteString, FrameEvent], NotUsed] =
+    if (maxPayloadLength == Long.MaxValue) FrameEventParser
+    else FrameEventParser.addAttributes(Attributes(MaxPayloadLength(maxPayloadLength)))
+
+  def maxPayloadLength(attributes: Attributes): Long =
+    attributes.get[MaxPayloadLength].fold(Long.MaxValue)(_.value)
 }

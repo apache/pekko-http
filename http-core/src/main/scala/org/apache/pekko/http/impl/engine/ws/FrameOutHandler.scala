@@ -154,7 +154,7 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
         }
 
       // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
-      override protected def onProtocolException(): Unit = completeStage()
+      override protected def onProtocolException(closeCode: Int): Unit = completeStage()
     }
 
     /**
@@ -169,7 +169,7 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
       }
 
       // our close frame must be the last one that we send (RFC 6455, section 5.5.1)
-      override protected def onProtocolException(): Unit = completeStage()
+      override protected def onProtocolException(closeCode: Int): Unit = completeStage()
     }
 
     /** If upstream has already failed we just wait to be able to deliver our close frame and complete */
@@ -185,6 +185,9 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
       override def onUpstreamFinish(): Unit =
         absorbTermination()
+
+      // keep the close frame that is already waiting for demand
+      override protected def onProtocolException(closeCode: Int): Unit = absorbTermination()
     }
 
     def becomeSendOutCloseFrameAndComplete(frameStart: FrameStart): Unit = {
@@ -196,16 +199,17 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
     /** We handle [[ProtocolException]] in a special way (by terminating with a ProtocolError) */
     private trait ProcotolExceptionHandling extends InHandler {
-      protected def onProtocolException(): Unit = {
-        becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(Protocol.CloseCodes.ProtocolError))
+      protected def onProtocolException(closeCode: Int): Unit = {
+        becomeSendOutCloseFrameAndComplete(FrameEvent.closeFrame(closeCode))
         absorbTermination()
       }
 
       @tailrec override final def onUpstreamFailure(cause: Throwable): Unit =
         cause match {
-          case p: ProtocolException    => onProtocolException()
-          case x if x.getCause ne null => onUpstreamFailure(x.getCause)
-          case _                       =>
+          case _: FramePayloadLimitExceeded => onProtocolException(Protocol.CloseCodes.TooBig)
+          case _: ProtocolException         => onProtocolException(Protocol.CloseCodes.ProtocolError)
+          case x if x.getCause ne null      => onUpstreamFailure(x.getCause)
+          case _                            =>
             super.onUpstreamFailure(cause)
         }
     }
