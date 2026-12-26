@@ -89,6 +89,7 @@ cache reuse for static or public content. Responses completed by alternatives or
 
 ## Rejection
 The CORS directives can reject requests using the `CorsRejection` class. Requests can be either malformed or not allowed to access the resource.
+An `OPTIONS` request with an `Origin` header whose `Access-Control-Request-Method` or `Access-Control-Request-Headers` value cannot be parsed is malformed.
 
 A rejection handler is provided by the library to return meaningful HTTP responses. Read the @ref[Pekko documentation](../routing-dsl/rejections.md) to learn more about rejections, or if you need to write your own handler.
 

@@ -21,7 +21,7 @@ import org.apache.pekko
 import pekko.http.cors.javadsl
 import pekko.http.cors.scaladsl.model.HttpOriginMatcher
 import pekko.http.cors.scaladsl.settings.CorsSettings
-import pekko.http.scaladsl.model.{ HttpMethod, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{ HttpHeader, HttpMethod, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.model.HttpMethods._
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.server._
@@ -107,6 +107,11 @@ trait CorsDirectives {
       import request._
 
       (method, header[Origin].map(_.origins.toSeq), header[`Access-Control-Request-Method`].map(_.method)) match {
+        case (OPTIONS, Some(_), _) if request.headers.exists(CorsDirectives.isUnparseableRequestField) =>
+          // Case 0: pre-flight CORS request with a field that cannot be validated
+
+          reject(CorsRejection(CorsRejection.Malformed))
+
         case (OPTIONS, Some(origins), Some(requestMethod)) if origins.lengthCompare(1) <= 0 =>
           // Case 1: pre-flight CORS request
 
@@ -153,6 +158,12 @@ object CorsDirectives extends CorsDirectives {
     `Access-Control-Allow-Methods`,
     `Access-Control-Allow-Headers`,
     `Access-Control-Max-Age`).map(_.lowercaseName)
+
+  // A modeled header with a value that cannot be parsed reaches the route as a `RawHeader`.
+  private def isUnparseableRequestField(header: HttpHeader): Boolean =
+    header.isInstanceOf[RawHeader] &&
+    (header.is(`Access-Control-Request-Method`.lowercaseName) ||
+    header.is(`Access-Control-Request-Headers`.lowercaseName))
 
   def corsRejectionHandler: RejectionHandler =
     RejectionHandler

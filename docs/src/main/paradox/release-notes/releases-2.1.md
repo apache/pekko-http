@@ -806,6 +806,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   value could not be parsed. A raw value without codings is not counted
   ([PR2536](https://github.com/apache/pekko-http/pull/2536)).
 
+* The `cors` directive now rejects an `OPTIONS` request with an `Origin` header as malformed when its
+  `Access-Control-Request-Method` or `Access-Control-Request-Headers` value cannot be parsed. Before, such a
+  request reached the inner route, or was answered as a successful preflight
+  ([#2351](https://github.com/apache/pekko-http/issues/2351), [PR2547](https://github.com/apache/pekko-http/pull/2547)).
+
 ### Additions
 
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with
