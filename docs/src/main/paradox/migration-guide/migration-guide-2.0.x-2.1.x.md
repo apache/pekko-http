@@ -64,6 +64,16 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   `Strict-Transport-Security` header with a directive like `includeSubDomainsX`, are modeled and no longer a
   `RawHeader` ([PR2505](https://github.com/apache/pekko-http/pull/2505), [PR2483](https://github.com/apache/pekko-http/pull/2483),
   [PR2488](https://github.com/apache/pekko-http/pull/2488), [PR2506](https://github.com/apache/pekko-http/pull/2506)).
+* More received header values are modeled and no longer a `RawHeader`: a `Set-Cookie` header with a negative
+  `Max-Age`, a `Link` header with a link-value without parameters, an `X-Forwarded-For` header with `unknown` in
+  another case such as `Unknown`, and a `Host` header with an empty port such as `example.com:`
+  ([PR2487](https://github.com/apache/pekko-http/pull/2487), [PR2548](https://github.com/apache/pekko-http/pull/2548),
+  [PR2551](https://github.com/apache/pekko-http/pull/2551), [PR2503](https://github.com/apache/pekko-http/pull/2503)).
+* A status code can only be created with a value from 100 to 999. `StatusCodes.custom` throws an
+  `IllegalArgumentException` for other values ([PR2544](https://github.com/apache/pekko-http/pull/2544)).
+* `Uri.parseAbsolute` and `Uri.parseAndResolve` remove the default port of the scheme, as `Uri.apply` does, so
+  `authority.port` is `0` for `http://example.com:80/`; use `effectivePort` to get `80`. They also reject a port
+  above 65535 with an `IllegalUriException` ([PR2502](https://github.com/apache/pekko-http/pull/2502)).
 
 ## Behavior changes
 
@@ -145,6 +155,21 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   authority was empty ([PR2499](https://github.com/apache/pekko-http/pull/2499)).
 * `decodeRequest` and `decodeRequestWith` pass a decoded HTTP/1.0 request on as an HTTP/1.1 request. Before, such a
   request was answered with `500 Internal Server Error` ([PR2465](https://github.com/apache/pekko-http/pull/2465)).
+* An HTTP/1.1 message with a `Transfer-Encoding` header that the application set, such as `Transfer-Encoding: gzip`,
+  is sent chunked and without `Content-Length`, also when its entity has a known length
+  ([PR2480](https://github.com/apache/pekko-http/pull/2480)).
+* The server only performs the legacy `h2c` Upgrade if the `Connection` header fields list both `Upgrade` and
+  `HTTP2-Settings` and every setting in `HTTP2-Settings` has a valid value. Other requests are handled as regular
+  HTTP/1.1 requests ([PR2496](https://github.com/apache/pekko-http/pull/2496), [PR2558](https://github.com/apache/pekko-http/pull/2558)).
+* An informational (1xx) response that a handler returns for an HTTP/2 request is answered with
+  `500 Internal Server Error` ([PR2556](https://github.com/apache/pekko-http/pull/2556)).
+* `conditional` ignores `If-Modified-Since` and `If-Unmodified-Since`, and `withRangeSupport` ignores `Range`, when
+  the field is sent as more than one field line. Before, the first field line was used
+  ([PR2484](https://github.com/apache/pekko-http/pull/2484), [PR2533](https://github.com/apache/pekko-http/pull/2533)).
+* `decodeRequest` and `decodeRequestWith` also count the codings of a raw `Content-Encoding` header when they reject
+  a request with more than one content coding ([PR2536](https://github.com/apache/pekko-http/pull/2536)).
+* Periodic WebSocket keep-alive data of more than 125 bytes fails the WebSocket stream when the keep-alive frame is
+  due. Before, the over-long frame was sent ([PR2546](https://github.com/apache/pekko-http/pull/2546)).
 
 ### Java route testkit
 
@@ -188,6 +213,12 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   and frames of an unknown type in the middle of a field block. These are connection errors
   ([PR2472](https://github.com/apache/pekko-http/pull/2472), [PR2473](https://github.com/apache/pekko-http/pull/2473),
   [PR2497](https://github.com/apache/pekko-http/pull/2497)).
+* HTTP/1 header lines with an empty field name, such as `: value`, and HTTP/1 requests with the request target `*`
+  and a method other than `OPTIONS`. Requests get a `400`. For the empty name, set
+  `pekko.http.parsing.illegal-response-header-name-processing-mode` to `warn` or `ignore` to accept the line
+  ([PR2477](https://github.com/apache/pekko-http/pull/2477), [PR2479](https://github.com/apache/pekko-http/pull/2479)).
+* Requests with a port above 65535 in an absolute-form request target or in an HTTP/2 `:authority`, which get a
+  `400` ([PR2502](https://github.com/apache/pekko-http/pull/2502)).
 
 ### Client
 
@@ -216,6 +247,11 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   stream identifiers of the connection run out. A managed client goes on with a new connection; a direct connection
   ends after the responses to the requests it has sent. Before, the `GOAWAY` was ignored
   ([PR1445](https://github.com/apache/pekko-http/pull/1445), [PR1667](https://github.com/apache/pekko-http/pull/1667)).
+* The HTTP/2 client fails the entity of a response whose trailer section has a pseudo-header field, a `Keep-Alive`,
+  `Proxy-Connection`, `Upgrade` or `TE` field or a field with an invalid name or value, and resets the stream
+  ([PR2495](https://github.com/apache/pekko-http/pull/2495)).
+* The WebSocket client rejects an upgrade response that selects more than one subprotocol with an
+  `InvalidUpgradeResponse`. Before, the first one was taken ([PR2490](https://github.com/apache/pekko-http/pull/2490)).
 
 ## Configuration changes
 
