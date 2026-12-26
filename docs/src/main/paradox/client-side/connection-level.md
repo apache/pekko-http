@@ -69,6 +69,10 @@ The connection will also be closed if the response entity is cancelled (e.g. by 
 or consumed only partially (e.g. by using `take` combinator). In order to prevent this behaviour the entity should be
 explicitly drained by attaching it to `Sink.ignore()`.
 
+A `101 Switching Protocols` response fails the request and the connection, because the server does not send HTTP
+after it. Use the @ref[client-side WebSocket support](websocket-support.md) to open a WebSocket. The client does not
+support upgrades to other protocols.
+
 ## Timeouts
 
 Currently Apache Pekko HTTP doesn't implement client-side request timeout checking itself as this functionality can be regarded

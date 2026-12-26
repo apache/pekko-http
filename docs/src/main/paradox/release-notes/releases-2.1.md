@@ -210,6 +210,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)
   ([#2337](https://github.com/apache/pekko-http/issues/2337), [PR2543](https://github.com/apache/pekko-http/pull/2543)).
 
+* The HTTP/1.1 client now fails a request that is answered with `101 Switching Protocols` at once, with an error that
+  says so. Before, the client skipped the 101 response and waited for another one, so the request failed only when the
+  connection was closed or timed out, or with an error about the first bytes of the new protocol. The client-side
+  WebSocket API is not affected
+  ([#2382](https://github.com/apache/pekko-http/issues/2382), [PR2553](https://github.com/apache/pekko-http/pull/2553)).
+
 * The HTTP/1.1 client now accepts a response whose status code is an unregistered value from 600 to 999. The
   response keeps its code and is delivered as a failure that can carry content, as
   [RFC 9110 §15](https://www.rfc-editor.org/rfc/rfc9110.html#section-15) recommends for an invalid status code.

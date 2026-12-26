@@ -702,6 +702,34 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
     } finally binding.unbind().awaitResult(3.seconds.dilated)
   }
 
+  "fail a request that is answered with a 101 and not reuse its connection, even if the server keeps it open" in {
+    val connectionCounter = new AtomicInteger
+    // switches protocols when asked to, then waits for the client and never closes the connection itself
+    val binding = Tcp(system).bind("localhost", 0).to(Sink.foreach { connection =>
+      val nr = connectionCounter.incrementAndGet()
+      connection.handleWith(
+        Framing.delimiter(ByteString("\r\n\r\n"), 8192).map { head =>
+          if (head.utf8String.contains("Upgrade: example/1"))
+            ByteString("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: example/1\r\n\r\n")
+          else ByteString(s"HTTP/1.1 200 OK\r\nConn-Nr: $nr\r\nContent-Length: 0\r\n\r\n")
+        })
+    }).run().awaitResult(3.seconds.dilated)
+
+    try {
+      val uri = s"http://${binding.localAddress.getHostString}:${binding.localAddress.getPort}/"
+      // with a single slot, the second request has to wait until the first one is done with the connection
+      val settings = ConnectionPoolSettings(system).withMaxConnections(1)
+      // the pool doesn't retry a POST
+      val upgrade = Http().singleRequest(
+        HttpRequest(HttpMethods.POST, uri, List(Connection("upgrade"), RawHeader("Upgrade", "example/1"))),
+        settings = settings)
+      val next = Http().singleRequest(HttpRequest(HttpMethods.POST, uri), settings = settings)
+
+      upgrade.failed.awaitResult(3.seconds.dilated) shouldBe an[IllegalResponseException]
+      next.awaitResult(3.seconds.dilated).headers.find(_.is("conn-nr")).get.value shouldEqual "2"
+    } finally binding.unbind().awaitResult(3.seconds.dilated)
+  }
+
   "be able to handle 500 requests with connection termination" in new TestSetup(autoAccept = true) {
     def closeHeader(): List[Connection] =
       if (util.Random.nextInt(8) == 0) Connection("close") :: Nil

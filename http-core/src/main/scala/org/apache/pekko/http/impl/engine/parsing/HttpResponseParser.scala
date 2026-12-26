@@ -212,6 +212,10 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
     // before applying any custom entity policy. Keep the response context for the final response.
     if (code >= 100 && code < 200) {
       if (handleInformationalResponses) {
+        // RFC 9110 section 15.2.2: no final response follows a 101, the next bytes belong to another protocol.
+        if (statusCode == StatusCodes.SwitchingProtocols)
+          return failMessageStart(
+            "Received a 101 Switching Protocols response, which is only supported with the client-side WebSocket API")
         if (statusCode == StatusCodes.Continue)
           contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
         return startNextMessage(input, bodyStart)
