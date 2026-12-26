@@ -37,9 +37,13 @@ class PeerClosedStreamException(val streamId: Int, val errorCode: String, val nu
 }
 
 /**
- * Exception reported for a request that the peer excluded with a graceful `GOAWAY`: its stream ID is above the
+ * Exception reported for a request that the peer excluded with a `GOAWAY`: its stream ID is above the
  * peer's last-stream-ID processing boundary, or the client had not opened the stream yet. Per RFC 9113 section 6.8
- * the peer guarantees it did not process such a stream, so the request is safe to retry elsewhere.
+ * the peer guarantees it did not process such a stream, so after a graceful `GOAWAY` the request is safe to retry
+ * elsewhere.
+ *
+ * After a `GOAWAY` with an error code, retry only a request that is safe to repeat: a server that fails unexpectedly
+ * can report an ID that is too low. This exception does not carry the error code.
  *
  * @since 2.1.0
  */
@@ -50,12 +54,15 @@ class GoAwayExcludedStreamException(val streamId: Int)
     with NoStackTrace
 
 /**
- * Exception reported for a request that a graceful `GOAWAY` did not exclude, when the peer then closed the connection
+ * Exception reported for a request that a `GOAWAY` did not exclude, when the peer then closed the connection
  * before the response could be delivered. Unlike with [[GoAwayExcludedStreamException]], the stream ID is within the
  * peer's last-stream-ID processing boundary. The peer may have processed the request, so it is not known to be safe
  * to retry.
  *
- * It is specific to a graceful `GOAWAY`. A peer that closes the connection without one fails the connection as a whole.
+ * A `GOAWAY` with an error code and the last stream ID 0 excludes nothing: a server that fails unexpectedly can report
+ * 0 although it has processed requests.
+ *
+ * It is specific to a `GOAWAY`. A peer that closes the connection without one fails the connection as a whole.
  *
  * @since 2.1.0
  */

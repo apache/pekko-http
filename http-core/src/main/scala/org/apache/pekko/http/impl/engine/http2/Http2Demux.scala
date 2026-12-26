@@ -381,10 +381,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       private val terminationPromise = Promise[Http.HttpTerminated]()
       private var terminating: Boolean = false
-      // Set by a graceful GOAWAY and by the last local stream ID. Closes admission, not the transport.
+      // Set by a GOAWAY of the server and by the last local stream ID. Closes admission, not the transport.
       private var clientRetiring = false
       // Not derived from `peerLastStreamId`: a first GOAWAY usually names the maximum stream ID.
-      private var gracefulGoAwayReceived = false
+      private var goAwayReceived = false
       private val lastClientStreamId = if (isServer) 0 else ClientStreamIds.last(inheritedAttributes)
       private var peerLastStreamId = Int.MaxValue
       private var retirementDrainCheckPending = false
@@ -618,7 +618,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 if (!multiplexer.updateConnectionLevelWindow(increment))
                   pushGOAWAY(ErrorCode.FLOW_CONTROL_ERROR,
                     "WINDOW_UPDATE would exceed maximum connection-level flow-control window size")
-              case p: PriorityFrame    => multiplexer.updatePriority(p)
+              case p: PriorityFrame => multiplexer.updatePriority(p)
+
+              // A late response to a request that the server excluded with a GOAWAY. Do not let it fail the connection,
+              // which still serves the accepted requests. The state machine ignores the other frames of such a stream.
+              case h: ParsedHeadersFrame if h.streamId > peerLastStreamId && h.streamId <= lastStreamId() =>
+
               case s: StreamFrameEvent =>
                 if (!terminating)
                   handleStreamEvent(s)
@@ -662,12 +667,18 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 // Streams that are already open may finish (RFC 9113, section 6.8), so there is no deadline.
                 if (!terminating) triggerTermination(Duration.Inf)
 
-              // Keep error GOAWAY handling unchanged; this path only retires graceful connections.
-              case GoAwayFrame(lastStreamId, ErrorCode.NO_ERROR, _) if !isServer =>
-                gracefulGoAwayReceived = true
+              // The error code makes no difference here (RFC 9113, section 6.8). It needs no deadline either: after an
+              // error the server has to close the connection (section 5.4.1), which ends the streams that are still open.
+              // A complete response stays readable, whatever its stream ID: a server that fails can report 0 although it
+              // has sent one, see `Http2Blueprint.errorHandling`.
+              case GoAwayFrame(lastStreamId, errorCode, _) if !isServer =>
+                debug(s"Got $frame")
+                goAwayReceived = true
                 retireClient()
                 peerLastStreamId = multiplexer.retireClientRequests(math.min(peerLastStreamId, lastStreamId))
-                val rejected = rejectClientRequestsAfter(peerLastStreamId)
+                // For the same reason an error with stream ID 0 does not tell that the server has processed nothing.
+                val excluded = lastStreamId > 0 || errorCode == ErrorCode.NO_ERROR
+                val rejected = retainCompletedClientEntities(peerLastStreamId, excluded)
                 unansweredAtRetirement ||= rejected
 
               case PingFrame(true, data) =>
@@ -791,7 +802,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           excluded: Boolean): Boolean =
         failureOutput match {
           // A connection that ran out of stream IDs also retires, but then nothing tells what the peer has processed.
-          case Some(output) if gracefulGoAwayReceived && !isClosed(substreamOut) =>
+          case Some(output) if goAwayReceived && !isClosed(substreamOut) =>
             // Each caller owns its Throwable, including its mutable cause and suppressed exceptions.
             val cause: Throwable =
               if (excluded) new GoAwayExcludedStreamException(streamId)

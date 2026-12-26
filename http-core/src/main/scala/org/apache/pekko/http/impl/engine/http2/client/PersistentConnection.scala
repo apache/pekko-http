@@ -151,7 +151,7 @@ private[http2] object PersistentConnection {
             else connectedState.foreach(_.onAdmissionRetired())
 
           /**
-           * The server sent a graceful GOAWAY before the connection was ready for requests. One orderly
+           * The server sent a GOAWAY before the connection was ready for requests. One orderly
            * rolling-restart hop reconnects at once without burning an attempt or backing off; consecutive
            * setup retirements before any request is dispatched count as failed attempts with normal backoff.
            */

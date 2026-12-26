@@ -37,7 +37,7 @@ import pekko.http.impl.engine.http2.FrameEvent.{
   SettingsFrame,
   WindowUpdateFrame
 }
-import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
+import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import pekko.http.impl.engine.http2.client.PersistentConnection
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.util.PekkoSpecWithMaterializer
@@ -1672,6 +1672,227 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  "An HTTP/2 client receiving GOAWAY with an error code" should {
+    "open no stream for a later request, reject an excluded one and deliver an accepted response" in
+    assertAllStagesStopped {
+      val client = new Setup
+      val accepted = client.sendRequest("/accepted")
+      val excludedUpload = TestPublisher.probe[ByteString]()
+      client.sendRequest(uploadRequest("/excluded", excludedUpload), endStream = false)
+      val excluded = excludedUpload.expectSubscription()
+
+      // The peer keeps the transport open, so nothing here is the effect of a closed connection.
+      client.peer.sendNext(GoAwayFrame(accepted, ErrorCode.ENHANCE_YOUR_CALM))
+      excluded.expectCancellation()
+      val lateUpload = TestPublisher.probe[ByteString]()
+      client.requests.sendNext(uploadRequest("/late", lateUpload))
+      lateUpload.expectSubscription().expectCancellation()
+
+      client.sendCompletedBody(accepted)
+      val response = client.responses.expectNext()
+      response.status shouldBe StatusCodes.OK
+      // The next frame is the GOAWAY of the client, so there were no HEADERS for the later request.
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectBodyAndTrailer(response)
+      client.requests.expectCancellation()
+    }
+
+    "close a connection that has no open streams" in assertAllStagesStopped {
+      val client = new Setup
+      client.peer.sendNext(GoAwayFrame(0, ErrorCode.byId(0xBEEF)))
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.responses.expectComplete()
+      client.requests.expectCancellation()
+    }
+
+    "lower the bound of an earlier graceful GOAWAY" in assertAllStagesStopped {
+      val client = new Setup
+      val accepted = client.sendRequest("/accepted")
+      val excludedUpload = TestPublisher.probe[ByteString]()
+      client.sendRequest(uploadRequest("/excluded", excludedUpload), endStream = false)
+      val excluded = excludedUpload.expectSubscription()
+
+      client.peer.sendNext(retire(Int.MaxValue))
+      client.peer.sendNext(GoAwayFrame(accepted, ErrorCode.INTERNAL_ERROR))
+      excluded.expectCancellation()
+      client.peer.sendNext(headers(accepted, endStream = true, ":status" -> "204"))
+      client.responses.expectNext().status shouldBe StatusCodes.NoContent
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      client.requests.expectCancellation()
+    }
+
+    for (code <- Seq(ErrorCode.NO_ERROR, ErrorCode.PROTOCOL_ERROR))
+      s"ignore a late response to an excluded request after $code" in assertAllStagesStopped {
+        val client = new Setup
+        val accepted = client.sendRequest("/accepted")
+        val excluded = client.sendRequest("/excluded")
+        client.peer.sendNext(GoAwayFrame(accepted, code))
+
+        client.sendCompletedBody(excluded)
+        client.peer.sendNext(FrameEvent.RstStreamFrame(excluded, ErrorCode.NO_ERROR))
+        client.sendCompletedBody(accepted)
+
+        val response = client.responses.expectNext()
+        response.status shouldBe StatusCodes.OK
+        expectReciprocalGoAwayBeforeClose(client.wire)
+        client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+        expectBodyAndTrailer(response)
+        client.requests.expectCancellation()
+      }
+
+    for (code <- Seq(ErrorCode.NO_ERROR, ErrorCode.INTERNAL_ERROR))
+      s"give back the connection window that an excluded response took after $code" in assertAllStagesStopped {
+        val client = new Setup
+        val accepted = client.sendRequest("/accepted")
+        val excluded = client.sendRequest("/excluded")
+        client.peer.sendNext(headers(excluded, endStream = false, ":status" -> "200"))
+        client.responses.expectNext()
+        // the unread and unfinished body takes the whole connection window
+        val body = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize))
+        client.peer.sendNext(DataFrame(excluded, endStream = false, body))
+        client.wire.expectNoMessage(100.millis)
+
+        client.peer.sendNext(GoAwayFrame(accepted, code))
+        client.wire.expectNext() shouldBe WindowUpdateFrame(0, body.size)
+
+        client.sendCompletedBody(accepted)
+        expectBodyAndTrailer(client.responses.expectNext())
+        expectReciprocalGoAwayBeforeClose(client.wire)
+        client.responses.expectComplete()
+        client.requests.expectCancellation()
+      }
+
+    "keep a complete response readable when the failing peer reports no processed stream" in assertAllStagesStopped {
+      val client = new Setup
+      val response = client.receiveCompletedResponse()
+      client.sendRequest("/unanswered")
+      // `Http2Blueprint.errorHandling` sends this frame when a server connection fails unexpectedly.
+      client.peer.sendNext(GoAwayFrame(0, ErrorCode.INTERNAL_ERROR))
+      client.responses.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectReciprocalGoAwayBeforeClose(client.wire)
+      expectBodyAndTrailer(response)
+      client.requests.expectCancellation()
+    }
+
+    for (code <- Seq(ErrorCode.NO_ERROR, ErrorCode.INTERNAL_ERROR))
+      s"stop the upload of an excluded request that has a complete response after $code" in assertAllStagesStopped {
+        val client = new Setup
+        val data = TestPublisher.probe[ByteString]()
+        val streamId = client.sendRequest(uploadRequest("/excluded", data), endStream = false)
+        val upload = data.expectSubscription()
+        client.sendCompletedBody(streamId)
+        val response = client.responses.expectNext()
+
+        client.peer.sendNext(GoAwayFrame(0, code))
+        upload.expectCancellation()
+        client.responses.expectComplete()
+        expectReciprocalGoAwayBeforeClose(client.wire)
+        expectBodyAndTrailer(response)
+        client.requests.expectCancellation()
+      }
+
+    for (reportsNothing <- Seq(true, false)) {
+      val (bound, result) = if (reportsNothing) ("0", "uncertain") else ("of another request", "excluded")
+      s"report an unanswered request as $result when the Last-Stream-ID is $bound" in assertAllStagesStopped {
+        val connections = TestProbe()
+        val (requests, results) = TestSource[(HttpRequest, String)]()
+          .via(publicHttp2Connection(connections).http2WithPriorKnowledgeAndResult[String]())
+          .toMat(TestSink[(Try[HttpResponse], String)]())(Keep.both)
+          .run()
+        results.request(2)
+        requests.sendNext(HttpRequest(uri = "http://example.invalid/answered") -> "answered")
+        val transport = connections.expectMsgType[Transport]
+        val answered = transport.startForRequest("/answered")
+        requests.sendNext(HttpRequest(uri = "http://example.invalid/unanswered") -> "unanswered")
+        val unanswered = transport.expectRequest("/unanswered")
+        transport.peer.sendNext(headers(answered, endStream = true, ":status" -> "200"))
+        results.expectNext()._2 shouldBe "answered"
+
+        // The server has processed a request, also when it reports 0, see `Http2Blueprint.errorHandling`.
+        transport.peer.sendNext(GoAwayFrame(if (reportsNothing) 0 else answered, ErrorCode.INTERNAL_ERROR))
+        val (outcome, context) = results.expectNext()
+        context shouldBe "unanswered"
+        outcome.failed.get match {
+          case ex: GoAwayUncertainStreamException =>
+            reportsNothing shouldBe true
+            ex.streamId shouldBe unanswered
+          case ex: GoAwayExcludedStreamException =>
+            reportsNothing shouldBe false
+            ex.streamId shouldBe unanswered
+          case other => fail(s"expected a typed retirement cause, got $other")
+        }
+        results.expectComplete()
+        expectReciprocalGoAwayBeforeClose(transport.wire)
+        requests.expectCancellation()
+      }
+    }
+
+    "send the next request of a managed client on a new connection while the peer keeps the old one open" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+
+      responses.request(3)
+      requests.sendNext(request("/accepted"))
+      val first = connections.expectMsgType[Transport]
+      val accepted = first.startForRequest("/accepted")
+      requests.sendNext(request("/excluded"))
+      first.expectRequest("/excluded") should be > accepted
+      first.peer.sendNext(GoAwayFrame(accepted, ErrorCode.ENHANCE_YOUR_CALM))
+      first.peer.sendNext(headers(accepted, endStream = true, ":status" -> "202"))
+      responses.expectNext().status shouldBe StatusCodes.Accepted
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      expectReciprocalGoAwayBeforeClose(first.wire)
+
+      requests.sendNext(request("/fresh"))
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      second.wire.expectComplete()
+    }
+
+    "hold back the next request of a managed client until the peer closes the connection" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+
+      responses.request(3)
+      requests.sendNext(request("/streaming"))
+      val first = connections.expectMsgType[Transport]
+      val streaming = first.startForRequest("/streaming")
+      requests.sendNext(request("/unanswered"))
+      val unanswered = first.expectRequest("/unanswered")
+      first.peer.sendNext(headers(streaming, endStream = false, ":status" -> "200"))
+      val body = responses.expectNext().entity.dataBytes.runWith(TestSink[ByteString]())
+      body.request(2)
+
+      first.peer.sendNext(GoAwayFrame(unanswered, ErrorCode.INTERNAL_ERROR))
+      // The body shows that the client has seen the GOAWAY before it gets the next request.
+      first.peer.sendNext(DataFrame(streaming, endStream = false, ByteString("part")))
+      body.expectNext(ByteString("part"))
+      first.wire.expectNext() shouldBe a[WindowUpdateFrame]
+      requests.sendNext(request("/fresh"))
+      first.wire.expectNoMessage(100.millis)
+
+      first.peer.sendComplete()
+      body.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      first.wire.expectComplete()
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      requests.sendComplete()
+      responses.expectComplete()
+      second.wire.expectComplete()
+    }
+  }
+
   "A managed HTTP/2 client that lost its connection" should {
     "deliver every generated 502 when a new request arrives before all of them are taken" in {
       val connections = TestProbe()
@@ -1744,6 +1965,10 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
   }
 
   private def request(path: String): HttpRequest = HttpRequest(uri = s"https://example.invalid$path")
+
+  private def uploadRequest(path: String, data: TestPublisher.Probe[ByteString]): HttpRequest =
+    request(path).withMethod(HttpMethods.POST)
+      .withEntity(HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(data)))
 
   private def decodedPeer(settings: ClientConnectionSettings): Flow[ByteString, ByteString, Transport] = {
     val parser = HttpHeaderParser(settings.parserSettings, system.log)

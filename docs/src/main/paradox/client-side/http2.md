@@ -127,7 +127,8 @@ or the peer raises its stream limit. Response headers alone do not necessarily c
 
 ## Peer-initiated connection retirement
 
-After receiving a graceful `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection.
+After receiving a `GOAWAY` from the server, the HTTP/2 client stops opening streams on that connection,
+whatever the error code of the frame is.
 The `Last-Stream-ID` is an upper bound on the IDs of client-initiated streams the server might have processed
 or might still process, not an acknowledgement of any individual stream. A later `GOAWAY` can lower this bound.
 See [RFC 9113, section 6.8](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.8).
@@ -140,6 +141,9 @@ still in progress. Whatever is not finished when it expires fails. Completing th
 `completion-timeout` right away, as it does without a `GOAWAY`. So does reaching the
 `persistent-connection-max-age` of a managed connection, if one is configured.
 
+After a `GOAWAY` with an error code, the server has to close the connection. Responses that are still arriving then
+fail, see [Consuming responses after the peer closes](#consuming-responses-after-the-peer-closes).
+
 The managed client sends new requests on a replacement connection after it has received these responses, even while an
 upload on a stream within that bound finishes on the old connection. Until then new requests are backpressured, so a
 long response also delays the requests that follow it. The managed client does not replay requests already dispatched
@@ -150,7 +154,7 @@ On a stream at or below the peer's `Last-Stream-ID`, a complete response does no
 The server can follow the response with `RST_STREAM(NO_ERROR)` to stop the upload without invalidating
 the completed response (see [RFC 9113, section 8.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1)).
 
-On a direct connection, a graceful `GOAWAY` stops new request admission. While admitted responses drain,
+On a direct connection, a `GOAWAY` stops new request admission. While admitted responses drain,
 the client can keep the request input open so that stopping admission alone does not cut off a coupled
 response consumer. A request already pulled from that input but not admitted to an HTTP/2 stream can
 be discarded without a response or a request-specific error. The response stream can therefore complete
@@ -177,14 +181,15 @@ association. The status alone does not tell you whether the server processed the
 If the stream ID is above the `Last-Stream-ID` in the server's `GOAWAY`, the server did not process the
 request and [RFC 9113, section 8.7](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.7) permits
 a retry. At or below that bound, the server might have processed the request. The managed client does
-not replay dispatched requests in either case.
+not replay dispatched requests in either case. After a `GOAWAY` with an error code, repeat only requests that are safe
+to repeat: a server that fails unexpectedly can report an ID that is too low, and a Pekko HTTP server then reports 0.
 
 ## Local stream identifier exhaustion
 
 A connection cannot reuse stream IDs, so it can open at most 2^30 client streams
 (see [RFC 9113, section 5.1.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.1.1)). After opening the last one,
 the client retires the connection in the same way as after a
-[graceful `GOAWAY`](#peer-initiated-connection-retirement): responses to the requests on it can take as long as they
+[`GOAWAY`](#peer-initiated-connection-retirement): responses to the requests on it can take as long as they
 need, `completion-timeout` then bounds what is left, and a managed client sends the next requests on a replacement
 connection.
 
@@ -319,13 +324,15 @@ of these outcomes or a final response has one result, delivered on demand. Cance
 
 An actual HTTP response, including a non-success status such as `429` or `502`, is still a response result.
 
-A graceful `GOAWAY` from the server does not turn into a synthetic response either. A request that is left without
+A `GOAWAY` from the server does not turn into a synthetic response either. A request that is left without
 a response fails with its original context:
 
  * `GoAwayExcludedStreamException`: the server has not processed the request. Its stream is above the
-   `Last-Stream-ID`, or the connection had already pulled the request but had not opened a stream for it.
+   `Last-Stream-ID`, or the connection had already pulled the request but had not opened a stream for it. After a
+   `GOAWAY` with an error code the reported ID can be too low, so repeat only requests that are safe to repeat.
  * `GoAwayUncertainStreamException`: the stream is within the `Last-Stream-ID`, but the server closed the connection
-   before the response could be delivered. The server may have processed the request.
+   before the response could be delivered. The server may have processed the request. The same holds for a request
+   without a response after a `GOAWAY` with an error code and the `Last-Stream-ID` 0.
 
 Results for accepted streams are still delivered, as described in
 [Peer-initiated connection retirement](#peer-initiated-connection-retirement). Requests that the connection has not

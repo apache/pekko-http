@@ -522,20 +522,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
   }
 
-  /** Remove only requests beyond the accepted boundary. Never replay their application sources. */
-  def rejectClientRequestsAfter(lastStreamId: Int): Boolean = {
-    var unanswered = false
-    streamStates.keysIterator.filter(_ > lastStreamId).toVector.foreach { id =>
-      updateState(id.toInt,
-        state => {
-          if (unreportedClientRequest(id.toInt, state, excluded = true)) unanswered = true
-          state.shutdown()
-          Closed
-        }, "rejectClientRequest")
-    }
-    unanswered
-  }
-
   /** Whether every accepted response is finished on the wire, independently of application entity consumption. */
   def clientResponsesFinished: Boolean = streamStates.valuesIterator.forall {
     case receiving: ReceivingDataWithBuffer => receiving.hasCompletedResponseToDrain
@@ -545,21 +531,27 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   def clientUploadsFinished: Boolean = !streamStates.valuesIterator.exists(_.isInstanceOf[Sending])
 
-  /** Retain only complete incoming client entities and report whether a request was left without a response. */
-  def retainCompletedClientEntities(): Boolean = {
+  /**
+   * Of the streams above `afterStreamId`, retain only complete incoming client entities and report whether a request
+   * was left without a response. Never replay the application sources of the others.
+   */
+  def retainCompletedClientEntities(afterStreamId: Int = 0, excluded: Boolean = false): Boolean = {
     var unanswered = false
-    streamStates.keys.toVector.foreach { id =>
+    val bufferedBefore = totalBufferedData
+    streamStates.keysIterator.filter(_ > afterStreamId).toVector.foreach { id =>
       updateState(id.toInt,
         {
           case draining: DrainingCompletedClientResponse                                   => draining
           case receiving: ReceivingDataWithBuffer if receiving.hasCompletedResponseToDrain =>
             receiving.finishSendingForClientReadClosed()
           case state =>
-            if (unreportedClientRequest(id.toInt, state, excluded = false)) unanswered = true
+            if (unreportedClientRequest(id.toInt, state, excluded)) unanswered = true
             state.shutdown()
             Closed
         }, "retainCompletedClientEntities")
     }
+    // The accepted responses still need the connection window that the dropped data took.
+    if (totalBufferedData < bufferedBefore && !isClientReadClosed) reconcileConnectionReceiveCredit()
     unanswered
   }
 

@@ -245,10 +245,11 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   ([PR2440](https://github.com/apache/pekko-http/pull/2440)).
 * A client `max-content-length`, if one is configured, now also applies to HTTP/2 responses that declare a
   `content-length` ([PR2301](https://github.com/apache/pekko-http/pull/2301)).
-* The HTTP/2 client stops sending requests on a connection after a graceful `GOAWAY` from the server, or when the
+* The HTTP/2 client stops sending requests on a connection after a `GOAWAY` from the server, or when the
   stream identifiers of the connection run out. A managed client goes on with a new connection; a direct connection
   ends after the responses to the requests it has sent. Before, the `GOAWAY` was ignored
-  ([PR1445](https://github.com/apache/pekko-http/pull/1445), [PR1667](https://github.com/apache/pekko-http/pull/1667)).
+  ([PR1445](https://github.com/apache/pekko-http/pull/1445), [PR1667](https://github.com/apache/pekko-http/pull/1667),
+  [PR2566](https://github.com/apache/pekko-http/pull/2566)).
 * The HTTP/2 client fails the entity of a response whose trailer section has a pseudo-header field, a `Keep-Alive`,
   `Proxy-Connection`, `Upgrade` or `TE` field or a field with an invalid name or value, and resets the stream
   ([PR2495](https://github.com/apache/pekko-http/pull/2495)).

@@ -882,11 +882,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
-* HTTP/2 client: after a graceful `GOAWAY`, the flows with per-request results above fail each request that is left
+* HTTP/2 client: after a `GOAWAY`, the flows with per-request results above fail each request that is left
   without a response on its own. `GoAwayExcludedStreamException` means that the server has not processed the
   request, `GoAwayUncertainStreamException` that it may have. See the
   @ref[HTTP/2 client documentation](../client-side/http2.md)
-  ([PR2076](https://github.com/apache/pekko-http/pull/2076)).
+  ([PR2076](https://github.com/apache/pekko-http/pull/2076), [PR2566](https://github.com/apache/pekko-http/pull/2566)).
 
 ### Bug Fixes
 
@@ -1007,6 +1007,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Ignore the reserved bit of the window size increment in an HTTP/2 `WINDOW_UPDATE` frame, as RFC 9113 section 6.9
   requires. A positive increment with that bit set was read as a negative number and rejected, with a `GOAWAY` on
   stream 0 and a `RST_STREAM` on other streams ([PR2523](https://github.com/apache/pekko-http/pull/2523)).
+* Client: treat a `GOAWAY` with an error code like a graceful one. The client stops sending requests on that
+  connection, fails the requests above the `Last-Stream-ID` that have no complete response yet, and closes the
+  connection once the others have ended.
+  Before, the frame was ignored, and requests sent after it were lost when the server closed the connection. A late
+  response to a request above the `Last-Stream-ID` is now ignored. After a graceful `GOAWAY` it failed the whole
+  connection before. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#peer-initiated-connection-retirement)
+  ([PR2566](https://github.com/apache/pekko-http/pull/2566)).
 
 #### WebSocket
 

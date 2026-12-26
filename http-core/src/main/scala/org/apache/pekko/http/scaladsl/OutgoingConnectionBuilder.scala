@@ -106,11 +106,12 @@ trait OutgoingConnectionBuilder {
    * failure before final response headers produces a failure with that request's context. An upload failure retains
    * the source's original exception. A request waiting for an available stream has not yet been admitted.
    *
-   * After a graceful `GOAWAY`, a request that the peer has not processed fails with a
+   * After a `GOAWAY`, a request that the peer has not processed fails with a
    * [[pekko.http.scaladsl.model.http2.GoAwayExcludedStreamException]]. This includes a request that the connection has
    * pulled but not yet admitted. An admitted request that the peer may have processed fails with a
    * [[pekko.http.scaladsl.model.http2.GoAwayUncertainStreamException]] if the peer closes the connection before the
-   * response. Requests are not automatically retried.
+   * response, or at once if the `GOAWAY` has an error code and the last stream ID 0. Requests are not automatically
+   * retried.
    *
    * After a final response, no later failure produces a second result for that request. Read the response entity
    * separately to observe body completion or failure. A connection-level failure can still fail this flow.
