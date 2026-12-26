@@ -128,8 +128,30 @@ trait OutgoingConnectionBuilder {
     OutgoingConnectionBuilderImpl.directResult[T](this, priorKnowledge = true)
 
   /**
+   * Like [[http2]], but materializes an [[Http2ClientConnection]] whose `retirement` future completes when no
+   * further request can be sent on this connection, because the last local stream identifier has been used or the
+   * server has sent a graceful `GOAWAY`, or when the connection terminates before that. It is independent of the
+   * responses to the requests sent before.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
+
+  /**
+   * Like [[http2WithPriorKnowledge]], but materializes an [[Http2ClientConnection]] as [[http2WithRetirement]] does.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def http2WithPriorKnowledgeAndRetirement(): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
+
+  /**
    * Use a custom [[HttpsConnectionContext]] for the connection.
-   * Overrides the default client HTTPS context for `https()`, `http2()`, and `http2WithResult()`.
+   * Overrides the default client HTTPS context for `https()`, `http2()`, `http2WithResult()`, and
+   * `http2WithRetirement()`.
    * Cleartext prior-knowledge connections do not use this context.
    */
   def withCustomHttpsConnectionContext(httpsConnectionContext: HttpsConnectionContext): OutgoingConnectionBuilder

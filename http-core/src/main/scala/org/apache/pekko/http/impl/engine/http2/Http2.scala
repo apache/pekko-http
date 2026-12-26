@@ -47,7 +47,7 @@ import pekko.http.scaladsl.model.headers.{ Connection, RawHeader, Upgrade, Upgra
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.http.scaladsl.{ ConnectionContext, Http, HttpsConnectionContext }
+import pekko.http.scaladsl.{ ConnectionContext, Http, Http2ClientConnection, HttpsConnectionContext }
 import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
@@ -343,6 +343,28 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       host, port, clientConnectionSettings)
   }
 
+  def outgoingConnectionWithRetirement(host: String, port: Int, connectionContext: HttpsConnectionContext,
+      clientConnectionSettings: ClientConnectionSettings, log: LoggingAdapter)
+      : Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    joinClientStackMat(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "https",
+        connectionAuthority(host, port, "https")),
+      clientTls(host, port, connectionContext),
+      host, port, clientConnectionSettings)(withRetirement)
+
+  def outgoingConnectionPriorKnowledgeWithRetirement(host: String, port: Int,
+      clientConnectionSettings: ClientConnectionSettings,
+      log: LoggingAdapter): Flow[HttpRequest, HttpResponse, Http2ClientConnection] =
+    joinClientStackMat(
+      Http2Blueprint.clientStack(clientConnectionSettings, log, telemetry, "http",
+        connectionAuthority(host, port, "http")),
+      TLSPlacebo(),
+      host, port, clientConnectionSettings)(withRetirement)
+
+  private def withRetirement(
+      control: Http2ConnectionControl, connection: Future[OutgoingConnection]): Http2ClientConnection =
+    new Http2ClientConnection(connection, control.retirement)
+
   private def checkClientResultTelemetry(): Unit = {
     // The existing SPI observes HttpResponse, not request-correlated failures. Do not bypass a configured SPI.
     if (telemetry ne NoOpTelemetry)
@@ -363,14 +385,21 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   }
 
   private def joinClientStack[Out](
-      clientStack: BidiFlow[HttpRequest, ByteString, ByteString, Out, NotUsed],
+      clientStack: BidiFlow[HttpRequest, ByteString, ByteString, Out, Any],
       tls: BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed],
       host: String, port: Int, settings: ClientConnectionSettings)
-      : Flow[HttpRequest, Out, Future[OutgoingConnection]] = {
+      : Flow[HttpRequest, Out, Future[OutgoingConnection]] =
+    joinClientStackMat(clientStack, tls, host, port, settings)(Keep.right)
+
+  private def joinClientStackMat[Out, Control, Mat](
+      clientStack: BidiFlow[HttpRequest, ByteString, ByteString, Out, Control],
+      tls: BidiFlow[SslTlsOutbound, ByteString, ByteString, SslTlsInbound, NotUsed],
+      host: String, port: Int, settings: ClientConnectionSettings)(
+      combine: (Control, Future[OutgoingConnection]) => Mat): Flow[HttpRequest, Out, Mat] = {
     val stack = clientStack.addAttributes(prepareClientAttributes(host, port)).atop(
       Http2Blueprint.unwrapTls).atop(
       LogByteStringTools.logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes)).atop(tls)
-    stack.joinMat(settings.transport.connectTo(host, port, settings)(system.classicSystem))(Keep.right)
+    stack.joinMat(settings.transport.connectTo(host, port, settings)(system.classicSystem))(combine)
       .addAttributes(Http.cancellationStrategyAttributeForDelay(settings.streamCancellationDelay))
   }
 

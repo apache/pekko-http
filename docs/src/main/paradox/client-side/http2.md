@@ -298,6 +298,25 @@ The `:authority` pseudo-header carries only the selected host and optional port.
 requires omitting URI userinfo for `http` and `https`. Pekko HTTP applies that rule to every scheme:
 requests using other schemes also no longer send URI userinfo in `:authority`. The request URI model is unchanged.
 
+## Retirement signal of a direct connection
+
+A connection can stop opening streams long before the last response on it has arrived. An application that manages its
+own direct connections can open the next one at that moment. Use `http2WithRetirement()` for TLS or
+`http2WithPriorKnowledgeAndRetirement()` for cleartext HTTP/2. They materialize an `Http2ClientConnection` with two
+results:
+
+ * `connection` completes when the transport is connected, like the materialized value of `http2()`.
+ * `retirement` completes when the connection stops opening streams:
+    * `StreamIdsExhausted` (Java: `STREAM_IDS_EXHAUSTED`): the connection has opened a stream with its last stream ID.
+      Responses to the requests on it can still arrive.
+    * `GoAwayReceived` (Java: `GO_AWAY_RECEIVED`): the server has sent a graceful `GOAWAY`, see
+      [Peer-initiated connection retirement](#peer-initiated-connection-retirement). Responses to the requests that it
+      has accepted can still arrive.
+    * `NotRetired` (Java: `NOT_RETIRED`): the connection ended for another reason.
+
+`retirement` says nothing about a single request. Its response, or the end of the response stream, does. A request that
+is offered after the connection has stopped opening streams is not sent, and gets neither a response nor an error.
+
 ## Per-request results on a direct connection
 
 Use `http2WithResult()` for TLS or `http2WithPriorKnowledgeAndResult()` for cleartext HTTP/2
