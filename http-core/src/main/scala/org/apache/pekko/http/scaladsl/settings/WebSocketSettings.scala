@@ -21,6 +21,7 @@ import org.apache.pekko
 import pekko.annotation.DoNotInherit
 import pekko.http.impl.engine.ws.ClientCompletionClose
 import pekko.http.impl.settings.WebSocketSettingsImpl
+import pekko.http.scaladsl.model.ws.Message
 import pekko.util.ByteString
 
 @DoNotInherit
@@ -144,6 +145,32 @@ abstract class WebSocketSettings extends pekko.http.javadsl.settings.WebSocketSe
    */
   override def withClientCompressionSettings(maxAllocation: Long, compressionLevel: Int): WebSocketSettings =
     copy(compression = self.compression.withClientTuning(maxAllocation, compressionLevel))
+
+  /**
+   * Selects the outgoing messages that managed client compression compresses. By default it compresses all of them.
+   *
+   * @since 2.1.0
+   */
+  def clientCompressionFilter: Message => Boolean = self.compression.clientOptions.shouldCompress.getOrElse(_ => true)
+
+  /**
+   * Client only: select the outgoing messages to compress, without enabling compression.
+   *
+   * If managed client compression has negotiated `permessage-deflate`, `shouldCompress` is evaluated synchronously once
+   * for each outgoing text or binary message. The result applies to every fragment of that message. Returning `true`
+   * compresses the message and returning `false` sends it uncompressed. The filter is not invoked for control frames or
+   * when compression was not negotiated, and it does not affect incoming messages.
+   *
+   * The filter should be fast and non-blocking; if it throws, the WebSocket stream fails. For streamed messages, the
+   * complete payload and its final size are not available when the filter is evaluated. With managed client
+   * compression and a filter, the first message is taken only after the opening handshake.
+   *
+   * A server ignores this setting. Its filter is the `shouldCompress` parameter of `WebSocketUpgrade.handleMessages`.
+   *
+   * @since 2.1.0
+   */
+  def withClientCompressionFilter(shouldCompress: Message => Boolean): WebSocketSettings =
+    copy(compression = self.compression.withClientFilter(shouldCompress))
 
   /** Client-only opening upgrade response timeout; use `Duration.Inf` to disable it. */
   override def withOpeningTimeout(newValue: Duration): WebSocketSettings = copy(openingTimeout = newValue)

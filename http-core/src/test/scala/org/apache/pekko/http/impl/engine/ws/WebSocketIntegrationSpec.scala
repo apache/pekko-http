@@ -803,6 +803,40 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "echo messages with and without managed compression in turn over a loopback connection" in
+    Utils.assertAllStagesStopped {
+      withManagedCompressionEchoServer { (uri, timeout) =>
+        val defaults = ClientConnectionSettings(system)
+        val settings = defaults.withWebsocketSettings(
+          defaults.websocketSettings.withClientCompressionEnabled(true).withClientCompressionFilter(_.isText))
+        val content = "loopback content " * 8
+        val messages = Seq.fill(2)(Seq[Message](
+          TextMessage(content),
+          BinaryMessage(ByteString(content)),
+          TextMessage(Source(List(content, content))),
+          BinaryMessage(Source(List(ByteString(content), ByteString(content)))))).flatten
+        val incoming = Flow[Message]
+          .mapAsync(1) {
+            case text: TextMessage     => text.toStrict(timeout)
+            case binary: BinaryMessage => binary.toStrict(timeout)
+          }
+          .take(messages.size.toLong)
+          .toMat(Sink.seq)(Keep.right)
+        val (upgrade, echoed) = Http().singleWebSocketRequest(
+          WebSocketRequest(uri),
+          Flow.fromSinkAndSourceCoupledMat(incoming, Source(messages).concat(Source.maybe[Message]))(Keep.left),
+          settings = settings)
+
+        Await.result(upgrade, timeout).response.header[`Sec-WebSocket-Extensions`]
+          .map(_.extensions.map(_.name)) shouldBe Some(Seq("permessage-deflate"))
+        Await.result(echoed, timeout) shouldBe Seq.fill(2)(Seq(
+          TextMessage(content),
+          BinaryMessage(ByteString(content)),
+          TextMessage(content * 2),
+          BinaryMessage(ByteString(content * 2)))).flatten
+      }
+    }
+
     "echo without compression over TCP when the server declines the client offer" in Utils.assertAllStagesStopped {
       val timeout = 3.seconds.dilated
       val host = "127.0.0.1"

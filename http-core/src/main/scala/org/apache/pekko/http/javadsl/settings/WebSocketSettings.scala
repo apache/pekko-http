@@ -15,7 +15,7 @@ package org.apache.pekko.http.javadsl.settings
 
 import java.time.{ Duration => JDuration }
 import java.util.{ Optional, OptionalInt, Random }
-import java.util.function.Supplier
+import java.util.function.{ Predicate, Supplier }
 
 import scala.concurrent.duration.{ Duration, FiniteDuration }
 
@@ -24,6 +24,7 @@ import pekko.actor.ActorSystem
 import pekko.annotation.DoNotInherit
 import pekko.http.impl.settings.WebSocketSettingsImpl
 import pekko.http.impl.util.JavaDurationConverter
+import pekko.http.javadsl.model.ws.Message
 import pekko.util.ByteString
 
 import com.typesafe.config.Config
@@ -218,6 +219,35 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
    */
   def withClientCompressionSettings(maxAllocation: Long, compressionLevel: Int): WebSocketSettings =
     copy(compression = self.compression.withClientTuning(maxAllocation, compressionLevel))
+
+  /**
+   * Java API: selects the outgoing messages that managed client compression compresses. By default it compresses all of
+   * them.
+   *
+   * @since 2.1.0
+   */
+  def getClientCompressionPredicate: Predicate[Message] = message => self.clientCompressionFilter(message.asScala)
+
+  /**
+   * Java API. Client only: select the outgoing messages to compress, without enabling compression.
+   *
+   * If managed client compression has negotiated `permessage-deflate`, `shouldCompress` is evaluated synchronously once
+   * for each outgoing text or binary message. The result applies to every fragment of that message. Returning `true`
+   * compresses the message and returning `false` sends it uncompressed. The filter is not invoked for control frames or
+   * when compression was not negotiated, and it does not affect incoming messages.
+   *
+   * The filter should be fast and non-blocking; if it throws, the WebSocket stream fails. For streamed messages, the
+   * complete payload and its final size are not available when the filter is evaluated. With managed client
+   * compression and a filter, the first message is taken only after the opening handshake.
+   *
+   * A server ignores this setting. Its filter is the `shouldCompress` parameter of
+   * `WebSocketUpgrade.handleMessagesWith`.
+   *
+   * @since 2.1.0
+   */
+  // Not an overload of the Scala method, because Scala could then not infer the type of a lambda parameter.
+  def withClientCompressionPredicate(shouldCompress: Predicate[Message]): WebSocketSettings =
+    self.withClientCompressionFilter(message => shouldCompress.test(message))
 
   /** Client-only opening upgrade response timeout; use `Duration.Inf` to disable it. */
   def withOpeningTimeout(newValue: Duration): WebSocketSettings = copy(openingTimeout = newValue)

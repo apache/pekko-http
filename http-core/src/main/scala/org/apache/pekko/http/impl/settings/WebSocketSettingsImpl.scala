@@ -22,6 +22,7 @@ import pekko.ConfigurationException
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.ws.{ ClientCompletionClose, FrameOutHandler, Randoms }
 import pekko.http.impl.util._
+import pekko.http.scaladsl.model.ws.Message
 import pekko.util.ByteString
 
 import com.typesafe.config.Config
@@ -329,6 +330,9 @@ private[pekko] final case class WebSocketCompressionSettingsImpl(
     if (clientOptions.maxAllocation == maxAllocation && clientOptions.compressionLevel == compressionLevel) this
     else copy(clientOptions = clientOptions.copy(maxAllocation = maxAllocation, compressionLevel = compressionLevel))
 
+  def withClientFilter(shouldCompress: Message => Boolean): WebSocketCompressionSettingsImpl =
+    copy(clientOptions = clientOptions.copy(shouldCompress = Some(shouldCompress)))
+
   require(maxAllocation >= 0, "websocket compression max-allocation must be >= 0")
   require(compressionLevel >= 0 && compressionLevel <= 9, "websocket compression level must be between 0 and 9")
   require(
@@ -339,7 +343,11 @@ private[pekko] final case class WebSocketCompressionSettingsImpl(
 /** INTERNAL API */
 @InternalApi
 private[pekko] object WebSocketCompressionSettingsImpl {
-  final case class ClientOptions(enabled: Boolean, maxAllocation: Long, compressionLevel: Int) {
+  final case class ClientOptions(
+      enabled: Boolean,
+      maxAllocation: Long,
+      compressionLevel: Int,
+      shouldCompress: Option[Message => Boolean] = None) {
     require(maxAllocation >= 0, "websocket compression max-allocation must be >= 0")
     require(compressionLevel >= 0 && compressionLevel <= 9, "websocket compression level must be between 0 and 9")
 

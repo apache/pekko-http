@@ -35,9 +35,8 @@ Read them back with Scala `clientCompressionMaxAllocation` / `clientCompressionL
 to the existing `ClientConnectionSettings.withWebsocketSettings` method to apply them to a client. This does
 not turn on managed compression or change any server setting.
 
-The client compression level applies to outgoing messages on a connection; it does not select which ones to compress.
-Only the server API offers a @ref[per-message compression filter](../server-side/websocket-support.md#websocket-compression)
-for its outgoing messages.
+The client compression level applies to all compressed outgoing messages on a connection. To compress only some of the
+messages, see [Selecting the messages to compress](#selecting-the-messages-to-compress).
 
 If `WebSocketRequest.extraHeaders` already offers `permessage-deflate`, Pekko HTTP leaves that offer
 unchanged and does not manage compression for that request. This preserves the existing behavior of
@@ -164,6 +163,26 @@ Scala
 
 Java
 :   @@snip [WebSocketClientExampleTest.java](/docs/src/test/java/docs/http/javadsl/WebSocketClientExampleTest.java) { #WebSocket-client-flow }
+
+## Selecting the messages to compress
+
+Once `permessage-deflate` has been negotiated, managed client compression compresses every outgoing text and binary message.
+To send some of them uncompressed, for example because their data is already compressed, set
+@scala[`withClientCompressionFilter`]@java[`withClientCompressionPredicate`] on that connection's `WebSocketSettings`:
+
+Scala
+:   @@snip [WebSocketClientExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/WebSocketClientExampleSpec.scala) { #selective-compression }
+
+Java
+:   @@snip [WebSocketClientExampleTest.java](/docs/src/test/java/docs/http/javadsl/WebSocketClientExampleTest.java) { #selective-compression }
+
+The filter is evaluated once for each outgoing message. Returning `true` compresses that message; returning `false` sends
+it uncompressed. The same decision applies to every fragment of a streamed message. The filter is not evaluated if
+`permessage-deflate` was not negotiated. If it throws, the connection is closed with status 1011 (internal error). With
+managed client compression and a filter, the first message is taken only after the opening handshake.
+
+The filter does not enable compression, and a server ignores it. A server selects its outgoing messages with its own
+@ref[compression filter](../server-side/websocket-support.md#websocket-compression).
 
 ## Choosing a client completion Close
 

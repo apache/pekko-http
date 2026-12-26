@@ -129,6 +129,31 @@ class WebSocketClientExampleSpec extends AnyWordSpec with Matchers with CompileO
     // #authorized-single-WebSocket-request
   }
 
+  "selective-compression-example" in compileOnlySpec {
+    import pekko.actor.ActorSystem
+    import pekko.NotUsed
+    import pekko.http.scaladsl.Http
+    import pekko.http.scaladsl.model.ws._
+    import pekko.http.scaladsl.settings.ClientConnectionSettings
+    import pekko.stream.scaladsl._
+
+    implicit val system = ActorSystem()
+
+    val flow: Flow[Message, Message, NotUsed] = null
+
+    // #selective-compression
+    val connection = ClientConnectionSettings(system)
+    val websocket = connection.websocketSettings
+      .withClientCompressionEnabled(true)
+      .withClientCompressionFilter(_.isText)
+
+    Http().singleWebSocketRequest(
+      WebSocketRequest("ws://example.com:8080/some/path"),
+      flow,
+      settings = connection.withWebsocketSettings(websocket))
+    // #selective-compression
+  }
+
   "https-proxy-singleWebSocket-request-example" in compileOnlySpec {
     // #https-proxy-singleWebSocket-request-example
     import java.net.InetSocketAddress

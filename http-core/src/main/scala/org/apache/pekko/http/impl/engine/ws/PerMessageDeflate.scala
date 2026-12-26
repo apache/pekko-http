@@ -81,8 +81,14 @@ private[http] object PerMessageDeflate {
     def clientDeflaterFlow: Flow[FrameEvent, FrameEvent, NotUsed] =
       createDeflaterFlow(clientNoContextTakeover, settings, DefaultCompressionFactory)
 
+    /** Compresses only the messages that the message renderer has marked with RSV1. */
+    def clientMessageDeflaterFlow: Flow[FrameEvent, FrameEvent, NotUsed] =
+      selectiveDeflaterFlow(clientNoContextTakeover, _.header.rsv1, rsv1IndicatesCompression = true)
+
     def messageBidiFlow: BidiFlow[FrameEventOrError, FrameEventOrError, FrameEvent, FrameEvent, NotUsed] =
-      BidiFlow.fromFlows(inflaterFlow, selectiveDeflaterFlow(_.header.rsv1, rsv1IndicatesCompression = true))
+      BidiFlow.fromFlows(
+        inflaterFlow,
+        selectiveDeflaterFlow(serverNoContextTakeover, _.header.rsv1, rsv1IndicatesCompression = true))
 
     def frameEventBidiFlow(
         maskRandom: () => Random): BidiFlow[FrameEvent, FrameEvent, FrameEvent, FrameEvent, NotUsed] =
@@ -100,7 +106,7 @@ private[http] object PerMessageDeflate {
             case FrameError(ex)    => throw ex
           }
           .via(Masking.maskIf(condition = true, maskRandom)),
-        selectiveDeflaterFlow(shouldCompress, rsv1IndicatesCompression = false))
+        selectiveDeflaterFlow(serverNoContextTakeover, shouldCompress, rsv1IndicatesCompression = false))
 
     private def inflaterFlow: Flow[FrameEventOrError, FrameEventOrError, NotUsed] =
       createInflaterFlow(clientNoContextTakeover, settings, DefaultCompressionFactory)
@@ -109,13 +115,14 @@ private[http] object PerMessageDeflate {
       createDeflaterFlow(serverNoContextTakeover, settings, DefaultCompressionFactory)
 
     private def selectiveDeflaterFlow(
+        noContextTakeover: Boolean,
         shouldCompress: FrameStart => Boolean,
         rsv1IndicatesCompression: Boolean): Flow[FrameEvent, FrameEvent, NotUsed] =
       Flow.fromGraph(new LifecycleMapConcatStage(
         "PerMessageDeflate.deflater",
         () =>
           new DeflaterFlow(
-            serverNoContextTakeover,
+            noContextTakeover,
             settings,
             DefaultCompressionFactory,
             shouldCompress,

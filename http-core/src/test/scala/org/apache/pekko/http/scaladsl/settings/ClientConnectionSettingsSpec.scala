@@ -19,7 +19,9 @@ import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.ConfigurationException
+import pekko.http.scaladsl.model.ws.{ BinaryMessage, TextMessage }
 import pekko.testkit.PekkoSpec
+import pekko.util.ByteString
 
 class ClientConnectionSettingsSpec extends PekkoSpec {
   "ClientConnectionSettings" should {
@@ -124,6 +126,24 @@ class ClientConnectionSettingsSpec extends PekkoSpec {
 
       intercept[IllegalArgumentException] { websocket.withClientCompressionSettings(4096L, 10) }
       intercept[IllegalArgumentException] { websocket.withClientCompressionSettings(-1L, 3) }
+    }
+
+    "read back the client websocket compression filter and keep it when the other compression settings change" in {
+      val websocket = ClientConnectionSettings(system).websocketSettings
+      val text = TextMessage("text")
+      val binary = BinaryMessage(ByteString("binary"))
+      websocket.clientCompressionFilter(text) shouldBe true
+      websocket.clientCompressionFilter(binary) shouldBe true
+
+      val filtered = websocket.withClientCompressionFilter(_.isText)
+      filtered.clientCompressionEnabled shouldBe false
+      val changed = filtered.withClientCompressionSettings(4096L, 3).withClientCompressionEnabled(true)
+      for (settings <- Seq(filtered, changed)) {
+        settings.clientCompressionFilter(text) shouldBe true
+        settings.clientCompressionFilter(binary) shouldBe false
+        settings.getClientCompressionPredicate.test(binary) shouldBe false
+      }
+      websocket.clientCompressionFilter(binary) shouldBe true
     }
 
     "keep client numeric settings separate from the server codec settings" in {
