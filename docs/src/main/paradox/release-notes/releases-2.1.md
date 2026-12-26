@@ -281,6 +281,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   without whitespace after `Basic` or `Bearer` is no longer modeled as Basic or Bearer credentials
   ([#2347](https://github.com/apache/pekko-http/issues/2347)).
 
+* An HTTP/1.1 message with a `Transfer-Encoding` header that the application set, such as `Transfer-Encoding: gzip`,
+  is now sent without `Content-Length`, also when its entity has a known length: `chunked` is added as the final
+  coding and the body is sent in chunks. Before, both `Transfer-Encoding` and `Content-Length` were rendered, which
+  [RFC 9112 §6.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-6.2) forbids. A response with such a header
+  and a chunked entity that is known to be empty is framed in the same way; before, it had the header without
+  `chunked` and no body. Messages without such a header and HTTP/1.0 exchanges are unchanged
+  ([#2334](https://github.com/apache/pekko-http/issues/2334)).
+
 * Built-in marshalling of open-charset media types now respects explicit `Accept-Charset` exclusions.
   A higher-quality wildcard can select an unmentioned standard charset, while a named charset wins a tie.
   If an open-charset representation has no acceptable charset, marshalling tries the other acceptable

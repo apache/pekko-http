@@ -449,6 +449,9 @@ As such chunked messages that do not have another deeper nested transfer encodin
 header in their `headers` @scala[sequence]@java[list].
 Similarly, a `Transfer-Encoding` header instance that is explicitly added to the `headers` of a request or
 response will not be rendered onto the wire and trigger a warning being logged instead!
+A `Transfer-Encoding` header that names another transfer coding is rendered. A message must not have both
+`Transfer-Encoding` and `Content-Length`, so an HTTP/1.1 message with such a header is sent without `Content-Length`,
+also when its entity has a known length: the chunked transfer coding is added as the final coding and frames the body.
 
 Content-Length
 : The content length of a message is modelled via its [HttpEntity](#httpentity). As such no `Content-Length` header will ever
