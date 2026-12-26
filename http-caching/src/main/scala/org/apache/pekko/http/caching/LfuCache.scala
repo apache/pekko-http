@@ -141,12 +141,19 @@ private[caching] class LfuCache[K, V](val store: AsyncCache[K, V]) extends Cache
         genValue()
       })
     val future = stored.asScala
-    if (!loadedByThisCall && hasFailed(future)) {
+    if (loadedByThisCall || !hasFailed(future)) future
+    else {
       // Caffeine removes a failed entry itself, but in an asynchronous callback of the stored future. Until then a caller
-      // that retries would get the old failure again.
-      store.asMap().remove(key, stored)
-      load(key, genValue)
-    } else future
+      // that retries would get the old failure again. The entry is replaced in place and not removed, because this call
+      // may come from the loader of another key, and a removal would then change the map in a map computation.
+      val replaced = store.asMap().computeIfPresent(key,
+        (_: K, current: CompletableFuture[V]) =>
+          if (current eq stored) {
+            loadedByThisCall = true
+            genValue().asJava.toCompletableFuture
+          } else current)
+      if (loadedByThisCall) replaced.asScala else load(key, genValue)
+    }
   }
 
   private def hasFailed(future: Future[V]): Boolean = future.value match {
@@ -170,8 +177,10 @@ private[caching] class LfuCache[K, V](val store: AsyncCache[K, V]) extends Cache
     }
   }
 
-  def getOrLoad(key: K, loadValue: K => Future[V]): Future[V] =
-    apply(key, () => loadValue(key))
+  def getOrLoad(key: K, loadValue: K => Future[V]): Future[V] = get(key) match {
+    case Some(future) => future
+    case None         => load(key, () => loadValue(key))
+  }
 
   def remove(key: K): Unit = store.synchronous().invalidate(key)
 

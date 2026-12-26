@@ -227,6 +227,53 @@ class ExpiringLfuCacheSpec extends AnyWordSpec with Matchers with BeforeAndAfter
       }
       (1 to count).foreach(id => cache.get(Key(id)) should not be empty)
     }
+    "not lose an entry when a caller retries another key while it is loaded" in {
+      // see above, both keys are in the same bin of the underlying map
+      final case class Key(id: Int) { override def hashCode: Int = math.abs(id) }
+      val cache = LfuCache[Key, String](system)
+      val count = 200
+      (1 to count).foreach { id =>
+        val pending = Promise[String]()
+        val retried = cache.getOrLoad(Key(-id), _ => pending.future).recoverWith { case _ =>
+          cache.getOrLoad(Key(-id), _ => Future.successful("B"))
+        }(ExecutionContext.parasitic)
+        val loaded = cache.getOrLoad(Key(id),
+          _ => {
+            // runs the retry within the load of the other key
+            pending.failure(loadFailure())
+            Future.successful("A")
+          })
+        Await.result(loaded, 3.seconds) should be("A")
+        Await.result(retried, 3.seconds) should be("B")
+      }
+      (1 to count).foreach { id =>
+        cache.get(Key(id)) should not be empty
+        cache.get(Key(-id)) should not be empty
+      }
+      cache.size should be(2 * count)
+    }
+    "run one loader at a time for a key that keeps failing" in {
+      val cache = lfuCache[String]()
+      val running, overlaps = new AtomicInteger
+      val done = Future.traverse(1 to 6) { _ =>
+        Future {
+          (1 to 5000).foreach { _ =>
+            cache.getOrLoad(1,
+              _ => {
+                if (running.incrementAndGet() != 1) overlaps.incrementAndGet()
+                val loaded = Promise[String]()
+                Future {
+                  running.decrementAndGet()
+                  loaded.failure(loadFailure())
+                }
+                loaded.future
+              })
+          }
+        }
+      }
+      Await.result(done, 20.seconds)
+      overlaps.get should be(0)
+    }
     "return the same future for every hit" in {
       val cache = lfuCache[String]()
       val promise = Promise[String]()
