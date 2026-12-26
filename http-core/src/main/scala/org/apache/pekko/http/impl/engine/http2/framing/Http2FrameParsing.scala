@@ -140,7 +140,10 @@ private[http] object Http2FrameParsing {
         // of an overlong frame is not silently dropped.
         Http2Compliance.requireFrameSize(payload.remainingSize, 4)
         // TODO: check flags
-        val increment = payload.readIntBE()
+        // The increment is 31 bits, preceded by a reserved bit that is ignored on receipt, like the reserved bits
+        // of the stream identifier and of the GOAWAY Last-Stream-ID. Without masking it a positive increment whose
+        // reserved bit is set reads as a negative value and is rejected.
+        val increment = payload.readIntBE() & 0x7FFFFFFF
         Http2Compliance.requirePositiveWindowUpdateIncrement(streamId, increment)
 
         WindowUpdateFrame(streamId, increment)
