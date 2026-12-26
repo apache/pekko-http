@@ -256,8 +256,12 @@ private[http2] sealed abstract class MessageRendering[R <: HttpMessage] extends 
     val endStream = r.entity.isKnownEmpty && endStreamOnEmptyEntity(r,
       trailingHeadersFrame.isDefined && trailingHeadersFrame.get.keyValuePairs.nonEmpty)
     val headersFrame = ParsedHeadersFrame(streamId, endStream, headerPairs.result(), None, None)
-    Http2SubStream(r.entity, headersFrame, trailingHeadersFrame,
-      r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation]))
+    val associations = r.attributes.filter(_._2.isInstanceOf[RequestResponseAssociation])
+    val observer = if (r.isResponse) null else EarlyHintsObserver.attachedOrNull(r.attributes)
+    val correlationAttributes =
+      if (observer eq null) associations
+      else associations.updated(EarlyHintsObserver.attributeKey, observer)
+    Http2SubStream(r.entity, headersFrame, trailingHeadersFrame, correlationAttributes)
   }
 }
 

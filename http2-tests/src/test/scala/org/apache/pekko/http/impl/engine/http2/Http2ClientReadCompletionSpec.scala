@@ -45,6 +45,8 @@ import pekko.http.scaladsl.model.{
   AttributeKey,
   AttributeKeys,
   ContentTypes,
+  EarlyHints,
+  EarlyHintsObserver,
   HttpEntity,
   HttpMethods,
   HttpProtocols,
@@ -63,7 +65,7 @@ import pekko.stream.stage.{ GraphStageLogic, GraphStageWithMaterializedValue, In
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
 import pekko.stream.testkit.Utils.assertAllStagesStopped
-import pekko.testkit.{ ExplicitlyTriggeredScheduler, TestProbe }
+import pekko.testkit.{ EventFilter, ExplicitlyTriggeredScheduler, TestProbe }
 import pekko.util.ByteString
 
 class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
@@ -1505,6 +1507,160 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  "A managed HTTP/2 Early Hints observer" should {
+    "receive hints and complete while the response of another request waits for demand" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val received = TestProbe()
+      val (requests, gate) = gatedEarlyHintsClient(connections, received, managed = true)
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(3).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+
+      try {
+        hints.request(3)
+        Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+        requests.sendNext(request("/seed"))
+        val transport = connections.expectMsgType[Transport]
+        val seedId = transport.startForRequest("/seed")
+        transport.peer.sendNext(headers(seedId, endStream = true, ":status" -> "204"))
+        received.expectMsgType[HttpResponse].status shouldBe StatusCodes.NoContent
+
+        requests.sendNext(request("/observed").addAttribute(EarlyHintsObserver.attributeKey, observer))
+        val observedId = transport.expectRequest("/observed")
+        requests.sendNext(request("/held"))
+        val heldId = transport.expectRequest("/held")
+        // Without another application pull, the filter holds this final and stops pulling the response parser.
+        transport.peer.sendNext(headers(heldId, endStream = true, ":status" -> "204"))
+
+        val links = Seq("</first.css>; rel=preload", "</second.css>; rel=preload")
+        links.foreach { link =>
+          transport.peer.sendNext(headers(observedId, endStream = false, ":status" -> "103", "link" -> link))
+          hints.expectNext().headers.map(header => header.lowercaseName -> header.value) shouldBe Seq("link" -> link)
+        }
+        transport.peer.sendNext(headers(observedId, endStream = true, ":status" -> "204"))
+        hints.expectComplete()
+        received.expectNoMessage(100.millis)
+
+        Await.result(gate.stop(), 3.seconds) shouldBe Done
+        requests.expectCancellation()
+      } finally {
+        observer.complete()
+        val _ = gate.stop()
+      }
+    }
+
+    "complete an unadmitted pending Early Hints observer when the managed connection disconnects with 502" in
+    assertAllStagesStopped {
+      val connections = TestProbe()
+      val received = TestProbe()
+      val (requests, gate) = gatedEarlyHintsClient(connections, received, managed = true)
+      val hints = TestSubscriber.probe[EarlyHints]()
+      val observer = EarlyHintsObserver.source(2).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+
+      try {
+        hints.request(2)
+        Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+        requests.sendNext(request("/first"))
+        val transport = connections.expectMsgType[Transport]
+        val firstId = transport.startForRequest("/first")
+        // Lower concurrent stream limit to 1 so the second request parks in pendingSubstream before admission.
+        transport.peer.sendNext(SettingsFrame(Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 1))))
+        transport.wire.expectNext() shouldBe a[SettingsAckFrame]
+
+        requests.sendNext(request("/parked").addAttribute(EarlyHintsObserver.attributeKey, observer))
+        transport.wire.expectNoMessage(100.millis)
+
+        // Abrupt peer error emits synthetic 502 responses for both requests and must complete the parked observer.
+        transport.peer.sendError(new RuntimeException("connection dropped"))
+        received.expectMsgType[HttpResponse].status shouldBe StatusCodes.BadGateway
+        Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+        val secondResponse = received.expectMsgType[HttpResponse]
+        secondResponse.status shouldBe StatusCodes.BadGateway
+        secondResponse.attribute(EarlyHintsObserver.attributeKey) shouldBe None
+        hints.expectComplete()
+
+        Await.result(gate.stop(), 3.seconds) shouldBe Done
+        requests.expectCancellation()
+      } finally {
+        observer.complete()
+        val _ = gate.stop()
+      }
+    }
+
+    "follow accepted, refused and waiting requests when the server retires the connection" in assertAllStagesStopped {
+      val connections = TestProbe()
+      val (requests, responses) = managedClient(connections)
+      responses.request(4)
+
+      def observed(path: String): (HttpRequest, TestSubscriber.Probe[EarlyHints]) = {
+        val (observer, hints) = EarlyHintsObserver.source(2).toMat(TestSink[EarlyHints]())(Keep.both).run()
+        hints.request(2)
+        request(path).addAttribute(EarlyHintsObserver.attributeKey, observer) -> hints
+      }
+      def linksOf(hint: EarlyHints): Seq[String] = hint.headers.map(_.value)
+
+      val (acceptedRequest, acceptedHints) = observed("/accepted")
+      requests.sendNext(acceptedRequest)
+      val first = connections.expectMsgType[Transport]
+      val accepted = first.startForRequest("/accepted")
+      val (refusedRequest, refusedHints) = observed("/refused")
+      requests.sendNext(refusedRequest)
+      first.expectRequest("/refused") should be > accepted
+      // The connection has already asked for another request, which now has to wait for a free stream.
+      first.peer.sendNext(SettingsFrame(Seq(Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, 2))))
+      first.wire.expectNext() shouldBe a[SettingsAckFrame]
+      val (unopenedRequest, unopenedHints) = observed("/unopened")
+      requests.sendNext(unopenedRequest)
+      first.wire.expectNoMessage(100.millis)
+
+      first.peer.sendNext(retire(accepted))
+      refusedHints.expectComplete()
+      unopenedHints.expectComplete()
+
+      // The observer of a request that waits for the replacement connection stays open.
+      val (freshRequest, freshHints) = observed("/fresh")
+      requests.sendNext(freshRequest)
+      first.peer.sendNext(headers(accepted, endStream = false, ":status" -> "103", "link" -> "</old.css>; rel=preload"))
+      linksOf(acceptedHints.expectNext()) shouldBe Seq("</old.css>; rel=preload")
+      first.peer.sendNext(headers(accepted, endStream = true, ":status" -> "204"))
+      acceptedHints.expectComplete()
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+      responses.expectNext().status shouldBe StatusCodes.BadGateway
+
+      val second = connections.expectMsgType[Transport]
+      val fresh = second.startForRequest("/fresh")
+      second.peer.sendNext(headers(fresh, endStream = false, ":status" -> "103", "link" -> "</new.css>; rel=preload"))
+      linksOf(freshHints.expectNext()) shouldBe Seq("</new.css>; rel=preload")
+      second.peer.sendNext(headers(fresh, endStream = true, ":status" -> "204"))
+      freshHints.expectComplete()
+      responses.expectNext().status shouldBe StatusCodes.NoContent
+
+      requests.sendComplete()
+      responses.expectComplete()
+      first.peer.sendComplete()
+      second.peer.sendComplete()
+    }
+  }
+
+  "An HTTP/2 client with a locally failed request upload" should {
+    for (managed <- Seq(false, true)) {
+      val mode = if (managed) "managed" else "direct"
+      s"offer accepted 103s before completing the $mode upload observer while a sibling stays alive" in
+      assertAllStagesStopped {
+        checkEarlyHintsOnUploadFailure(managed, finishWriter = false)
+      }
+    }
+
+    "offer the last 103 even if the direct writer already completed" in assertAllStagesStopped {
+      checkEarlyHintsOnUploadFailure(managed = false, finishWriter = true)
+    }
+
+    "offer accepted 103s to the managed upload observer if the application never pulls again" in
+    assertAllStagesStopped {
+      checkEarlyHintsOnUploadFailure(managed = true, finishWriter = false, cancelResponses = true)
+    }
+  }
+
   private def retire(lastStreamId: Int): GoAwayFrame =
     GoAwayFrame(lastStreamId, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
 
@@ -1512,6 +1668,162 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     wire.expectNext() shouldBe GoAwayFrame(0, Http2Protocol.ErrorCode.NO_ERROR, ByteString.empty)
     val _ = wire.expectComplete()
   }
+
+  private def gatedEarlyHintsClient(connections: TestProbe, received: TestProbe, managed: Boolean)
+      : (TestPublisher.Probe[HttpRequest], ResponseGate) = {
+    val parser = HttpHeaderParser(settings.parserSettings, system.log)
+    // Observe only ordinary requests and settings. Other wire actions are not part of these oracles.
+    val outbound = Flow[FrameEvent].filter {
+      case _: ParsedHeadersFrame | _: SettingsFrame | _: SettingsAckFrame => true
+      case _                                                              => false
+    }.toMat(TestSink[FrameEvent]())(Keep.right)
+    val transportFlow = Flow.fromSinkAndSourceMat(outbound, TestSource[FrameEvent]())(Keep.both)
+    val direct = Http2Blueprint.httpLayerClient(parser, settings, system.log, "", Uri.Authority.Empty)
+      .atopMat(Http2Blueprint.clientDemux(settings, parser))(Keep.right)
+      .joinMat(transportFlow)(Keep.right)
+      .mapMaterializedValue {
+        case (wire, peer) =>
+          connections.ref ! new Transport(wire, peer)
+          val address = new InetSocketAddress("127.0.0.1", 0)
+          Future.successful(OutgoingConnection(address, address))
+      }
+    val connection = if (managed) PersistentConnection.managedConnection(direct, settings.http2Settings) else direct
+    TestSource[HttpRequest]().via(connection).toMat(responseGate(received))(Keep.both).run()
+  }
+
+  private def checkEarlyHintsOnUploadFailure(
+      managed: Boolean, finishWriter: Boolean, cancelResponses: Boolean = false): Unit = {
+    val connections = TestProbe()
+    val received = TestProbe()
+    val (requests, gate) = gatedEarlyHintsClient(connections, received, managed)
+    val hints = TestSubscriber.probe[EarlyHints]()
+    // Leave room and demand for an unexpected third hint, rather than letting a full queue drop it.
+    val hintCapacity = 3
+    val observer = EarlyHintsObserver.source(hintCapacity).toMat(Sink.fromSubscriber(hints))(Keep.left).run()
+
+    try {
+      Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+      val (transport, seedId) =
+        if (managed) {
+          requests.sendNext(request("/seed"))
+          val connected = connections.expectMsgType[Transport]
+          connected -> connected.startForRequest("/seed")
+        } else {
+          val connected = connections.expectMsgType[Transport]
+          connected.start()
+          requests.sendNext(request("/seed"))
+          connected -> connected.expectRequest("/seed")
+        }
+
+      transport.peer.sendNext(headers(seedId, endStream = true, ":status" -> "204"))
+      received.expectMsgType[HttpResponse].status shouldBe StatusCodes.NoContent
+
+      requests.sendNext(request("/held"))
+      val heldId = transport.expectRequest("/held")
+      // The sole application demand was consumed by the seed. The filter holds this next final.
+      transport.peer.sendNext(headers(heldId, endStream = true, ":status" -> "204", "x-check" -> "held"))
+
+      val upload = TestPublisher.probe[ByteString]()
+      requests.sendNext(request("/upload").withMethod(HttpMethods.POST)
+        .withEntity(HttpEntity(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
+        .addAttribute(EarlyHintsObserver.attributeKey, observer))
+      val uploadId = transport.expectRequest("/upload", endStream = false)
+      upload.expectRequest()
+
+      val sibling = Option.when(!finishWriter) {
+        requests.sendNext(request("/sibling"))
+        transport.expectRequest("/sibling") -> "sibling"
+      }
+      // Pick up the outstanding request demand before the peer lowers the admission limit.
+      if (!finishWriter && requests.pending == 0) {
+        val _ = requests.expectRequest()
+      }
+      val firstLink = "</held.css>; rel=preload"
+      val secondLink = "</later.js>; rel=preload"
+      transport.peer.sendNext(headers(uploadId, endStream = false, ":status" -> "103", "link" -> firstLink))
+      transport.peer.sendNext(headers(uploadId, endStream = false, ":status" -> "103", "link" -> secondLink))
+      // This acknowledgement comes after both hints reached the demux. The new limit keeps the
+      // following request parked until the local upload failure releases a slot.
+      transport.peer.sendNext(SettingsFrame(Seq(
+        Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, if (finishWriter) 1 else 2))))
+      transport.wire.expectNext() shouldBe a[SettingsAckFrame]
+      if (finishWriter) requests.sendComplete()
+      else requests.sendNext(request("/after-local-failure"))
+
+      val following = EventFilter[RuntimeException](pattern = s"Substream $uploadId failed with .*", occurrences = 1)
+        .intercept {
+          upload.sendError(new RuntimeException("application upload failed"))
+          if (finishWriter) {
+            transport.wire.expectComplete()
+            None
+          } else Some(transport.expectRequest("/after-local-failure") -> "after")
+        }
+
+      // The hints do not wait for the application to take the response that is held in front of them.
+      hints.request(hintCapacity.toLong)
+      hints.expectNext().headers.map(_.value) shouldBe Seq(firstLink)
+      hints.expectNext().headers.map(_.value) shouldBe Seq(secondLink)
+      hints.expectComplete()
+      if (cancelResponses) Await.result(gate.stop(), 3.seconds) shouldBe Done
+      else {
+        Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+        received.expectMsgType[HttpResponse].headers.find(_.is("x-check")).map(_.value) shouldBe Some("held")
+
+        if (finishWriter) received.expectMsg(Done)
+        else {
+          for ((id, marker) <- sibling.iterator ++ following.iterator) {
+            Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+            transport.peer.sendNext(headers(id, endStream = true, ":status" -> "204", "x-check" -> marker))
+            val response = received.expectMsgType[HttpResponse]
+            response.status shouldBe StatusCodes.NoContent
+            response.headers.find(_.is("x-check")).map(_.value) shouldBe Some(marker)
+          }
+
+          Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+          if (managed) {
+            // Local upload failure is not a response. A subsequent real transport close still has
+            // the existing managed connection result for the one unanswered request.
+            received.expectNoMessage(100.millis)
+            transport.peer.sendComplete()
+            received.expectMsgType[HttpResponse].status shouldBe StatusCodes.BadGateway
+            Await.result(gate.pullOne(), 3.seconds) shouldBe Done
+          }
+          requests.sendComplete()
+          received.expectMsg(Done)
+          transport.wire.expectComplete()
+        }
+      }
+    } finally {
+      observer.complete()
+      val _ = gate.stop()
+    }
+  }
+
+  private case class ResponseGate(pullOne: () => Future[Done], stop: () => Future[Done])
+
+  // The ordinary subscriber probe may prefetch independently of its demand; this fused sink does not.
+  private def responseGate(probe: TestProbe): Sink[HttpResponse, ResponseGate] =
+    Sink.fromGraph(new GraphStageWithMaterializedValue[SinkShape[HttpResponse], ResponseGate] {
+      private val input = Inlet[HttpResponse]("responseGate.in")
+      override val shape: SinkShape[HttpResponse] = SinkShape(input)
+
+      override def createLogicAndMaterializedValue(attributes: Attributes): (GraphStageLogic, ResponseGate) = {
+        class Logic extends GraphStageLogic(shape) with InHandler {
+          val command = getAsyncCallback[Boolean](request => if (request) pull(input) else completeStage())
+          setHandler(input, this)
+
+          override def onPush(): Unit = probe.ref ! grab(input)
+
+          override def onUpstreamFinish(): Unit = {
+            probe.ref ! Done
+            super.onUpstreamFinish()
+          }
+        }
+        val logic = new Logic
+        (logic,
+          ResponseGate(() => logic.command.invokeWithFeedback(true), () => logic.command.invokeWithFeedback(false)))
+      }
+    })
 
   private def directClientWithUnansweredRequest(): Setup = {
     val client = new Setup(initialResponseDemand = 0)

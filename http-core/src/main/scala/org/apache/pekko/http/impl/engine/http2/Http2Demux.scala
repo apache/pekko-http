@@ -32,6 +32,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode.FLOW_CONTROL_ERROR
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2.RequestParsing.parseHeaderPair
+import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.ContentLength
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.server.ServerTerminator
@@ -40,8 +41,14 @@ import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
-import pekko.http.scaladsl.model.{ AttributeKey, HttpEntity, HttpHeader, HttpMethod, StatusCode }
-import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, Http2ServerSettings, ServerSettings }
+import pekko.http.scaladsl.model.{ AttributeKey, EarlyHintsObserver, HttpEntity, HttpHeader, HttpMethod, StatusCode }
+import pekko.http.scaladsl.settings.{
+  Http2ClientSettings,
+  Http2CommonSettings,
+  Http2ServerSettings,
+  ParserSettings,
+  ServerSettings
+}
 import pekko.macros.LogHelper
 import pekko.stream.ActorAttributes
 import pekko.stream.Attributes
@@ -70,26 +77,31 @@ import pekko.util.OptionVal
 private[http2] class Http2ClientDemux(
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    customStatusCodes: Int => Option[StatusCode])
-    extends Http2ClientDemuxBase[Http2SubStream](http2Settings, masterHttpHeaderParser, None, customStatusCodes)
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings] = None)
+    extends Http2ClientDemuxBase[Http2SubStream](
+      http2Settings, masterHttpHeaderParser, None, customStatusCodes, earlyHintsParserSettings)
 
 @InternalApi
 private[http2] final class Http2ClientResultDemux(
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
-    customStatusCodes: Int => Option[StatusCode])
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings] = None)
     extends Http2ClientDemuxBase[Http2IncomingStreamEvent](
       http2Settings,
       masterHttpHeaderParser,
       Some(implicitly[Http2ClientStreamFailure <:< Http2IncomingStreamEvent]),
-      customStatusCodes)
+      customStatusCodes,
+      earlyHintsParserSettings)
 
 @InternalApi
 private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http2IncomingStreamEvent](
     http2Settings: Http2ClientSettings,
     masterHttpHeaderParser: HttpHeaderParser,
     failureOutput: Option[Http2ClientStreamFailure <:< Out],
-    customStatusCodes: Int => Option[StatusCode])
+    customStatusCodes: Int => Option[StatusCode],
+    earlyHintsParserSettings: Option[ParserSettings])
     extends Http2Demux[Out](http2Settings, Nil, false, false, failureOutput) {
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = {
@@ -103,6 +115,16 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
         case (name, value) => parseHeaderPair(headerParser, name, value.toString)
       }.toList))
   }
+
+  override def createEarlyHintsParser(): ParsedHeadersFrame => Option[Seq[HttpHeader]] =
+    earlyHintsParserSettings match {
+      case Some(settings) =>
+        val parse = ResponseParsing.parseEarlyHints(masterHttpHeaderParser.createShallowCopy(), settings)
+        frame =>
+          try Some(parse(frame))
+          catch { case NonFatal(_) => None }
+      case None => super.createEarlyHintsParser()
+    }
 
   override def isContentFreeFinalStatus(status: String): Boolean =
     Http2ResponseStatus.isContentFreeFinal(status, customStatusCodes)
@@ -161,6 +183,8 @@ private[http2] class Http2ServerDemux(
   def maxConnectionAge: Duration = http2Settings.maxConnectionAge
   def maxConnectionAgeGrace: Duration = http2Settings.maxConnectionAgeGrace
   def maxConnectionAgeJitter: Double = http2Settings.maxConnectionAgeJitter
+
+  override protected def applicationEarlyHintsEnabled: Boolean = http2Settings.earlyHintsEnabled
 }
 
 /**
@@ -319,10 +343,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
   def maxConnectionAgeGrace: Duration
   def maxConnectionAgeJitter: Double
 
+  protected def applicationEarlyHintsEnabled: Boolean = false
+
   // Only clients interpret response status codes.
   def isContentFreeFinalStatus(status: String): Boolean = false
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
+
+  def createEarlyHintsParser(): ParsedHeadersFrame => Option[Seq[HttpHeader]] = _ => None
 
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
@@ -363,6 +391,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       override lazy val shouldSendContinue: ParsedHeadersFrame => Boolean =
         stage.createContinuePredicate(inheritedAttributes)
+
+      override lazy val parseEarlyHints: ParsedHeadersFrame => Option[Seq[HttpHeader]] =
+        stage.createEarlyHintsParser()
 
       override def settings: Http2CommonSettings = http2Settings
 
@@ -449,7 +480,13 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         case _ => // no deadline, wait for open requests to complete
       }
 
+      private var earlyHints: ServerEarlyHints = null
+
+      override protected def beforeStreamClosed(streamId: Int): Unit =
+        if (earlyHints ne null) earlyHints.close(streamId)
+
       def frameOutFinished(): Unit = {
+        if (earlyHints ne null) earlyHints.shutdown()
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
@@ -465,6 +502,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         if (!clientReadClosed) {
           pingState.onDataFrameSeen()
           push(frameOut, event)
+          if (earlyHints ne null) earlyHints.onFrameOutput(event)
         }
 
       val multiplexer: Http2Multiplexer with OutHandler = createMultiplexer(StreamPrioritizer.First)
@@ -484,6 +522,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private var awaitingServerSettings = !isServer
 
       override def preStart(): Unit = {
+        if (isServer && stage.applicationEarlyHintsEnabled)
+          earlyHints = new ServerEarlyHints(f => getAsyncCallback(f), () => multiplexer, log)
+
         if (initialRemoteSettings.nonEmpty) {
           debug(s"Applying ${initialRemoteSettings.length} initial settings!")
           applyRemoteSettings(initialRemoteSettings)
@@ -585,6 +626,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
         // No stream can follow the one with the last ID. Retire before opening it, which can already end it.
         if (sub.streamId == lastClientStreamId) retireClient()
+        if (earlyHints ne null) earlyHints.close(sub.streamId)
         handleOutgoingCreated(sub)
         tryPullSubStreams()
       }
@@ -738,8 +780,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           }
       }
       override def dispatchSubstream(initialHeaders: ParsedHeadersFrame, data: Either[ByteString, Source[Any, Any]],
-          correlationAttributes: Map[AttributeKey[?], ?]): Unit =
-        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, correlationAttributes))
+          correlationAttributes: Map[AttributeKey[?], ?]): Unit = {
+        val attributes =
+          if (earlyHints eq null) correlationAttributes
+          else earlyHints.attributesFor(initialHeaders.streamId, correlationAttributes)
+        bufferedSubStreamOutput.push(Http2SubStream(initialHeaders, OptionVal.None, data, attributes))
+      }
 
       override def dispatchStreamingSubstream(initialHeaders: ParsedHeadersFrame, source: Source[Any, Any],
           correlationAttributes: Map[AttributeKey[?], ?], buffer: IncomingStreamBuffer): Unit =
@@ -1034,6 +1080,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             info(
               "Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting.")
 
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           completeStage()
       }
@@ -1046,7 +1093,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         }
       }
 
-      private def discardUnadmittedSubstream(sub: Http2SubStream): Unit =
+      private def discardUnadmittedSubstream(sub: Http2SubStream): Unit = {
+        val observer = EarlyHintsObserver.attachedOrNull(sub.correlationAttributes)
+        if (observer ne null) observer.complete()
         // Admission never materialized this entity. Cancel its source in a separate graph.
         try sub.data.foreach(_.runWith(Sink.cancelled)(materializer))
         catch {
@@ -1054,10 +1103,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             log.debug("Could not cancel the pending HTTP/2 request entity during connection shutdown: {}",
               ex.getClass.getSimpleName)
         }
+      }
 
       override def postStop(): Unit = {
         try discardPendingSubstream()
         finally {
+          if (earlyHints ne null) earlyHints.shutdown()
           shutdownStreamHandling()
           terminationPromise.success(Http.HttpConnectionTerminated)
         }
