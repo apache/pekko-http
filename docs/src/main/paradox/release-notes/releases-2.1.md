@@ -544,6 +544,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   §5.2.6 describe. Before, such a header was kept as a `RawHeader`
   ([#2346](https://github.com/apache/pekko-http/issues/2346), [PR2488](https://github.com/apache/pekko-http/pull/2488)).
 
+* The multipart parser now accepts spaces and tabs between the boundary and the line end of a delimiter line, the
+  transport padding of [RFC 2046 §5.1.1](https://www.rfc-editor.org/rfc/rfc2046.html#section-5.1.1), up to 78 bytes.
+  Before, a padded first delimiter line was read as preamble, so that the entity failed or had no parts, and a padded
+  delimiter line after a part became content of that part
+  ([#2267](https://github.com/apache/pekko-http/issues/2267), [PR2492](https://github.com/apache/pekko-http/pull/2492)).
+
 * The multipart parser now takes the line end in use (CRLF or LF) from the first boundary line only, that is `--` and
   the boundary at the start of a line. Before, the boundary string anywhere in the preamble decided it, so a preamble
   line that ended in the boundary string with the other line end made the entity fail or unmarshal to zero parts
