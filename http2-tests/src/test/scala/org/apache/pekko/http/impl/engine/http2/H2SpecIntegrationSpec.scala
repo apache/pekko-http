@@ -151,10 +151,10 @@ class H2SpecIntegrationSpec extends PekkoFreeSpec(
           3: Sends a SETTINGS frame with a length other than a multiple of 6 octets
 
           6.5.2. Defined SETTINGS Parameters
-            (pending) 1: SETTINGS_ENABLE_PUSH (0x2): Sends the value other than 0 or 1
+            1: SETTINGS_ENABLE_PUSH (0x2): Sends the value other than 0 or 1
             2: SETTINGS_INITIAL_WINDOW_SIZE (0x4): Sends the value above the maximum flow control window size
-            (pending) 3: SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value below the initial value
-            (pending) 4: SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value above the maximum allowed frame size
+            3: SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value below the initial value
+            4: SETTINGS_MAX_FRAME_SIZE (0x5): Sends the value above the maximum allowed frame size
             5: Sends a SETTINGS frame with unknown identifier
 
           6.5.3. Settings Synchronization

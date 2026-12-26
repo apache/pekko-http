@@ -985,7 +985,24 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
               settingsAppliedOk = false
             }
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_FRAME_SIZE, value) =>
-            multiplexer.updateMaxFrameSize(value)
+            // RFC 9113, section 6.5.2: a value outside of 2^14 to 2^24-1 is a connection error of type
+            // PROTOCOL_ERROR. The frame is not acknowledged then, and the value is not adopted.
+            try {
+              Http2Compliance.validateMaxFrameSize(value)
+              multiplexer.updateMaxFrameSize(value)
+            } catch {
+              case ex: Http2Compliance.Http2ProtocolException =>
+                pushGOAWAY(ex.errorCode, ex.getMessage)
+                settingsAppliedOk = false
+            }
+          case Setting(Http2Protocol.SettingIdentifier.SETTINGS_ENABLE_PUSH, value) =>
+            // RFC 9113, section 6.5.2: any value other than 0 or 1 is a connection error of type PROTOCOL_ERROR.
+            // A server cannot be pushed to, so a client treats a server that sets it to 1 the same way. A valid
+            // value needs no further handling: this implementation never pushes.
+            if (value != 0 && (value != 1 || !isServer)) {
+              pushGOAWAY(ErrorCode.PROTOCOL_ERROR, s"Invalid value for SETTINGS_ENABLE_PUSH: $value")
+              settingsAppliedOk = false
+            }
           case Setting(Http2Protocol.SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, value) =>
             setMaxConcurrentStreams(value)
           case Setting(id, value) =>
