@@ -574,14 +574,7 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
           else scala.concurrent.Future.successful(bytes)
         }
 
-        // A separate non-cancelling read branch distinguishes TCP completion from downstream WS cancellation.
-        val readTcp = Flow.fromGraph(GraphDSL.createGraph(TestSink[ByteString]()) { implicit builder => observer =>
-          val tcp = builder.add(Tcp(system).outgoingConnection(binding.localAddress, halfClose = true))
-          val reads = builder.add(Broadcast[ByteString](2, eagerCancel = false))
-          tcp.out      ~> reads.in
-          reads.out(1) ~> observer
-          FlowShape(tcp.in, reads.out(0))
-        })
+        val readTcp = tcpWithReadObserver(binding.localAddress, TestSink[ByteString]())
         val clientApp = TestPublisher.probe[Message]()
         val defaults = ClientConnectionSettings(system)
         val clientSettings = defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout)
@@ -636,6 +629,321 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
         }
       } finally {
         val _ = Await.result(binding.terminate(1.second.dilated), timeout)
+      }
+    }
+
+    "observe the other command session's Close when both peers initiate closing" in {
+      val timeout = 5.seconds.dilated
+      val releaseClientClose = Promise[Done]()
+      var ownedBinding = Option.empty[Http.ServerBinding]
+
+      try Utils.assertAllStagesStopped {
+          import scala.concurrent.ExecutionContext.parasitic
+          val clientCommand = Promise[WebSocketCommand]()
+          val serverCommand = Promise[WebSocketCommand]()
+          val encodedClientClose = Promise[Byte]()
+          val serverPeer = Promise[Option[WebSocketPeerClose]]()
+          val serverInputDone = Promise[Done]()
+          val settings = ServerSettings(system).withEnableHttp2(false).mapWebsocketSettings(_.withCloseTimeout(1.hour))
+          // Keep both sources open: the Close commands, not ordinary source completion, must initiate closing.
+          def commands(next: Promise[WebSocketCommand]) =
+            Source.future(next.future).concat(Source.maybe[WebSocketCommand])
+
+          val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(settings).bindSync { request =>
+              WebSocketUpgrade.handleCommands(request.attribute(webSocketUpgrade).get,
+                observed => {
+                  val _ = serverPeer.completeWith(observed)
+                  val incoming = Sink.ignore.mapMaterializedValue(serverInputDone.completeWith)
+                  Flow.fromSinkAndSource(incoming, commands(serverCommand))
+                })
+            }, timeout)
+          ownedBinding = Some(binding)
+
+          // Delay the client's first post-upgrade write without blocking reads or assuming TCP chunk boundaries.
+          val holdClientClose = Flow[ByteString].mapAsync(1) { bytes =>
+            if (bytes.isEmpty || !clientCommand.isCompleted) scala.concurrent.Future.successful(bytes)
+            else {
+              val _ = encodedClientClose.trySuccess(bytes.head)
+              releaseClientClose.future.map(_ => bytes)(parasitic)
+            }
+          }
+          val tcp = holdClientClose.viaMat(tcpWithReadObserver(binding.localAddress, Sink.ignore))(Keep.right)
+          val defaults = ClientConnectionSettings(system)
+          val client = Http().webSocketClientSessionLayer(
+            WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/"),
+            defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(1.hour)))
+          val ((session, tcpEof), clientInputDone) = commands(clientCommand)
+            .viaMat(client.atop(TLSPlacebo()).joinMat(tcp)(Keep.both))(Keep.right)
+            .toMat(Sink.ignore)(Keep.both).run()
+
+          Await.result(session.upgradeResponse, timeout) shouldBe a[ValidUpgrade]
+          clientCommand.success(WebSocketCommand.close(1000, "client done"))
+          Await.result(encodedClientClose.future, timeout) shouldBe 0x88.toByte // FIN + Close
+          session.peerClose.isCompleted shouldBe false
+          serverCommand.success(WebSocketCommand.close(1001, "server shutting down"))
+          // Each peer reports the received Close, not its own (RFC 6455 sections 7.1.5 and 7.1.6).
+          val fromServer = Await.result(session.peerClose, timeout)
+          fromServer.map(p => (p.code, p.reason)) shouldBe Some((Some(1001), "server shutting down"))
+          serverPeer.isCompleted shouldBe false
+          tcpEof.isCompleted shouldBe false
+          releaseClientClose.success(Done)
+          val fromClient = Await.result(serverPeer.future, timeout)
+          fromClient.map(p => (p.code, p.reason)) shouldBe Some((Some(1000), "client done"))
+          Await.result(clientInputDone, timeout) shouldBe Done
+          Await.result(serverInputDone.future, timeout) shouldBe Done
+          Await.result(tcpEof, timeout) shouldBe Done
+          val _ = Await.result(binding.unbind(), timeout)
+        }
+      finally {
+        val _ = releaseClientClose.trySuccess(Done)
+        ownedBinding.foreach { binding =>
+          val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
+    "deliver a streamed session message and observe the server's normal Close over TCP" in {
+      val timeout = 5.seconds.dilated
+      val releaseCommands = Promise[Done]()
+      var ownedBinding = Option.empty[Http.ServerBinding]
+
+      def openCommands: Source[WebSocketCommand, pekko.NotUsed] =
+        Source.maybe[WebSocketCommand].mapMaterializedValue { completion =>
+          releaseCommands.future.foreach { _ =>
+            val _ = completion.trySuccess(None)
+          }(scala.concurrent.ExecutionContext.parasitic)
+          pekko.NotUsed
+        }
+
+      try Utils.assertAllStagesStopped {
+          val closeTimeout = 1.hour
+          val closeCode = Protocol.CloseCodes.Regular
+          val reason = "report sent"
+          val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+          val serverInputFinished = Promise[Done]()
+          val outgoing = Source(List(
+            WebSocketCommand.message(TextMessage(Source(List("final ", "report")))),
+            WebSocketCommand.close(closeCode, reason)))
+            .concat(openCommands)
+          val serverSettings = ServerSettings(system).withEnableHttp2(false)
+            .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+          val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+              request =>
+                WebSocketUpgrade.handleCommands(
+                  request.attribute(webSocketUpgrade).get,
+                  observedClose => {
+                    val _ = serverPeerClose.completeWith(observedClose)
+                    val incoming = Sink.ignore.mapMaterializedValue { finished =>
+                      val _ = serverInputFinished.completeWith(finished)
+                      pekko.NotUsed
+                    }
+                    Flow.fromSinkAndSource[Message, WebSocketCommand](incoming, outgoing)
+                  })
+            }, timeout)
+          ownedBinding = Some(binding)
+
+          within(5.seconds) {
+            val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/report")
+            val defaults = ClientConnectionSettings(system)
+            val clientSettings =
+              defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+            val (session, received) = openCommands
+              .viaMat(Http().webSocketClientSessionFlow(request, settings = clientSettings))(Keep.right)
+              .mapAsync(1) {
+                case text: TextMessage =>
+                  text.toStrict(timeout).map(_.text)(scala.concurrent.ExecutionContext.parasitic)
+                case other => fail(s"Expected the server's final text message, got $other")
+              }
+              .toMat(Sink.seq[String])(Keep.both)
+              .run()
+
+            Await.result(session.upgradeResponse, remainingOrDefault) shouldBe a[ValidUpgrade]
+            Await.result(received, remainingOrDefault) shouldBe Seq("final report")
+            val expectedClose = Some((Some(closeCode), reason))
+            val clientObservation = Await.result(session.peerClose, remainingOrDefault)
+            clientObservation.map(close => (close.code, close.reason)) shouldBe expectedClose
+            val serverObservation = Await.result(serverPeerClose.future, remainingOrDefault)
+            serverObservation.map(close => (close.code, close.reason)) shouldBe expectedClose
+            Await.result(serverInputFinished.future, remainingOrDefault) shouldBe Done
+            // Stop accepting new connections without terminating the session under test.
+            val _ = Await.result(binding.unbind(), remainingOrDefault)
+          }
+        }
+      finally {
+        // The completion signals and all-stages-stopped assertion above must precede this fallback cleanup.
+        val _ = releaseCommands.trySuccess(Done)
+        ownedBinding.foreach { binding =>
+          val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+        }
+      }
+    }
+
+    "finish transport promptly after a peer-first error or application Close code under delayed cancellation" in {
+      for ((closeCode, reason) <- Seq((Protocol.CloseCodes.PolicyViolated, "policy"), (4000, "app close"))) {
+        val timeout = 5.seconds.dilated
+        val releaseCommands = Promise[Done]()
+        var ownedBinding = Option.empty[Http.ServerBinding]
+
+        def openCommands: Source[WebSocketCommand, pekko.NotUsed] =
+          Source.maybe[WebSocketCommand].mapMaterializedValue { completion =>
+            releaseCommands.future.foreach { _ =>
+              val _ = completion.trySuccess(None)
+            }(scala.concurrent.ExecutionContext.parasitic)
+            pekko.NotUsed
+          }
+
+        try Utils.assertAllStagesStopped {
+            val closeTimeout = 1.hour
+            val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+            val serverInputFinished = Promise[Done]()
+            val outgoing = Source.single(WebSocketCommand.close(closeCode, reason)).concat(openCommands)
+            val serverSettings = ServerSettings(system).withEnableHttp2(false)
+              .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+            val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+                request =>
+                  WebSocketUpgrade.handleCommands(
+                    request.attribute(webSocketUpgrade).get,
+                    observedClose => {
+                      val _ = serverPeerClose.completeWith(observedClose)
+                      val incoming = Sink.ignore.mapMaterializedValue { finished =>
+                        val _ = serverInputFinished.completeWith(finished)
+                        pekko.NotUsed
+                      }
+                      Flow.fromSinkAndSource[Message, WebSocketCommand](incoming, outgoing)
+                    })
+              }, timeout)
+            ownedBinding = Some(binding)
+
+            within(5.seconds) {
+              val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/close-$closeCode")
+              val defaults = ClientConnectionSettings(system)
+              val clientSettings =
+                defaults.withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+              val (session, received) = openCommands
+                .viaMat(Http().webSocketClientSessionFlow(request, settings = clientSettings))(Keep.right)
+                .toMat(Sink.ignore)(Keep.both)
+                .run()
+
+              Await.result(session.upgradeResponse, remainingOrDefault) shouldBe a[ValidUpgrade]
+              val failure = Await.result(received.failed, remainingOrDefault)
+              failure shouldBe a[PeerClosedConnectionException]
+              val peerFailure = failure.asInstanceOf[PeerClosedConnectionException]
+              peerFailure.closeCode shouldBe closeCode
+              peerFailure.closeReason shouldBe reason
+              val expectedClose = Some((Some(closeCode), reason))
+              Await.result(session.peerClose, remainingOrDefault).map(c => (c.code, c.reason)) shouldBe expectedClose
+              Await.result(serverPeerClose.future, remainingOrDefault).map(c => (c.code, c.reason)) shouldBe
+              expectedClose
+              val serverFailure = Await.result(serverInputFinished.future.failed, remainingOrDefault)
+              serverFailure shouldBe a[PeerClosedConnectionException]
+              val _ = Await.result(binding.unbind(), remainingOrDefault)
+            }
+          }
+        finally {
+          val _ = releaseCommands.trySuccess(Done)
+          ownedBinding.foreach { binding =>
+            val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+          }
+        }
+      }
+    }
+
+    "keep waiting for server TCP EOF on a coupled client session handler during delayed cancellation" in {
+      import scala.concurrent.ExecutionContext.parasitic
+      val timeout = 5.seconds.dilated
+      val releaseServerFin = Promise[Done]()
+      var ownedBinding = Option.empty[Http.ServerBinding]
+
+      try Utils.assertAllStagesStopped {
+          val closeTimeout = 1.hour
+          val serverPeerClose = Promise[Option[WebSocketPeerClose]]()
+          val serverFinArrived = Promise[Done]()
+          val clientWriteClosed = Promise[Done]()
+          val coupledOutboundDone = Promise[Done]()
+
+          val serverSettings = ServerSettings(system).withEnableHttp2(false)
+            .mapWebsocketSettings(_.withCloseTimeout(closeTimeout))
+          val binding = Await.result(Http().newServerAt("127.0.0.1", 0).withSettings(serverSettings).bindSync {
+              request =>
+                WebSocketUpgrade.handleCommands(
+                  request.attribute(webSocketUpgrade).get,
+                  observedClose => {
+                    val _ = serverPeerClose.completeWith(observedClose)
+                    Flow.fromSinkAndSource[Message, WebSocketCommand](
+                      Sink.ignore,
+                      Source.single(WebSocketCommand.close(1000, "server done")).concat(Source.maybe[WebSocketCommand]))
+                  })
+            }, timeout)
+          ownedBinding = Some(binding)
+
+          val holdServerFin = new pekko.stream.stage.GraphStage[FlowShape[ByteString, ByteString]] {
+            private val in = Inlet[ByteString]("HoldServerFin.in")
+            private val out = Outlet[ByteString]("HoldServerFin.out")
+            override val shape = FlowShape(in, out)
+
+            override def createLogic(attributes: Attributes): GraphStageLogic =
+              new GraphStageLogic(shape) with InHandler with OutHandler {
+                private val finishCallback = getAsyncCallback[Unit] { _ =>
+                  if (!isClosed(out)) complete(out)
+                  completeStage()
+                }
+
+                override def onPush(): Unit = push(out, grab(in))
+                override def onPull(): Unit = if (!isClosed(in)) pull(in)
+
+                override def onUpstreamFinish(): Unit = {
+                  val _ = serverFinArrived.trySuccess(Done)
+                  setKeepGoing(true)
+                  releaseServerFin.future.foreach(_ => finishCallback.invoke(()))(parasitic)
+                }
+
+                setHandlers(in, out, this)
+              }
+          }
+
+          val defaults = ClientConnectionSettings(system)
+          val clientSettings = defaults
+            .withStreamCancellationDelay(500.millis)
+            .withWebsocketSettings(defaults.websocketSettings.withCloseTimeout(closeTimeout))
+          val request = WebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/coupled")
+          // Verify Java DSL 1-arg and 2-arg webSocketClientSessionLayer overloads compile and construct layers.
+          val javaRequest = jhttp.model.ws.WebSocketRequest.create(request.uri.toString)
+          jhttp.Http.get(system).webSocketClientSessionLayer(javaRequest) should not be null
+          jhttp.Http.get(system).webSocketClientSessionLayer(javaRequest, clientSettings) should not be null
+          val layer = Http().webSocketClientSessionLayer(request, clientSettings)
+          val coupledHandler = Flow[Message]
+            .map(WebSocketCommand.message)
+            .watchTermination { (_, done) =>
+              val _ = coupledOutboundDone.completeWith(done)
+              pekko.NotUsed
+            }
+          val observeClientWriteClose = Flow[ByteString].watchTermination { (_, done) =>
+            val _ = clientWriteClosed.completeWith(done)
+            pekko.NotUsed
+          }
+          val transport = observeClientWriteClose
+            .via(Tcp(system).outgoingConnection(binding.localAddress, halfClose = true))
+            .via(holdServerFin)
+          val session = layer.atop(TLSPlacebo()).join(transport).joinMat(coupledHandler)(Keep.left).run()
+
+          Await.result(session.upgradeResponse, timeout) shouldBe a[ValidUpgrade]
+          Await.result(session.peerClose, timeout).map(c => (c.code, c.reason)) shouldBe
+          Some((Some(1000), "server done"))
+          Await.result(coupledOutboundDone.future, timeout) shouldBe Done
+          Await.result(serverPeerClose.future, timeout).map(c => (c.code, c.reason)) shouldBe
+          Some((Some(1000), "server done"))
+          Await.result(serverFinArrived.future, timeout) shouldBe Done
+          // Coupled completion of the command stream during the cancellation delay must not close client TCP write.
+          clientWriteClosed.isCompleted shouldBe false
+          val _ = releaseServerFin.trySuccess(Done)
+          Await.result(clientWriteClosed.future, timeout) shouldBe Done
+          val _ = Await.result(binding.unbind(), timeout)
+        }
+      finally {
+        val _ = releaseServerFin.trySuccess(Done)
+        ownedBinding.foreach { binding =>
+          val _ = Await.ready(binding.terminate(1.second.dilated), timeout)
+        }
       }
     }
 
@@ -1211,4 +1519,14 @@ class WebSocketIntegrationSpec extends PekkoSpecWithMaterializer(
     }
   }
 
+  // A non-cancelling read branch observes real TCP EOF independently of the WebSocket application's completion.
+  private def tcpWithReadObserver[Mat](address: InetSocketAddress, sink: Sink[ByteString, Mat])
+      : Flow[ByteString, ByteString, Mat] =
+    Flow.fromGraph(GraphDSL.createGraph(sink) { implicit builder => observer =>
+      val tcp = builder.add(Tcp(system).outgoingConnection(address, halfClose = true))
+      val reads = builder.add(Broadcast[ByteString](2, eagerCancel = false))
+      tcp.out      ~> reads.in
+      reads.out(1) ~> observer
+      FlowShape(tcp.in, reads.out(0))
+    })
 }
