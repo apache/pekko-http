@@ -435,6 +435,12 @@ of a representation. With modeled header parsing enabled, read its ordered langu
 Each field line remains a separate header; an empty field has an empty tag list, and an absent field is not synthesized.
 The original spelling of each tag is retained. It is not a language preference list like `Accept-Language`.
 
+[Max-Forwards](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.2) limits how often a `TRACE` or `OPTIONS`
+request may be forwarded. With modeled header parsing enabled, a field with a decimal count is available as
+@scala[`Max-Forwards`]@java[`MaxForwards`]; any other value stays a @apidoc[RawHeader]. Pekko HTTP only models the
+field. It does not decrement the count or answer a request whose count is zero; an application that forwards such
+requests has to do that itself.
+
 Some headers have special status in HTTP and are therefore treated differently from "regular" headers:
 
 Content-Type

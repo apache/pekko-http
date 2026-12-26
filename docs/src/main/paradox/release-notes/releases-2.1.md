@@ -611,6 +611,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   decimals changed such a weight to "not acceptable" or to the default. Other weights render as before
   ([#2242](https://github.com/apache/pekko-http/issues/2242), [PR2527](https://github.com/apache/pekko-http/pull/2527)).
 
+* `Max-Forwards` fields with a decimal count are now modeled as Scala `Max-Forwards` and Java `MaxForwards` headers
+  when modeled header parsing is enabled. Code that previously matched a `RawHeader` can instead match the new type
+  or read the header by name. Any other value still falls back to `RawHeader`, but can now log an illegal-header
+  warning. The modeled header is a request header: it is rendered in requests and left out of responses
+  ([PR2539](https://github.com/apache/pekko-http/pull/2539)).
+
 * A status code can now only be constructed with a value from 100 to 999, the three digits that the status line
   requires ([RFC 9112 §4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)). The five-argument
   `StatusCodes.custom` factory accepted any integer before, and a response with such a status rendered a status line

@@ -1676,6 +1676,27 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
     }
 
+    "Max-Forwards" in {
+      "Max-Forwards: 0" =!= `Max-Forwards`(0)
+      "Max-Forwards: 10" =!= `Max-Forwards`(10)
+      "Max-Forwards: 007" =!= `Max-Forwards`(7).renderedTo("7")
+      val maximum = Long.MaxValue.toString
+      s"Max-Forwards: $maximum" =!= `Max-Forwards`(Long.MaxValue)
+      org.apache.pekko.http.javadsl.model.HttpHeader.parse("Max-Forwards", "10") shouldBe `Max-Forwards`(10)
+
+      val beyondMaximum = (BigInt(Long.MaxValue) + 1).toString
+      Seq(beyondMaximum, "", "-1", "1.5", "1, 2", "five").foreach { value =>
+        withClue(s"[$value] ") {
+          HttpHeader.parse("Max-Forwards", value) match {
+            case HttpHeader.ParsingResult.Ok(_: RawHeader, errors) => errors should not be empty
+            case other                                             => fail(s"Expected a modeled-header parsing failure, got $other")
+          }
+          org.apache.pekko.http.javadsl.model.HttpHeader.parse("Max-Forwards", value) shouldBe a[RawHeader]
+        }
+      }
+      an[IllegalArgumentException] should be thrownBy `Max-Forwards`(-1)
+    }
+
     "Origin" in {
       "Origin: null" =!= Origin(Nil)
       "Origin: http://spray.io" =!= Origin("http://spray.io")
