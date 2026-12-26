@@ -47,6 +47,17 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri("http://192.0.2.1.example?x=y").authority.host shouldEqual NamedHost("192.0.2.1.example")
     }
 
+    "reject out-of-range IPv4 octets in IPv4Host" in {
+      an[IllegalArgumentException] should be thrownBy IPv4Host("192.0.2.256")
+      an[IllegalArgumentException] should be thrownBy IPv4Host("192.0.2.257")
+      an[IllegalArgumentException] should be thrownBy IPv4Host("192.0.2.-1")
+    }
+
+    "accept IPv4 octets at both boundaries in IPv4Host" in {
+      IPv4Host("0.0.0.0").address shouldEqual "0.0.0.0"
+      IPv4Host("255.255.255.255").address shouldEqual "255.255.255.255"
+    }
+
     "support inetAddresses round-trip for Inet4Addresses" in {
       def roundTrip(ip: String): Unit = {
         val inetAddr = InetAddress.getByName(ip)

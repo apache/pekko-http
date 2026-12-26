@@ -511,7 +511,14 @@ object Uri {
     def inetAddresses = Seq(InetAddress.getByAddress(bytes.toArray))
   }
   object IPv4Host {
-    def apply(address: String): IPv4Host = apply(address.split('.').map(_.toInt.toByte))
+
+    def apply(address: String): IPv4Host =
+      apply(address.split('.').map { octet =>
+        val value = octet.toInt
+        require(value >= 0 && value <= 255, "IPv4 octet must be between 0 and 255")
+        value.toByte
+      })
+
     def apply(byte1: Byte, byte2: Byte, byte3: Byte, byte4: Byte): IPv4Host = apply(Array(byte1, byte2, byte3, byte4))
     def apply(bytes: Array[Byte]): IPv4Host = apply(bytes, bytes.map(_ & 0xFF).mkString("."))
 
