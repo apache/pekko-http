@@ -974,6 +974,71 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
       }
     }
 
+    "complete a second HTTP/2 exchange before resuming the first with receive isolation enabled" in new TestSetup {
+      // Tight connection/stream buffers where one paused 65535-byte stream exhausts the initial connection window
+      // under the default policy, requiring receive isolation to leave credit for the independent exchange.
+      override def serverSettings: ServerSettings =
+        ServerSettings("""
+          pekko.http.server.http2 {
+            incoming-connection-level-buffer-size = 131070
+            incoming-stream-level-buffer-size = 131070
+            incoming-flow-control-isolated-streams = 1
+          }
+          """)
+      override def clientSettings: ClientConnectionSettings =
+        ClientConnectionSettings("""
+          pekko.http.client.http2 {
+            incoming-connection-level-buffer-size = 131070
+            incoming-stream-level-buffer-size = 131070
+            incoming-flow-control-isolated-streams = 1
+          }
+          """)
+
+      try {
+        val upload = sendClientRequestWithEntityStream("paused", uri = "/paused")
+        val first = expectServerRequest()
+        val download = first.sendResponseWithEntityStream()
+        val firstResponse = expectClientResponse()
+        firstResponse.attribute(requestIdAttr) shouldBe Some(RequestId("paused"))
+
+        // Saturate stream 1's entire 65535-byte share in both directions while neither end reads it.
+        // Without receive isolation, totalReserved == 65535 == 131070 / 2 suppresses connection WINDOW_UPDATEs
+        // and starves the second exchange's 32 KiB bodies.
+        val requestBytes = ByteString(Array.fill[Byte](Http2Protocol.InitialWindowSize)('u'.toByte))
+        val responseBytes = ByteString(Array.fill[Byte](Http2Protocol.InitialWindowSize)('d'.toByte))
+        upload.sendNext(requestBytes)
+        download.sendNext(responseBytes)
+
+        val independentBody = ByteString(Array.fill[Byte](32 * 1024)('i'.toByte))
+        val independentReply = ByteString(Array.fill[Byte](32 * 1024)('r'.toByte))
+        val independent = sendClientRequestWithEntityStream("independent", uri = "/independent")
+        val second = expectServerRequest()
+        val secondRequestData = second.expectRequestEntityStream()
+        independent.sendNext(independentBody)
+        independent.sendComplete()
+        secondRequestData.expectBytes(independentBody)
+        secondRequestData.expectComplete()
+        second.sendResponse(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+          independentReply)))
+        val secondResponse = expectClientResponse()
+        secondResponse.attribute(requestIdAttr) shouldBe Some(RequestId("independent"))
+        secondResponse.entity.toStrict(3.seconds).futureValue.data shouldBe independentReply
+
+        val firstRequestData = first.expectRequestEntityStream()
+        val firstResponseData = ByteStringSinkProbe(firstResponse.entity.dataBytes)
+        firstRequestData.expectBytes(requestBytes)
+        firstResponseData.expectBytes(responseBytes)
+        upload.sendComplete()
+        download.sendComplete()
+        firstRequestData.expectComplete()
+        firstResponseData.expectComplete()
+      } finally {
+        clientRequestsOut.sendComplete()
+        clientResponsesIn.cancel()
+        binding.unbind().futureValue
+      }
+    }
+
     "complete both halves of interleaved concurrent streams" in new TestSetup {
       def observeBody(entity: HttpEntity, prefixSize: Int): (Future[ByteString], Future[ByteString]) = {
         val prefix = Promise[ByteString]()

@@ -70,6 +70,21 @@ trait Http2ServerSettings {
   def getIncomingConnectionLevelBufferSize: Int = incomingConnectionLevelBufferSize
   def withIncomingConnectionLevelBufferSize(newIncomingConnectionLevelBufferSize: Int): Http2ServerSettings
 
+  /**
+   * The receive-credit isolation count, or zero to keep the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  def getIncomingFlowControlIsolatedStreams: Int = self.incomingFlowControlIsolatedStreams
+
+  /**
+   * Set the receive-credit isolation count. Zero keeps the default flow-control policy.
+   *
+   * @since 2.1.0
+   */
+  def withIncomingFlowControlIsolatedStreams(count: Int): Http2ServerSettings =
+    (self: scaladsl.settings.Http2ServerSettings).withIncomingFlowControlIsolatedStreams(count)
+
   def getIncomingStreamLevelBufferSize: Int = incomingStreamLevelBufferSize
   def withIncomingStreamLevelBufferSize(newIncomingStreamLevelBufferSize: Int): Http2ServerSettings
 
