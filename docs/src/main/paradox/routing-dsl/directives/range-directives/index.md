@@ -13,6 +13,7 @@
 
 @@@ index
 
+* [withQueryRangeSupport](withQueryRangeSupport.md)
 * [withRangeSupport](withRangeSupport.md)
 
 @@@

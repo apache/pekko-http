@@ -55,6 +55,11 @@ and a last modification date is supplied) produces a `304 Not Modified` response
 described in [RFC 10008 §2.6](https://www.rfc-editor.org/rfc/rfc10008.html#section-2.6) and
 [Appendix A.5](https://www.rfc-editor.org/rfc/rfc10008.html#appendix-A.5).
 
+## Range requests
+
+@ref[withRangeSupport](../range-directives/withRangeSupport.md) applies only to `GET`. Use
+@ref[withQueryRangeSupport](../range-directives/withQueryRangeSupport.md) to serve byte ranges of a query result.
+
 ## Example
 
 Scala
