@@ -193,6 +193,14 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   The effective URI host is no longer `*`. Applications that need to distinguish the literal asterisk target
   can enable `pekko.http.server.raw-request-uri-header` and inspect the unchanged `Raw-Request-URI` value.
 
+* The HTTP/2 client now fails the entity of a response whose trailer section has a pseudo-header field, a
+  `Keep-Alive`, `Proxy-Connection`, `Upgrade` or `TE: trailers` field or a field with an invalid name or value, and
+  resets the stream with `PROTOCOL_ERROR` if it is still open. Before, a pseudo-header field was delivered as a
+  trailer field or failed inside the client, `TE: trailers` was delivered, and in the other cases the response ended
+  with a `LastChunk` without any trailer fields. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#malformed-response-trailers)
+  ([#2274](https://github.com/apache/pekko-http/issues/2274)).
+
 * The HTTP/2 server now takes the URI authority of a request without an `:authority` pseudo-header from its `Host`
   header, as a request translated from HTTP/1.1 may only have that header. Before, such a request was dispatched with
   an empty authority, like `https:///path`. A `Host` header that cannot be parsed, or several that name different

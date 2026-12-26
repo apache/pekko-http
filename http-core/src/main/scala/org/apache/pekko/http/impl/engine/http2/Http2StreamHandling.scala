@@ -870,14 +870,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         nextState
       }
 
-    private def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
-      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
-      parsedHeadersFrame.keyValuePairs.exists {
-        // RFC 9113 sections 8.2.2 and 8.3. Decompression already checks the request TE value.
-        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
-        case (name, _)                                                                               => name.startsWith(":")
-      }
-
     private def finishCollectedData(data: ByteString): StreamState = {
       totalBufferedData -= data.length
       dispatchSubstream(headers, Left(data), correlationAttributes)
@@ -1122,6 +1114,14 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         reconcileConnectionReceiveCredit()
         nextState
 
+      case h: ParsedHeadersFrame if !isServer && h.endStream && !peerEndedStream && isMalformedTrailer(h) =>
+        // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR. A HEADERS frame
+        // that does not end the stream, or that follows its end, is a connection error and is left to `onTrailer`.
+        // A server only checks the trailers of a request it collects, see `CollectingIncomingData`.
+        val nextState = rejectIncoming(h.streamId, malformedResponseTrailers(h), resetStream = !closedByBothSides)
+        reconcileConnectionReceiveCredit()
+        nextState
+
       case h: ParsedHeadersFrame =>
         onTrailer(h)
 
@@ -1132,17 +1132,46 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
+     * RFC 9113 section 8.1: trailers must not include pseudo-header fields. Sections 8.2.1 and 8.2.2: neither an
+     * invalid field, which decompression reports as a parse error, nor a connection-specific one may be accepted.
+     * Decompression already checks the TE value of a request; a response must not have the field at all.
+     */
+    protected final def isMalformedTrailer(parsedHeadersFrame: ParsedHeadersFrame): Boolean =
+      parsedHeadersFrame.headerParseErrorDetails.isDefined ||
+      parsedHeadersFrame.keyValuePairs.exists {
+        case ("connection" | "proxy-connection" | "keep-alive" | "transfer-encoding" | "upgrade", _) => true
+        case ("te", _)                                                                               => !isServer
+        case (name, _)                                                                               => name.startsWith(":")
+      }
+
+    private def malformedResponseTrailers(frame: ParsedHeadersFrame): EntityStreamException = {
+      val detail = frame.headerParseErrorDetails match {
+        case Some(error) => error.summary
+        case None        =>
+          frame.keyValuePairs.collectFirst {
+            case (name, _) if name.startsWith(":") => s"Pseudo-header '$name' is not allowed in a trailer section."
+          }.getOrElse("A connection-specific header field is not allowed in a trailer section.")
+      }
+      EntityStreamException(ErrorInfo("Malformed HTTP/2 response trailer section", detail))
+    }
+
+    /** A client that has sent its whole request and now sees the end of the response: the stream is closed. */
+    private def closedByBothSides: Boolean = !isServer && this.isInstanceOf[HalfClosedLocal]
+
+    /**
      * The DATA received does not add up to the declared `content-length` (RFC 9113 section 8.1.1): fail the entity,
      * stop sending on the stream and reset it with PROTOCOL_ERROR. The connection and its other streams carry on.
      *
      * A client that has sent its whole request does not reset a response that has ended as well: the stream is closed
      * on the wire then, and nothing but PRIORITY may be sent on it (section 5.1).
      */
-    private def rejectContentLength(streamId: Int, endStream: Boolean): StreamState = {
-      val closedByBothSides = !isServer && endStream && this.isInstanceOf[HalfClosedLocal]
-      failIncoming(contentLengthMismatch(streamId))
+    private def rejectContentLength(streamId: Int, endStream: Boolean): StreamState =
+      rejectIncoming(streamId, contentLengthMismatch(streamId), resetStream = !(endStream && closedByBothSides))
+
+    private def rejectIncoming(streamId: Int, cause: Throwable, resetStream: Boolean): StreamState = {
+      failIncoming(cause)
       shutdown()
-      if (!closedByBothSides) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      if (resetStream) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
       multiplexer.dequeueOutStream(streamId)
       Closed
     }

@@ -227,6 +227,19 @@ with a status that disallows content keep their existing entity behavior. The ch
 coding on HTTP/2. If an application forwards the entity over HTTP/1.1, it can be rendered with chunked transfer
 coding instead of `Content-Length: 0`.
 
+## Malformed response trailers
+
+A trailer section must not contain pseudo-header fields such as `:status`, connection-specific fields or fields with
+an invalid name or value ([RFC 9113 section 8.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1)). When a
+response ends with a trailer section that has a pseudo-header field, a `Keep-Alive`, `Proxy-Connection`, `Upgrade` or
+`TE: trailers` field, or a field with an invalid name or value, the client fails the response entity with an
+`EntityStreamException` ("Malformed HTTP/2 response trailer section") and does not deliver any of the trailing
+fields. It resets the stream with `PROTOCOL_ERROR` if the request is still being sent. The connection and its other
+streams are not affected.
+
+A `Connection` or `Transfer-Encoding` field, and a `TE` field with a value other than `trailers`, are rejected
+earlier, when the field block is decoded: the client closes the connection with a `PROTOCOL_ERROR` GOAWAY frame.
+
 ## HPACK dynamic table insertion
 
 If an outgoing field usually carries a new value, adding it to the HPACK dynamic table can push out entries

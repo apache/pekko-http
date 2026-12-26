@@ -95,8 +95,11 @@ private[http2] abstract class Http2ClientDemuxBase[Out >: Http2SubStream <: Http
     val headerParser = masterHttpHeaderParser.createShallowCopy()
     Some(LastChunk(extension = "",
       headers.keyValuePairs.map {
-        case (name, value: HttpHeader) => value
-        case (name, value)             => parseHeaderPair(headerParser, name, value.asInstanceOf[String])
+        case (_, value: HttpHeader) => value
+        case (name, value: String)  => parseHeaderPair(headerParser, name, value)
+        // Decompression parses `content-type` into a `ContentType`. Pseudo-header fields, whose values it parses as
+        // well, do not get here: the stream handling rejects trailers that have one.
+        case (name, value) => parseHeaderPair(headerParser, name, value.toString)
       }.toList))
   }
 
