@@ -404,6 +404,45 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
     }
+    // RFC 6455 section 4.2.1: the opening handshake is "an HTTP/1.1 or higher GET request" with a Host header field
+    "not offer a WebSocket upgrade for an HTTP/1.0 request" should {
+      "received by the server" in Utils.assertAllStagesStopped {
+        new TestSetup {
+          try {
+            send(
+              """GET /chat HTTP/1.0
+                |Host: server.example.com
+                |Upgrade: websocket
+                |Connection: Upgrade
+                |Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==
+                |Sec-WebSocket-Version: 13
+                |
+                |""")
+
+            val request = expectRequest()
+            request.protocol shouldBe pekko.http.scaladsl.model.HttpProtocols.`HTTP/1.0`
+            request.uri.path.toString shouldBe "/chat"
+            request.attribute(webSocketUpgrade) shouldBe None
+            request.headers.exists(_.isInstanceOf[WebSocketUpgrade]) shouldBe false
+          } finally {
+            closeNetworkInput()
+            responses.sendComplete()
+            netOut.cancel()
+          }
+        }
+      }
+      "when the caller reports a missing Host header" in {
+        Handshake.Server.websocketUpgrade(
+          List(
+            Handshake.UpgradeHeader,
+            Handshake.ConnectionUpgradeHeader,
+            Handshake.SecWebSocketVersionHeader,
+            pekko.http.scaladsl.model.headers.`Sec-WebSocket-Key`("dGhlIHNhbXBsZSBub25jZQ==")),
+          hostHeaderPresent = false,
+          pekko.http.scaladsl.settings.ServerSettings(system).websocketSettings,
+          pekko.event.NoLogging).isDefined shouldBe false
+      }
+    }
     "collect application subprotocol offers" should {
       for {
         useJavaApi <- Seq(false, true)

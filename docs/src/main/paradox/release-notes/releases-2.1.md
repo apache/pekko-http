@@ -424,6 +424,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalArgumentException`, as the other unpaired low surrogates already did. It was sent as the bytes
   `ED BF BF`, which are not valid UTF-8 ([PR2491](https://github.com/apache/pekko-http/pull/2491)).
 
+* The server no longer offers a WebSocket upgrade for an HTTP/1.0 request
+  ([RFC 6455 §4.2.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.1) requires HTTP/1.1 or higher and a
+  `Host` header). Before, a WebSocket route answered such a request with `101 Switching Protocols` but the connection
+  was not switched to WebSocket. Now it is an ordinary request, which `handleWebSocketMessages` rejects with
+  `400 Bad Request`. A reverse proxy has to forward WebSocket handshakes with HTTP/1.1; for nginx before 1.29.7 this
+  needs `proxy_http_version 1.1` ([PR2540](https://github.com/apache/pekko-http/pull/2540)).
+
 * Periodic WebSocket keep-alive data (`WebSocketSettings.withPeriodicKeepAliveData`) of more than 125 bytes, the
   payload limit of control frames in RFC 6455 section 5.5, now fails the WebSocket stream with an
   `IllegalArgumentException` when the keep-alive frame is due. Before, the over-long Ping or Pong frame was sent
