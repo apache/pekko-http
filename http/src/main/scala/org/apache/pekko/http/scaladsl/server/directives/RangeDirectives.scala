@@ -159,8 +159,24 @@ trait RangeDirectives {
           }
         }
 
+      // Repeated field lines form one combined value (RFC 9110 section 5.2). Like a single line with that value,
+      // which is not modeled, the field is then ignored (RFC 9110 section 14.2).
+      def isRepeatedRangeField(request: HttpRequest): Boolean = {
+        val fields = request.headers.iterator
+        var seen = false
+        while (fields.hasNext)
+          if (fields.next().is("range")) {
+            if (seen) return true
+            seen = true
+          }
+        false
+      }
+
       def rangeHeaderOfGetRequests(ctx: RequestContext): Option[Range] =
-        if (ctx.request.method == HttpMethods.GET) ctx.request.header[Range] else None
+        if (ctx.request.method == HttpMethods.GET) {
+          val range = ctx.request.header[Range]
+          if (range.isDefined && isRepeatedRangeField(ctx.request)) None else range
+        } else None
 
       extract(rangeHeaderOfGetRequests).flatMap {
         case Some(Range(RangeUnits.Bytes, ranges)) =>

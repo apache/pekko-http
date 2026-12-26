@@ -320,6 +320,18 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally file.delete
     }
 
+    "return the whole file when the Range field is repeated" in {
+      val file = Files.createTempFile("pekkoHttpTest", null).toFile
+      try {
+        writeAllText("ABCDEFGHIJKLMNOPQRSTUVWXYZ", file)
+        Get().withHeaders(Range(ByteRange(0, 10)), Range(ByteRange(11, 20))) ~> getFromFile(file) ~> check {
+          status shouldEqual StatusCodes.OK
+          header[`Content-Range`] shouldEqual None
+          responseAs[String] shouldEqual "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        }
+      } finally file.delete
+    }
+
     "respect strong If-Range entity tags for a stable file" in {
       val file = Files.createTempFile("pekkoHttpTest", null).toFile
       try {
