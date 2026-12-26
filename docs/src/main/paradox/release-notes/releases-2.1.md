@@ -361,6 +361,11 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   response. Prefer a strong entity tag for range revalidation.
   See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md).
 
+* The multipart parser now takes the line end in use (CRLF or LF) from the first boundary line only, that is `--` and
+  the boundary at the start of a line. Before, the boundary string anywhere in the preamble decided it, so a preamble
+  line that ended in the boundary string with the other line end made the entity fail or unmarshal to zero parts
+  ([#2350](https://github.com/apache/pekko-http/issues/2350)).
+
 * `0` is no longer modeled as a date in `If-Modified-Since`, `If-Unmodified-Since`, `Last-Modified` and `Date`. Such
   a field is now a `RawHeader`, like any other value that is not an HTTP-date, so the `conditional` directive ignores
   `If-Unmodified-Since: 0` as [RFC 9110 §13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4) requires.

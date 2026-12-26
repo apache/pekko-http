@@ -154,7 +154,8 @@ private[http] final class BodyPartParser(
        * for one, see `lfClosingDelimiterInPreamble`.
        */
       def parsePreamble(input: ByteString): StateResult = {
-        eolConfiguration = eolConfiguration.defineOnce(input)
+        // a boundary line at the start of the entity is not part of the preamble, and later reads do not start there
+        eolConfiguration = eolConfiguration.defineOnce(input, entityStart = false)
         if (lfClosingDelimiterInPreamble && eolConfiguration.isDefined && eolConfiguration.eol == "\n")
           setShouldTerminate()
         else
@@ -426,8 +427,11 @@ private[http] object BodyPartParser {
     /*
      * At first, the configuration is mocked with a default value to avoid NPE (CRLF).
      * We need to define afterward but only once and avoid redefining it several times.
+     *
+     * The line end is the one of the first boundary line, which is `--` and the boundary at the start of a line.
+     * `entityStart` tells whether the input starts where the entity starts, which is the start of a line as well.
      */
-    def defineOnce(input: ByteString): EndOfLineConfiguration
+    def defineOnce(input: ByteString, entityStart: Boolean = true): EndOfLineConfiguration
 
     def isDefined: Boolean
 
@@ -460,7 +464,7 @@ private[http] object BodyPartParser {
   }
 
   case class DefinedEndOfLineConfiguration(eol: String, boundary: String) extends EndOfLineConfiguration {
-    override def defineOnce(input: ByteString): EndOfLineConfiguration = this
+    override def defineOnce(input: ByteString, entityStart: Boolean): EndOfLineConfiguration = this
     override def isDefined: Boolean = true
   }
 
@@ -470,11 +474,11 @@ private[http] object BodyPartParser {
     override def isDefined: Boolean = false
 
     // the boundary only contains ASCII characters, see `boundaryChar`
-    private val boundaryBytes: Array[Byte] = boundary.asciiBytes
+    private val dashBoundaryBytes: Array[Byte] = s"--$boundary".asciiBytes
 
-    override def defineOnce(byteString: ByteString): EndOfLineConfiguration = {
+    override def defineOnce(byteString: ByteString, entityStart: Boolean): EndOfLineConfiguration = {
       // Hypothesis: There is either CRLF or LF as EOL, no mix possible
-      checkForBoundary(byteString) match {
+      checkForBoundary(byteString, entityStart) match {
         case CR_BYTE => DefinedEndOfLineConfiguration("\r\n", boundary)
         case LF_BYTE => DefinedEndOfLineConfiguration("\n", boundary)
         case _       => this
@@ -482,17 +486,23 @@ private[http] object BodyPartParser {
     }
 
     // returns CR for CRLF, LF for LF, 0 otherwise
-    private def checkForBoundary(byteString: ByteString): Byte = {
+    private def checkForBoundary(byteString: ByteString, entityStart: Boolean): Byte = {
+      // The boundary may also be part of other text before the first boundary line, which RFC 2046, section 5.1.1
+      // tells to ignore. Only at the start of a line it makes up a boundary line.
+      def startsLine(index: Int): Boolean = if (index == 0) entityStart else byteString(index - 1) == LF_BYTE
+
       @tailrec def findBoundary(offset: Int): Byte = {
-        val index = byteString.indexOfSlice(boundaryBytes, offset)
+        val index = byteString.indexOfSlice(dashBoundaryBytes, offset)
         if (index != -1) {
-          val newIndex = index + boundaryBytes.length
-          byteAt(byteString, newIndex) match {
-            case CR_BYTE =>
-              if (byteAt(byteString, newIndex + 1) == LF_BYTE) CR_BYTE else findBoundary(index + 1)
-            case LF_BYTE => LF_BYTE
-            case _       => findBoundary(index + 1)
-          }
+          val newIndex = index + dashBoundaryBytes.length
+          if (startsLine(index))
+            byteAt(byteString, newIndex) match {
+              case CR_BYTE =>
+                if (byteAt(byteString, newIndex + 1) == LF_BYTE) CR_BYTE else findBoundary(index + 1)
+              case LF_BYTE => LF_BYTE
+              case _       => findBoundary(index + 1)
+            }
+          else findBoundary(index + 1)
         } else 0
       }
       try findBoundary(0)
