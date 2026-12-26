@@ -211,6 +211,24 @@ class FramingSpec extends PekkoSpecWithMaterializer {
           """ should parseTo(FrameHeader(Opcode.Continuation, None, Long.MaxValue, fin = false))
         }
       }
+      // RFC 6455 section 5.2: "the minimal number of bytes MUST be used to encode the length"
+      "reject a length that is not minimally encoded" should {
+        def notMinimal(length: Long): String = s"Payload length $length was not encoded in the minimal number of bytes"
+
+        Seq(0, 5, 125).foreach { length =>
+          s"$length in the 16-bit form" in {
+            // Binary frame, unmasked, 7-bit length 126, then the 16-bit length
+            (ByteString(0x02, 0x7E) ++ WSTestUtils.shortBE(length)) should failToParseWith(notMinimal(length))
+          }
+        }
+        Seq(0L, 100L, 126L, 65535L).foreach { length =>
+          s"$length in the 64-bit form" in {
+            // Binary frame, unmasked, 7-bit length 127, then the 64-bit length
+            val length64 = ByteString.newBuilder.putLong(length)(java.nio.ByteOrder.BIG_ENDIAN).result()
+            (ByteString(0x02, 0x7F) ++ length64) should failToParseWith(notMinimal(length))
+          }
+        }
+      }
     }
 
     "a partial frame" in {
@@ -311,6 +329,12 @@ class FramingSpec extends PekkoSpecWithMaterializer {
         val rendered = renderToByteString(result)
         rendered shouldEqual chunks.reduce(_ ++ _)
         result
+    }
+
+  private def failToParseWith(message: String): Matcher[ByteString] =
+    equal(ProtocolException(message): Throwable).matcher[Throwable].compose { (bytes: ByteString) =>
+      Source.single(bytes).via(FrameEventParser).runFold(Vector.empty[FrameEvent])(_ :+ _)
+        .failed.awaitResult(1.second.dilated)
     }
 
   private def parseToEvents(bytes: Seq[ByteString]): Seq[FrameEvent] =

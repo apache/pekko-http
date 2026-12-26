@@ -1586,6 +1586,21 @@ class MessageSpec extends PekkoSpecWithMaterializer(
         pushInput(header)
         expectProtocolErrorOnNetwork()
       }
+      "16-bit length for a payload shorter than 126 bytes" in new ServerTestSetup {
+        // 0x82: FIN + Binary, 0xFE: masked + 16-bit length form, 0x0005: length, zero mask
+        pushInput(ByteString(0x82, 0xFE, 0x00, 0x05, 0, 0, 0, 0) ++ ByteString("abcde", "ASCII"))
+        expectProtocolErrorOnNetwork()
+      }
+      "64-bit length for a payload shorter than 65536 bytes" in new ServerTestSetup {
+        // 0x82: FIN + Binary, 0xFF: masked + 64-bit length form, 100 as 64-bit length, zero mask
+        pushInput(ByteString(0x82, 0xFF, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0, 0) ++ ByteString(new Array[Byte](100)))
+        expectProtocolErrorOnNetwork()
+      }
+      "16-bit length for a payload shorter than 126 bytes on the client side" in new ClientTestSetup {
+        // 0x81: FIN + Text, 0x7E: unmasked + 16-bit length form, 0x0005: length
+        pushInput(ByteString(0x81, 0x7E, 0x00, 0x05) ++ ByteString("abcde", "ASCII"))
+        expectProtocolErrorOnNetwork()
+      }
       "control frame bigger than 125 bytes" in new ServerTestSetup {
         pushInput(frameHeader(Opcode.Ping, 126, fin = true, mask = Some(0)))
         expectProtocolErrorOnNetwork()
