@@ -153,13 +153,18 @@ trait WebSocketSettings { self: WebSocketSettingsImpl =>
   def getPeerCloseHandlerTimeout: JDuration = JavaDurationConverter.toJava(self.peerCloseHandlerTimeout)
 
   /**
-   * Must be positive or `Duration.Inf`.
+   * Must be positive and at most 1 hour, or `Duration.Inf`.
    *
    * @since 2.1.0
    */
   def withPeerCloseHandlerTimeout(newValue: Duration): WebSocketSettings = copy(peerCloseHandlerTimeout = newValue)
 
-  /** Java API. @since 2.1.0 */
+  /**
+   * Java API: must be positive and at most 1 hour, or `ChronoUnit.FOREVER.getDuration` to wait until the handler
+   * completes.
+   *
+   * @since 2.1.0
+   */
   def withPeerCloseHandlerTimeout(newValue: JDuration): WebSocketSettings =
     withPeerCloseHandlerTimeout(JavaDurationConverter.toScala(newValue))
 

@@ -239,6 +239,11 @@ class ClientConnectionSettingsSpec extends PekkoSpec {
         intercept[IllegalArgumentException](settings.withPeerCloseHandlerTimeout(Duration.Zero))
           .getMessage should include("peer-close-handler-timeout")
         intercept[IllegalArgumentException](settings.withPeerCloseHandlerTimeout((-1).millis))
+        settings.withPeerCloseHandlerTimeout(1.hour).peerCloseHandlerTimeout shouldBe 1.hour
+        intercept[IllegalArgumentException](settings.withPeerCloseHandlerTimeout(1.hour + 1.milli))
+          .getMessage should include("at most 1 hour")
+        javaSettings.withPeerCloseHandlerTimeout(ChronoUnit.FOREVER.getDuration)
+          .peerCloseHandlerTimeout shouldBe Duration.Inf
       }
 
       s"read the $side websocket peer-close-handler-timeout and default to infinite for an older subsection" in {
@@ -251,8 +256,9 @@ class ClientConnectionSettingsSpec extends PekkoSpec {
         read(section).peerCloseHandlerTimeout shouldBe Duration.Inf
         read(section.withoutPath("peer-close-handler-timeout")).peerCloseHandlerTimeout shouldBe Duration.Inf
         read(withValue("750ms")).peerCloseHandlerTimeout shouldBe 750.millis
-        intercept[ConfigurationException](read(withValue("0s"))).getMessage shouldBe
-        "Config setting 'peer-close-handler-timeout' must be infinite or > 0"
+        for (outOfRange <- Seq("0s", "300d"))
+          intercept[ConfigurationException](read(withValue(outOfRange))).getMessage shouldBe
+          "Config setting 'peer-close-handler-timeout' must be infinite or > 0 and at most 1 hour"
       }
     }
 

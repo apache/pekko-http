@@ -84,22 +84,6 @@ private[pekko] final case class WebSocketSettingsImpl(
     this(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData, logFrames,
       compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, None, Duration.Inf)
 
-  def this(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]) =
-    this(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData, logFrames,
-      compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
-      Duration.Inf)
-
   def copy(
       randomFactory: () => Random,
       periodicKeepAliveMode: String,
@@ -140,22 +124,6 @@ private[pekko] final case class WebSocketSettingsImpl(
       sendIdleTimeout: Duration,
       closeTimeout: FiniteDuration,
       openingTimeout: Duration): WebSocketSettingsImpl =
-    new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
-      logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
-      peerCloseHandlerTimeout)
-
-  def copy(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]): WebSocketSettingsImpl =
     new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
       logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose,
       peerCloseHandlerTimeout)
@@ -257,28 +225,13 @@ private[pekko] object WebSocketSettingsImpl { // on purpose not extending Settin
     new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
       logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout)
 
-  // Preserve the factory descriptor introduced with clientCompletionClose.
-  def apply(
-      randomFactory: () => Random,
-      periodicKeepAliveMode: String,
-      periodicKeepAliveMaxIdle: Duration,
-      periodicKeepAliveData: () => ByteString,
-      logFrames: Boolean,
-      compression: WebSocketCompressionSettingsImpl,
-      receiveIdleTimeout: Duration,
-      sendIdleTimeout: Duration,
-      closeTimeout: FiniteDuration,
-      openingTimeout: Duration,
-      clientCompletionClose: Option[ClientCompletionClose]): WebSocketSettingsImpl =
-    new WebSocketSettingsImpl(randomFactory, periodicKeepAliveMode, periodicKeepAliveMaxIdle, periodicKeepAliveData,
-      logFrames, compression, receiveIdleTimeout, sendIdleTimeout, closeTimeout, openingTimeout, clientCompletionClose)
-
   private val OpeningTimeoutValidation = "websocket opening-timeout must be infinite or > 0 and at most 1 hour"
 
-  private val PeerCloseHandlerTimeoutValidation = "websocket peer-close-handler-timeout must be infinite or > 0"
+  private val PeerCloseHandlerTimeoutValidation =
+    "websocket peer-close-handler-timeout must be infinite or > 0 and at most 1 hour"
 
   private def isValidPeerCloseHandlerTimeout(timeout: Duration): Boolean =
-    timeout == Duration.Inf || (timeout.isFinite && timeout > Duration.Zero)
+    timeout == Duration.Inf || (timeout.isFinite && timeout > Duration.Zero && timeout <= 1.hour)
 
   private def isValidOpeningTimeout(timeout: Duration): Boolean =
     timeout == Duration.Inf || (timeout.isFinite && timeout > Duration.Zero && timeout <= 1.hour)
@@ -326,7 +279,8 @@ private[pekko] object WebSocketSettingsImpl { // on purpose not extending Settin
         config.getPotentiallyInfiniteDuration("peer-close-handler-timeout")
       else Duration.Inf
     if (!isValidPeerCloseHandlerTimeout(timeout))
-      throw new ConfigurationException("Config setting 'peer-close-handler-timeout' must be infinite or > 0")
+      throw new ConfigurationException(
+        "Config setting 'peer-close-handler-timeout' must be infinite or > 0 and at most 1 hour")
     timeout
   }
 
