@@ -1249,15 +1249,15 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
         ErrorInfo(s"Malformed HTTP/2 ${if (isServer) "request" else "response"} trailer section", detail))
     }
 
-    /** A client that has sent its whole request and now sees the end of the response: the stream is closed. */
-    private def closedByBothSides: Boolean = !isServer && this.isInstanceOf[HalfClosedLocal]
+    /** This side has ended the stream already, so the stream is closed once the peer ends it as well. */
+    private def closedByBothSides: Boolean = this.isInstanceOf[HalfClosedLocal]
 
     /**
      * The DATA received does not add up to the declared `content-length` (RFC 9113 section 8.1.1): fail the entity,
      * stop sending on the stream and reset it with PROTOCOL_ERROR. The connection and its other streams carry on.
      *
-     * A client that has sent its whole request does not reset a response that has ended as well: the stream is closed
-     * on the wire then, and nothing but PRIORITY may be sent on it (section 5.1).
+     * A side that has sent its whole message does not reset a stream that the peer has ended as well: the stream is
+     * closed on the wire then, and nothing but PRIORITY may be sent on it (section 5.1).
      */
     private def rejectContentLength(streamId: Int, endStream: Boolean): StreamState =
       rejectIncoming(streamId, contentLengthMismatch(streamId), resetStream = !(endStream && closedByBothSides))

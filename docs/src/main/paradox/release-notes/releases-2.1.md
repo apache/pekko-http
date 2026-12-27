@@ -1084,7 +1084,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2 servers now expose trailers on streamed `Chunked` request entities. If the parser exposes trailer fields,
   on normal completion the chunk stream delivers them in a `LastChunk` after the body, in received order and
   separate from the initial request headers. Consume the chunk stream rather than the byte-only body stream to
-  read trailers. Strict and known-empty request entities do not expose them.
+  read trailers. Strict and known-empty request entities do not expose them. Malformed trailers on a streamed
+  request fail the entity and, unless the response has already ended, reset the stream, even if the application does
+  not read trailers.
   See @ref[HTTP/2 trailing headers](../server-side/http2.md#trailing-headers)
   ([PR1797](https://github.com/apache/pekko-http/pull/1797)).
 * WebSocket client: the close code and reason sent when the outgoing messages complete normally can be set
