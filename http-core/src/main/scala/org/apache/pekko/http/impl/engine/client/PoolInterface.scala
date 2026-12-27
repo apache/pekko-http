@@ -151,7 +151,10 @@ private[http] object PoolInterface {
             remainingRequested -= 1
             response0
         }
-      rc.responsePromise.complete(response1)
+      // The promise is already failed if the slot was shut down after it had dispatched the response. Nobody is going to
+      // read the entity then, so discard it. Otherwise, the request would count as outstanding forever.
+      if (!rc.responsePromise.tryComplete(response1))
+        response1.foreach(_.discardEntityBytes(materializer))
       onResponseComplete(ctx)
       pull(responseIn)
 

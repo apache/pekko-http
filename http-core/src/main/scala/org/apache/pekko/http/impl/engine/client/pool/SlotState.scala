@@ -155,10 +155,12 @@ private[pool] object SlotState {
     def waitingForEndOfRequestEntity: Boolean
 
     override def onShutdown(ctx: SlotContext): Unit = {
-      // We would like to dispatch a failure here but responseOut might not be ready (or also already shutting down)
-      // so we cannot do more than logging the problem here.
-
       ctx.warning(s"Ongoing request [${ongoingRequest.request.debugString}] was dropped because pool is shutting down")
+
+      // The failure cannot be dispatched because responseOut might not be ready (or also already shutting down), so fail
+      // the promise directly. This is a no-op if the response was already delivered.
+      ongoingRequest.responsePromise.tryFailure(
+        new IllegalStateException("Pool slot was shut down while the request was in progress") with NoStackTrace)
 
       super.onShutdown(ctx)
     }

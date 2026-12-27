@@ -22,14 +22,16 @@ import pekko.http.impl.engine.client.PoolFlow.{ RequestContext, ResponseContext 
 import pekko.http.impl.settings.{ ConnectionPoolSetup, HostConnectionPoolSetup }
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpRequest, HttpResponse }
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit._
+import pekko.util.ByteString
 
 import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
+import scala.util.Success
 
 class PoolInterfaceSpec extends PekkoSpecWithMaterializer {
 
@@ -61,6 +63,40 @@ class PoolInterfaceSpec extends PekkoSpecWithMaterializer {
       queuedRequests.foreach { responsePromise =>
         Await.result(responsePromise.future.failed, 3.seconds.dilated) shouldBe an[IllegalStateException]
       }
+    }
+
+    "keep running when a response arrives for a request that was already failed" in {
+      val settings = ConnectionPoolSettings(system).withMaxConnections(1)
+      val poolId = new PoolId(
+        HostConnectionPoolSetup("127.0.0.1", 1, ConnectionPoolSetup(settings, log = system.log)),
+        PoolId.newUniquePool())
+
+      val requestsToPool = TestSubscriber.probe[RequestContext]()
+      val responsesFromPool = TestPublisher.probe[ResponseContext]()
+      val poolInterface =
+        Flow.fromGraph(
+          new PoolInterface.PoolInterfaceStage(poolId, Http().poolMaster, settings.maxOpenRequests, system.log))
+          .join(Flow.fromSinkAndSource(Sink.fromSubscriber(requestsToPool), Source.fromPublisher(responsesFromPool)))
+          .run()
+
+      val failed = Promise[HttpResponse]()
+      poolInterface.request(HttpRequest(uri = "/failed"), failed)
+      val failedRequest = requestsToPool.requestNext()
+      failed.failure(new IllegalStateException("slot was shut down"))
+      val entitySource = TestPublisher.probe[ByteString]()
+      responsesFromPool.sendNext(ResponseContext(failedRequest,
+        Success(HttpResponse(entity = HttpEntity.CloseDelimited(ContentTypes.`application/octet-stream`,
+          Source.fromPublisher(entitySource))))))
+      // nobody is going to read the entity, so it is discarded and the request is not outstanding any more
+      entitySource.sendComplete()
+
+      val next = Promise[HttpResponse]()
+      poolInterface.request(HttpRequest(uri = "/next"), next)
+      responsesFromPool.sendNext(ResponseContext(requestsToPool.requestNext(), Success(HttpResponse())))
+      Await.result(next.future, 3.seconds.dilated) shouldBe HttpResponse()
+
+      Await.result(poolInterface.shutdown()(system.dispatcher), 3.seconds.dilated) shouldBe
+      PoolInterface.ShutdownReason.ShutdownRequested
     }
   }
 }

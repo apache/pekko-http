@@ -1006,6 +1006,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   a response cannot be started, the server now closes the connection after the `500 Internal Server Error` response, and
   if the response keeps the connection open, the response to a pipelined request no longer fails the connection
   ([PR2612](https://github.com/apache/pekko-http/pull/2612)).
+* Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
+  that are in progress or wait for a retry now fail. Before, they were never completed
+  ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
 * Client: do not reuse a pooled connection after a request with `Connection: close`, also when the server's
   response does not have that header ([PR2460](https://github.com/apache/pekko-http/pull/2460)).
 * Client: do not send another request on a connection after an error response to a request with
