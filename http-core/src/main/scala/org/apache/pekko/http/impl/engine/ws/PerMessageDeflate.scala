@@ -56,6 +56,8 @@ private[http] object PerMessageDeflate {
   // Header of an empty non-final stored DEFLATE block. RFC 7692 section 7.2.1 defines the tail removal;
   // section 7.2.3.6 shows the resulting header for an empty final fragment.
   private val EmptyDeflateBlockHeader = ByteString(0x00)
+  // The largest LZ77 window of DEFLATE, RFC 1951 section 2.
+  private val MaxWindowSize = 32 * 1024
 
   private[ws] trait CompressionFactory {
     def newInflater(): Inflater
@@ -243,7 +245,11 @@ private[http] object PerMessageDeflate {
     // The last (up to 4) compressed bytes of the message received so far, to detect whether the previous
     // fragment of the message already ended with a complete sync flush.
     private var messageTail = ByteString.empty
-    private val buffer = new Array[Byte](8192)
+    // The inflater writes to this ring, so that it always holds the last 32 KB of inflated data. These are the LZ77
+    // window that the next compressed data can refer back to, see `restartInflater`.
+    private val window = new Array[Byte](MaxWindowSize)
+    private var windowPosition = 0
+    private var windowFilled = false
 
     override def apply(event: FrameEventOrError): immutable.Iterable[FrameEventOrError] = event match {
       case start @ FrameStart(header, data)
@@ -299,13 +305,17 @@ private[http] object PerMessageDeflate {
       if (frame.appendTail) {
         // Some peers (including Pekko HTTP before this was fixed) send an empty final fragment after a fragment
         // that already ended with a complete sync flush. Appending the tail there would be read as the start of a
-        // stored block and corrupt the following messages, so there is nothing left to inflate instead.
-        if (!(frame.isEmpty && messageTail == EmptyStoredBlock)) inflate(EmptyStoredBlock, frame.inflated)
+        // stored block and corrupt the following messages, so there is nothing left to inflate instead. The same goes
+        // for a message whose data ends right after a final block.
+        if (!inflater.finished() && !(frame.isEmpty && messageTail == EmptyStoredBlock))
+          inflate(EmptyStoredBlock, frame.inflated)
         messageTail = ByteString.empty
         decompressedMessageBytes = 0L
         if (noContextTakeover) {
           inflater.end()
           inflater = compressionFactory.newInflater()
+          windowPosition = 0
+          windowFilled = false
         }
       }
       val inflated = frame.inflated.takeByteString()
@@ -314,19 +324,43 @@ private[http] object PerMessageDeflate {
 
     private def inflate(data: ByteString, output: ByteStringOutputStream): Unit =
       try {
-        inflater.setInput(data.toArrayUnsafe())
-        var count = inflater.inflate(buffer)
-        while (count > 0) {
-          decompressedMessageBytes += count
-          if (settings.maxAllocation > 0 && decompressedMessageBytes > settings.maxAllocation)
-            throw new ProtocolException("WebSocket decompressed message exceeds configured maximum allocation")
-          output.write(buffer, 0, count)
-          count = inflater.inflate(buffer)
+        val input = data.toArrayUnsafe()
+        var remaining = input.length
+        while (remaining > 0) {
+          if (inflater.finished()) restartInflater()
+          inflater.setInput(input, input.length - remaining, remaining)
+          var count = inflateToWindow()
+          while (count > 0) {
+            decompressedMessageBytes += count
+            if (settings.maxAllocation > 0 && decompressedMessageBytes > settings.maxAllocation)
+              throw new ProtocolException("WebSocket decompressed message exceeds configured maximum allocation")
+            output.write(window, windowPosition, count)
+            windowPosition += count
+            if (windowPosition == window.length) {
+              windowPosition = 0
+              windowFilled = true
+            }
+            count = inflateToWindow()
+          }
+          remaining = if (inflater.finished()) inflater.getRemaining else 0
         }
       } catch {
         case ex: DataFormatException =>
           throw new ProtocolException(s"Invalid WebSocket compressed message: ${ex.getMessage}")
       }
+
+    private def inflateToWindow(): Int =
+      inflater.inflate(window, windowPosition, window.length - windowPosition)
+
+    // A sender can end the data of a message with a final block (BFINAL = 1, RFC 7692 section 7.2.3.4). The inflater
+    // does not read past that block until it is reset, which also clears its LZ77 window. A final block does not end the
+    // context, though: the data after it can refer back to the data before it (section 7.2.2), so restore the window.
+    private def restartInflater(): Unit = {
+      inflater.reset()
+      // oldest data first, the second call amends the dictionary of the first one
+      if (windowFilled) inflater.setDictionary(window, windowPosition, window.length - windowPosition)
+      inflater.setDictionary(window, 0, windowPosition)
+    }
 
     // Nothing has been passed on of a frame that is not complete yet, so the stages after this one cannot detect that it
     // was truncated.
