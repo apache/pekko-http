@@ -1435,6 +1435,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * `Uri.IPv6Host`: create the host from the 16 bytes of an IPv4-mapped IPv6 address, such as
   `::ffff:192.0.2.1`. It failed with a `ClassCastException`
   ([PR2573](https://github.com/apache/pekko-http/pull/2573)).
+* `HttpEntity.Chunked.transformDataBytes`: skip an empty `ByteString` that the transformer emits. It failed
+  the entity stream with an `IllegalArgumentException`, while `Strict` and `Default` entities accepted the
+  same transformer ([#2569](https://github.com/apache/pekko-http/issues/2569),
+  [PR2581](https://github.com/apache/pekko-http/pull/2581)).
 * `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
   `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
   ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
