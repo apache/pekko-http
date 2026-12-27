@@ -318,8 +318,12 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           new InHandler {
             override def onPush(): Unit = {
               val request = grab(fromNet)
+              // Without demand an earlier response is still waiting to be sent, so there is no room for a termination
+              // response. The request is dropped then, so that the pending reply can still be sent until the deadline.
+              val canReply = isAvailable(toNet)
               log.warning(
-                "Terminating server ({}), attempting to send termination reply to incoming [{} {}]",
+                if (canReply) "Terminating server ({}), attempting to send termination reply to incoming [{} {}]"
+                else "Terminating server ({}), dropping incoming [{} {}]",
                 formatTimeLeft(deadline), request.method, request.uri.path)
 
               // on purpose discard all incoming bytes for requests
@@ -331,9 +335,11 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
                   failureCallback.invoke(ex)
               }(interpreter.materializer.executionContext)
 
-              // we can reply right away with an termination response since user handler will never emit a response anymore
-              push(toNet, settings.terminationDeadlineExceededResponse.withHeaders(Connection("close")))
-              completeStage()
+              if (canReply) {
+                // we can reply right away with a termination response since the user handler will never emit a response anymore
+                push(toNet, settings.terminationDeadlineExceededResponse.withHeaders(Connection("close")))
+                completeStage()
+              }
             }
 
             // keep the response side open for the pending reply until the termination deadline
@@ -358,7 +364,9 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       override protected def onTimer(timerKey: Any): Unit = timerKey match {
         case TerminationDeadlineTimerKey =>
           val ex = new ServerTerminationDeadlineReached
-          if (pendingUserHandlerResponse) {
+          // Without demand an earlier response is still waiting to be sent, or the response side is closed already.
+          // Demand may never come then, for example behind an infinite response, so fail right away to keep the deadline.
+          if (pendingUserHandlerResponse && isAvailable(toNet)) {
             // sending the reply here is a "nice to try", but the stage failure will likely overtake it and terminate the connection first
             emit(toNet, settings.terminationDeadlineExceededResponse, () => failStage(ex))
           } else {
