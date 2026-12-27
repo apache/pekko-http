@@ -181,13 +181,10 @@ object Unmarshaller
       this(supported.asJava.asInstanceOf[java.util.Set[jm.model.ContentTypeRange]],
         actualContentType.toJava.asInstanceOf[java.util.Optional[jm.model.ContentType]])
 
-    override def canEqual(that: Any): Boolean = that.isInstanceOf[UnsupportedContentTypeException]
+    // `equals` and `hashCode` are inherited, so an exception of the Java DSL with the same content types is equal
+    override def canEqual(that: Any): Boolean =
+      that.isInstanceOf[jm.unmarshalling.Unmarshaller.UnsupportedContentTypeException]
 
-    override def equals(that: Any): Boolean = that match {
-      case that: UnsupportedContentTypeException =>
-        that.canEqual(this) && super.equals(this)
-      case _ => false
-    }
     override def productArity: Int = 1
     override def productElement(n: Int): Any = supported
   }

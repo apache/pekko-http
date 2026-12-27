@@ -145,6 +145,8 @@ final class UnsupportedRequestContentTypeRejection(
     case _ => false
   }
 
+  override def hashCode(): Int = 31 * supported.hashCode + contentType.hashCode
+
   override def productArity: Int = 1
   override def productElement(n: Int): Any = supported
 }

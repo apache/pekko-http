@@ -134,5 +134,42 @@ class UnmarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll
     }
   }
 
+  "Unmarshaller.UnsupportedContentTypeException" - {
+    import Unmarshaller.UnsupportedContentTypeException
+    import MediaTypes.{ `image/png`, `text/plain` }
+
+    "should be equal to another one with the same content types" in {
+      val a = UnsupportedContentTypeException(Some(ContentTypes.`application/json`), `image/png`)
+      val b = UnsupportedContentTypeException(Some(ContentTypes.`application/json`), `image/png`)
+      a should ===(b)
+      a.hashCode should ===(b.hashCode)
+    }
+    "should not be equal to another one with different content types" in {
+      val a = UnsupportedContentTypeException(Some(ContentTypes.`application/json`), `image/png`)
+      a should !==(UnsupportedContentTypeException(Some(ContentTypes.`application/json`), `text/plain`))
+      a should !==(UnsupportedContentTypeException(Some(ContentTypes.`text/csv(UTF-8)`), `image/png`))
+    }
+    "should be equal to an exception of the Java DSL only if the content types are the same, in both directions" in {
+      import scala.jdk.OptionConverters._
+      type JavaException = pekko.http.javadsl.unmarshalling.Unmarshaller.UnsupportedContentTypeException
+      def javaException(actual: Option[ContentType], supported: ContentTypeRange): JavaException =
+        new JavaException(actual.map(c => c: pekko.http.javadsl.model.ContentType).toJava, supported)
+
+      val json = Some(ContentTypes.`application/json`)
+      val scalaException: JavaException = UnsupportedContentTypeException(json, `image/png`)
+
+      val same = javaException(json, `image/png`)
+      scalaException.equals(same) should ===(true)
+      same.equals(scalaException) should ===(true)
+      scalaException.hashCode should ===(same.hashCode)
+      same.toScala() should ===(scalaException)
+
+      Seq(javaException(json, `text/plain`), javaException(None, `image/png`)).foreach { other =>
+        scalaException.equals(other) should ===(false)
+        other.equals(scalaException) should ===(false)
+      }
+    }
+  }
+
   override def afterAll() = TestKit.shutdownActorSystem(system)
 }

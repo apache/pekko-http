@@ -1155,6 +1155,15 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   lines, not only those on the first line ([PR1974](https://github.com/apache/pekko-http/pull/1974)).
 * Range requests: resolve the end of a byte range against the entity length before converting it to an
   exclusive offset, so that a range ending at `Long.MaxValue` no longer overflows ([PR1979](https://github.com/apache/pekko-http/pull/1979)).
+* `Unmarshaller.UnsupportedContentTypeException`: two exceptions are now equal only when their content types are, also
+  when one of them is from the Java DSL. In the Scala DSL any two were equal. This exception and
+  `UnsupportedRequestContentTypeRejection` now have a hash code that is consistent with `equals`
+  ([#2601](https://github.com/apache/pekko-http/issues/2601),
+  [#2602](https://github.com/apache/pekko-http/issues/2602),
+  [PR2597](https://github.com/apache/pekko-http/pull/2597)).
+* The default messages for `415 Unsupported Media Type` and `406 Not Acceptable` now list each supported value only once
+  ([#2602](https://github.com/apache/pekko-http/issues/2602),
+  [PR2597](https://github.com/apache/pekko-http/pull/2597)).
 * The generated `405 Method Not Allowed` response lists `HEAD` in `Allow` for `GET` routes when
   `transparent-head-requests` is enabled ([PR2022](https://github.com/apache/pekko-http/pull/2022)).
 * Use the marshaller that content negotiation selected when two candidates have content types that differ

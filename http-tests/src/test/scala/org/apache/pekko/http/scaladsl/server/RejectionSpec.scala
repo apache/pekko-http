@@ -33,6 +33,18 @@ class RejectionSpec extends RoutingSpec {
     }
   }
 
+  "The UnsupportedRequestContentTypeRejection" should {
+    "have the same hash code as an equal rejection" in {
+      import pekko.http.scaladsl.model._
+      def rejection = UnsupportedRequestContentTypeRejection(
+        Set(MediaTypes.`image/png`), Some(ContentTypes.`application/json`))
+
+      rejection should ===(rejection)
+      rejection.hashCode should ===(rejection.hashCode)
+      Set(rejection, rejection) should have size 1
+    }
+  }
+
   "RejectionHandler.default".which {
     import pekko.http.scaladsl.model._
 
@@ -81,6 +93,37 @@ class RejectionSpec extends RoutingSpec {
           responseAs[String] should ===("""{"rejection": "The requested resource could not be found."}""")
         }
       }
+    }
+    "list each supported value only once" in {
+      import pekko.http.scaladsl.model.headers.HttpEncodings
+      import pekko.http.scaladsl.server.ContentNegotiator.Alternative
+
+      def message(rejections: Rejection*): String = {
+        val route = handleRejections(RejectionHandler.default)(ctx => ctx.reject(rejections: _*))
+        Get() ~> route ~> check(responseAs[String])
+      }
+
+      def contentTypes(supported: ContentTypeRange*) =
+        UnsupportedRequestContentTypeRejection(supported.toSet, Some(ContentTypes.`text/plain(UTF-8)`))
+      message(
+        contentTypes(MediaTypes.`image/jpeg`),
+        contentTypes(MediaTypes.`image/jpeg`),
+        contentTypes(MediaTypes.`image/jpeg`, MediaTypes.`image/png`)) should ===(
+        "The request's Content-Type [text/plain; charset=UTF-8] is not supported. Expected:\nimage/jpeg or image/png")
+
+      val json = Alternative(ContentTypes.`application/json`)
+      val text = Alternative(MediaTypes.`text/plain`)
+      val textWithoutCharset = Alternative(ContentType.WithMissingCharset(MediaTypes.`text/plain`))
+      message(
+        UnacceptedResponseContentTypeRejection(Set(json)),
+        UnacceptedResponseContentTypeRejection(Set(json, text)),
+        UnacceptedResponseContentTypeRejection(Set(textWithoutCharset))) should ===(
+        s"Resource representation is only available with these types:\n${json.format}\n${text.format}")
+
+      message(
+        UnacceptedResponseEncodingRejection(Set(HttpEncodings.gzip)),
+        UnacceptedResponseEncodingRejection(Set(HttpEncodings.gzip, HttpEncodings.deflate))) should ===(
+        "Resource representation is only available with these Content-Encodings:\ngzip\ndeflate")
     }
     "UnsupportedRequestContentTypeRejection" should {
       "format error message without contentType and supported ranges" in {
