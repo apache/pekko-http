@@ -40,12 +40,16 @@ object SelectedRepresentationConditions {
   /**
    * Evaluates the preconditions of a request against the validators of the selected representation and the current
    * time, in the order of https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2. The `conditional` directive
-   * gives the same result.
+   * evaluates them in the same way, except for an `If-Range` without the validator that it needs, see below.
    *
    * Call it only if the response would be successful without the preconditions, and with the validators of the
    * representation that this response would contain or change. As with `conditional`, headers that are not modeled are
    * ignored. Without an entity tag, `If-Match` is evaluated only if it is `*` and a modification date is given. The
    * caller creates the response.
+   *
+   * A `Range` header with an `If-Range` that cannot be compared, because the entity tag or the modification date that
+   * it needs is not given, has to be ignored (https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5). The
+   * `conditional` directive leaves such a `Range` to its inner route instead.
    *
    * @since 2.1.0
    */

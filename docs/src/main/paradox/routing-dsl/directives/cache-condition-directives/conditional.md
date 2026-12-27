@@ -129,8 +129,11 @@ and [13.1.4](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.4).
 
 A server that does not use the routing DSL can call `SelectedRepresentationConditions.evaluate` from the
 @scala[`org.apache.pekko.http.scaladsl.model`]@java[`org.apache.pekko.http.javadsl.model`] package. `conditional` uses
-the same code, so the rules on this page apply and both give the same answer for the same method, headers and
-validators. The method only returns a decision, the application creates the response:
+the same code, so the rules on this page apply, with one exception. If the validator that an `If-Range` needs is not
+given, `evaluate` returns @scala[`IgnoreRange`]@java[`IGNORE_RANGE`], because
+[RFC 9110, Section 13.1.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5) does not allow a partial response
+then, while `conditional` leaves `Range` to its inner route. The method only returns a decision, the application creates
+the response:
 
 | Decision | Response |
 |----------|----------|

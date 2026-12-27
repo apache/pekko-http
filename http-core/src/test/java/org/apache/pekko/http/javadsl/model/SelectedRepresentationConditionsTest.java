@@ -72,5 +72,14 @@ public class SelectedRepresentationConditionsTest {
         SelectedRepresentationDecision.PROCEED,
         SelectedRepresentationConditions.evaluate(
             HttpMethods.GET, headers, noTag, Optional.empty()));
+    assertEquals(
+        SelectedRepresentationDecision.IGNORE_RANGE,
+        SelectedRepresentationConditions.evaluate(
+            HttpMethods.GET,
+            List.of(
+                Range.create(RangeUnits.BYTES, ByteRange.createSlice(0, 2)),
+                HttpHeader.parse("If-Range", "\"current\"")),
+            noTag,
+            Optional.of(MODIFIED)));
   }
 }

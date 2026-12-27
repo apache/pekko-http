@@ -32,7 +32,7 @@ public enum SelectedRepresentationDecision {
 
   /**
    * Handle the request as if it had no {@code Range} header, because its {@code If-Range} does not
-   * match.
+   * match or cannot be compared without the validator.
    */
   IGNORE_RANGE,
 

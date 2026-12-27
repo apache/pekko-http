@@ -88,8 +88,6 @@ class SelectedRepresentationConditionsSpec extends AnyWordSpec with Matchers {
       evaluate(PUT, List(`If-Match`(otherTag)), None, Some(modified)) shouldBe Proceed
       evaluate(PUT, List(`If-Unmodified-Since`(earlier)), Some(tag), None) shouldBe Proceed
       evaluate(GET, List(`If-Modified-Since`(later)), Some(tag), None) shouldBe Proceed
-      evaluate(GET, List(range, `If-Range`(otherTag)), None, Some(modified)) shouldBe Proceed
-      evaluate(GET, List(range, `If-Range`(earlier)), Some(tag), None) shouldBe Proceed
     }
 
     "evaluate only the wildcard of If-Match without an entity tag" in {
@@ -128,9 +126,18 @@ class SelectedRepresentationConditionsSpec extends AnyWordSpec with Matchers {
       decide(HEAD, range, `If-Range`(otherTag)) shouldBe Proceed
     }
 
+    "ignore Range if the validator that If-Range needs is not given" in {
+      evaluate(GET, List(range, `If-Range`(tag)), None, Some(modified)) shouldBe IgnoreRange
+      evaluate(GET, List(range, `If-Range`(modified)), Some(tag), None) shouldBe IgnoreRange
+      evaluate(GET, List(range, `If-Range`(tag)), None, None) shouldBe IgnoreRange
+      evaluate(GET, List(range), None, None) shouldBe Proceed
+      evaluate(GET, List(`If-Range`(tag)), None, None) shouldBe Proceed
+      evaluate(HEAD, List(range, `If-Range`(tag)), None, None) shouldBe Proceed
+    }
+
     "accept only dates before the given time" in {
       def at(now: DateTime, headers: HttpHeader*) =
-        evaluate(GET, headers.toList, None, Some(modified), now.clicks)
+        evaluate(GET, headers.toList, None, Some(modified), now.clicks, ifRangeNeedsValidator = true)
 
       at(later + 1000, `If-Modified-Since`(later)) shouldBe NotModified
       at(later, `If-Modified-Since`(later)) shouldBe Proceed

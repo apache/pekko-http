@@ -105,7 +105,9 @@ trait CacheConditionDirectives {
         // Range does not apply to a HEAD request that the server passes on as a GET.
         val method =
           if (request.attribute(ParserOutput.TranslatedHeadRequest).isDefined) HEAD else request.method
-        SelectedRepresentationConditions.evaluate(method, request.headers, eTag, lastModified) match {
+        // An `If-Range` that needs a validator which is not given here is left to the inner route.
+        SelectedRepresentationConditions.evaluate(method, request.headers, eTag, lastModified,
+          System.currentTimeMillis(), ifRangeNeedsValidator = false) match {
           case Decision.NotModified        => complete304()
           case Decision.PreconditionFailed => complete412()
           case Decision.IgnoreRange        =>

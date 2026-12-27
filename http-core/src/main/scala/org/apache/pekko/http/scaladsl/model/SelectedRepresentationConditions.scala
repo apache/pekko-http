@@ -44,7 +44,10 @@ object SelectedRepresentationDecision {
   /** Handle the request as usual, including a `Range` header. */
   case object Proceed extends SelectedRepresentationDecision
 
-  /** Handle the request as if it had no `Range` header, because its `If-Range` does not match. */
+  /**
+   * Handle the request as if it had no `Range` header, because its `If-Range` does not match or cannot be compared
+   * without the validator.
+   */
   case object IgnoreRange extends SelectedRepresentationDecision
 
   /** Respond with `304 Not Modified`. */
@@ -67,12 +70,16 @@ object SelectedRepresentationConditions {
   /**
    * Evaluates the preconditions of a request against the validators of the selected representation and the current
    * time, in the order of https://www.rfc-editor.org/rfc/rfc9110.html#section-13.2.2. The `conditional` directive
-   * uses this method.
+   * evaluates them in the same way, except for an `If-Range` without the validator that it needs, see below.
    *
    * Call it only if the response would be successful without the preconditions, and with the validators of the
    * representation that this response would contain or change. As with `conditional`, headers that are not modeled are
    * ignored. Without an entity tag, `If-Match` is evaluated only if it is `*` and a modification date is given. The
    * caller creates the response.
+   *
+   * A `Range` header with an `If-Range` that cannot be compared, because the entity tag or the modification date that
+   * it needs is not given, has to be ignored (https://www.rfc-editor.org/rfc/rfc9110.html#section-13.1.5). The
+   * `conditional` directive leaves such a `Range` to its inner route instead.
    *
    * @since 2.1.0
    */
@@ -81,16 +88,23 @@ object SelectedRepresentationConditions {
       requestHeaders: immutable.Seq[HttpHeader],
       eTag: Option[EntityTag],
       lastModified: Option[DateTime]): SelectedRepresentationDecision =
-    evaluate(method, requestHeaders, eTag, lastModified, System.currentTimeMillis())
+    evaluate(method, requestHeaders, eTag, lastModified, System.currentTimeMillis(), ifRangeNeedsValidator = true)
 
-  /** INTERNAL API: `now` is the time in milliseconds that `If-Modified-Since` and `If-Range` dates are checked against. */
+  /**
+   * INTERNAL API
+   *
+   * @param now the time in milliseconds that `If-Modified-Since` and `If-Range` dates are checked against
+   * @param ifRangeNeedsValidator whether an `If-Range` without the validator that it needs is a mismatch. It is not for
+   *                              the `conditional` directive, whose inner route may know that validator.
+   */
   @InternalApi
   private[http] def evaluate(
       method: HttpMethod,
       requestHeaders: immutable.Seq[HttpHeader],
       eTag: Option[EntityTag],
       lastModified: Option[DateTime],
-      now: Long): SelectedRepresentationDecision = {
+      now: Long,
+      ifRangeNeedsValidator: Boolean): SelectedRepresentationDecision = {
     // Methods that only retrieve the selected representation: a cache can revalidate their responses with a 304.
     // For QUERY that representation is the query result (RFC 10008 section 2.6).
     def isGetHeadOrQuery = method == HEAD || method == GET || method == QUERY
@@ -185,13 +199,15 @@ object SelectedRepresentationConditions {
     def step5(): SelectedRepresentationDecision =
       if (method == GET && header[Range].isDefined)
         header[`If-Range`] match {
-          case Some(`If-Range`(Left(tag))) if eTag.isDefined && !matches(eTag.get, tag, weakComparison = false) =>
-            IgnoreRange
+          case Some(`If-Range`(Left(tag))) if eTag.isDefined =>
+            if (matches(eTag.get, tag, weakComparison = false)) Proceed
+            else IgnoreRange
           case Some(`If-Range`(Right(date))) if lastModified.isDefined =>
             // RFC 9110 section 13.1.5 requires exact equality, unlike If-Unmodified-Since.
             if (lastModified.contains(date) && date.clicks < now) Proceed
             else IgnoreRange
-          case _ => Proceed
+          case Some(_) if ifRangeNeedsValidator => IgnoreRange
+          case _                                => Proceed
         }
       else Proceed
 
