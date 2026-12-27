@@ -24,16 +24,54 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
+import pekko.stream.BufferOverflowException
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit._
 
 import scala.concurrent.{ Await, Promise }
 import scala.concurrent.duration._
+import scala.util.Success
 
 class PoolInterfaceSpec extends PekkoSpecWithMaterializer {
 
+  /** Rejects one request because the buffer is full, and then completes the request that was accepted. */
+  class OverflowSetup(idleTimeout: FiniteDuration) {
+    val settings =
+      ConnectionPoolSettings(system).withMaxConnections(1).withMaxOpenRequests(1).withIdleTimeout(idleTimeout)
+    val poolId = new PoolId(
+      HostConnectionPoolSetup("127.0.0.1", 1, ConnectionPoolSetup(settings, log = system.log)),
+      PoolId.newUniquePool())
+
+    val requestsToPool = TestSubscriber.probe[RequestContext]()
+    val responsesFromPool = TestPublisher.probe[ResponseContext]()
+    val poolInterface =
+      Flow.fromGraph(
+        new PoolInterface.PoolInterfaceStage(poolId, Http().poolMaster, settings.maxOpenRequests, system.log))
+        .join(Flow.fromSinkAndSource(Sink.fromSubscriber(requestsToPool), Source.fromPublisher(responsesFromPool)))
+        .run()
+
+    // the pool does not signal demand yet, so the first request fills the buffer and the second one is rejected
+    val accepted, rejected = Promise[HttpResponse]()
+    poolInterface.request(HttpRequest(uri = "/accepted"), accepted)
+    poolInterface.request(HttpRequest(uri = "/rejected"), rejected)
+    Await.result(rejected.future.failed, 3.seconds.dilated) shouldBe a[BufferOverflowException]
+
+    responsesFromPool.sendNext(ResponseContext(requestsToPool.requestNext(), Success(HttpResponse())))
+    Await.result(accepted.future, 3.seconds.dilated) shouldBe HttpResponse()
+  }
+
   "The pool interface" should {
+
+    "shut down after it has rejected a request because the buffer was full" in new OverflowSetup(1.hour) {
+      Await.result(poolInterface.shutdown()(system.dispatcher), 3.seconds.dilated) shouldBe
+      PoolInterface.ShutdownReason.ShutdownRequested
+    }
+
+    "stop when idle after it has rejected a request because the buffer was full" in
+    new OverflowSetup(1.second.dilated) {
+      Await.result(poolInterface.whenShutdown, 3.seconds.dilated) shouldBe PoolInterface.ShutdownReason.IdleTimeout
+    }
 
     "fail requests that are still queued when the pool stops" in {
       val settings = ConnectionPoolSettings(system).withMaxConnections(1).withMaxOpenRequests(4)

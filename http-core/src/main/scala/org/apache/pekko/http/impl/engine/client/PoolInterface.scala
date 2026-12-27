@@ -187,6 +187,8 @@ private[http] object PoolInterface {
           debug(s"Buffering request [${request.debugString}] at position ${buffer.size}/$bufferSize")
         } else {
           debug(s"Could not dispatch request [${request.debugString}] because buffer is full")
+          // The request never reaches the pool, so there will be no response that takes it out of the count again.
+          remainingRequested -= 1
           responsePromise.tryFailure(PoolOverflowException)
         }
     }
