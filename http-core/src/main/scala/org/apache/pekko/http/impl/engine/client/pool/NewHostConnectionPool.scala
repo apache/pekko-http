@@ -531,8 +531,9 @@ private[client] object NewHostConnectionPool {
               responseEntityCompleted = Future.unit
               withSlot(_.onResponseReceived(response))
             } else {
+              // The connection may close when the application cancels the entity, so the slot must not reuse it then.
               val (newEntity, StreamUtils.StreamControl(entitySubscribed, entityComplete, entityKillSwitch)) =
-                StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndTerminationOp)
+                StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndCompletionOp)
 
               responseEntityCompleted = entityComplete
               ongoingResponseEntity = Some(response.entity)

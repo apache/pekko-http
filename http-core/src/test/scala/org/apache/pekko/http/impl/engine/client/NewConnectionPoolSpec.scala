@@ -53,7 +53,7 @@ import pekko.util.ByteString
 
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise, TimeoutException }
 import scala.concurrent.duration._
-import scala.util.control.NonFatal
+import scala.util.control.{ NoStackTrace, NonFatal }
 import scala.util.{ Failure, Success, Try }
 
 class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
@@ -170,6 +170,36 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       acceptIncomingConnection()
       val (Success(r2), 43) = responseOut.expectNext()
       connNr(r2) shouldEqual 2
+    }
+
+    "not send a request on a connection that closes because the previous response entity was cancelled" in
+    new TestSetup(
+      autoAccept = true) {
+      override def testServerHandler(connNr: Int): HttpRequest => HttpResponse = request => {
+        val entity: ResponseEntity =
+          if (request.uri.path.toString == "/endless")
+            Chunked.fromData(ContentTypes.`text/plain(UTF-8)`, Source.repeat(ByteString("Hello")))
+          else HttpEntity.Empty
+        HttpResponse(headers = responseHeaders(request, connNr), entity = entity)
+      }
+
+      val (requestIn, responseOut, responseOutSub, _) = cachedHostConnectionPool[Int](maxConnections = 1)
+      responseOutSub.request(3)
+      // POST requests are not retried
+      requestIn.sendNext(HttpRequest(HttpMethods.POST, uri = "/endless") -> 1)
+      requestIn.sendNext(HttpRequest(HttpMethods.POST, uri = "/endless") -> 2)
+      requestIn.sendNext(HttpRequest(HttpMethods.POST, uri = "/next") -> 3)
+
+      val (Success(response1), 1) = responseOut.expectNext(): @unchecked
+      response1.entity.dataBytes.runWith(Sink.cancelled)
+
+      val (Success(response2), 2) = responseOut.expectNext(): @unchecked
+      connNr(response2) should be(2)
+      val failure = new RuntimeException("the application failed to read the response") with NoStackTrace
+      response2.entity.dataBytes.runForeach(_ => throw failure)
+
+      val (Success(response3), 3) = responseOut.expectNext(): @unchecked
+      connNr(response3) should be(3)
     }
 
     "automatically open a new connection after configured max-connection-lifetime elapsed" in new TestSetup(
