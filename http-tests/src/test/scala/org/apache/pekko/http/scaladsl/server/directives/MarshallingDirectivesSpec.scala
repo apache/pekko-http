@@ -414,8 +414,7 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
         responseEntity shouldEqual HttpEntity(ContentType(`text/xml`, `ISO-8859-1`), foo.toString)
       }
     }
-    "render XML with UTF-8 encoding if an `Accept-Charset` request header requests an unknown encoding" ignore {
-      // still returns Content-Type: text/xml; charset=unknown
+    "render XML with UTF-8 encoding if an `Accept-Charset` request header requests an unknown encoding" in {
       Get() ~> `Accept-Charset`(HttpCharset("unknown")(Nil)) ~> complete(foo) ~> check {
         responseEntity shouldEqual HttpEntity(ContentType(`text/xml`, `UTF-8`), foo.toString)
       }

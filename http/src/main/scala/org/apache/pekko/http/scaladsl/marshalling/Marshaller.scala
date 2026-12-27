@@ -65,7 +65,13 @@ sealed abstract class Marshaller[-A, +B] {
               WithFixedContentType(newCT, () => cto(marshal(), newCT))
 
             case (WithOpenCharset(oldMT, marshal), newMT: MediaType.WithOpenCharset) =>
-              WithOpenCharset(newMT, cs => cto(marshal(cs), newMT.withCharset(cs)))
+              WithOpenCharset(newMT,
+                cs => {
+                  // The predefined marshallers use UTF-8 for a requested charset that this JVM does not support. The
+                  // new content type has to name the charset that was used, so resolve it before marshalling.
+                  val charset = cs.charsetWithUtf8Failover
+                  cto(marshal(charset), newMT.withCharset(charset))
+                })
             case (WithOpenCharset(oldMT, marshal), newMT: MediaType.WithFixedCharset) =>
               WithFixedContentType(newMT, () => cto(marshal(newMT.charset), newMT))
 
