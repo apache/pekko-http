@@ -397,4 +397,44 @@ class FormFieldDirectivesSpec extends RoutingSpec {
       BenchUtils.nanoRace(colliding(), regular()) should be < 3.0 // speed must be in same order of magnitude
     }
   }
+
+  "The directives that extract all form fields" should {
+    val directives = Seq[(String, Directive1[String])](
+      "formFieldMap" -> formFieldMap.map(_("firstName")),
+      "formFieldMultiMap" -> formFieldMultiMap.map(_("firstName").mkString),
+      "formFieldSeq" -> formFieldSeq.map(_.collect { case ("firstName", value) => value }.mkString))
+
+    def streamed(request: HttpRequest): HttpRequest = {
+      val result = request.transformEntityDataBytes(AllowMaterializationOnlyOnce())
+      result.entity.isStrict should be(false)
+      result
+    }
+
+    for {
+      (name, directive) <- directives
+      (formType, request) <- Seq("url-encoded" -> Post("/", urlEncodedForm), "multipart" -> Post("/", multipartForm))
+    } {
+      s"let the inner route of $name read the fields of a streamed $formType form again" in {
+        streamed(request) ~> {
+          directive { first =>
+            formField("firstName") { second =>
+              directive { third =>
+                extractStrictEntity(StrictForm.toStrictTimeout) { entity =>
+                  complete(s"$first $second $third ${entity == request.entity}")
+                }
+              }
+            }
+          }
+        } ~> check { responseAs[String] shouldEqual "Mike Mike Mike true" }
+      }
+    }
+
+    for ((name, directive) <- directives) {
+      s"not read a streamed entity of an unsupported type when $name rejects it" in {
+        streamed(Post("/", "no form")) ~> {
+          concat(directive(complete(_)), entity(as[String])(complete(_)))
+        } ~> check { responseAs[String] shouldEqual "no form" }
+      }
+    }
+  }
 }

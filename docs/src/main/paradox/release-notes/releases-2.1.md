@@ -1186,6 +1186,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `500 Internal Server Error`. The inner route gets the decoded request as an HTTP/1.1 request, while the response is
   still sent as HTTP/1.0; a decoded response stays HTTP/1.0 with a close-delimited entity
   ([PR2465](https://github.com/apache/pekko-http/pull/2465)).
+* `formFieldMap`, `formFieldMultiMap` and `formFieldSeq` (`formFieldList` in Java): give the inner route the form as a
+  strict entity, so that it can read the form again, for instance with `formField`. If the request entity was streamed,
+  such a request was answered with `400 Bad Request` or `500 Internal Server Error`
+  ([PR2611](https://github.com/apache/pekko-http/pull/2611)).
 
 #### Build
 

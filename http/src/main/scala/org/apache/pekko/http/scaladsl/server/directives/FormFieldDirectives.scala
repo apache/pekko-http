@@ -25,9 +25,12 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.util._
 import pekko.http.scaladsl.common._
+import pekko.http.scaladsl.model.{ HttpEntity, RequestEntity }
 import pekko.http.scaladsl.server.directives.RouteDirectives._
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.UnsupportedContentTypeException
 import pekko.http.scaladsl.util.FastFuture._
+import pekko.stream.scaladsl.Flow
+import pekko.util.ByteString
 
 /**
  * @groupname form Form field directives
@@ -65,18 +68,30 @@ object FormFieldDirectives extends FormFieldDirectives {
 
     import pekko.http.scaladsl.unmarshalling._
 
-    extract { ctx =>
+    extractRequestContext.flatMap { ctx =>
       import ctx.{ executionContext, materializer }
-      Unmarshal(ctx.request.entity).to[StrictForm].fast.flatMap { form =>
+
+      // A streamed entity can only be read once, so its data is kept for the inner route. It is collected while the form
+      // is read, so that this fails for the same requests and in the same way as reading the form alone. What follows
+      // the last part of a multipart form is not read completely, so the kept data can end anywhere after that part.
+      val (entity, keepEntity) = ctx.request.entity match {
+        case strict: HttpEntity.Strict => (strict: RequestEntity, pass)
+        case streamed                  =>
+          val data = ByteString.newBuilder
+          (streamed.transformDataBytes(Flow[ByteString].map { bytes => data ++= bytes; bytes }),
+            mapRequest(_.withEntity(HttpEntity.Strict(streamed.contentType, data.result()))))
+      }
+
+      val sequenceF = Unmarshal(entity).to[StrictForm].fast.flatMap { form =>
         val fields = form.fields.collect {
           case (name, field) if name.nonEmpty =>
             Unmarshal(field).to[String].map(fieldString => (name, fieldString))
         }
         Future.sequence(fields)
       }
-    }.flatMap { sequenceF =>
+
       onComplete(sequenceF).flatMap {
-        case Success(x)                                  => provide(x)
+        case Success(x)                                  => keepEntity & provide(x)
         case Failure(x: UnsupportedContentTypeException) =>
           reject(UnsupportedRequestContentTypeRejection(x.supported, x.actualContentType))
         case Failure(x) => reject(MalformedRequestContentRejection(x.getMessage.nullAsEmpty, x))
