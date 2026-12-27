@@ -363,12 +363,6 @@ private[client] object NewHostConnectionPool {
                     ex,
                     "Slot execution failed. That's probably a bug. Please file a bug at https://github.com/apache/pekko-http/issues. Slot is restarted.")
 
-                  arg match {
-                    // the slot does not know the request yet if opening the connection for it failed
-                    case req: RequestContext => req.responsePromise.tryFailure(ex)
-                    case _                   =>
-                  }
-
                   try {
                     cancelCurrentTimeout()
                     closeConnection(Some(ex))
@@ -613,10 +607,16 @@ private[client] object NewHostConnectionPool {
 
           slot.debug("Establishing connection")
           val connection =
-            Source.fromGraph(requestOut.source)
-              .viaMat(connectionFlow)(Keep.right)
-              .to(responseIn.sink)
-              .run()(subFusingMaterializer)
+            try
+              Source.fromGraph(requestOut.source)
+                .viaMat(connectionFlow)(Keep.right)
+                .to(responseIn.sink)
+                .run()(subFusingMaterializer)
+            catch {
+              // The connection flow contains the `ClientTransport`, which can be custom code. Handle an exception like any
+              // other failed connection attempt, so that the request is retried or failed and further attempts back off.
+              case NonFatal(ex) => Future.failed(ex)
+            }
 
           val slotCon = new SlotConnection(slot, requestOut, responseIn)
           requestOut.setHandler(slotCon)

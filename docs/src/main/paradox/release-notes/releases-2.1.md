@@ -1009,6 +1009,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
   that are in progress or wait for a retry now fail. Before, they were never completed
   ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
+* Client: when a custom `ClientTransport` throws an exception while a pooled connection is opened, handle it like any
+  other failed connection attempt: the request is retried or fails, and further attempts back off. Before, the pool
+  never became idle afterwards, so that shutting it down did not complete
+  ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
 * Client: do not reuse a pooled connection after a request with `Connection: close`, also when the server's
   response does not have that header ([PR2460](https://github.com/apache/pekko-http/pull/2460)).
 * Client: do not send another request on a connection after an error response to a request with

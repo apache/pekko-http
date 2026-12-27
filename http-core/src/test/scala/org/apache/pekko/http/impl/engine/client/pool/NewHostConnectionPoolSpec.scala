@@ -42,6 +42,7 @@ import pekko.util.ByteString
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
+import scala.util.{ Failure, Success }
 import scala.util.control.NoStackTrace
 
 object NewHostConnectionPoolSpec {
@@ -162,22 +163,39 @@ class NewHostConnectionPoolSpec extends PekkoSpecWithMaterializer(
         3.seconds.dilated)
     }
 
-    "fail a request when opening the connection for it throws" in {
+    "handle an exception while opening a connection like a failed connection attempt" in {
       val cause = new RuntimeException("cannot open connection") with NoStackTrace
+      val connectionAttempts = new AtomicInteger
       val connectionFlow =
-        Flow.fromSinkAndSource(Sink.ignore, Source.maybe[HttpResponse])
-          .mapMaterializedValue[Future[Http.OutgoingConnection]](_ => throw cause)
+        Flow.fromSinkAndSource(Sink.ignore, Source.single(HttpResponse()).concat(Source.maybe[HttpResponse]))
+          .mapMaterializedValue { _ =>
+            if (connectionAttempts.incrementAndGet() <= 2) throw cause
+            Future.successful(Http.OutgoingConnection(address, address))
+          }
 
+      val settings =
+        ConnectionPoolSettings(system)
+          .withMaxConnections(1)
+          .withBaseConnectionBackoff(1.milli)
+          .withMaxConnectionBackoff(2.millis)
       val (requestsIn, responsesOut) =
         TestSource[RequestContext]()
-          .via(NewHostConnectionPool(connectionFlow, ConnectionPoolSettings(system), system.log))
+          .via(NewHostConnectionPool(connectionFlow, settings, system.log))
           .toMat(TestSink[ResponseContext]())(Keep.both)
           .run()
-      responsesOut.request(1)
 
-      val responsePromise = Promise[HttpResponse]()
-      requestsIn.sendNext(RequestContext(HttpRequest(), responsePromise, 0))
-      Await.result(responsePromise.future.failed, 3.seconds.dilated) shouldBe cause
+      // no retries left
+      requestsIn.sendNext(RequestContext(HttpRequest(uri = "/1"), Promise[HttpResponse](), 0))
+      val failed = responsesOut.requestNext()
+      failed.rc.request.uri.path.toString shouldBe "/1"
+      failed.response shouldBe Failure(cause)
+
+      // succeeds with its last retry
+      requestsIn.sendNext(RequestContext(HttpRequest(uri = "/2"), Promise[HttpResponse](), 1))
+      val succeeded = responsesOut.requestNext()
+      succeeded.rc.request.uri.path.toString shouldBe "/2"
+      succeeded.response shouldBe Success(HttpResponse())
+      connectionAttempts.get() shouldBe 3
     }
   }
 
