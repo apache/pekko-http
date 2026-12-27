@@ -209,6 +209,31 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    // RFC 9112, section 9.6: the connection is closed after the response to such a request, so it cannot go on with
+    // HTTP/2. RFC 9110, section 7.8 allows a server to ignore `Upgrade`.
+    for ((name, connectionFields) <- Seq(
+        "a combined field" -> Seq("Connection: close, Upgrade, HTTP2-Settings"),
+        "separate fields" -> Seq("Connection: Upgrade, HTTP2-Settings", "Connection: Close"))) {
+      s"not upgrade a request with the close connection option in $name, and handle it as HTTP/1.1" in {
+        val request =
+          (Seq("GET / HTTP/1.1", "Host: localhost", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}") ++
+          connectionFields ++ Seq("", "")).mkString("\r\n")
+        val frameProbe = Http2FrameProbe()
+
+        Source.single(ByteString(request)).concat(Source.maybe)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(frameProbe.sink)
+
+        try {
+          val headers = readToEndOfHeader(frameProbe)
+          headers should startWith("HTTP/1.1 418 ")
+          headers should include("Connection: close\r\n")
+          (headers should not).include("Upgrade: h2c")
+          frameProbe.plainDataProbe.expectComplete()
+        } finally frameProbe.plainDataProbe.cancel()
+      }
+    }
+
     // The content of the upgrade request would still be arriving as HTTP/1.1 after the switch: the handler of stream 1
     // would not get it, and the HTTP/2 layer would read it as the connection preface and frames. Each body below is
     // such a preface and SETTINGS frame, which an upgraded connection would answer with HTTP/2 frames.

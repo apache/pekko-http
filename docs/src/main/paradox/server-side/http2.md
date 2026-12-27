@@ -111,6 +111,8 @@ The same applies to a request whose `Connection` header fields do not list both
 the `Upgrade` and the `HTTP2-Settings` connection option, which
 [RFC 7540, Section 3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1)
 requires the client to send: it is handled as a regular HTTP/1.1 request.
+A request that lists the `close` connection option is not upgraded either, since
+the connection is closed after its response.
 
 #### Cleartext HTTP/2 with Prior Knowledge
 

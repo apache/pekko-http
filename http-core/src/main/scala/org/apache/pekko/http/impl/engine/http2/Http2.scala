@@ -208,6 +208,14 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
           "'http2-settings', continuing with HTTP/1.1")
         handler(req)
 
+      // RFC 9112, section 9.6: the server has to close the connection after the response to a request with the `close`
+      // connection option, so the connection cannot go on with HTTP/2. The HTTP/1.1 layer would close it right after
+      // the 101 response, before the request is answered. RFC 9110, section 7.8 allows a server to ignore `Upgrade`:
+      // such a request is not upgraded and is handled as a regular HTTP/1.1 request instead.
+      case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) && hasCloseConnectionOption(req) =>
+        log.debug("Ignoring h2c upgrade of a request with the connection option 'close', continuing with HTTP/1.1")
+        handler(req)
+
       case Some(upgrade) if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) =>
         log.debug("Got h2c upgrade request from HTTP/1.1 to HTTP2")
 
@@ -272,6 +280,12 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
     }
     upgrade && http2Settings
   }
+
+  private def hasCloseConnectionOption(req: HttpRequest): Boolean =
+    req.headers.exists {
+      case connection: Connection => connection.hasClose
+      case _                      => false
+    }
 
   val ConnectionUpgradeHeader = Connection(List("upgrade"))
   val UpgradeHeader = Upgrade(List(UpgradeProtocol("h2c")))
