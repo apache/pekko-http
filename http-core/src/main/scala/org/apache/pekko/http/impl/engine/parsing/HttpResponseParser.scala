@@ -218,6 +218,8 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
             "Received a 101 Switching Protocols response, which is only supported with the client-side WebSocket API")
         if (statusCode == StatusCodes.Continue)
           contextForCurrentResponse.get.oneHundredContinueTrigger.foreach(_.trySuccess(()))
+        // no entity is being received while waiting for the final response
+        setCompletionHandling(CompletionOk)
         return startNextMessage(input, bodyStart)
       }
       // A specialized upgrade parser can opt in to selected interim responses without accepting body framing.

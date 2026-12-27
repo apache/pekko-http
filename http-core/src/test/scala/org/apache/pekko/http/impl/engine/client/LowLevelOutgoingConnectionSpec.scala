@@ -1467,6 +1467,19 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       responses.expectComplete()
     }
 
+    "report the unexpected close of a connection between an interim and the final response" in new TestSetup {
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 103 Early Hints
+          |Link: </style.css>; rel=preload
+          |
+          |""")
+      closeNetworkInput()
+
+      responsesSub.request(1)
+      responses.expectError() shouldBe an[OutgoingConnectionBlueprint.UnexpectedConnectionClosureException]
+    }
+
     "fail the request and close the connection for a 101 response" in new TestSetup {
       sendStandardRequest()
       sendWireData(

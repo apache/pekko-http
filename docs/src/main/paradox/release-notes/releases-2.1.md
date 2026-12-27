@@ -1013,6 +1013,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([PR1913](https://github.com/apache/pekko-http/pull/1913)).
 * Client: treat every `1xx` response as an interim response, also when its status code is registered as a
   custom status code, so that it is not taken for the final response ([PR2004](https://github.com/apache/pekko-http/pull/2004)).
+* Client: fail the request with an `UnexpectedConnectionClosureException` when the server closes the connection after an
+  interim `1xx` response and before the final response. It failed with an `IllegalStateException` about an unexpected
+  parser state, which was logged as an error as well
+  ([PR2589](https://github.com/apache/pekko-http/pull/2589)).
 * Server: keep the empty framing of a `204`, `205` or `304` response whose entity is a chunked entity with an
   empty source. A `205 Reset Content` is sent with a single `Content-Length: 0` and without a chunk terminator
   ([PR2049](https://github.com/apache/pekko-http/pull/2049)).
