@@ -206,6 +206,10 @@ Pekko HTTP 2.1.0 has not been released yet. These notes list the changes merged 
   and [RFC 9110 §5.6.1.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-5.6.1.2). The typed model still
   requires a directive, so a raw field does not hide a later modeled field in typed lookup.
 
+* A tab in a quoted parameter value of a `Content-Type` header is now kept when an HTTP/1 message or a multipart body
+  part is parsed, as `HttpHeader.parse` already did. Before, it was replaced with a space
+  ([PR2009](https://github.com/apache/pekko-http/pull/2009)).
+
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
   The typed `Content-Encoding` header still requires at least one coding.
 
