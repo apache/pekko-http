@@ -116,6 +116,21 @@ abstract class CoderSpec extends AnyWordSpec with CodecSpecSupport with Inspecto
       ourEncode(fragmented) shouldEqual ourEncode(largeTextBytes)
       ourDecode(ourEncode(fragmented)) should readAs(largeText)
     }
+    "make all data of a flushed chunk available before the next chunk" in {
+      // Incompressible data gets larger when it is encoded, so that it does not fit a buffer of the size of the input.
+      val chunk = ByteString(Array.fill[Byte](2000)(ThreadLocalRandom.current().nextInt().toByte))
+      val compressor = Coder.newCompressor
+
+      Source.single(compressor.compressAndFlush(chunk)).concat(Source.maybe[ByteString])
+        .via(Coder.decoderFlow)
+        .scan(ByteString.empty)(_ ++ _)
+        .dropWhile(_.size < chunk.size)
+        .completionTimeout(3.seconds.dilated)
+        .runWith(Sink.head)
+        .awaitResult(3.seconds.dilated) shouldEqual chunk
+
+      compressor.finish()
+    }
     "works for any split in prefix + suffix" in {
       val compressed = streamEncode(smallTextBytes)
       def tryWithPrefixOfSize(prefixSize: Int): Unit = {

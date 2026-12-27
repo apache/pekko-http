@@ -1149,6 +1149,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * `conditional` with only a `Last-Modified`: an `If-None-Match` header now takes precedence over
   `If-Modified-Since`, as specified by RFC 9110 §13.2.2 ([PR1868](https://github.com/apache/pekko-http/pull/1868), [PR1881](https://github.com/apache/pekko-http/pull/1881)).
 * Release every inflater when a deflate or gzip decoding stream stops ([PR1915](https://github.com/apache/pekko-http/pull/1915)).
+* `gzip` and `deflate` encoding: flush the whole chunk of a streamed entity. For data that does not compress well, the end
+  of a chunk of more than about 1000 bytes was only sent together with the next chunk
+  ([PR2595](https://github.com/apache/pekko-http/pull/2595)).
 * Java server builder: a route bound with a custom materializer now runs with that materializer rather than
   the system materializer ([PR1940](https://github.com/apache/pekko-http/pull/1940)).
 * `conditional`: evaluate `If-Match` and `If-None-Match` entity tags that are spread over several header
