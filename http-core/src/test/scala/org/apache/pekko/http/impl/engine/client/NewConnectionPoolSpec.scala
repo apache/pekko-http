@@ -366,6 +366,16 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       remainingResponsesToKill.get() shouldEqual 0
     }
 
+    "materialize equal values with equal hash codes for the same shared pool" in new TestSetup() {
+      val (_, _, _, hcp1) = cachedHostConnectionPool[Int]()
+      val (_, _, _, hcp2) = cachedHostConnectionPool[Int]()
+      hcp1 shouldEqual hcp2
+      hcp1.hashCode shouldEqual hcp2.hashCode
+
+      val (_, _, _, other) = cachedHostConnectionPool[Int](maxConnections = 3)
+      (other should not).equal(hcp1)
+    }
+
     "automatically shutdown after configured timeout periods" in new TestSetup() {
       val (_, _, _, hcp) = cachedHostConnectionPool[Int](idleTimeout = 1.second)
       val gateway = hcp.poolId

@@ -1141,6 +1141,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   seconds, such as a computed lifetime that has already ended, as `0` and not as a value like `-1` that is not
   allowed there. The model keeps the value that the application set
   ([PR2526](https://github.com/apache/pekko-http/pull/2526)).
+* `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
+  `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
+  ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
 
 #### Routing and coding
 

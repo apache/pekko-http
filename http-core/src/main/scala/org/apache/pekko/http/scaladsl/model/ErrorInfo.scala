@@ -49,6 +49,9 @@ final class ErrorInfo(
     case _ => false
   }
 
+  override def hashCode(): Int =
+    31 * (31 * summary.## + detail.##) + errorHeaderName.##
+
   override def productElement(n: Int): Any = n match {
     case 0 => summary
     case 1 => detail
