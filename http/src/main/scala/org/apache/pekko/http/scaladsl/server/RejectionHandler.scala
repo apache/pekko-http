@@ -308,20 +308,19 @@ object RejectionHandler {
         rejectRequestEntityAndComplete((Unauthorized, authenticateHeaders, rejectionMessage))
       }
       .handleAll[UnacceptedResponseContentTypeRejection] { rejections =>
-        val supported = rejections.flatMap(_.supported)
+        val supported = rejections.flatMap(_.supported).map(_.format).distinct
         val msg =
-          supported.map(_.format).mkString("Resource representation is only available with these types:\n", "\n", "")
+          supported.mkString("Resource representation is only available with these types:\n", "\n", "")
         rejectRequestEntityAndComplete((NotAcceptable, msg))
       }
       .handleAll[UnacceptedResponseEncodingRejection] { rejections =>
-        val supported = rejections.flatMap(_.supported)
+        val supported = rejections.flatMap(_.supported).map(_.value).distinct
         rejectRequestEntityAndComplete((NotAcceptable,
-          "Resource representation is only available with these Content-Encodings:\n" +
-          supported.map(_.value).mkString("\n")))
+          "Resource representation is only available with these Content-Encodings:\n" + supported.mkString("\n")))
       }
       .handleAll[UnsupportedRequestContentTypeRejection] { rejections =>
         val unsupported = rejections.find(_.contentType.isDefined).flatMap(_.contentType).fold("")(" [" + _ + "]")
-        val supported = rejections.flatMap(_.supported).mkString(" or ")
+        val supported = rejections.flatMap(_.supported).distinct.mkString(" or ")
         val expected =
           if (supported.isEmpty) ""
           else " Expected:\n" + supported

@@ -157,6 +157,8 @@ object Unmarshaller extends pekko.http.javadsl.unmarshalling.Unmarshallers {
         that._supported == this._supported && that._actualContentType == this._actualContentType
       case _ => false
     }
+
+    override def hashCode(): Int = 31 * _supported.hashCode + _actualContentType.hashCode
   }
 
 }
