@@ -876,6 +876,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   cut to whole milliseconds, so a duration below one millisecond expired every entry at once
   ([PR2515](https://github.com/apache/pekko-http/pull/2515)).
 
+* `LfuCache` no longer returns a future from the cache that has already failed. Before, a failed entry stayed in the cache
+  for a short time after its future had failed, so a caller that retried at once, for example in `recoverWith`, could
+  get the old failure again instead of a new load. The failure is still passed to every caller that was waiting for
+  this load ([#2377](https://github.com/apache/pekko-http/issues/2377),
+  [PR2574](https://github.com/apache/pekko-http/pull/2574)).
+
 * `withRangeSupport` now ignores the `Range` header when the response entity has no known length (chunked or
   close-delimited) and passes the full `200 OK` response on, which
   [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows. Before, such a request was
