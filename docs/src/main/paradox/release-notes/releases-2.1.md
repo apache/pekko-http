@@ -1056,6 +1056,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: fail the request when its connection pool cannot be started, for example because a custom `ClientTransport`
   throws an exception. The request was never completed, and the client lost track of all other running pools
   ([PR2575](https://github.com/apache/pekko-http/pull/2575)).
+* Client: a request that reaches a connection pool just after the materializer of the pool was stopped is sent to a new
+  pool, which uses the materializer of the request. Before, the request was never completed
+  ([PR2590](https://github.com/apache/pekko-http/pull/2590)).
 
 #### HTTP/2
 
