@@ -16,6 +16,7 @@ package org.apache.pekko.http.javadsl.server.directives;
 import static org.apache.pekko.http.javadsl.server.Directives.*;
 import static org.apache.pekko.http.javadsl.server.PathMatchers.*;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -27,6 +28,7 @@ import org.apache.pekko.http.javadsl.model.headers.HttpChallenge;
 import org.apache.pekko.http.javadsl.server.*;
 import org.apache.pekko.http.javadsl.server.directives.SecurityDirectives.ProvidedCredentials;
 import org.apache.pekko.http.javadsl.testkit.*;
+import org.apache.pekko.japi.pf.PFBuilder;
 import org.junit.jupiter.api.Test;
 import scala.util.Left;
 import scala.util.Right;
@@ -205,5 +207,90 @@ public class SecurityDirectivesTest extends JUnitJupiterRouteTest {
     route
         .run(HttpRequest.GET("/authorizeAsyncWithRequestContext/0"))
         .assertStatusCode(StatusCodes.FORBIDDEN);
+  }
+
+  private static <T> CompletionStage<T> failingStage() {
+    // supplyAsync wraps the exception in a CompletionException, which must be unwrapped
+    return CompletableFuture.supplyAsync(
+        () -> {
+          throw new IllegalStateException("boom");
+        });
+  }
+
+  @Test
+  public void testAsyncAuthenticatorsPassOriginalFailureToExceptionHandler() {
+    final ExceptionHandler handler =
+        ExceptionHandler.newBuilder()
+            .match(IllegalStateException.class, e -> complete(StatusCodes.CONFLICT, e.getMessage()))
+            .build();
+    final TestRoute failing =
+        testRoute(
+            handleExceptions(
+                handler,
+                () ->
+                    concat(
+                        path(
+                            "basic",
+                            () ->
+                                authenticateBasicAsync(
+                                    "realm", c -> failingStage(), (String s) -> complete(s))),
+                        path(
+                            "basicPF",
+                            () ->
+                                authenticateBasicPFAsync(
+                                    "realm",
+                                    new PFBuilder<
+                                            Optional<ProvidedCredentials>,
+                                            CompletionStage<String>>()
+                                        .matchAny(c -> failingStage())
+                                        .build(),
+                                    (String s) -> complete(s))),
+                        path(
+                            "basicOptional",
+                            () ->
+                                authenticateBasicAsyncOptional(
+                                    "realm",
+                                    c -> failingStage(),
+                                    (Optional<String> s) -> complete(s.toString()))),
+                        path(
+                            "oauth2",
+                            () ->
+                                authenticateOAuth2Async(
+                                    "realm", c -> failingStage(), (String s) -> complete(s))),
+                        path(
+                            "oauth2Optional",
+                            () ->
+                                authenticateOAuth2AsyncOptional(
+                                    "realm",
+                                    c -> failingStage(),
+                                    (Optional<String> s) -> complete(s.toString()))),
+                        path(
+                            "challenge",
+                            () ->
+                                authenticateOrRejectWithChallenge(
+                                    c -> SecurityDirectivesTest.failingStage(),
+                                    (String s) -> complete(s))),
+                        path(
+                            "challengeWithType",
+                            () ->
+                                authenticateOrRejectWithChallenge(
+                                    BasicHttpCredentials.class,
+                                    c -> SecurityDirectivesTest.failingStage(),
+                                    (String s) -> complete(s))))));
+
+    for (String name :
+        List.of(
+            "basic",
+            "basicPF",
+            "basicOptional",
+            "oauth2",
+            "oauth2Optional",
+            "challenge",
+            "challengeWithType")) {
+      failing
+          .run(HttpRequest.GET("/" + name))
+          .assertStatusCode(StatusCodes.CONFLICT)
+          .assertEntity("boom");
+    }
   }
 }

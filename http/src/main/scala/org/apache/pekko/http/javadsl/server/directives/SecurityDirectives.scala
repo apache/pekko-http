@@ -18,7 +18,7 @@ import java.util.concurrent.CompletionStage
 import java.util.function.{ Function => JFunction }
 import java.util.function.Supplier
 
-import scala.concurrent.{ ExecutionContextExecutor, Future }
+import scala.concurrent.{ ExecutionContext, ExecutionContextExecutor, Future }
 import scala.jdk.FutureConverters._
 import scala.jdk.OptionConverters._
 
@@ -26,6 +26,7 @@ import org.apache.pekko
 import pekko.http.javadsl.model.headers.HttpChallenge
 import pekko.http.javadsl.model.headers.HttpCredentials
 import pekko.http.javadsl.server.{ RequestContext, Route }
+import pekko.http.javadsl.server.RoutingJavaMapping.unwrapCompletionException
 import pekko.http.scaladsl
 import pekko.http.scaladsl.server.{ Directives => D }
 
@@ -54,6 +55,9 @@ object SecurityDirectives {
     case provided: scaladsl.server.directives.Credentials.Provided => Optional.of(ProvidedCredentials(provided))
     case _                                                         => Optional.empty()
   }
+
+  private def toScala[T](user: CompletionStage[Optional[T]])(implicit ec: ExecutionContext): Future[Option[T]] =
+    user.asScala.map(_.toScala).recover(unwrapCompletionException)(ExecutionContext.parasitic)
 }
 
 abstract class SecurityDirectives extends SchemeDirectives {
@@ -117,7 +121,8 @@ abstract class SecurityDirectives extends SchemeDirectives {
       case credentials =>
         val jCredentials = toJava(credentials)
         if (authenticator.isDefinedAt(jCredentials)) {
-          authenticator(jCredentials).asScala.map(Some(_))
+          authenticator(jCredentials).asScala.map(Some(_)).recover(unwrapCompletionException)(
+            ExecutionContext.parasitic)
         } else {
           Future.successful(None)
         }
@@ -156,7 +161,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
       authenticator: JFunction[Optional[ProvidedCredentials], CompletionStage[Optional[T]]],
       inner: JFunction[T, Route]): Route = RouteAdapter {
     D.extractExecutionContext { implicit ctx =>
-      D.authenticateBasicAsync(realm, c => authenticator.apply(toJava(c)).asScala.map(_.toScala)) { t =>
+      D.authenticateBasicAsync(realm, c => toScala(authenticator.apply(toJava(c)))) { t =>
         inner.apply(t).delegate
       }
     }
@@ -174,7 +179,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
       authenticator: JFunction[Optional[ProvidedCredentials], CompletionStage[Optional[T]]],
       inner: JFunction[Optional[T], Route]): Route = RouteAdapter {
     D.extractExecutionContext { implicit ctx =>
-      D.authenticateBasicAsync(realm, c => authenticator.apply(toJava(c)).asScala.map(_.toScala)).optional { t =>
+      D.authenticateBasicAsync(realm, c => toScala(authenticator.apply(toJava(c)))).optional { t =>
         inner.apply(t.toJava).delegate
       }
     }
@@ -220,7 +225,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
       authenticator: JFunction[Optional[ProvidedCredentials], CompletionStage[Optional[T]]],
       inner: JFunction[T, Route]): Route = RouteAdapter {
     D.extractExecutionContext { implicit ctx =>
-      D.authenticateOAuth2Async(realm, c => authenticator.apply(toJava(c)).asScala.map(_.toScala)) { t =>
+      D.authenticateOAuth2Async(realm, c => toScala(authenticator.apply(toJava(c)))) { t =>
         inner.apply(t).delegate
       }
     }
@@ -238,7 +243,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
       authenticator: JFunction[Optional[ProvidedCredentials], CompletionStage[Optional[T]]],
       inner: JFunction[Optional[T], Route]): Route = RouteAdapter {
     D.extractExecutionContext { implicit ctx =>
-      D.authenticateOAuth2Async(realm, c => authenticator.apply(toJava(c)).asScala.map(_.toScala)).optional { t =>
+      D.authenticateOAuth2Async(realm, c => toScala(authenticator.apply(toJava(c)))).optional { t =>
         inner.apply(t.toJava).delegate
       }
     }
@@ -256,6 +261,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
     D.extractExecutionContext { implicit ctx =>
       val scalaAuthenticator = { (cred: Option[scaladsl.model.headers.HttpCredentials]) =>
         authenticator.apply(cred.map(_.asJava).toJava).asScala.map(_.left.map(_.asScala))
+          .recover(unwrapCompletionException)(ExecutionContext.parasitic)
       }
 
       D.authenticateOrRejectWithChallenge(scalaAuthenticator) { t =>
@@ -275,7 +281,7 @@ abstract class SecurityDirectives extends SchemeDirectives {
     D.extractExecutionContext { implicit ctx =>
       val scalaAuthenticator = { (cred: Option[scaladsl.model.headers.HttpCredentials]) =>
         authenticator.apply(cred.filter(c.isInstance).map(_.asJava).toJava.asInstanceOf[Optional[C]]).asScala.map(
-          _.left.map(_.asScala)) // TODO make sure cast is safe
+          _.left.map(_.asScala)).recover(unwrapCompletionException)(ExecutionContext.parasitic) // TODO make sure cast is safe
       }
 
       D.authenticateOrRejectWithChallenge(scalaAuthenticator) { t =>

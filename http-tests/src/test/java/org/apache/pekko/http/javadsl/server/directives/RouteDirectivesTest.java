@@ -29,6 +29,7 @@ import org.apache.pekko.http.javadsl.marshalling.Marshaller;
 import org.apache.pekko.http.javadsl.model.headers.Location;
 import org.apache.pekko.http.javadsl.model.headers.RawHeader;
 import org.apache.pekko.http.javadsl.server.Directives;
+import org.apache.pekko.http.javadsl.server.ExceptionHandler;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.http.javadsl.testkit.TestRoute;
 import org.apache.pekko.stream.javadsl.Sink;
@@ -269,5 +270,40 @@ public class RouteDirectivesTest extends JUnitJupiterRouteTest {
         .assertStatusCode(StatusCodes.ACCEPTED)
         .assertEntity("response");
     route.run(HttpRequest.GET("/status")).assertStatusCode(StatusCodes.CREATED);
+  }
+
+  @Test
+  public void testRouteFromFunctionPassesOriginalFailureToExceptionHandler() {
+    final ExceptionHandler handler =
+        ExceptionHandler.newBuilder()
+            .match(IllegalStateException.class, e -> complete(StatusCodes.CONFLICT, e.getMessage()))
+            .build();
+    TestRoute route =
+        testRoute(
+            handleExceptions(
+                handler,
+                () ->
+                    handle(
+                        req ->
+                            CompletableFuture.supplyAsync(
+                                () -> {
+                                  throw new IllegalStateException("x");
+                                }))));
+
+    route.run(HttpRequest.create("/foo")).assertStatusCode(StatusCodes.CONFLICT).assertEntity("x");
+  }
+
+  @Test
+  public void testRouteFromFunctionAnswersWhenStageFailsWithFatalError() {
+    TestRoute route =
+        testRoute(
+            handle(
+                req ->
+                    CompletableFuture.supplyAsync(
+                        () -> {
+                          throw new NoClassDefFoundError("x");
+                        })));
+
+    route.run(HttpRequest.create("/foo")).assertStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
   }
 }

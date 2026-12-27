@@ -13,7 +13,9 @@
 
 package org.apache.pekko.http.javadsl.server
 
-import java.util.concurrent.CompletionStage
+import java.util.concurrent.{ CompletionException, CompletionStage }
+
+import scala.util.control.NonFatal
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
@@ -108,5 +110,15 @@ private[http] object RoutingJavaMapping {
   implicit final class ConvertCompletionStage[T](val stage: CompletionStage[T]) extends AnyVal {
     import scala.jdk.FutureConverters._
     def asScala = CompletionStageOps(stage).asScala
+  }
+
+  /**
+   * A stage created with `CompletableFuture.supplyAsync`, or derived from a failed stage with a method such as
+   * `thenApply`, fails with a `CompletionException` that wraps the original failure. Use this with `Future.recover`
+   * to fail with the original failure instead, as the same code in Scala does. A fatal error stays wrapped, because
+   * `recover` would not catch it when it is thrown again, and the future would never complete.
+   */
+  def unwrapCompletionException[T]: PartialFunction[Throwable, T] = {
+    case x: CompletionException if (x.getCause ne null) && NonFatal(x.getCause) => throw x.getCause
   }
 }
