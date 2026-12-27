@@ -16,7 +16,7 @@ package org.apache.pekko.http.javadsl.server.directives
 import java.lang.{ Iterable => JIterable }
 import java.time.{ Duration => JDuration }
 import java.util.{ List => JList }
-import java.util.concurrent.CompletionStage
+import java.util.concurrent.{ CompletableFuture, CompletionStage }
 import java.util.function.{ Function => JFunction }
 import java.util.function.Predicate
 import java.util.function.Supplier
@@ -95,9 +95,8 @@ abstract class BasicDirectives {
     D.mapRouteResult(route => f(route.asJava).asScala) { inner.get.delegate }
   }
 
-  def mapRouteResultPF(f: PartialFunction[RouteResult, RouteResult], inner: Supplier[Route]): Route = RouteAdapter {
-    D.mapRouteResult(route => f(route.asJava).asScala) { inner.get.delegate }
-  }
+  def mapRouteResultPF(f: PartialFunction[RouteResult, RouteResult], inner: Supplier[Route]): Route =
+    mapRouteResult(result => f.applyOrElse(result, (r: RouteResult) => r), inner)
 
   def mapRouteResultFuture(f: JFunction[CompletionStage[RouteResult], CompletionStage[RouteResult]],
       inner: Supplier[Route]): Route = RouteAdapter {
@@ -118,12 +117,9 @@ abstract class BasicDirectives {
     }
 
   def mapRouteResultWithPF(
-      f: PartialFunction[RouteResult, CompletionStage[RouteResult]], inner: Supplier[Route]): Route = RouteAdapter {
-    D.mapRouteResultWith(r =>
-      CompletionStageOps(f(r.asJava)).asScala.fast.map(_.asScala)(ExecutionContext.parasitic)) {
-      inner.get.delegate
-    }
-  }
+      f: PartialFunction[RouteResult, CompletionStage[RouteResult]], inner: Supplier[Route]): Route =
+    mapRouteResultWith(
+      result => f.applyOrElse(result, (r: RouteResult) => CompletableFuture.completedFuture(r)), inner)
 
   /**
    * Runs the inner route with settings mapped by the given function.
