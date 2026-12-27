@@ -470,11 +470,16 @@ private[http] object HttpServerBluePrint {
         var oneHundredContinueResponsePending = false
         var pullSuppressed = false
         var messageEndPending = false
+        // set once a response was received after which the connection is closed
+        var lastResponseReceived = false
 
         setHandler(requestParsingIn,
           new InHandler {
             def onPush(): Unit =
               grab(requestParsingIn) match {
+                case _ if lastResponseReceived && !messageEndPending =>
+                // RFC 9112 section 9.6: a server must not process any further requests on a connection after the
+                // response with the close option. Nothing more is read either: the connection ends with the response.
                 case r: RequestStart =>
                   openRequests = openRequests.enqueue(r)
                   messageEndPending = r.createEntity.isInstanceOf[StreamedEntityCreator[?, ?]]
@@ -583,9 +588,9 @@ private[http] object HttpServerBluePrint {
                 else if (requestStart.closeRequested) CloseRequested.RequestAskedForClosing
                 else CloseRequested.Unspecified
 
-              emit(responseCtxOut,
-                ResponseRenderingContext(response, requestStart.method, requestStart.protocol, close),
-                pullHttpResponseIn)
+              val responseCtx = ResponseRenderingContext(response, requestStart.method, requestStart.protocol, close)
+              if (HttpResponseRendererFactory.closesConnection(responseCtx)) lastResponseReceived = true
+              emit(responseCtxOut, responseCtx, pullHttpResponseIn)
               if (!isClosed(requestParsingIn) && close.shouldClose && requestStart.expect100Continue)
                 maybePullRequestParsingIn()
             }

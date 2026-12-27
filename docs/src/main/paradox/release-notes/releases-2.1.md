@@ -989,6 +989,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Server: send `Content-Length: 0` for a response with a custom status code that does not allow an entity and an
   empty chunked entity. Before, the server failed the connection instead of sending such a response
   ([PR2454](https://github.com/apache/pekko-http/pull/2454)).
+* Server: do not pass another request to the application after a response that closes the connection, such as one with
+  `Connection: close`, as [RFC 9112, section 9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) requires.
+  Before, a pipelined request was still processed although its response could not be sent. If the entity stream of such
+  a response cannot be started, the server now closes the connection after the `500 Internal Server Error` response, and
+  if the response keeps the connection open, the response to a pipelined request no longer fails the connection
+  ([PR2612](https://github.com/apache/pekko-http/pull/2612)).
 * Client: do not reuse a pooled connection after a request with `Connection: close`, also when the server's
   response does not have that header ([PR2460](https://github.com/apache/pekko-http/pull/2460)).
 * Client: do not send another request on a connection after an error response to a request with

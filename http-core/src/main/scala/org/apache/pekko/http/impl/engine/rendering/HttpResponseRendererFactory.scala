@@ -81,6 +81,7 @@ private[http] class HttpResponseRendererFactory(
                   push(out,
                     render(ResponseRenderingContext(HttpResponse(500,
                       entity = StatusCodes.InternalServerError.defaultMessage))).asInstanceOf[Strict].bytes)
+                  if (close) completeStage()
               }
           }
 
@@ -138,7 +139,10 @@ private[http] class HttpResponseRendererFactory(
             if (isAvailable(out)) sendHeaders()
           } catch {
             case NonFatal(e) =>
-              stopTransfer()
+              // The error response is pushed next, so the next response must not be pulled before there is new demand.
+              setHandler(out, waitForDemandHandler)
+              sinkIn.cancel()
+              transferSink = None
               throw e
           }
         }
@@ -246,7 +250,7 @@ private[http] class HttpResponseRendererFactory(
                   }
 
                 case x: Connection =>
-                  connHeader = if (connHeader eq null) x else Connection(x.tokens ++ connHeader.tokens)
+                  connHeader = HttpResponseRendererFactory.mergeConnectionHeaders(connHeader, x)
 
                 case x: CustomHeader =>
                   if (x.renderInResponses) render(x)
@@ -283,17 +287,7 @@ private[http] class HttpResponseRendererFactory(
               alwaysClose ||
               // chunks delimit the body as a length does, so only a body without both ends with the connection
               (closeWithoutLength && !(transferEncodingSeen && chunkedReplacesLength)) ||
-              // an explicit client close or a forced close from the controller cannot be overridden
-              ctx.closeRequested.wasForced ||
-              // an implicit HTTP/1.0 close can still be overridden
-              (ctx.closeRequested.shouldClose && ((connHeader eq null) || !connHeader.hasKeepAlive)) ||
-              // if the application wants to close explicitly
-              (protocol match {
-                case `HTTP/1.1` => (connHeader ne null) && connHeader.hasClose
-                case `HTTP/1.0` =>
-                  if (connHeader eq null) ctx.requestProtocol == `HTTP/1.1` else !connHeader.hasKeepAlive
-                case other => throw new IllegalStateException(s"Unexpected protocol '$other'")
-              })
+              HttpResponseRendererFactory.closeRequested(ctx, connHeader)
             }
 
             // Do we render an explicit Connection header?
@@ -444,6 +438,49 @@ private[http] class HttpResponseRendererFactory(
   case object DontClose extends CloseMode
   case object CloseConnection extends CloseMode
   case class SwitchToOtherProtocol(handler: Flow[ByteString, ByteString, Any]) extends CloseMode
+}
+
+/**
+ * INTERNAL API
+ */
+@InternalApi
+private[http] object HttpResponseRendererFactory {
+
+  /**
+   * Whether the renderer closes the connection after the given response, as far as the request, the entity type and the
+   * `Connection` headers tell. A custom method that forbids `Content-Length` can lead to a close that is not seen here.
+   */
+  def closesConnection(ctx: ResponseRenderingContext): Boolean = {
+    val entity = ctx.response.entity
+    // HTTP/1.0 has no chunks, so there the end of the connection delimits a chunked entity as well
+    val closeDelimited = entity.isCloseDelimited || (entity.isChunked && ctx.requestProtocol == `HTTP/1.0`)
+
+    ctx.closeRequested.wasForced || (closeDelimited && ctx.requestMethod != HttpMethods.HEAD) || {
+      var connHeader: Connection = null
+      val headers = ctx.response.headers.iterator
+      while (headers.hasNext) headers.next() match {
+        case x: Connection => connHeader = mergeConnectionHeaders(connHeader, x)
+        case _             =>
+      }
+      closeRequested(ctx, connHeader)
+    }
+  }
+
+  private def mergeConnectionHeaders(seen: Connection, next: Connection): Connection =
+    if (seen eq null) next else Connection(next.tokens ++ seen.tokens)
+
+  /** Whether the request or the `Connection` header of the response, `null` if there is none, asks for a close. */
+  private def closeRequested(ctx: ResponseRenderingContext, connHeader: Connection): Boolean =
+    // an explicit client close or a forced close from the controller cannot be overridden
+    ctx.closeRequested.wasForced ||
+    // an implicit HTTP/1.0 close can still be overridden
+    (ctx.closeRequested.shouldClose && ((connHeader eq null) || !connHeader.hasKeepAlive)) ||
+    // if the application wants to close explicitly
+    (ctx.response.protocol match {
+      case `HTTP/1.0` =>
+        if (connHeader eq null) ctx.requestProtocol == `HTTP/1.1` else !connHeader.hasKeepAlive
+      case _ => (connHeader ne null) && connHeader.hasClose
+    })
 }
 
 /**

@@ -14,6 +14,7 @@
 package org.apache.pekko.http.impl.engine.server
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.actor.ActorSystem
 import pekko.event.LoggingAdapter
 import pekko.http.{ IllegalRequestContext, ParsingErrorHandler }
@@ -254,6 +255,133 @@ class HttpServerSpec extends PekkoSpec(
       netIn.sendComplete()
       requests.expectComplete()
       responses.sendComplete()
+    })
+
+    // RFC 9112 section 9.6: a server must not process any further requests on a connection after it has sent a close option
+    "not deliver a pipelined request after the application asked to close the connection" should {
+      def get(path: String) = s"GET $path HTTP/1.1\r\nHost: example.com\r\n\r\n"
+
+      def test(pipeliningLimit: Int, streamedResponse: Boolean) =
+        assertAllStagesStopped(new TestSetup {
+          override def settings = super.settings.withPipeliningLimit(pipeliningLimit)
+
+          val delivered = (1 to pipeliningLimit).map(ix => s"/$ix")
+          requests.request(pipeliningLimit + 1L)
+          send((delivered :+ "/not-delivered").map(get).mkString)
+          requests.expectNextN(pipeliningLimit.toLong).map(_.uri.path.toString) shouldEqual delivered
+          requests.expectNoMessage(50.millis)
+
+          val body = TestPublisher.probe[ByteString]()
+          val entity =
+            if (streamedResponse) HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 5, Source.fromPublisher(body))
+            else HttpEntity("first")
+          responses.sendNext(HttpResponse(headers = List(Connection("close")), entity = entity))
+          if (streamedResponse) {
+            requests.expectNoMessage(50.millis)
+            body.sendNext(ByteString("first"))
+            body.sendComplete()
+          }
+          expectResponseWithWipedDate(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: close
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 5
+              |
+              |first""")
+          netOut.expectComplete()
+          requests.expectError() // and no further request before that
+          netIn.sendComplete()
+          responses.sendComplete()
+        })
+
+      for (limit <- Seq(1, 2)) {
+        s"with a strict response (pipelining limit $limit)" in test(limit, streamedResponse = false)
+        s"with a streamed response (pipelining limit $limit)" in test(limit, streamedResponse = true)
+      }
+
+      "that arrives while the last response is sent" in assertAllStagesStopped(new TestSetup {
+        requests.request(2)
+        send(get("/1"))
+        requests.expectNext().uri.path.toString shouldEqual "/1"
+
+        val body = TestPublisher.probe[ByteString]()
+        responses.sendNext(HttpResponse(entity = CloseDelimited(ContentTypes.`text/plain(UTF-8)`,
+          Source.fromPublisher(body))))
+        expectResponseWithWipedDate(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/test
+            |Date: XXXX
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |
+            |""")
+        send(get("/not-delivered"))
+        requests.expectNoMessage(50.millis)
+
+        body.sendNext(ByteString("body"))
+        netOut.expectUtf8EncodedString("body")
+        body.sendComplete()
+        netOut.expectComplete()
+        requests.expectError() // and no further request before that
+        netIn.sendComplete()
+        responses.sendComplete()
+      })
+
+      "but the rest of the current request entity" in assertAllStagesStopped(new TestSetup {
+        requests.request(2)
+        send("""POST /1 HTTP/1.1
+               |Host: example.com
+               |Content-Length: 6
+               |
+               |abc""")
+        val requestBody = TestSubscriber.probe[ByteString]()
+        requests.expectNext().entity.dataBytes.runWith(Sink.fromSubscriber(requestBody))
+        requestBody.requestNext(ByteString("abc"))
+
+        val body = TestPublisher.probe[ByteString]()
+        responses.sendNext(HttpResponse(headers = List(Connection("close")),
+          entity = HttpEntity.Default(ContentTypes.`text/plain(UTF-8)`, 4, Source.fromPublisher(body))))
+        expectResponseWithWipedDate(
+          """HTTP/1.1 200 OK
+            |Server: pekko-http/test
+            |Date: XXXX
+            |Connection: close
+            |Content-Type: text/plain; charset=UTF-8
+            |Content-Length: 4
+            |
+            |""")
+
+        requestBody.request(2)
+        send("def" + get("/not-delivered"))
+        requestBody.expectNext(ByteString("def"))
+        requestBody.expectComplete()
+        requests.expectNoMessage(50.millis)
+
+        body.sendNext(ByteString("body"))
+        body.sendComplete()
+        netOut.expectUtf8EncodedString("body")
+        netOut.expectComplete()
+        requests.expectError() // and no further request before that
+        netIn.sendComplete()
+        responses.sendComplete()
+      })
+    }
+
+    "deliver a pipelined HTTP/1.0 request after a response that keeps the connection open" in
+    assertAllStagesStopped(new TestSetup {
+      def getHttp10(path: String) = s"GET $path HTTP/1.0\r\nHost: example.com\r\n\r\n"
+      requests.request(2)
+      send(getHttp10("/1") + getHttp10("/2"))
+      requests.expectNext().uri.path.toString shouldEqual "/1"
+      responses.sendNext(HttpResponse(headers = List(Connection("Keep-Alive"))))
+      requests.expectNext().uri.path.toString shouldEqual "/2"
+      responses.sendNext(HttpResponse())
+      netOut.request(10)
+      netIn.sendComplete()
+      responses.sendComplete()
+      netOut.cancel()
     })
 
     "deliver a request as soon as all headers are received" in assertAllStagesStopped(new TestSetup {
@@ -1520,6 +1648,14 @@ class HttpServerSpec extends PekkoSpec(
       netIn.sendError(error) // close loop
     })
 
+    def bananaCharger: Source[Nothing, NotUsed] =
+      Source.fromGraph(new GraphStage[SourceShape[Nothing]] {
+        val out = Outlet[Nothing]("nonono")
+        override def shape: SourceShape[Nothing] = SourceShape(out)
+        override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+          throw new RuntimeException("Banana recharging not (yet) supported")
+      })
+
     "log error and reset connection when the response stream materialization fails" in assertAllStagesStopped(
       new TestSetup {
         send("""POST /recharge-banana HTTP/1.1
@@ -1528,14 +1664,6 @@ class HttpServerSpec extends PekkoSpec(
              |""".stripMarginWithNewline("\r\n"))
 
         expectRequest()
-
-        object FailingSource extends GraphStage[SourceShape[Nothing]] {
-          val out = Outlet[Nothing]("nonono")
-          override def shape: SourceShape[Nothing] = SourceShape(out)
-          override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
-            throw new RuntimeException("Banana recharging not (yet) supported")
-        }
-        val bananaCharger = Source.fromGraph(FailingSource)
 
         val outEntity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, bananaCharger)
 
@@ -1557,6 +1685,66 @@ class HttpServerSpec extends PekkoSpec(
         netIn.sendComplete()
         netOut.expectComplete()
       })
+
+    "close the connection when the materialization of the stream of a closing response fails" in assertAllStagesStopped(
+      new TestSetup {
+        requests.request(2)
+        send("GET /1 HTTP/1.1\r\nHost: example.com\r\n\r\n" * 2)
+        requests.expectNext()
+
+        EventFilter.error(start = "Rendering of response failed", occurrences = 1).intercept {
+          responses.sendNext(HttpResponse(entity = CloseDelimited(ContentTypes.`application/octet-stream`,
+            bananaCharger)))
+        }
+
+        expectResponseWithWipedDate(
+          """HTTP/1.1 500 Internal Server Error
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: close
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 35
+          |
+          |There was an internal server error.""")
+        netOut.expectComplete()
+        requests.expectError() // and no further request before that
+        netIn.sendComplete()
+        responses.sendComplete()
+      })
+
+    "send the response to a pipelined request after the materialization of a response stream failed" in
+    assertAllStagesStopped(new TestSetup {
+      override def settings = super.settings.withPipeliningLimit(2)
+
+      requests.request(2)
+      send("GET /1 HTTP/1.1\r\nHost: example.com\r\n\r\n" * 2)
+      requests.expectNextN(2)
+
+      EventFilter.error(start = "Rendering of response failed", occurrences = 1).intercept {
+        responses.sendNext(HttpResponse(entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`,
+          bananaCharger)))
+        responses.sendNext(HttpResponse(entity = "second"))
+      }
+
+      expectResponseWithWipedDate(
+        """HTTP/1.1 500 Internal Server Error
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 35
+          |
+          |There was an internal server error.""")
+      expectResponseWithWipedDate(
+        """HTTP/1.1 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 6
+          |
+          |second""")
+      netIn.sendComplete()
+      netOut.expectComplete()
+    })
 
     "correctly consume and render large requests and responses" in assertAllStagesStopped(new TestSetup {
       send("""POST / HTTP/1.1
