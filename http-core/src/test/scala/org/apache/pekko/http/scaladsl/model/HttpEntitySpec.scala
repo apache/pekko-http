@@ -171,6 +171,19 @@ class HttpEntitySpec extends PekkoSpecWithMaterializer {
         Chunked(tpe, source(Chunk(abc), Chunk(fgh), Chunk(ijk))) should
         transformTo(Strict(tpe, doubleChars("abcfghijk") ++ trailer))
       }
+      "skip empty ByteStrings emitted by the transformer and keep subsequent data" in {
+        val entity = Chunked(tpe, source(Chunk("a"), Chunk("abc")))
+        val transformed = entity.transformDataBytes(Flow[ByteString].map(_.drop(1)))
+
+        transformed.chunks.runWith(Sink.seq).awaitResult(awaitAtMost) shouldEqual Seq(Chunk("bc"))
+      }
+      "preserve trailers when the transformer emits only empty ByteStrings" in {
+        val lastChunk = LastChunk("", RawHeader("Foo", "bar") :: Nil)
+        val entity = Chunked(tpe, source(Chunk(abc), lastChunk))
+        val transformed = entity.transformDataBytes(Flow[ByteString].map(_ => ByteString.empty))
+
+        transformed.chunks.runWith(Sink.seq).awaitResult(awaitAtMost) shouldEqual Seq(lastChunk)
+      }
       "Chunked with LastChunk" in {
         Chunked(tpe, source(Chunk(abc), Chunk(fgh), Chunk(ijk), LastChunk)) should
         transformTo(Strict(tpe, doubleChars("abcfghijk") ++ trailer))
