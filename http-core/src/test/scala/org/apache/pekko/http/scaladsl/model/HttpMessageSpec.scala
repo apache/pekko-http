@@ -14,14 +14,20 @@
 package org.apache.pekko.http.scaladsl.model
 
 import java.net.InetAddress
+import java.util.Locale
+
+import scala.concurrent.Await
+import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.actor.ActorSystem
+import pekko.testkit.TestKit
 import pekko.util.ByteString
 import pekko.http.scaladsl.model.headers._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
 import pekko.http.javadsl.{ model => jm }
-import pekko.stream.scaladsl.TLSPlacebo
+import pekko.stream.scaladsl.{ Sink, Source, TLSPlacebo }
 
 class HttpMessageSpec extends AnyWordSpec with Matchers {
 
@@ -160,6 +166,86 @@ class HttpMessageSpec extends AnyWordSpec with Matchers {
 
       val javaRequest: jm.HttpRequest = request
       javaRequest.getAttribute(jm.AttributeKeys.sslSession).get() should be(SslSessionInfo(TLSPlacebo.dummySession))
+    }
+  }
+
+  "HttpMessage.withoutHopByHopHeaders" should {
+    val foo = RawHeader("X-Foo", "1")
+    val bar = RawHeader("X-Bar", "2")
+
+    "remove Connection and all fields that it names" in {
+      HttpRequest(headers = List(Connection("X-Foo", "keep-alive"), foo, bar)).withoutHopByHopHeaders() shouldEqual
+      HttpRequest(headers = List(bar))
+      HttpResponse(headers = List(foo, bar, Connection("x-foo"), foo)).withoutHopByHopHeaders() shouldEqual
+      HttpResponse(headers = List(bar))
+    }
+    "remove named fields whatever their case and model" in {
+      HttpRequest(headers = List(
+        Connection("AUTHORIZATION"), Authorization(OAuth2BearerToken("t")), RawHeader("authorization", "t"), bar))
+        .withoutHopByHopHeaders().headers shouldEqual List(bar)
+    }
+    "read raw, repeated and malformed Connection headers" in {
+      HttpRequest(headers = List(RawHeader("cOnNeCtIoN", " , X-Foo\t,,close"), RawHeader("Connection", "x-bar"), foo,
+        bar, Host("example.com"))).withoutHopByHopHeaders().headers shouldEqual List(Host("example.com"))
+      HttpRequest(headers = List(RawHeader("Connection", ""), foo)).withoutHopByHopHeaders().headers shouldEqual
+      List(foo)
+    }
+    "remove the well-known connection-specific fields if Connection does not name them" in {
+      HttpRequest(headers = List(RawHeader("Keep-Alive", "timeout=5"), RawHeader("Proxy-Connection", "close"),
+        RawHeader("TE", "trailers"), `Transfer-Encoding`(TransferEncodings.gzip),
+        Upgrade(List(UpgradeProtocol("websocket"))), RawHeader("Upgrade", "h2c"), foo))
+        .withoutHopByHopHeaders().headers shouldEqual List(foo)
+    }
+    "keep fields that end at the next proxy if Connection does not name them" in {
+      val headers = List(RawHeader("Proxy-Authorization", "x"), RawHeader("Trailer", "X-Foo"))
+      HttpRequest(headers = Connection("close") :: headers).withoutHopByHopHeaders().headers shouldEqual headers
+    }
+    "keep headers that are never rendered" in {
+      val rawRequestUri = `Raw-Request-URI`("/")
+      HttpRequest(headers = List(Connection("Raw-Request-URI"), rawRequestUri)).withoutHopByHopHeaders()
+        .headers shouldEqual List(rawRequestUri)
+    }
+    "not lower-case names with the rules of the default locale" in {
+      val default = Locale.getDefault
+      Locale.setDefault(new Locale("tr", "TR"))
+      try HttpRequest(headers = List(Connection("X-ID"), RawHeader("X-Id", "1"), foo)).withoutHopByHopHeaders()
+          .headers shouldEqual List(foo)
+      finally Locale.setDefault(default)
+    }
+    "leave everything else as it is" in {
+      val key = AttributeKey[String]("key")
+      val request = HttpRequest(HttpMethods.PUT, "/path", List(foo), HttpEntity("data"), HttpProtocols.`HTTP/1.0`)
+        .addAttribute(key, "value")
+      request.withoutHopByHopHeaders() shouldEqual request
+      request.addHeader(Connection("close")).withoutHopByHopHeaders() shouldEqual request
+      request.addHeader(Connection("close")).withoutHopByHopHeaders().attribute(key) shouldEqual Some("value")
+    }
+    "keep an entity that is known to be empty" in {
+      val empty = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source.empty)
+      HttpRequest(HttpMethods.HEAD, headers = List(Connection("close")), entity = empty).withoutHopByHopHeaders()
+        .entity shouldBe theSameInstanceAs(empty)
+      HttpResponse(StatusCodes.NotModified, headers = List(Connection("close")), entity = empty)
+        .withoutHopByHopHeaders().entity shouldBe theSameInstanceAs(empty)
+    }
+    "remove named fields from the trailer of a chunked entity" in {
+      implicit val system: ActorSystem = ActorSystem("HttpMessageSpec")
+      try {
+        def chunks(trailer: HttpHeader*) =
+          List(HttpEntity.Chunk("data"), HttpEntity.LastChunk("ext", trailer.toList))
+        def relayed(connection: String, trailer: HttpHeader*) =
+          HttpResponse(headers = List(Connection(connection)),
+            entity = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source(chunks(trailer: _*))))
+            .withoutHopByHopHeaders().entity match {
+            case chunked: HttpEntity.Chunked =>
+              chunked.contentType shouldEqual ContentTypes.`application/octet-stream`
+              Await.result(chunked.chunks.runWith(Sink.seq), 10.seconds)
+            case other => fail(s"unexpected entity $other")
+          }
+
+        relayed("x-foo", foo, bar) shouldEqual chunks(bar)
+        relayed("x-foo", foo) shouldEqual chunks()
+        relayed("close", foo, bar) shouldEqual chunks(foo, bar)
+      } finally TestKit.shutdownActorSystem(system)
     }
   }
 

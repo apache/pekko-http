@@ -155,6 +155,21 @@ public class HttpMessageTest {
   }
 
   @Test
+  public void testWithoutHopByHopHeaders() {
+    List<HttpHeader> headers =
+        List.of(
+            RawHeader.create("Connection", "x-a"),
+            RawHeader.create("X-A", "1"),
+            RawHeader.create("Keep-Alive", "timeout=5"),
+            RawHeader.create("X-B", "2"));
+
+    HttpRequest request = HttpRequest.create().withHeaders(headers).withoutHopByHopHeaders();
+    HttpResponse response = HttpResponse.create().withHeaders(headers).withoutHopByHopHeaders();
+    assertEquals(List.of(RawHeader.create("X-B", "2")), request.getHeaders());
+    assertEquals(List.of(RawHeader.create("X-B", "2")), response.getHeaders());
+  }
+
+  @Test
   public void testAddAndWithHeadersAcceptAnyIterable() {
     RawHeader a = RawHeader.create("x-a", "1");
     List<RawHeader> headers = List.of(RawHeader.create("x-b", "2"), RawHeader.create("x-c", "3"));

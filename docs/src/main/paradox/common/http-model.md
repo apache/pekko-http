@@ -512,6 +512,36 @@ site should always use TLS/SSL. See also [RFC 6797](https://tools.ietf.org/html/
 When parsing `Content-Disposition`, Pekko HTTP allows spaces and horizontal tabs between a complete `filename*` value
 and the semicolon before the next parameter. This whitespace is not part of the filename.
 
+### Relaying a received message
+
+Some headers only concern the connection on which a message was received. An application that passes a received message
+on, such as a reverse proxy, has to remove them first
+([RFC 9110, Section 7.6.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1)). `withoutHopByHopHeaders` does
+that for a request or a response. It removes
+
+* `Connection` and all fields that it names. The named fields are also removed from the trailer of a chunked entity
+* `Keep-Alive`, `Proxy-Connection`, `TE`, `Transfer-Encoding` and `Upgrade`
+
+Call it before you add fields of your own. Otherwise, it also removes a field that you have added if the `Connection`
+header of the peer names it:
+
+Scala
+:   @@snip [ModelSpec.scala](/docs/src/test/scala/docs/http/scaladsl/ModelSpec.scala) { #relay-request }
+
+Java
+:   @@snip [ModelDocTest.java](/docs/src/test/java/docs/http/javadsl/ModelDocTest.java) { #relay-request }
+
+The entity stays the same otherwise, a chunked entity stays chunked. Other fields are only removed if `Connection` names
+them. For example, remove `Proxy-Authorization` yourself if the next server must not see it. If the next server needs
+`TE: trailers`, as gRPC servers do, add this header again as described in
+@ref[Creating requests](../client-side/request-and-response.md#creating-requests).
+
+The method doesn't change the `protocol` of the message. To relay a message that was received over HTTP/2 on an HTTP/1.1
+connection, also set its protocol with `withProtocol`.
+
+Pekko HTTP doesn't remove the fields that a `Connection` header names when it renders a message, neither for HTTP/1.1 nor
+for HTTP/2. At that point, it can't tell the received fields from the ones that the application has added.
+
 <a id="custom-headers"></a>
 ## Custom Headers
 

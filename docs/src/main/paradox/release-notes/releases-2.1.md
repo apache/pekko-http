@@ -909,6 +909,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 
 ### Additions
 
+* `HttpMessage.withoutHopByHopHeaders` removes `Connection`, the fields that it names, `Keep-Alive`, `Proxy-Connection`,
+  `TE`, `Transfer-Encoding` and `Upgrade`. Call it on a received message before you relay it. See the
+  @ref[HTTP model documentation](../common/http-model.md#relaying-a-received-message)
+  ([#2393](https://github.com/apache/pekko-http/issues/2393), [PR2582](https://github.com/apache/pekko-http/pull/2582)).
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with
   `pekko.http.server.http2.accept-asterisk-options`. Such a request carries the `AttributeKeys.asteriskRequestTarget` attribute
   ([PR981](https://github.com/apache/pekko-http/pull/981)).
