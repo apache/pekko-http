@@ -39,7 +39,9 @@ The directive selects a file with the `Accept-Encoding` header of the request
  * If the client accepts none of the variants, for example because of `identity;q=0`, the request is rejected with an
    `UnacceptedResponseEncodingRejection`, which results in a `406 Not Acceptable` response by default.
 
-Every response, including `304 Not Modified` and `412 Precondition Failed`, has a `Vary: Accept-Encoding` header.
+The `200 OK`, `304 Not Modified` and `412 Precondition Failed` responses of the directive have a `Vary: Accept-Encoding`
+header. A response to a rejected request comes from the @ref[rejection handler](../../rejections.md), and the default one
+adds no `Vary` header, also not to `406 Not Acceptable`.
 
 ## Conditional requests
 
