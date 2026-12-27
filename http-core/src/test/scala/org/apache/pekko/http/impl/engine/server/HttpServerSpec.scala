@@ -133,6 +133,45 @@ class HttpServerSpec extends PekkoSpec(
       })
     }
 
+    // RFC 9112 section 9.6: a server must not process any further requests on a connection after a close option
+    "not deliver a request that follows a request with `Connection: close`" should {
+      def test(pipeliningLimit: Int, firstRequest: String) =
+        assertAllStagesStopped(new TestSetup {
+          override def settings = super.settings.withPipeliningLimit(pipeliningLimit)
+
+          requests.request(2)
+          send(firstRequest +
+            """GET /second HTTP/1.1
+              |Host: example.com
+              |
+              |""".stripMarginWithNewline("\r\n"))
+
+          requests.expectNext().uri shouldEqual Uri("http://example.com/first")
+          requests.expectNoMessage(50.millis)
+          responses.sendNext(HttpResponse(entity = "first"))
+          expectResponseWithWipedDate(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: close
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 5
+              |
+              |first""")
+          netOut.expectComplete()
+          requests.expectError() // and no second request before that
+          netIn.sendComplete()
+        })
+      for (limit <- Seq(1, 2)) {
+        s"without an entity (pipelining limit $limit)" in
+        test(limit, "GET /first HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+
+        s"with a strict entity (pipelining limit $limit)" in
+        test(limit,
+          "POST /first HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc")
+      }
+    }
+
     "deliver one pending request per response when the HTTP/1 pipelining limit is reached" in
     assertAllStagesStopped(new TestSetup {
       override def settings = super.settings.withPipeliningLimit(2)

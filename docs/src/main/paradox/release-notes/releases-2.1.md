@@ -1035,6 +1035,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   a response cannot be started, the server now closes the connection after the `500 Internal Server Error` response, and
   if the response keeps the connection open, the response to a pipelined request no longer fails the connection
   ([PR2612](https://github.com/apache/pekko-http/pull/2612)).
+* Server: ignore everything that a client sends after a request with `Connection: close`, as
+  [RFC 9112, section 9.6](https://www.rfc-editor.org/rfc/rfc9112.html#section-9.6) requires. Before, a request that
+  was pipelined after one without an entity or with a strict entity was still passed to the application, although its
+  response could not be sent
+  ([PR2592](https://github.com/apache/pekko-http/pull/2592)).
 * Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
   that are in progress or wait for a retry now fail. Before, they were never completed
   ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
