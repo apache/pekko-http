@@ -132,6 +132,7 @@ sealed trait HttpEntity extends jm.HttpEntity {
    * Returns a copy of the given entity with the ByteString chunks of this entity transformed by the given transformer.
    * For a `Chunked` entity, the chunks will be transformed one by one keeping the chunk metadata (but may introduce an
    * extra chunk before the `LastChunk` if `transformer.onTermination` returns additional data).
+   * For chunked entities, empty `ByteString` elements emitted by the transformer are skipped.
    *
    * This method may only throw an exception if the `transformer` function throws an exception while creating the transformer.
    * Any other errors are reported through the new entity data stream.
@@ -536,7 +537,7 @@ object HttpEntity {
           Flow[HttpEntity.ChunkStreamPart]
             .map(_.data)
             .via(transformer)
-            .map(b => Chunk(b))
+            .collect { case b if b.nonEmpty => Chunk(b) }
 
         val trailerBypass: Flow[HttpEntity.ChunkStreamPart, HttpEntity.ChunkStreamPart, Any] =
           Flow[HttpEntity.ChunkStreamPart]
