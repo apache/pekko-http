@@ -49,6 +49,28 @@ abstract class ClientConnectionSettings private[pekko] ()
   def localAddress: Option[InetSocketAddress]
   def http2Settings: Http2ClientSettings
 
+  /**
+   * How long the client reads and discards the rest of an HTTP/1.x response entity that the application has cancelled,
+   * so that the connection can be reused. If the end of the entity is not reached in this time, the connection is closed.
+   * Zero closes the connection at once. Must be at most 1 hour.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def cancelledResponseEntityDrainTimeout: FiniteDuration =
+    ClientConnectionSettingsImpl.DefaultCancelledResponseEntityDrainTimeout
+
+  /**
+   * How many bytes of an HTTP/1.x response entity the client reads and discards after the application has cancelled the
+   * entity, so that the connection can be reused. If more than that is left, the connection is closed. Zero closes the
+   * connection at once.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def cancelledResponseEntityDrainMaxBytes: Long =
+    ClientConnectionSettingsImpl.DefaultCancelledResponseEntityDrainMaxBytes
+
   /** The underlying transport used to connect to hosts. By default [[ClientTransport.TCP]] is used. */
   @ApiMayChange
   def transport: ClientTransport
@@ -62,6 +84,16 @@ abstract class ClientConnectionSettings private[pekko] ()
   def withRequestHeaderSizeHint(newValue: Int): ClientConnectionSettings = self.copy(requestHeaderSizeHint = newValue)
   def withStreamCancellationDelay(newValue: FiniteDuration): ClientConnectionSettings =
     self.copy(streamCancellationDelay = newValue)
+
+  /** @since 2.2.0 */
+  @ApiMayChange
+  override def withCancelledResponseEntityDrainTimeout(newValue: FiniteDuration): ClientConnectionSettings =
+    self.copy(cancelledResponseEntityDrainTimeout = newValue)
+
+  /** @since 2.2.0 */
+  @ApiMayChange
+  override def withCancelledResponseEntityDrainMaxBytes(newValue: Long): ClientConnectionSettings =
+    self.copy(cancelledResponseEntityDrainMaxBytes = newValue)
 
   // overloads for idiomatic Scala use
   def withWebsocketSettings(newValue: WebSocketSettings): ClientConnectionSettings =

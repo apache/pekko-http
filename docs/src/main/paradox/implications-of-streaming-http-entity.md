@@ -116,6 +116,30 @@ Scala
 Java
 :   @@snip [HttpClientExampleDocTest.java](/docs/src/test/java/docs/http/javadsl/HttpClientExampleDocTest.java) { #manual-entity-discard-example-2 }
 
+<a id="cancelling-response-entity"></a>
+### Cancelling the HTTP Response Entity (Client)
+
+An HTTP/1.x connection can only be used for the next request after the response entity has been read to its end. When you
+*cancel* the entity before that, for example with `Sink.head`, `take` or `Sink.cancelled`, or when your stream fails while
+it reads the entity, the client keeps reading the rest of the entity for a short time in the background and discards it.
+Your stream does not wait for that. If the end of the entity is reached, the connection is reused. Otherwise, it is
+closed, and a connection pool opens a new one when it needs it. Until then, the connection still counts against
+`max-connections` of the pool, and the pool waits for it when it shuts down.
+
+These settings limit how long the client reads, and how much:
+
+ * `pekko.http.client.cancelled-response-entity-drain-timeout` (50 milliseconds by default)
+ * `pekko.http.client.cancelled-response-entity-drain-max-bytes` (256 KiB by default)
+
+The time must be at most 1 hour. A chunk of a chunked entity counts once it has been received completely.
+
+Set one of them to `0` to close the connection as soon as the entity is cancelled. The connection is also closed at once
+if the request or the response shows that it can't be reused anyway, if the `Content-Length` shows that too many bytes are
+left, or if the request entity is still being sent.
+
+Therefore, cancel an entity when you do not need the rest and it may be long, and use `discardEntityBytes` when you want to
+read all of it, however long that takes.
+
 ## Server-Side handling of streaming HTTP Entities
 
 HTTP Entities of a request are directly linked to Streams fed by the underlying

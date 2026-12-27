@@ -81,6 +81,26 @@ abstract class ClientConnectionSettings private[pekko] () { self: ClientConnecti
   final def getWebsocketRandomFactory: Supplier[Random] = () => websocketRandomFactory()
   final def getLocalAddress: Optional[InetSocketAddress] = localAddress.toJava
 
+  /**
+   * How long the client reads and discards the rest of an HTTP/1.x response entity that the application has cancelled,
+   * so that the connection can be reused. If the end of the entity is not reached in this time, the connection is closed.
+   * Zero closes the connection at once. Must be at most 1 hour.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def getCancelledResponseEntityDrainTimeout: JDuration = self.cancelledResponseEntityDrainTimeout.toJava
+
+  /**
+   * How many bytes of an HTTP/1.x response entity the client reads and discards after the application has cancelled the
+   * entity, so that the connection can be reused. If more than that is left, the connection is closed. Zero closes the
+   * connection at once.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def getCancelledResponseEntityDrainMaxBytes: Long = self.cancelledResponseEntityDrainMaxBytes
+
   /** The underlying transport used to connect to hosts. By default [[ClientTransport.TCP]] is used. */
   @ApiMayChange
   def getTransport: ClientTransport = transport.asJava
@@ -111,6 +131,38 @@ abstract class ClientConnectionSettings private[pekko] () { self: ClientConnecti
    * @since 1.3.0
    */
   def withStreamCancellationDelay(newValue: java.time.Duration): ClientConnectionSettings
+
+  /**
+   * How long the client reads and discards the rest of an HTTP/1.x response entity that the application has cancelled,
+   * so that the connection can be reused. Zero closes the connection at once. Must be at most 1 hour.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def withCancelledResponseEntityDrainTimeout(newValue: FiniteDuration): ClientConnectionSettings =
+    self.copy(cancelledResponseEntityDrainTimeout = newValue)
+
+  /**
+   * Java API
+   *
+   * How long the client reads and discards the rest of an HTTP/1.x response entity that the application has cancelled,
+   * so that the connection can be reused. Zero closes the connection at once. Must be at most 1 hour.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def withCancelledResponseEntityDrainTimeout(newValue: java.time.Duration): ClientConnectionSettings =
+    withCancelledResponseEntityDrainTimeout(newValue.toScala)
+
+  /**
+   * How many bytes of an HTTP/1.x response entity the client reads and discards after the application has cancelled the
+   * entity, so that the connection can be reused. Zero closes the connection at once.
+   *
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def withCancelledResponseEntityDrainMaxBytes(newValue: Long): ClientConnectionSettings =
+    self.copy(cancelledResponseEntityDrainMaxBytes = newValue)
 
   def withUserAgentHeader(newValue: Optional[UserAgent]): ClientConnectionSettings =
     self.copy(userAgentHeader = newValue.toScala.map(_.asScala))

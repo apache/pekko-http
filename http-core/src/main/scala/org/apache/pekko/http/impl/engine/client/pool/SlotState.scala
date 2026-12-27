@@ -22,6 +22,7 @@ import scala.util.{ Failure, Success, Try }
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.http.impl.engine.client.OutgoingConnectionBlueprint.requestClosesConnection
 import pekko.http.impl.engine.client.PoolFlow.RequestContext
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
@@ -116,16 +117,6 @@ private[pool] object SlotState {
    */
   private def serverRejectsRequestEntity(response: HttpResponse): Boolean =
     response.status.isFailure || response.header[headers.Connection].exists(_.hasClose)
-
-  /**
-   * Whether the request told the server that the connection is closed after the response. The client must not send
-   * another request on the connection then, whatever the response says (RFC 9112, section 9.6).
-   */
-  private def requestClosesConnection(request: HttpRequest): Boolean =
-    request.headers.exists {
-      case c: headers.Connection => c.hasClose
-      case h                     => h.is("connection") && h.value.split(',').exists(_.trim.equalsIgnoreCase("close"))
-    }
 
   /**
    * Whether the connection layer closes the connection after this response, because a request with

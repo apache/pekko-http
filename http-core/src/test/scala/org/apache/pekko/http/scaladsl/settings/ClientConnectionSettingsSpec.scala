@@ -162,6 +162,45 @@ class ClientConnectionSettingsSpec extends PekkoSpec {
       val roundTripped = settings.withPeriodicKeepAliveMaxIdle(settings.getPeriodicKeepAliveMaxIdle)
       roundTripped.getPeriodicKeepAliveMaxIdle should ===(ChronoUnit.FOREVER.getDuration)
     }
+    "configure how the rest of a cancelled response entity is drained" in {
+      val original = ClientConnectionSettings(system)
+      original.cancelledResponseEntityDrainTimeout shouldBe 50.millis
+      original.cancelledResponseEntityDrainMaxBytes shouldBe (256L * 1024)
+
+      val updated =
+        original.withCancelledResponseEntityDrainTimeout(1.second).withCancelledResponseEntityDrainMaxBytes(1000)
+      updated.cancelledResponseEntityDrainTimeout shouldBe 1.second
+      updated.cancelledResponseEntityDrainMaxBytes shouldBe 1000L
+      updated.withIdleTimeout(1.minute).cancelledResponseEntityDrainTimeout shouldBe 1.second
+
+      original.withCancelledResponseEntityDrainTimeout(1.hour).cancelledResponseEntityDrainTimeout shouldBe 1.hour
+      intercept[IllegalArgumentException](original.withCancelledResponseEntityDrainTimeout(1.hour + 1.milli))
+      intercept[IllegalArgumentException](original.withCancelledResponseEntityDrainTimeout((-1).millis))
+      intercept[IllegalArgumentException](original.withCancelledResponseEntityDrainMaxBytes(-1))
+    }
+
+    "read from config how the rest of a cancelled response entity is drained" in {
+      val settings = ClientConnectionSettings("""
+        pekko.http.client.cancelled-response-entity-drain-timeout = 2s
+        pekko.http.client.cancelled-response-entity-drain-max-bytes = 1 MiB
+        """)
+      settings.cancelledResponseEntityDrainTimeout shouldBe 2.seconds
+      settings.cancelledResponseEntityDrainMaxBytes shouldBe (1024L * 1024)
+
+      // without a unit
+      val switchedOff = ClientConnectionSettings("""
+        pekko.http.client.cancelled-response-entity-drain-timeout = 0
+        pekko.http.client.cancelled-response-entity-drain-max-bytes = 0
+        """)
+      switchedOff.cancelledResponseEntityDrainTimeout shouldBe Duration.Zero
+      switchedOff.cancelledResponseEntityDrainMaxBytes shouldBe 0L
+
+      val pool = ConnectionPoolSettings(
+        "pekko.http.host-connection-pool.client.cancelled-response-entity-drain-timeout = 3s")
+      pool.connectionSettings.cancelledResponseEntityDrainTimeout shouldBe 3.seconds
+      pool.connectionSettings.cancelledResponseEntityDrainMaxBytes shouldBe (256L * 1024)
+    }
+
     "configure the client WebSocket opening timeout" in {
       val original = ClientConnectionSettings(system).websocketSettings
       original.openingTimeout shouldBe Duration.Inf
