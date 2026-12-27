@@ -72,7 +72,7 @@ abstract class Http2PersistentClientSpec(tls: Boolean) extends PekkoSpecWithMate
     // https://github.com/akka/akka-http/issues/4244
     "Unexpected termination of TLS actor")
   override protected def isSevere(event: Logging.LogEvent): Boolean =
-    event.level <= Logging.WarningLevel &&
+    super.isSevere(event) &&
     // fix for https://github.com/akka/akka-http/issues/3732 / https://github.com/akka/akka/issues/29330
     !notSevere.exists(cand => event.message.toString.contains(cand))
 

@@ -19,6 +19,7 @@ import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.event.Logging._
+import pekko.io.Tcp
 import pekko.testkit.{ EventFilter, TestEventListener }
 import org.scalatest.{ Failed, Outcome, SuiteMixin, TestSuite }
 
@@ -45,7 +46,17 @@ trait WithLogCapturing extends SuiteMixin { this: TestSuite =>
    * enabled.
    */
   protected def isSevere(event: LogEvent): Boolean =
-    event.level <= Logging.WarningLevel // yeah, lower levels are more severe
+    event.level <= Logging.WarningLevel && // yeah, lower levels are more severe
+    !isDeadLetterWriteToTcpConnection(event)
+
+  /**
+   * `TestEventListener` turns a dead letter into a warning that has the undelivered message as its message. A write that
+   * a stream stage sends to its TCP connection actor becomes a dead letter if the connection is closed at the same time.
+   * This is a normal race whenever a connection is closed, and can also come from a connection of the previous test.
+   * A test that depends on the data being sent has to check what the peer received.
+   */
+  private def isDeadLetterWriteToTcpConnection(event: LogEvent): Boolean =
+    event.message.isInstanceOf[Tcp.WriteCommand] && event.logSource.contains("/system/IO-TCP/selectors/")
 
   abstract override def withFixture(test: NoArgTest): Outcome = {
     // When filtering just collects events into this var (yeah, it's a hack to do that in a filter).
