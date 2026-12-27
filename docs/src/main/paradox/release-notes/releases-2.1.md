@@ -1021,6 +1021,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Keep the stack depth of the message parser independent of the number of messages in one buffer. A read with
   very many small pipelined requests, or interim `100 Continue` responses on the client side, could make the
   parser run out of stack ([PR2303](https://github.com/apache/pekko-http/pull/2303)).
+* Do not close the connection when the consumer of a received chunked entity stops at its last chunk, as the
+  rendering does when an application relays the entity in another message. Before, a server that relayed a chunked
+  request closed the connection without a response when the response took about a second or longer, or else after the
+  response, and a client did not reuse the connection of a chunked response that was relayed
+  ([PR2591](https://github.com/apache/pekko-http/pull/2591)).
 * Reject a chunk size so large that the end of the chunk cannot be indexed as an entity stream error, rather
   than failing the connection with an exception. This needs a `max-chunk-size` raised close to `Int.MaxValue`
   ([PR2333](https://github.com/apache/pekko-http/pull/2333)).

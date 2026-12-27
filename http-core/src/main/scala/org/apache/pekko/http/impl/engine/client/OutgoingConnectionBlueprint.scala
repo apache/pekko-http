@@ -244,12 +244,21 @@ private[http] object OutgoingConnectionBlueprint {
         private lazy val substreamHandler = new InHandler with OutHandler {
           override def onPush(): Unit = grab(responseOutputIn) match {
             case MessageEnd =>
-              entitySource.complete()
+              // already completed after a last chunk, see below
+              if (!entitySource.isClosed) entitySource.complete()
               entitySource = null
               // there was a deferred pull from upstream
               // while we were streaming the entity
               if (isAvailable(httpResponseOut)) pull(responseOutputIn)
               setIdleHandlers()
+
+            case chunk: EntityChunk if chunk.chunk.isLastChunk =>
+              // A consumer can stop at the last chunk, as the rendering of a relayed entity does. Complete the entity
+              // together with that chunk, so that this does not count as a response entity that was not read to its
+              // end. The parser always sends the `MessageEnd` right after the last chunk.
+              entitySource.push(chunk)
+              entitySource.complete()
+              pull(responseOutputIn)
 
             case messagePart =>
               entitySource.push(messagePart)
