@@ -188,8 +188,8 @@ private[http] final class PoolMasterActor extends Actor with ActorLogging {
           pool.request(request, responsePromise)
         case Some(PoolInterfaceShuttingDown(shutdownCompletedPromise)) =>
           // The request will be resent when the pool shutdown is complete (the first
-          // request will recreate the pool).
-          shutdownCompletedPromise.future.foreach(_ => self ! s)(context.dispatcher)
+          // request will recreate the pool). The pool is also gone if its shutdown failed.
+          shutdownCompletedPromise.future.onComplete(_ => self ! s)(context.dispatcher)
         case None =>
           try startPoolInterface(poolId)(materializer).request(request, responsePromise)
           catch { case NonFatal(ex) => responsePromise.tryFailure(ex) }

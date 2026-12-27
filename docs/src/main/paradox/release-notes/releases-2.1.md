@@ -1047,6 +1047,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: a connection pool that rejected a request because `max-open-requests` was reached can shut down again, and
   stops when it is idle. Before, `Http().shutdownAllConnectionPools()` never completed after such a rejection
   ([PR2578](https://github.com/apache/pekko-http/pull/2578)).
+* Client: a request that waits for the shutdown of its connection pool is now also sent if the shutdown fails, for
+  example because the materializer of the pool was stopped. Such a request was never completed
+  ([PR2576](https://github.com/apache/pekko-http/pull/2576)).
 * Client: do not send another request on a connection after an error response to a request with
   `Expect: 100-continue`. The server could take its first bytes for the entity that was announced and not sent
   ([PR2462](https://github.com/apache/pekko-http/pull/2462)).
