@@ -211,6 +211,8 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   [PR2478](https://github.com/apache/pekko-http/pull/2478)).
 * HTTP/2 messages with a `Keep-Alive`, `Proxy-Connection` or `Upgrade` header. The server answers with a `400`, and
   the client fails the connection ([PR2474](https://github.com/apache/pekko-http/pull/2474)).
+* HTTP/2 responses with a `TE` header, also with the value `trailers`. The client fails the connection
+  ([PR2579](https://github.com/apache/pekko-http/pull/2579)).
 * HTTP/2 `HEADERS` frames that open a stream which the peer cannot open, `DATA` and `PRIORITY` frames on stream 0,
   and frames of an unknown type in the middle of a field block. These are connection errors
   ([PR2472](https://github.com/apache/pekko-http/pull/2472), [PR2473](https://github.com/apache/pekko-http/pull/2473),

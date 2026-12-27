@@ -139,6 +139,10 @@ private[http2] object ResponseParsing {
         case (name, _) if name.startsWith(':') =>
           malformedResponse(s"Unexpected pseudo-header '$name' in response")
 
+        // Only a request may have a TE field: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2
+        case ("te", _) =>
+          malformedResponse("header field 'te' must not be used in a response")
+
         case (_, httpHeader: HttpHeader) =>
           rec(remainingHeaders.tail, status, contentType, contentLength, seenRegularHeader = true,
             headers += httpHeader)
