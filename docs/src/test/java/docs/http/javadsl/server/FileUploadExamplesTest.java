@@ -16,8 +16,14 @@ package docs.http.javadsl.server;
 import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorRef;
+import org.apache.pekko.http.javadsl.model.HttpEntities;
+import org.apache.pekko.http.javadsl.model.HttpRequest;
+import org.apache.pekko.http.javadsl.model.Multipart;
+import org.apache.pekko.http.javadsl.model.Multiparts;
+import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
+import org.apache.pekko.http.javadsl.testkit.TestRoute;
 import org.apache.pekko.http.javadsl.unmarshalling.Unmarshaller;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.stream.Materializer;
@@ -32,6 +38,7 @@ import java.io.File;
 import java.io.Serializable;
 import java.nio.file.Files;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -51,7 +58,7 @@ import static org.apache.pekko.http.javadsl.server.Directives.path;
 // #stream-csv-upload
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
 import static org.apache.pekko.http.javadsl.server.Directives.entity;
-import static org.apache.pekko.http.javadsl.server.Directives.onComplete;
+import static org.apache.pekko.http.javadsl.server.Directives.onSuccess;
 import static org.apache.pekko.http.javadsl.server.Directives.path;
 
 // #stream-csv-upload
@@ -61,6 +68,28 @@ public class FileUploadExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void compileOnlySpec() throws Exception {
     // just making sure for it to be really compiled / run even if empty
+  }
+
+  @Test
+  public void csvUploadsFailWhenTheProcessingFails() {
+    final TestRoute route = testRoute(csvUploads());
+
+    route.run(csvUpload("a,b\nc,d\n")).assertStatusCode(StatusCodes.OK).assertEntity("ok!");
+
+    // a line that is longer than the limit of the framing fails the processing
+    route
+        .run(csvUpload("a".repeat(257) + "\n"))
+        .assertStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
+  }
+
+  private static HttpRequest csvUpload(String content) {
+    final Multipart.FormData formData =
+        Multiparts.createFormDataFromParts(
+            Multiparts.createFormDataBodyPart(
+                "csv",
+                HttpEntities.create(content),
+                Collections.singletonMap("filename", "data.csv")));
+    return HttpRequest.POST("/metadata/42").withEntity(formData.toEntity());
   }
 
   Route uploadVideo() {
@@ -179,7 +208,7 @@ public class FileUploadExamplesTest extends JUnitJupiterRouteTest {
                           .runWith(Sink.ignore(), materializer);
 
                   // when processing have finished create a response for the user
-                  return onComplete(() -> done, ignored -> complete("ok!"));
+                  return onSuccess(done, ignored -> complete("ok!"));
                 }));
   }
 
