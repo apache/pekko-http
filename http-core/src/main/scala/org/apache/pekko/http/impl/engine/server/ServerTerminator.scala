@@ -16,7 +16,7 @@ package org.apache.pekko.http.impl.engine.server
 import java.util.concurrent.atomic.AtomicReference
 
 import scala.annotation.tailrec
-import scala.concurrent.duration.{ Deadline, FiniteDuration }
+import scala.concurrent.duration.{ Deadline, Duration, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.{ Failure, Success }
 
@@ -28,7 +28,7 @@ import pekko.http.impl.util.StreamUtils
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.{ HttpConnectionTerminated, HttpServerTerminated, HttpTerminated }
 import pekko.http.scaladsl.model.headers.Connection
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
+import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, StatusCodes }
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream._
 import pekko.stream.scaladsl.BidiFlow
@@ -211,9 +211,16 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
     val logic = new TimerGraphStageLogic(shape) with StageLogging {
       override protected def logSource: Class[?] = classOf[GracefulTerminatorStage]
 
-      // this promise will be completed once our termination is complete;
+      // this promise will be completed once this stage is done;
       // e.g. we replied with "go away" to pending requests, and no new ones were incoming etc
-      val terminationOfConnectionDone = Promise[HttpConnectionTerminated]()
+      // The connection itself lives on if a response has upgraded it to HTTP/2: the value is that upgrade, if any.
+      val terminationOfStageDone = Promise[Option[Future[ServerTerminator]]]()
+
+      // set once the response that upgrades the connection to HTTP/2 is sent, see `Http2UpgradeResponseHeader`
+      private var http2Upgrade: Option[Future[ServerTerminator]] = None
+
+      /** Whether the response that upgrades the connection was sent, but the HTTP/2 stages have not taken over yet. */
+      private def isUpgrading: Boolean = http2Upgrade.exists(!_.isCompleted)
 
       // error callback, in case an asynchronous operation needs to pipe back a failure back to this stage
       // this could happen during draining of incoming http requests during termination phase for example
@@ -239,8 +246,18 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
         // this way we expose the termination signal invocation to the external world, in a type safe fashion
         triggerTermination.success { d =>
+          val deadline = d.fromNow
           terminateSignal.invoke(d)
-          terminationOfConnectionDone.future // will be completed once termination has completed (in postStop)
+          // will be completed once termination has completed (in postStop)
+          terminationOfStageDone.future.flatMap {
+            case Some(upgrade) =>
+              val http2Terminated =
+                upgrade.flatMap(_.terminate(deadline.timeLeft.max(Duration.Zero))(ExecutionContext.parasitic))(
+                  ExecutionContext.parasitic)
+              // the connection was closed before the upgrade if there is no HTTP/2 stage by now
+              if (upgrade.isCompleted) http2Terminated else Future.successful(HttpConnectionTerminated)
+            case None => Future.successful(HttpConnectionTerminated)
+          }(ExecutionContext.parasitic)
         }
       }
 
@@ -249,6 +266,9 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           override def onPush(): Unit = {
             val response = grab(fromUser)
             pendingUserHandlerResponse = false
+            // Keep it if another response follows, to an HTTP/1.1 request that was sent together with the upgrade request.
+            if (http2Upgrade.isEmpty && (response.status eq StatusCodes.SwitchingProtocols))
+              http2Upgrade = response.header[Http2UpgradeResponseHeader].map(_.terminator)
             push(toNet, response)
           }
 
@@ -287,7 +307,8 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       def installTerminationHandlers(deadline: Deadline): Unit = {
         // when no inflight requests, fail stage right away, could probably be a complete
         // when https://github.com/akka/akka-http/issues/3209 is fixed
-        if (!pendingUserHandlerResponse) failStage(new ServerTerminationDeadlineReached)
+        // An upgrade under way ends this stage as soon as the HTTP/2 stages are there, which are terminated then.
+        if (!pendingUserHandlerResponse && !isUpgrading) failStage(new ServerTerminationDeadlineReached)
 
         setHandler(fromUser,
           new InHandler {
@@ -326,7 +347,9 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
               val request = grab(fromNet)
               // Without demand an earlier response is still waiting to be sent, so there is no room for a termination
               // response. The request is dropped then, so that the pending reply can still be sent until the deadline.
-              val canReply = isAvailable(toNet)
+              // Once the response that upgrades the connection is sent, no other HTTP/1.1 response must follow either.
+              // This stage then ends when the HTTP/2 stages take over, or at the deadline.
+              val canReply = isAvailable(toNet) && http2Upgrade.isEmpty
               log.warning(
                 if (canReply) "Terminating server ({}), attempting to send termination reply to incoming [{} {}]"
                 else "Terminating server ({}), dropping incoming [{} {}]",
@@ -398,7 +421,7 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       }
 
       override def postStop(): Unit = {
-        terminationOfConnectionDone.success(Http.HttpConnectionTerminated)
+        terminationOfStageDone.success(http2Upgrade)
       }
 
       override protected def onTimer(timerKey: Any): Unit = timerKey match {

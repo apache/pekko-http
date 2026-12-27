@@ -13,6 +13,8 @@
 
 package org.apache.pekko.http.impl.engine.server
 
+import scala.concurrent.Future
+
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.ws.FrameOutHandler
@@ -38,6 +40,17 @@ private[http] sealed abstract class ProtocolSwitchResponseHeader
 /** Internal API */
 @InternalApi
 private[http] final case class UpgradeToOtherProtocolResponseHeader(handler: Flow[ByteString, ByteString, Any])
+    extends ProtocolSwitchResponseHeader
+
+/**
+ * Internal API
+ *
+ * @param terminator completed with the terminator of the HTTP/2 stages once they have taken over the connection
+ */
+@InternalApi
+private[http] final class Http2UpgradeResponseHeader(
+    val handler: Flow[ByteString, ByteString, Any],
+    val terminator: Future[ServerTerminator])
     extends ProtocolSwitchResponseHeader
 
 /** Internal API */

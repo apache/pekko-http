@@ -18,7 +18,12 @@ import java.util.concurrent.{ ArrayBlockingQueue, TimeUnit }
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.ActorSystem
-import pekko.http.impl.engine.server.{ GracefulTerminatorStage, ServerTerminationDeadlineReached }
+import pekko.http.impl.engine.server.{
+  GracefulTerminatorStage,
+  Http2UpgradeResponseHeader,
+  ServerTerminationDeadlineReached,
+  ServerTerminator
+}
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model._
@@ -562,6 +567,91 @@ class GracefulTerminationSpec
       }
     }
 
+    for (upgradeCompletes <- Seq(true, false)) {
+      val name =
+        if (upgradeCompletes) "terminate the HTTP/2 stages if they take over the connection after termination started"
+        else "complete if the connection is closed after termination started and before the HTTP/2 stages take over"
+      name in {
+        StreamTestKit.assertAllStagesStopped {
+          val http2Stages = Promise[ServerTerminator]()
+          val http2Deadline = Promise[FiniteDuration]()
+          val http2Terminated = Promise[Http.HttpTerminated]()
+
+          val ((requests, (terminator, (userRequests, userResponses))), responses) = runTerminatorStage()
+
+          responses.request(1)
+          requests.sendNext(HttpRequest())
+          userRequests.requestNext()
+          userResponses.sendNext(HttpResponse(StatusCodes.SwitchingProtocols,
+            List(new Http2UpgradeResponseHeader(Flow[ByteString], http2Stages.future))))
+          responses.expectNext().status shouldBe StatusCodes.SwitchingProtocols
+
+          // The response has not been rendered yet, so the connection must not be closed.
+          val termination = terminator.terminate(1.minute)(ExecutionContext.parasitic)
+          responses.expectNoMessage(100.millis)
+
+          if (upgradeCompletes) {
+            http2Stages.success(new ServerTerminator {
+              override def terminate(deadline: FiniteDuration)(
+                  implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
+                http2Deadline.success(deadline)
+                http2Terminated.future
+              }
+            })
+            responses.cancel()
+            http2Deadline.future.futureValue should (be <= 1.minute and be > 30.seconds)
+            termination.isCompleted shouldBe false
+            http2Terminated.success(Http.HttpConnectionTerminated)
+          } else responses.cancel()
+
+          termination.futureValue shouldBe Http.HttpConnectionTerminated
+        }
+      }
+    }
+
+    for (canSend <- Seq(true, false)) {
+      val name = if (canSend) "after its response was taken" else "while the connection is still busy with a response"
+      s"not answer a request that follows an upgrade to HTTP/2 $name" in {
+        StreamTestKit.assertAllStagesStopped {
+          val http2Stages = Promise[ServerTerminator]()
+          val http2Terminated = Promise[Http.HttpTerminated]()
+
+          val ((requests, (terminator, (userRequests, userResponses))), responses) = runTerminatorStage()
+
+          responses.request(if (canSend) 2 else 1)
+          requests.sendNext(HttpRequest())
+          userRequests.requestNext()
+          userResponses.sendNext(HttpResponse(StatusCodes.SwitchingProtocols,
+            List(new Http2UpgradeResponseHeader(Flow[ByteString], http2Stages.future))))
+          responses.expectNext().status shouldBe StatusCodes.SwitchingProtocols
+          userRequests.request(1)
+
+          // parasitic, so the termination signal is enqueued before the next request
+          val termination = terminator.terminate(1.minute)(ExecutionContext.parasitic)
+          requests.sendNext(HttpRequest(uri = "/too-late"))
+          responses.expectNoMessage(100.millis)
+          termination.isCompleted shouldBe false
+
+          http2Stages.success(new ServerTerminator {
+            override def terminate(deadline: FiniteDuration)(
+                implicit ex: ExecutionContext): Future[Http.HttpTerminated] = http2Terminated.future
+          })
+          responses.cancel()
+          http2Terminated.success(Http.HttpConnectionTerminated)
+          termination.futureValue shouldBe Http.HttpConnectionTerminated
+        }
+      }
+    }
+
+  }
+
+  /** Runs a `GracefulTerminatorStage` between test probes for the network and for the user handler. */
+  private def runTerminatorStage() = {
+    val userSide = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both)
+    TestSource[HttpRequest]()
+      .viaMat(GracefulTerminatorStage(system, ServerSettings(system)).reversed.joinMat(userSide)(Keep.both))(Keep.both)
+      .toMat(TestSink[HttpResponse]())(Keep.both)
+      .run()
   }
 
   private def ensureConnectionIsClosed(r: Future[HttpResponse]): StreamTcpException =

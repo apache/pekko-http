@@ -454,6 +454,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   later request left the upgrade request without a response, and a graceful shutdown closed the connection at once
   ([PR2583](https://github.com/apache/pekko-http/pull/2583)).
 
+* `ServerBinding.terminate()` now also terminates connections that were switched to HTTP/2 with an `h2c` Upgrade, like
+  all other HTTP/2 connections: the server sends a `GOAWAY` frame, refuses new requests and closes the connection once
+  the requests in flight are answered, or at the deadline. Before, such connections stayed open and served further
+  requests after the termination had completed
+  ([#638](https://github.com/apache/pekko-http/issues/638))
+  ([PR2604](https://github.com/apache/pekko-http/pull/2604)).
+
 #### WebSocket changes
 
 * WebSocket routing now matches subprotocol names exactly, including their case. A request offering `Chat`
