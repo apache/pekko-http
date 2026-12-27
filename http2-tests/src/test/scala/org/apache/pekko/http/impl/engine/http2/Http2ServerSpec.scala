@@ -13,6 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
+import java.util.concurrent.TimeoutException
 import javax.net.ssl.SSLContext
 
 import scala.concurrent.{ Await, Promise }
@@ -4850,7 +4851,10 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.expectGOAWAY(1)
 
           network.expectComplete()
-          p.expectError()
+          val error = p.expectError()
+          error shouldBe an[IllegalStateException]
+          error.getMessage shouldBe Http2StreamHandling.ConnectionWasAbortedException.getMessage
+          error.getCause shouldBe a[TimeoutException]
           terminated.futureValue
         })
       for (streamCount <- List(1, 2)) {

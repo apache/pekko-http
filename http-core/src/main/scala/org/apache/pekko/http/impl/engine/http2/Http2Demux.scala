@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.http2
 
-import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.{ ThreadLocalRandom, TimeoutException }
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.duration.Deadline
@@ -459,11 +459,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         case _ => // no deadline, wait for open requests to complete
       }
 
-      def frameOutFinished(): Unit = {
+      def frameOutFinished(cause: Throwable): Unit = {
+        connectionAbortedBy(cause)
         // Fail the client response outlet before cleanup: closing the last stream can otherwise
         // complete it normally when the request input has already completed.
         if (!isServer && !isClosed(substreamOut))
-          bufferedSubStreamOutput.fail(Http2StreamHandling.ConnectionWasAbortedException)
+          bufferedSubStreamOutput.fail(connectionWasAbortedException)
         // make sure we clean up/fail substreams with a custom failure before stage is canceled
         // and substream autoclean kicks in
         shutdownStreamHandling()
@@ -872,13 +873,16 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       }
 
       private def abortClientDrain(): Unit = {
-        if (clientReadClosed)
-          debug("HTTP/2 client response drain reached its deadline after read completion " +
-            "(the 'completion-timeout' setting or an earlier graceful close deadline).")
-        else debug("HTTP/2 client response drain reached its deadline during connection retirement.")
+        val message =
+          if (clientReadClosed)
+            "HTTP/2 client response drain reached its deadline after read completion " +
+            "(the 'completion-timeout' setting or an earlier graceful close deadline)."
+          else "HTTP/2 client response drain reached its deadline during connection retirement."
+        debug(message)
+        connectionAbortedBy(new TimeoutException(message))
         if (clientReadClosed || clientResponsesFinished) finishClientResponses(atDeadline = true)
         if (!isClosed(substreamOut))
-          bufferedSubStreamOutput.fail(Http2StreamHandling.ConnectionWasAbortedException)
+          bufferedSubStreamOutput.fail(connectionWasAbortedException)
         shutdownStreamHandling()
         completeStage()
       }
@@ -894,7 +898,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           else if (!clientResponseAwaitingPull) {
             val cause =
               if (clientPrefinalFailure ne null) clientPrefinalFailure
-              else Http2StreamHandling.ConnectionWasAbortedException
+              else connectionWasAbortedException
             fail(substreamOut, cause)
           }
         }
@@ -1085,13 +1089,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         case CompletionTimeout if clientReadClosed || clientRetiring =>
           abortClientDrain()
         case CompletionTimeout =>
-          if (isServer)
-            info(
-              "Timeout: requests in flight did not complete within the termination deadline (the deadline passed to terminate, or the 'max-connection-age-grace' setting). Closing pending HTTP/2 streams.")
-          else
-            info(
-              "Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting.")
+          val message =
+            if (isServer)
+              "Timeout: requests in flight did not complete within the termination deadline (the deadline passed to terminate, or the 'max-connection-age-grace' setting). Closing pending HTTP/2 streams."
+            else
+              "Timeout: Peer didn't finish in-flight requests. Closing pending HTTP/2 streams. Increase this timeout via the 'completion-timeout' setting."
+          info(message)
 
+          connectionAbortedBy(new TimeoutException(message))
           shutdownStreamHandling()
           completeStage()
       }
