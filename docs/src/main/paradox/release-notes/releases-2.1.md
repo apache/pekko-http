@@ -907,6 +907,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   request reached the inner route, or was answered as a successful preflight
   ([#2351](https://github.com/apache/pekko-http/issues/2351), [PR2547](https://github.com/apache/pekko-http/pull/2547)).
 
+* Java DSL: `headerValueByType` for a custom header class with a `ModeledCustomHeaderCompanion` now parses the value of
+  the received header, as the Scala directive does. Before, the companion got the whole line, such as
+  `X-Token: abc` instead of `abc`. The `MissingHeaderRejection` now names the header and not its class
+  ([PR2596](https://github.com/apache/pekko-http/pull/2596)).
+
 ### Additions
 
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with

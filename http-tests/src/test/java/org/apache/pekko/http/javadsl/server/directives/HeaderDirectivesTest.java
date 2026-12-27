@@ -21,6 +21,7 @@ import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.model.headers.*;
 import org.apache.pekko.http.javadsl.server.Directives;
+import org.apache.pekko.http.javadsl.server.Rejections;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.http.javadsl.testkit.TestRoute;
 import org.apache.pekko.japi.pf.PFBuilder;
@@ -180,9 +181,11 @@ public class HeaderDirectivesTest extends JUnitJupiterRouteTest {
             HttpRequest.create()
                 .addHeader(RawHeader.create("X-Sample-Custom-Header", "such header")))
         .assertStatusCode(StatusCodes.OK)
-        .assertEntity("X-Sample-Custom-Header: such header");
+        .assertEntity("such header");
 
-    route.run(HttpRequest.create()).assertStatusCode(StatusCodes.BAD_REQUEST);
+    route
+        .runWithRejections(HttpRequest.create())
+        .assertRejections(Rejections.missingHeader("X-Sample-Custom-Header"));
   }
 
   @Test
