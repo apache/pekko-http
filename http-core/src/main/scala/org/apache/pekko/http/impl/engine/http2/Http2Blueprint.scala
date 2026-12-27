@@ -222,13 +222,14 @@ private[http] object Http2Blueprint {
       initialDemuxerSettings: Seq[Setting] = Nil,
       upgraded: Boolean = false,
       telemetry: TelemetrySpi,
-    dateHeaderRendering: DateHeaderRendering): BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] = {
+    dateHeaderRendering: DateHeaderRendering,
+      upgradedFromHead: Boolean = false): BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] = {
     val masterHttpHeaderParser = HttpHeaderParser(settings.parserSettings, log) // FIXME: reuse for framing
     
     val initialFlow = (telemetry.serverConnection atop
       httpLayer(settings, log, dateHeaderRendering))
       .atopKeepRight(serverDemux(settings.http2Settings, initialDemuxerSettings, upgraded,
-        Some((settings, masterHttpHeaderParser)))) atop
+        Some((settings, masterHttpHeaderParser)), upgradedFromHead)) atop
       FrameLogger.logFramesIfEnabled(settings.http2Settings.logFrames) atop // enable for debugging
       hpackCoding(masterHttpHeaderParser, settings.parserSettings, settings.http2Settings.maxHeaderListSize,
         settings.http2Settings.hpackPolicyOptions, acceptUnregisteredRequestMethods = true,
@@ -498,9 +499,11 @@ private[http] object Http2Blueprint {
       settings: Http2ServerSettings,
       initialDemuxerSettings: Seq[Setting],
       upgraded: Boolean,
-      requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
+      requestParser: Option[(ServerSettings, HttpHeaderParser)] = None,
+      upgradedFromHead: Boolean = false)
       : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2SubStream, ServerTerminator] =
-    BidiFlow.fromGraph(new Http2ServerDemux(settings, initialDemuxerSettings, upgraded, requestParser))
+    BidiFlow.fromGraph(new Http2ServerDemux(settings, initialDemuxerSettings, upgraded, requestParser,
+      upgradedFromHead))
 
   /**
    * Creates substreams for every stream and manages stream state machines

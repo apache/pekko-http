@@ -280,6 +280,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2: a response to a `HEAD` request no longer gets a synthesized `content-length: 0`, which matches
   HTTP/1.1. A known positive length is still sent ([PR1737](https://github.com/apache/pekko-http/pull/1737)).
 
+* HTTP/2: the response to a `HEAD` request that upgrades the connection with the legacy `h2c` Upgrade no longer has
+  content. Before, the server sent the entity of the response in `DATA` frames, which
+  [RFC 9110 §9.3.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2) does not allow
+  ([PR2608](https://github.com/apache/pekko-http/pull/2608)).
+
 * HTTP/2 servers now answer otherwise valid requests whose `:method` is a valid HTTP token that is neither
   built in nor registered in the server's parser settings with `501 Not Implemented` instead of
   `400 Bad Request`, as described in [RFC 9110 §9.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.1).

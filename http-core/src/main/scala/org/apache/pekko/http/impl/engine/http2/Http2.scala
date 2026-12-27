@@ -33,6 +33,7 @@ import pekko.actor.{
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.HttpConnectionIdleTimeoutBidi
+import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.impl.engine.server.{
   GracefulTerminatorStage,
   MasterServerTerminator,
@@ -228,6 +229,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
             // inject the actual upgrade request with a stream identifier of 1
             // https://http2.github.io/http2-spec/#rfc.section.3.2
             val injectedRequest = Source.single(req.addAttribute(Http2.streamId, 1))
+            // with `transparent-head-requests` the handler gets a HEAD request as a GET request
+            val isHeadRequest =
+              req.method == HttpMethods.HEAD || req.attribute(ParserOutput.TranslatedHeadRequest).isDefined
 
             val serverLayer: Flow[ByteString, ByteString, Future[Done]] = Flow.fromGraph(
               Flow[HttpRequest]
@@ -236,7 +240,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                 .via(http2Handler)
                 // the settings from the header are injected into the blueprint as initial demuxer settings
                 .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry,
-                  Http().dateHeaderRendering))(Keep.left))
+                  Http().dateHeaderRendering, isHeadRequest))(Keep.left))
 
             Future.successful(
               HttpResponse(
