@@ -1011,6 +1011,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Do not render an automatic `Date` that is earlier than the `Last-Modified` of the response ([PR1827](https://github.com/apache/pekko-http/pull/1827)).
 * Parse a modeled `Content-Length` exactly instead of silently replacing a 19-digit value with a smaller one
   ([PR1913](https://github.com/apache/pekko-http/pull/1913)).
+* Client: deliver the whole response when an HTTPS server closes the connection while the application is still reading
+  the response entity. The entity could fail with `SubscriptionWithCancelException$NoMoreElementsNeeded` after
+  `stream-cancellation-delay`
+  ([PR2586](https://github.com/apache/pekko-http/pull/2586)).
 * Client: treat every `1xx` response as an interim response, also when its status code is registered as a
   custom status code, so that it is not taken for the final response ([PR2004](https://github.com/apache/pekko-http/pull/2004)).
 * Server: keep the empty framing of a `204`, `205` or `304` response whose entity is a chunked entity with an

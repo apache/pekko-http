@@ -21,6 +21,7 @@ import scala.reflect.ClassTag
 
 import org.scalatest.Inside
 import org.apache.pekko
+import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.util.ByteString
 import pekko.event.NoLogging
@@ -555,6 +556,37 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
           // connection is closed once requested elements are consumed
           netInSub.expectCancellation()
       }
+    }
+
+    "deliver the rest of a response after the network has stopped accepting requests" in new TestSetup(
+      // apply a cancellation right away, so that the test does not need to wait for it
+      config = "pekko.http.client.stream-cancellation-delay = 0s") {
+      // includes the cancellation strategy, unlike the blueprint alone
+      override def clientLayer: Http.ClientLayer = Http().clientLayer(Host("example.com"), settings, NoLogging)
+
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Connection: close
+          |Content-Length: 6
+          |
+          |abc""")
+      val HttpResponse(StatusCodes.OK, _, entity, _) = expectResponse(): @unchecked
+      val data = TestSubscriber.probe[ByteString]()
+      entity.dataBytes.runWith(Sink.fromSubscriber(data))
+      data.requestNext(ByteString("abc"))
+
+      // This is what the TLS stage does when the server has closed the connection while the end of the response is still
+      // buffered because the user has not read it yet.
+      netOutSub.cancel()
+      requestsSub.expectCancellation()
+      sendWireData(ByteString("def"))
+      closeNetworkInput()
+
+      data.request(2)
+      data.expectNext(ByteString("def"))
+      data.expectComplete()
+      responses.expectComplete()
     }
 
     "proceed to next response once previous response's entity has been drained" in new TestSetup {
@@ -1704,12 +1736,13 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       else s.withParserSettings(s.parserSettings.withMaxContentLength(maxResponseContentLength))
     }
 
+    def clientLayer: Http.ClientLayer = OutgoingConnectionBlueprint(Host("example.com"), settings, NoLogging)
+
     val (netOut, netIn) = {
       val netOut = TestSubscriber.manualProbe[ByteString]()
       val netIn = TestPublisher.manualProbe[ByteString]()
 
-      RunnableGraph.fromGraph(GraphDSL.createGraph(OutgoingConnectionBlueprint(Host("example.com"), settings,
-        NoLogging)) { implicit b => client =>
+      RunnableGraph.fromGraph(GraphDSL.createGraph(clientLayer) { implicit b => client =>
         import GraphDSL.Implicits._
         Source.fromPublisher(netIn)    ~> Flow[ByteString].map(SessionBytes(null, _))             ~> client.in2
         client.out1                    ~> Flow[SslTlsOutbound].collect { case SendBytes(x) => x } ~> Sink.fromSubscriber(netOut)
