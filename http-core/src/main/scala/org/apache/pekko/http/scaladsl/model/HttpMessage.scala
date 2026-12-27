@@ -215,13 +215,14 @@ sealed trait HttpMessage extends jm.HttpMessage {
    *
    * See [[https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1 RFC 9110, Section 7.6.1]].
    *
-   * @since 2.1.0
+   * @since 2.2.0
    */
   def withoutHopByHopHeaders(): Self = {
     val named = headers.iterator
       .filter(_.is(Connection.lowercaseName))
       .flatMap(_.value.split(','))
       .map(_.trim.toRootLowerCase)
+      .filterNot(HttpMessage.OptionsWithoutNamedField)
       .toSet
 
     def isNamed(header: HttpHeader): Boolean =
@@ -325,6 +326,11 @@ object HttpMessage {
   private val HopByHopHeaderNames: Set[String] =
     Set(Connection.lowercaseName, "keep-alive", "proxy-connection", "te", `Transfer-Encoding`.lowercaseName,
       Upgrade.lowercaseName)
+
+  // The options of `Connection` that need no further look: `close` is not a field, and the fields above are always removed
+  // from the headers and never rendered in a trailer. Leaving them out keeps a chunked entity as it is for the common
+  // `Connection: close` and `Connection: keep-alive`.
+  private val OptionsWithoutNamedField: Set[String] = HopByHopHeaderNames ++ Set("", "close")
 
   private[http] def connectionCloseExpected(protocol: HttpProtocol, connectionHeader: Option[Connection]): Boolean =
     protocol match {

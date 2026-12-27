@@ -179,7 +179,7 @@ public interface HttpMessage {
      * <p>See <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1">RFC 9110, Section
      * 7.6.1</a>.
      *
-     * @since 2.1.0
+     * @since 2.2.0
      */
     Self withoutHopByHopHeaders();
 

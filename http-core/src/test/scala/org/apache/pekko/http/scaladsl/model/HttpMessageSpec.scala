@@ -222,10 +222,19 @@ class HttpMessageSpec extends AnyWordSpec with Matchers {
     }
     "keep an entity that is known to be empty" in {
       val empty = HttpEntity.Chunked(ContentTypes.`application/octet-stream`, Source.empty)
-      HttpRequest(HttpMethods.HEAD, headers = List(Connection("close")), entity = empty).withoutHopByHopHeaders()
+      HttpRequest(HttpMethods.HEAD, headers = List(Connection("X-Foo")), entity = empty).withoutHopByHopHeaders()
         .entity shouldBe theSameInstanceAs(empty)
-      HttpResponse(StatusCodes.NotModified, headers = List(Connection("close")), entity = empty)
+      HttpResponse(StatusCodes.NotModified, headers = List(Connection("X-Foo")), entity = empty)
         .withoutHopByHopHeaders().entity shouldBe theSameInstanceAs(empty)
+    }
+    "keep a chunked entity as it is if Connection names no further field" in {
+      val chunked =
+        HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.single(ByteString("data")))
+      for (connection <- List("close", "Keep-Alive", "Upgrade", "TE, close", "", " ,"))
+        HttpResponse(headers = List(RawHeader("Connection", connection), foo), entity = chunked)
+          .withoutHopByHopHeaders().entity shouldBe theSameInstanceAs(chunked)
+      HttpResponse(headers = List(foo), entity = chunked)
+        .withoutHopByHopHeaders().entity shouldBe theSameInstanceAs(chunked)
     }
     "remove named fields from the trailer of a chunked entity" in {
       implicit val system: ActorSystem = ActorSystem("HttpMessageSpec")
