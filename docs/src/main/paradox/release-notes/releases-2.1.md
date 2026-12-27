@@ -426,6 +426,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   request is handled as a regular HTTP/1.1 request. Before, the `Connection` header was not looked at
   ([#2418](https://github.com/apache/pekko-http/issues/2418), [PR2558](https://github.com/apache/pekko-http/pull/2558)).
 
+* After an `h2c` Upgrade, the server no longer drops the response to the upgrade request when the client sends a later
+  request or a `GOAWAY` frame, or when `max-connection-age` is reached, before that response has started. Before, a
+  later request left the upgrade request without a response, and a graceful shutdown closed the connection at once
+  ([PR2583](https://github.com/apache/pekko-http/pull/2583)).
+
 #### WebSocket changes
 
 * WebSocket routing now matches subprotocol names exactly, including their case. A request offering `Chat`

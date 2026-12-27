@@ -65,7 +65,6 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
       excluded: Boolean): Boolean = false
   def isClientResultAware: Boolean = false
-  def isUpgraded: Boolean
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
@@ -193,20 +192,25 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     streamStates.getOrNull(streamId) match {
       case null =>
         if (streamId <= largestIncomingStreamId) Closed // closed streams are never put into the map
-        else if (isUpgraded && streamId == 1) {
-          require(isServer)
-          // Stream 1 is implicitly "half-closed" from the client toward the server (see Section 5.1), since the request is completed as an HTTP/1.1 request
-          // https://http2.github.io/http2-spec/#discover-http
-          largestIncomingStreamId = streamId
-          streamStates.put(streamId, HalfClosedRemoteWaitingForOutgoingStream(0))
-          HalfClosedRemoteWaitingForOutgoingStream(0)
-        } else {
+        else {
           largestIncomingStreamId = streamId
           streamStates.put(streamId, Idle)
           Idle
         }
       case state => state
     }
+
+  /**
+   * Called on a server connection that was upgraded from HTTP/1.1 before any frame is read. RFC 7540, section 3.2: the
+   * upgrade request is stream 1, which is implicitly "half-closed" from the client toward the server, since the request
+   * is completed as an HTTP/1.1 request. The stream is open from the start, so that neither a later stream of the client
+   * nor a graceful shutdown of the connection drops the response while the request is still being handled.
+   */
+  protected def openUpgradeRequestStream(): Unit = {
+    require(isServer)
+    largestIncomingStreamId = 1
+    streamStates.put(1, HalfClosedRemoteWaitingForOutgoingStream(0))
+  }
 
   def activeStreamCount(): Int = streamStates.size
 
