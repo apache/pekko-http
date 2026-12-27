@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.impl.engine.client
 
-import scala.concurrent.Promise
+import scala.concurrent.{ Future, Promise }
 import scala.util.Try
 
 import org.apache.pekko
@@ -29,5 +29,13 @@ private[client] object PoolFlow {
 
     def canBeRetried: Boolean = retriesLeft > 0
   }
-  case class ResponseContext(rc: RequestContext, response: Try[HttpResponse])
+
+  /**
+   * @param entityCompleted completed when the connection is done with the response entity: the application has read it
+   *                        or the connection does not wait for that any more. Already completed if there is nothing to read.
+   */
+  case class ResponseContext(
+      rc: RequestContext,
+      response: Try[HttpResponse],
+      entityCompleted: Future[Unit] = Future.unit)
 }
