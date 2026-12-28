@@ -13,6 +13,8 @@
 
 package docs.http.javadsl.server;
 
+import com.fasterxml.jackson.annotation.JsonCreator;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.http.javadsl.common.CsvEntityStreamingSupport;
 import org.apache.pekko.http.javadsl.common.JsonEntityStreamingSupport;
@@ -44,7 +46,7 @@ import static org.apache.pekko.http.javadsl.server.Directives.path;
 import static org.apache.pekko.http.javadsl.server.Directives.complete;
 import static org.apache.pekko.http.javadsl.server.Directives.entityAsSourceOf;
 import static org.apache.pekko.http.javadsl.server.Directives.extractMaterializer;
-import static org.apache.pekko.http.javadsl.server.Directives.onComplete;
+import static org.apache.pekko.http.javadsl.server.Directives.onSuccess;
 import static org.apache.pekko.http.javadsl.server.Directives.post;
 
 // #incoming-request-streaming
@@ -123,7 +125,7 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
                                     final CompletionStage<Integer> measurementCount =
                                         sourceOfMeasurements.runFold(
                                             0, (acc, measurement) -> acc + 1, mat);
-                                    return onComplete(
+                                    return onSuccess(
                                         measurementCount,
                                         c -> complete("Total number of measurements: " + c));
                                   });
@@ -213,6 +215,23 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
   }
 
   @Test
+  public void measurementsTest() {
+    final TestRoute routes = testRoute(measurements());
+    final HttpRequest request = HttpRequest.POST("/metrics");
+    final String valid = "{\"id\":\"a\",\"value\":1}";
+
+    routes
+        .run(request.withEntity(ContentTypes.APPLICATION_JSON, valid + "\n" + valid))
+        .assertStatusCode(200)
+        .assertEntity("Total number of measurements: 2");
+
+    // a measurement that cannot be read is not reported as a success
+    routes
+        .run(request.withEntity(ContentTypes.APPLICATION_JSON, valid + "\n{\"id\":}"))
+        .assertStatusCode(500);
+  }
+
+  @Test
   public void csvExampleTweetsTest() {
     // #response-streaming
     // tests --------------------------------------------
@@ -273,7 +292,8 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
     private String id;
     private int value;
 
-    public Measurement(String id, int value) {
+    @JsonCreator
+    public Measurement(@JsonProperty("id") String id, @JsonProperty("value") int value) {
       this.id = id;
       this.value = value;
     }
