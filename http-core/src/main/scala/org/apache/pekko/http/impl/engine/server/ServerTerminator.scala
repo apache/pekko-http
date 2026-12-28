@@ -24,6 +24,7 @@ import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
+import pekko.http.impl.util.StreamUtils
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.{ HttpConnectionTerminated, HttpServerTerminated, HttpTerminated }
 import pekko.http.scaladsl.model.headers.Connection
@@ -222,6 +223,9 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       // in that case, if the termination timeout triggers, we will need to render a synthetic response to the client.
       var pendingUserHandlerResponse: Boolean = false
 
+      // stops the entity of a streamed response that was sent during the termination
+      var lastResponseKillSwitch: Option[KillSwitch] = None
+
       override def preStart(): Unit = {
         val terminateSignal = getAsyncCallback[FiniteDuration] { deadline =>
           log.debug("[terminator] Initializing termination of server, deadline: {}", PrettyDuration.format(deadline))
@@ -298,10 +302,12 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
               pendingUserHandlerResponse = false
 
-              // send response to pending in-flight request with Connection: close, and complete stage
-              emit(toNet,
-                response.withHeaders(Connection("close") +: response.headers.filterNot(_.is(Connection.lowercaseName))),
-                () => completeStage())
+              // send response to pending in-flight request with Connection: close
+              val lastResponse =
+                response.withHeaders(Connection("close") +: response.headers.filterNot(_.is(Connection.lowercaseName)))
+              if (lastResponse.entity.isStrict || lastResponse.entity.isKnownEmpty)
+                emit(toNet, lastResponse, () => completeStage())
+              else emitLastStreamedResponse(lastResponse)
             }
           })
 
@@ -357,6 +363,40 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           })
       }
 
+      // Keeps the deadline timer active until the entity of the response has ended. The ports do not tell: the network
+      // side can cancel `toNet` while it is still sending the entity.
+      def emitLastStreamedResponse(response: HttpResponse): Unit = {
+        val (entity, control) =
+          StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndTerminationOp)
+        lastResponseKillSwitch = control.killSwitch
+        val entityEnded = getAsyncCallback[Unit](_ => completeStage())
+        control.whenTerminated.onComplete(_ => entityEnded.invoke(()))(ExecutionContext.parasitic)
+
+        setKeepGoing(true)
+        setHandler(toNet,
+          new OutHandler {
+            override def onPull(): Unit = ()
+            override def onDownstreamFinish(cause: Throwable): Unit =
+              // An entity that was not started by now was most likely dropped, so do not wait for its end.
+              if (!control.whenMaterialized.isCompleted) completeStage()
+          })
+        setHandler(fromNet,
+          new InHandler {
+            // no other response can follow, so drop a request that was requested before
+            override def onPush(): Unit = grab(fromNet).entity.discardBytes()(interpreter.subFusingMaterializer)
+            override def onUpstreamFinish(): Unit = ()
+            override def onUpstreamFailure(ex: Throwable): Unit = ()
+          })
+        setHandler(fromUser,
+          new InHandler {
+            override def onPush(): Unit = () // never pulled again
+            override def onUpstreamFinish(): Unit = ()
+            override def onUpstreamFailure(ex: Throwable): Unit = ()
+          })
+        emit(toNet, response.mapEntity(_ => entity))
+        complete(toUser)
+      }
+
       override def postStop(): Unit = {
         terminationOfConnectionDone.success(Http.HttpConnectionTerminated)
       }
@@ -370,7 +410,10 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
             // sending the reply here is a "nice to try", but the stage failure will likely overtake it and terminate the connection first
             emit(toNet, settings.terminationDeadlineExceededResponse, () => failStage(ex))
           } else {
+            // the failure does not reach the response if the network side has cancelled `toNet` already
+            val networkSideCancelled = isClosed(toNet)
             failStage(ex)
+            if (networkSideCancelled) lastResponseKillSwitch.foreach(_.abort(ex))
           }
 
         case unexpected =>

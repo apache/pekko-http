@@ -1042,6 +1042,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([PR2049](https://github.com/apache/pekko-http/pull/2049)).
 * Server: pass the request target as it was received to the parsing error handler. An authority-form target
   was reported with a leading `//` ([PR2112](https://github.com/apache/pekko-http/pull/2112)).
+* Server: apply the hard deadline of `ServerBinding.terminate` also to a response that starts during the
+  termination. Before, the termination completed as soon as such a response had started, and its connection
+  stayed open until the response had ended
+  ([PR2614](https://github.com/apache/pekko-http/pull/2614)).
 * Keep the stack depth of the message parser independent of the number of messages in one buffer. A read with
   very many small pipelined requests, or interim `100 Continue` responses on the client side, could make the
   parser run out of stack ([PR2303](https://github.com/apache/pekko-http/pull/2303)).

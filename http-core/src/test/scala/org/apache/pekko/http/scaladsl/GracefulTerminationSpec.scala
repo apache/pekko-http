@@ -26,6 +26,7 @@ import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, Connection, HttpE
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.{ ConnectionPoolSettings, ServerSettings }
 import pekko.stream.scaladsl._
+import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.TestSubscriber.OnError
 import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink, TestSource }
 import pekko.stream.{ Server => _, _ }
@@ -434,6 +435,105 @@ class GracefulTerminationSpec
       }
     }
 
+    "complete the termination at once after a strict response that is sent during termination" in {
+      new PendingResponseSetup {
+        val termination = terminate(1.minute)
+        userOut.sendNext(HttpResponse(entity = "ok"))
+
+        netOut.expectNext().header[Connection] shouldBe Some(Connection("close"))
+        netOut.expectComplete()
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "complete the termination when a streamed response that is sent during termination has ended" in {
+      new PendingResponseSetup {
+        val termination = terminate(1.minute)
+        val (entityIn, entityOut) = startStreamedResponse()
+        entityIn.sendNext(ByteString("a"))
+        entityOut.requestNext() shouldBe ByteString("a")
+        netOut.expectNoMessage(100.millis)
+        termination.isCompleted shouldBe false
+
+        entityIn.sendComplete()
+        entityOut.expectComplete()
+        netOut.expectComplete()
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "fail a streamed response that is sent during termination at the deadline" in {
+      new PendingResponseSetup {
+        val termination = terminate(1.second.dilated)
+        val (_, entityOut) = startStreamedResponse()
+
+        netOut.expectError() shouldBe a[ServerTerminationDeadlineReached]
+        entityOut.cancel()
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "fail a streamed response at the deadline when only its entity is still in use" in {
+      new PendingResponseSetup {
+        val termination = terminate(1.second.dilated)
+        val (entityIn, entityOut) = startStreamedResponse()
+        entityIn.sendNext(ByteString("a"))
+        entityOut.requestNext() shouldBe ByteString("a")
+        netIn.sendComplete()
+        userOut.sendComplete()
+        netOut.cancel()
+        entityOut.expectNoMessage(100.millis)
+        termination.isCompleted shouldBe false
+
+        entityOut.expectError() shouldBe a[ServerTerminationDeadlineReached]
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "complete the termination when the network side drops a streamed response" in {
+      new PendingResponseSetup {
+        val termination = terminate(1.minute)
+        userOut.sendNext(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.maybe)))
+        netOut.expectNext()
+        netOut.cancel()
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    Seq(false, true).foreach { clientClosesFirst =>
+      val condition = if (clientClosesFirst) " after the client has closed its side" else ""
+      s"close a connection with an endless response that starts during termination$condition" in {
+        val requestReceived = Promise[Done]()
+        val reply = Promise[HttpResponse]()
+        val binding = Http().newServerAt("localhost", 0)
+          .withSettings(ServerSettings(system).withEnableHttp2(false))
+          .bind { _ =>
+            requestReceived.trySuccess(Done)
+            reply.future
+          }.futureValue
+
+        val clientClose = Promise[Option[ByteString]]()
+        val responseStarted = Promise[Done]()
+        val (_, connectionClosed) = Source.single(ByteString("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+          .concat(Source.futureSource(clientClose.future.map(_ => Source.empty[ByteString])))
+          .via(Tcp(system).outgoingConnection(binding.localAddress, halfClose = true))
+          .toMat(Sink.foreach(_ => responseStarted.trySuccess(Done)))(Keep.both)
+          .run()
+        requestReceived.future.futureValue
+
+        val termination = binding.terminate(1500.millis.dilated)
+        // the port is closed before the connections are told to terminate
+        Thread.sleep(200)
+        reply.success(HttpResponse(entity =
+          HttpEntity(ContentTypes.`application/octet-stream`, Source.tick(Duration.Zero, 50.millis, ByteString("a")))))
+        responseStarted.future.futureValue
+        if (clientClosesFirst) clientClose.success(None)
+
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+        Await.ready(connectionClosed, 3.seconds.dilated)
+      }
+    }
+
     "preserve a pending response when the request stream completes during termination" in {
       StreamTestKit.assertAllStagesStopped {
         val userSide = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both)
@@ -466,6 +566,34 @@ class GracefulTerminationSpec
 
   private def ensureConnectionIsClosed(r: Future[HttpResponse]): StreamTcpException =
     the[StreamTcpException] thrownBy Await.result(r, 1.second)
+
+  /** A terminator stage between probes, with a request in the hands of the user handler. */
+  class PendingResponseSetup {
+    private val userSide = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both)
+    val ((netIn, (terminator, (userIn, userOut))), netOut) =
+      TestSource[HttpRequest]()
+        .viaMat(GracefulTerminatorStage(system, ServerSettings(system)).reversed.joinMat(userSide)(Keep.both))(
+          Keep.both)
+        .toMat(TestSink[HttpResponse]())(Keep.both)
+        .run()
+
+    netOut.request(1)
+    netIn.sendNext(HttpRequest())
+    userIn.requestNext()
+
+    // parasitic, so the termination signal is enqueued before the signals that follow
+    def terminate(deadline: FiniteDuration): Future[Http.HttpTerminated] =
+      terminator.terminate(deadline)(ExecutionContext.parasitic)
+
+    /** Sends a streamed response and starts its entity on the network side. */
+    def startStreamedResponse(): (TestPublisher.Probe[ByteString], TestSubscriber.Probe[ByteString]) = {
+      val (entityIn, entity) = TestSource[ByteString]().preMaterialize()
+      userOut.sendNext(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, entity)))
+      val response = netOut.expectNext()
+      response.header[Connection] shouldBe Some(Connection("close"))
+      entityIn -> response.entity.dataBytes.runWith(TestSink[ByteString]())
+    }
+  }
 
   class TestSetup(overrideResponse: Option[HttpResponse] = None) {
     val counter = new AtomicInteger()
