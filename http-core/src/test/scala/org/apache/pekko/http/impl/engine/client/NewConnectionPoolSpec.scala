@@ -46,7 +46,7 @@ import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.testkit._
 import pekko.util.ByteString
 
-import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
+import scala.concurrent.{ Await, ExecutionContext, Future, Promise, TimeoutException }
 import scala.concurrent.duration._
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success, Try }
@@ -434,6 +434,36 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       responseEntityProbe.request(1)
       responseEntityProbe.expectComplete()
       awaitCond(Await.result(gateway.poolStatus(), 1500.millis.dilated).isEmpty, 2000.millis.dilated)
+    }
+
+    "shut down after a HEAD response whose entity was not read" in new TestSetup(autoAccept = true) {
+      override def testServerHandler(connNr: Int): HttpRequest => HttpResponse = _ => HttpResponse(entity = "Hello")
+
+      val (requestIn, responseOut, responseOutSub, hcp) = cachedHostConnectionPool[Int]()
+      requestIn.sendNext(HttpRequest(HttpMethods.HEAD, uri = "/") -> 42)
+      responseOutSub.request(1)
+      val (Success(response), 42) = responseOut.expectNext(): @unchecked
+      response.entity.contentLengthOption should be(Some(5))
+
+      Await.result(hcp.shutdown(), 3.seconds.dilated)
+    }
+
+    "shut down after a response whose entity was not read" in new TestSetup(autoAccept = true) {
+      override def testServerHandler(connNr: Int): HttpRequest => HttpResponse =
+        _ =>
+          HttpResponse(entity = Chunked.fromData(ContentTypes.`text/plain(UTF-8)`, Source.single(ByteString("Hello"))))
+
+      val settings = ConnectionPoolSettings(system).withResponseEntitySubscriptionTimeout(100.millis.dilated)
+      val (requestIn, responseOut, responseOutSub, hcp) =
+        flowTestBench(Http().newHostConnectionPool[Int](serverHostName, serverPort, settings))
+      requestIn.sendNext(HttpRequest(uri = "/") -> 42)
+      responseOutSub.request(1)
+      val (Success(response), 42) = responseOut.expectNext(): @unchecked
+
+      Await.result(hcp.shutdown(), 3.seconds.dilated)
+      // reading the entity too late still fails and does not hang
+      Await.result(response.entity.dataBytes.runWith(Sink.ignore).failed, 3.seconds.dilated) shouldBe
+      a[TimeoutException]
     }
 
     "transparently restart after idle shutdown" in new TestSetup() {

@@ -1047,6 +1047,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
   that are in progress or wait for a retry now fail. Before, they were never completed
   ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
+* Client: a connection pool stops when it is idle, and can be shut down, after a response whose entity the application
+  did not read, once `response-entity-subscription-timeout` has passed. A `HEAD` response with a `Content-Length` does
+  not need to be read at all. Before, `Http().shutdownAllConnectionPools()` never completed after such a response
+  ([PR2587](https://github.com/apache/pekko-http/pull/2587)).
 * Client: when a custom `ClientTransport` throws an exception while a pooled connection is opened, handle it like any
   other failed connection attempt: the request is retried or fails, and further attempts back off. Before, the pool
   never became idle afterwards, so that shutting it down did not complete

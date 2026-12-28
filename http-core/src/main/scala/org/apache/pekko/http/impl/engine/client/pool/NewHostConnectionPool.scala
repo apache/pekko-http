@@ -134,12 +134,13 @@ private[client] object NewHostConnectionPool {
           !idleSlots.isEmpty
         }
 
-        def dispatchResponseResult(req: RequestContext, result: Try[HttpResponse]): Unit =
+        def dispatchResponseResult(
+            req: RequestContext, result: Try[HttpResponse], entityCompleted: Future[Unit]): Unit =
           if (result.isFailure && req.canBeRetried) {
             log.debug("Request [{}] has {} retries left, retrying...", req.request.debugString, req.retriesLeft)
             retryBuffer.addLast(req.copy(retriesLeft = req.retriesLeft - 1))
           } else
-            push(responsesOut, ResponseContext(req, result))
+            push(responsesOut, ResponseContext(req, result, entityCompleted))
 
         def dispatchRequest(req: RequestContext): Unit = {
           val slot = idleSlots.first()
@@ -427,7 +428,8 @@ private[client] object NewHostConnectionPool {
           def isConnectionClosed: Boolean = (connection eq null) || connection.isClosed
 
           def dispatchResponseResult(req: RequestContext, result: Try[HttpResponse]): Unit =
-            logic.dispatchResponseResult(req, result)
+            logic.dispatchResponseResult(req, result,
+              if (result.isSuccess) connection.responseEntityCompleted else Future.unit)
 
           def willCloseAfter(res: HttpResponse): Boolean = {
             logic.willClose(res) || keepAliveTimeApplies()
@@ -455,6 +457,7 @@ private[client] object NewHostConnectionPool {
             _slot: Slot,
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse]) extends InHandler with OutHandler { connection =>
+          var responseEntityCompleted: Future[Unit] = Future.unit
           var ongoingResponseEntity: Option[HttpEntity] = None
           var ongoingResponseEntityKillSwitch: Option[KillSwitch] = None
           var ongoingRequestEntityKillSwitch: Option[KillSwitch] = None
@@ -524,11 +527,14 @@ private[client] object NewHostConnectionPool {
             withSlot(_.debug("Received response")) // FIXME: add abbreviated info
 
             // if hasNoEntityStream == true, we don't expect onResponseEntity... events in the state machine above
-            if (hasNoEntityStream(response)) withSlot(_.onResponseReceived(response))
-            else {
+            if (hasNoEntityStream(response)) {
+              responseEntityCompleted = Future.unit
+              withSlot(_.onResponseReceived(response))
+            } else {
               val (newEntity, StreamUtils.StreamControl(entitySubscribed, entityComplete, entityKillSwitch)) =
                 StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndTerminationOp)
 
+              responseEntityCompleted = entityComplete
               ongoingResponseEntity = Some(response.entity)
               ongoingResponseEntityKillSwitch = entityKillSwitch
 

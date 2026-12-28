@@ -17,7 +17,7 @@ import java.util
 
 import scala.concurrent.duration._
 import scala.concurrent.{ ExecutionContext, Future, Promise }
-import scala.util.{ Failure, Success, Try }
+import scala.util.Try
 
 import org.apache.pekko
 import pekko.Done
@@ -136,25 +136,14 @@ private[http] object PoolInterface {
 
     override def onPush(): Unit = {
       // incoming response
-      val ResponseContext(rc, response0) = grab(responseIn)
-      val ctx = onResponse(rc.request, response0)
-      val response1 =
-        response0 match {
-          case Success(r @ HttpResponse(_, _, entity, _)) if !entity.isStrict =>
-            val (newEntity, termination) = StreamUtils.transformEntityStream(entity, StreamUtils.CaptureTerminationOp)
-            termination.onComplete(_ => responseCompletedCallback.invoke(Done))
-            Success(r.withEntity(newEntity))
-          case Success(response) =>
-            remainingRequested -= 1
-            Success(response)
-          case Failure(_) =>
-            remainingRequested -= 1
-            response0
-        }
+      val ResponseContext(rc, response, entityCompleted) = grab(responseIn)
+      val ctx = onResponse(rc.request, response)
+      if (entityCompleted.isCompleted) remainingRequested -= 1
+      else entityCompleted.onComplete(_ => responseCompletedCallback.invoke(Done))
       // The promise is already failed if the slot was shut down after it had dispatched the response. Nobody is going to
       // read the entity then, so discard it. Otherwise, the request would count as outstanding forever.
-      if (!rc.responsePromise.tryComplete(response1))
-        response1.foreach(_.discardEntityBytes(materializer))
+      if (!rc.responsePromise.tryComplete(response))
+        response.foreach(_.discardEntityBytes(materializer))
       onResponseComplete(ctx)
       pull(responseIn)
 

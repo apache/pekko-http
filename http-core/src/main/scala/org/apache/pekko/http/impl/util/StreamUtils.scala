@@ -81,8 +81,12 @@ private[http] object StreamUtils {
     val materializationPromise = Promise[Unit]()
     val killResult = Promise[Unit]()
     val killSwitch = new KillSwitch {
-      override def shutdown(): Unit = killResult.trySuccess(())
-      override def abort(ex: Throwable): Unit = killResult.tryFailure(ex)
+      override def shutdown(): Unit = kill(Success(()))
+      override def abort(ex: Throwable): Unit = kill(Failure(ex))
+      private def kill(result: Try[Unit]): Unit =
+        // a source that has not been materialized yet will never emit anything, so it is terminated already
+        if (killResult.tryComplete(result) && !materializationPromise.isCompleted)
+          terminationPromise.tryComplete(result)
     }
     val transformer = new SimpleLinearGraphStage[T] {
       override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
