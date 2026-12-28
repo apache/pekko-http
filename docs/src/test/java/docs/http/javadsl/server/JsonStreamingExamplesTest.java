@@ -29,11 +29,16 @@ import org.apache.pekko.http.javadsl.unmarshalling.StringUnmarshallers;
 import org.apache.pekko.http.javadsl.common.EntityStreamingSupport;
 import org.apache.pekko.http.javadsl.unmarshalling.Unmarshaller;
 import org.apache.pekko.stream.javadsl.Flow;
+import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 // #response-streaming
 import static org.apache.pekko.http.javadsl.server.Directives.completeOKWithSource;
@@ -165,16 +170,16 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
 
   // #routes
 
-  final void clientStreamingJsonExample() {
+  final Source<JavaTweet, Object> clientStreamingJsonExample() {
     // #json-streaming-client-example-raw
     Unmarshaller<ByteString, JavaTweet> unmarshal = Jackson.byteStringUnmarshaller(JavaTweet.class);
     JsonEntityStreamingSupport support = EntityStreamingSupport.json();
 
     // imagine receiving such response from a service:
     String payload =
-        "{\"uid\":1,\"txt\":\"#Pekko rocks!\"}\n"
-            + "{\"uid\":2,\"txt\":\"Streaming is so hot right now!\"}\n"
-            + "{\"uid\":3,\"txt\":\"You cannot enter the same river twice.\"}";
+        "{\"id\":1,\"message\":\"#Pekko rocks!\"}\n"
+            + "{\"id\":2,\"message\":\"Streaming is so hot right now!\"}\n"
+            + "{\"id\":3,\"message\":\"You cannot enter the same river twice.\"}";
     HttpEntity.Strict entity = HttpEntities.create(ContentTypes.APPLICATION_JSON, payload);
     HttpResponse response = HttpResponse.create().withEntity(entity);
 
@@ -188,6 +193,24 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
                 bs -> unmarshal.unmarshal(bs, system()));
 
     // #json-streaming-client-example-raw
+    return tweets;
+  }
+
+  @Test
+  public void clientStreamingJsonTest() throws Exception {
+    final List<String> tweets =
+        clientStreamingJsonExample()
+            .map(tweet -> tweet.getId() + " " + tweet.getMessage())
+            .runWith(Sink.seq(), system())
+            .toCompletableFuture()
+            .get(3, TimeUnit.SECONDS);
+
+    assertEquals(
+        List.of(
+            "1 #Pekko rocks!",
+            "2 Streaming is so hot right now!",
+            "3 You cannot enter the same river twice."),
+        tweets);
   }
 
   @Test
@@ -263,7 +286,8 @@ public class JsonStreamingExamplesTest extends JUnitJupiterRouteTest {
     private int id;
     private String message;
 
-    public JavaTweet(int id, String message) {
+    @JsonCreator
+    public JavaTweet(@JsonProperty("id") int id, @JsonProperty("message") String message) {
       this.id = id;
       this.message = message;
     }

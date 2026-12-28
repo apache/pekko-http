@@ -14,6 +14,7 @@
 package docs.http.javadsl.server;
 
 import static org.apache.pekko.http.javadsl.server.Directives.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -39,6 +40,7 @@ import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
+import org.junit.jupiter.api.Test;
 
 @SuppressWarnings("unused")
 public class HttpServerExampleDocTest {
@@ -252,15 +254,7 @@ public class HttpServerExampleDocTest {
 
   static class ConsumeEntityUsingEntityDirective {
     // #consume-entity-directive
-    class Bid {
-      final String userId;
-      final int bid;
-
-      Bid(String userId, int bid) {
-        this.userId = userId;
-        this.bid = bid;
-      }
-    }
+    record Bid(String userId, int bid) {}
 
     final ActorSystem system = ActorSystem.create();
 
@@ -278,6 +272,30 @@ public class HttpServerExampleDocTest {
                                 // incoming entity is fully consumed and converted into a Bid
                                 complete("The bid was: " + bid))));
     // #consume-entity-directive
+  }
+
+  @Test
+  void consumeEntityUsingEntityDirectiveTest() throws Exception {
+    final ConsumeEntityUsingEntityDirective example = new ConsumeEntityUsingEntityDirective();
+    try {
+      final HttpRequest request =
+          HttpRequest.PUT("/bid")
+              .withEntity(ContentTypes.APPLICATION_JSON, "{\"userId\":\"kim\",\"bid\":42}");
+      final HttpResponse response =
+          example
+              .s
+              .handler(example.system)
+              .apply(request)
+              .toCompletableFuture()
+              .get(3, TimeUnit.SECONDS);
+
+      assertEquals(StatusCodes.OK, response.status());
+      assertEquals(
+          "The bid was: Bid[userId=kim, bid=42]",
+          ((HttpEntity.Strict) response.entity()).getData().utf8String());
+    } finally {
+      example.system.terminate();
+    }
   }
 
   void consumeEntityUsingRawDataBytes() {
