@@ -1129,6 +1129,26 @@ class UriSpec extends AnyWordSpec with Matchers {
       Uri.parseHttp2AuthorityPseudoHeader("example.com:65535").port shouldEqual 65535
     }
 
+    "reject a port that is not between 0 and 65535 when it is set" in {
+      val uri = Uri("http://example.com/path")
+      val host = Uri.Host("example.com")
+      for (port <- Seq(-1, 65536, 99999, Int.MinValue, Int.MaxValue)) {
+        def rejected(create: => Any): Unit =
+          (the[IllegalUriException] thrownBy create).getMessage shouldEqual s"Invalid port $port"
+
+        rejected(uri.withPort(port))
+        rejected(uri.withAuthority(host, port))
+        rejected(uri.withAuthority("example.com", port))
+        rejected(Uri.Authority(host, port))
+        rejected(Uri.Authority(host).copy(port = port))
+        rejected(Uri.from(scheme = "http", host = "example.com", port = port))
+        rejected(pekko.http.javadsl.model.Uri.create("http://example.com/path").port(port))
+      }
+
+      uri.withPort(65535).toString shouldEqual "http://example.com:65535/path"
+      uri.withPort(0) shouldEqual uri
+    }
+
     "remove the default port of the scheme in parseAbsolute, parseAndResolve and resolvedAgainst as in Uri.apply" in {
       val base = Uri("http://base/a/b")
       for (uri <- Seq("http://example.com:80/x", "https://example.com:443/x", "ws://example.com:80/x",
