@@ -52,8 +52,22 @@ final class ServerSentEventSpec extends AnyWordSpec with Matchers with ScalaChec
 
   "Calling encode" should {
     "return a single data line" in {
-      val event = ServerSentEvent(" ")
-      event.encode shouldBe ByteString.fromString("data: \n\n")
+      val event = ServerSentEvent("data")
+      event.encode shouldBe ByteString.fromString("data:data\n\n")
+    }
+
+    "add a space before a value that starts with a space, because the receiver removes one" in {
+      ServerSentEvent(" ").encode shouldBe ByteString.fromString("data:  \n\n")
+      ServerSentEvent("  data ").encode shouldBe ByteString.fromString("data:   data \n\n")
+      ServerSentEvent(" data1\ndata2\r\n data3\r\r ").encode shouldBe ByteString.fromString(
+        "data:  data1\ndata:data2\ndata:  data3\ndata:\ndata:  \n\n")
+      ServerSentEvent("data", " type", " id").encode shouldBe ByteString.fromString(
+        "data:data\nevent:  type\nid:  id\n\n")
+    }
+
+    "not add a space before a value that starts with a tab" in {
+      ServerSentEvent("\tdata", "\ttype", "\tid").encode shouldBe ByteString.fromString(
+        "data:\tdata\nevent:\ttype\nid:\tid\n\n")
     }
 
     "return multiple data lines" in {

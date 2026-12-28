@@ -1233,6 +1233,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   weak one, instead of answering `412 Precondition Failed` ([PR2077](https://github.com/apache/pekko-http/pull/2077)).
 * Server-sent events: ignore one leading UTF-8 byte order mark when unmarshalling an event stream, so that
   the first event is not lost ([PR2082](https://github.com/apache/pekko-http/pull/2082)).
+* Keep a leading space in the data lines, the type and the id of a `ServerSentEvent` when the event is sent. The
+  receiver removes one space after the colon, so such a value lost its first space, and an event with a single space
+  as data was taken for a heartbeat ([#2600](https://github.com/apache/pekko-http/issues/2600),
+  [PR2606](https://github.com/apache/pekko-http/pull/2606)).
 * Java file listing directives: accept a `DirectoryRenderer` that is given as a lambda. The route failed
   unless the renderer also implemented the Scala interface ([PR2208](https://github.com/apache/pekko-http/pull/2208)).
 * Java DSL: `mapRouteResultPF` and `mapRouteResultWithPF` now pass a route result on unchanged when the partial function

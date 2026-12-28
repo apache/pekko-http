@@ -109,6 +109,14 @@ final case class ServerSentEvent(
         new StringBuilder(
           nextPowerOfTwoBiggerThan(
             8 + data.length + eventType.fold(0)(_.length + 7) + id.fold(0)(_.length + 4) + retry.fold(0)(_ => 17)))
+      // a receiver removes one space after the colon, so a value that starts with a space needs another one
+      def appendLeadingSpace(value: String, index: Int): Unit =
+        if (index < value.length && value.charAt(index) == ' ') builder.append(' ')
+      def appendField(name: String, value: String): Unit = {
+        builder.append(name).append(':')
+        appendLeadingSpace(value, 0)
+        builder.append(value).append('\n')
+      }
       @tailrec def appendData(s: String, index: Int = 0): Unit = {
         @tailrec def addLine(index: Int): Int =
           if (index >= s.length)
@@ -128,14 +136,15 @@ final case class ServerSentEvent(
             }
           }
         builder.append("data:")
+        appendLeadingSpace(s, index)
         addLine(index) match {
           case -1 => builder.append('\n')
           case i  => appendData(s, i)
         }
       }
       appendData(data)
-      if (eventType.isDefined && eventType.get.nonEmpty) builder.append("event:").append(eventType.get).append('\n')
-      if (id.isDefined) builder.append("id:").append(id.get).append('\n')
+      if (eventType.isDefined && eventType.get.nonEmpty) appendField("event", eventType.get)
+      if (id.isDefined) appendField("id", id.get)
       if (retry.isDefined) builder.append("retry:").append(retry.get).append('\n')
       builder.append('\n').toString
     }

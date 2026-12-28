@@ -64,5 +64,20 @@ final class EventStreamMarshallingSpec extends AnyWordSpec with Matchers with Ro
           ServerSentEvent("a\n\ndata:b"))
       }
     }
+
+    "keep leading spaces when read back" in {
+      import pekko.http.scaladsl.unmarshalling.sse.EventStreamUnmarshalling._
+
+      val events = List(
+        ServerSentEvent(" "),
+        ServerSentEvent(" a"),
+        ServerSentEvent("a\n  b\n\n \n c "),
+        ServerSentEvent("a", " type", " id"),
+        ServerSentEvent("a", " ", " "))
+      val route = complete(Source(events))
+      Get() ~> route ~> check {
+        Await.result(responseAs[Source[ServerSentEvent, NotUsed]].runWith(Sink.seq), 3.seconds) shouldBe events
+      }
+    }
   }
 }
