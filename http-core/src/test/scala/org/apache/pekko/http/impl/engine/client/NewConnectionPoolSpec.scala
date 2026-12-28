@@ -21,7 +21,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.event.Logging
-import pekko.http.impl.engine.client.PoolMasterActor.{ PoolInterfaceRunning, PoolInterfaceStatus, PoolStatus }
+import pekko.http.impl.engine.client.PoolMasterActor.{
+  PoolInterfaceRunning,
+  PoolInterfaceShuttingDown,
+  PoolInterfaceStatus,
+  PoolStatus
+}
 import pekko.http.impl.engine.server.ServerTerminator
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util._
@@ -496,6 +501,28 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
         // more than the 1 millisescond idle-timeout but it seemed to trigger the bug quite reliably
         Thread.sleep(2)
       }
+    }
+
+    "complete a request that waits for the shutdown of the pool if the shutdown fails" in new TestSetup {
+      val poolMaterializer = Materializer(system)
+      val poolId = Source.empty[(HttpRequest, Int)]
+        .viaMat(Http().newHostConnectionPool[Int](serverHostName, serverPort)(poolMaterializer))(Keep.right)
+        .to(Sink.ignore)
+        .run()
+        .poolId
+      def sendRequest(path: String) = Http().poolMaster.dispatchRequest(poolId, HttpRequest(uri = path))
+
+      // The server does not answer yet, so that the pool cannot complete its shutdown.
+      sendRequest("/a")
+      incomingConnectionsSub.request(1)
+      incomingConnections.expectNext()
+      Http().poolMaster.shutdown(poolId)
+      val waiting = sendRequest("/b")
+      Await.result(poolId.poolStatus(), 3.seconds.dilated).get shouldBe a[PoolInterfaceShuttingDown]
+
+      poolMaterializer.shutdown()
+      acceptIncomingConnection()
+      requestUri(Await.result(waiting, 3.seconds.dilated)) should endWith("/b")
     }
 
     "never close hot connections when minConnections key is given and >0 (minConnections = 1)" in new TestSetup() {
