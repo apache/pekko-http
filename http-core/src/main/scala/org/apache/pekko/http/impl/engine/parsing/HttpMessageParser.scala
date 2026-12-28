@@ -339,7 +339,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
         emit(EntityPart(input.slice(bodyStart, offset).compact))
         emit(MessageEnd)
         setCompletionHandling(CompletionOk)
-        if (isLastMessage) terminate()
+        if (isLastMessage) endOfLastMessage()
         else startNextMessage(input, offset)
       }
     } else continue(input, bodyStart)(parseFixedLengthBody(remainingBodyBytes, isLastMessage))
@@ -381,7 +381,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
           emit(EntityChunk(lastChunk))
           emit(MessageEnd)
           setCompletionHandling(CompletionOk)
-          if (isLastMessage) terminate()
+          if (isLastMessage) endOfLastMessage()
           else startNextMessage(input, lineEnd)
         case header if headerCount < settings.maxHeaderCount =>
           parseTrailer(input, lineEnd, extension, header :: headers, headerCount + 1)
@@ -600,6 +600,13 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     terminated = true
     done()
   }
+
+  /**
+   * Invoked when the streamed entity of the last message on the connection has been read completely. A parser that
+   * terminates here completes its output as soon as it is asked for more, even when the peer has not closed the
+   * connection.
+   */
+  protected def endOfLastMessage(): StateResult = terminate()
 
   /** Reads on until the end of the input, but drops everything that comes. */
   protected final def ignoreRemainingInput(): StateResult = {

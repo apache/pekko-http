@@ -174,6 +174,56 @@ class HttpServerSpec extends PekkoSpec(
       }
     }
 
+    // The client is still connected, and reads the response, when the server has read the last request
+    "not complete the requests while it sends the response to a request that closes the connection" should {
+      def test(requestHead: String, requestBody: String, chunkedResponse: Boolean) =
+        assertAllStagesStopped(new TestSetup {
+          requests.request(2)
+          send(requestHead)
+          send(requestBody)
+
+          val request = requests.expectNext()
+          val body = request.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated)
+          body.utf8String shouldEqual "abc"
+
+          val data = TestPublisher.probe[ByteString]()
+          responses.sendNext(HttpResponse(entity =
+            HttpEntity.Chunked.fromData(ContentTypes.`text/plain(UTF-8)`, Source.fromPublisher(data))))
+          expectResponseWithWipedDate(
+            s"""HTTP/1.1 200 OK
+               |Server: pekko-http/test
+               |Date: XXXX
+               |Connection: close
+               |${if (chunkedResponse) "Transfer-Encoding: chunked\n" else ""}Content-Type: text/plain; charset=UTF-8
+               |
+               |""")
+          data.sendNext(ByteString("one"))
+          netOut.expectUtf8EncodedString(if (chunkedResponse) "3\r\none\r\n" else "one")
+
+          // the server is asked for the next request as soon as the response is started
+          requests.expectNoMessage(100.millis.dilated)
+
+          data.sendNext(ByteString("two"))
+          netOut.expectUtf8EncodedString(if (chunkedResponse) "3\r\ntwo\r\n" else "two")
+          data.sendComplete()
+          if (chunkedResponse) netOut.expectUtf8EncodedString("0\r\n\r\n")
+          netOut.expectComplete()
+          requests.expectError()
+          netIn.sendComplete()
+        })
+
+      "with a fixed-length entity that comes after the header" in
+      test("POST /first HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nContent-Length: 3\r\n\r\n", "abc",
+        chunkedResponse = true)
+
+      "with a chunked entity" in
+      test("POST /first HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "3\r\nabc\r\n0\r\n\r\n", chunkedResponse = true)
+
+      "with the fixed-length entity of an HTTP/1.0 request that comes after the header" in
+      test("POST /first HTTP/1.0\r\nHost: example.com\r\nContent-Length: 3\r\n\r\n", "abc", chunkedResponse = false)
+    }
+
     "deliver one pending request per response when the HTTP/1 pipelining limit is reached" in
     assertAllStagesStopped(new TestSetup {
       override def settings = super.settings.withPipeliningLimit(2)

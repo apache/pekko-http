@@ -1088,6 +1088,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   was pipelined after one without an entity or with a strict entity was still passed to the application, although its
   response could not be sent
   ([PR2592](https://github.com/apache/pekko-http/pull/2592)).
+* Server: keep reading from the client while the response to a request with `Connection: close` is sent, when the
+  entity of that request was streamed, that is when it came after the request header or was chunked. Before, the
+  requests of the connection completed as soon as the response was started, and the connection was closed after the
+  `linger-timeout`, which cut off a streamed response that took longer. The same applies to an HTTP/1.0 request without
+  `Connection: keep-alive`
+  ([PR2619](https://github.com/apache/pekko-http/pull/2619)).
 * Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
   that are in progress or wait for a retry now fail. Before, they were never completed
   ([PR2577](https://github.com/apache/pekko-http/pull/2577)).
