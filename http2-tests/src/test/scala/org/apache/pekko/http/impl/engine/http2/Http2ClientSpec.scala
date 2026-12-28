@@ -820,6 +820,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
           requestOut.sendComplete()
           responseIn.expectComplete()
+          // The accepted peer only stops once its output ends too: if it has seen the FIN of the client before
+          // the cancellation below, cancelling its completed input does nothing.
+          network.fromNet.sendComplete()
         } finally {
           try responseIn.cancel()
           finally {
@@ -2035,6 +2038,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           after.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe finalBody
           requests.sendComplete()
           responses.expectComplete()
+          // The accepted peer only stops once its output ends too: if it has seen the FIN of the client before
+          // the cancellation below, cancelling its completed input does nothing.
+          peer.fromNet.sendComplete()
         } finally {
           try responses.cancel()
           finally {
@@ -2939,6 +2945,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           chunks.expectComplete()
           requestOut.sendComplete()
           responseIn.expectComplete()
+          // The accepted peer only stops once its output ends too: if it has seen the FIN of the client before
+          // the cancellation below, cancelling its completed input does nothing.
+          network.fromNet.sendComplete()
         } finally {
           try responseIn.cancel()
           finally {
@@ -3028,6 +3037,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           secondBytes.futureValue shouldBe body
           requestOut.sendComplete()
           responseIn.expectComplete()
+          // The accepted peer only stops once its output ends too: if it has seen the FIN of the client before
+          // the cancellation below, cancelling its completed input does nothing.
+          network.fromNet.sendComplete()
         } finally {
           try responseIn.cancel()
           finally {
