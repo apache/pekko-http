@@ -506,6 +506,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `400 Bad Request`. A reverse proxy has to forward WebSocket handshakes with HTTP/1.1; for nginx before 1.29.7 this
   needs `proxy_http_version 1.1` ([PR2540](https://github.com/apache/pekko-http/pull/2540)).
 
+* The server no longer offers a WebSocket upgrade for a request whose `Connection` header fields list the `close`
+  connection option. Such an upgrade never worked: the server answered with `101 Switching Protocols` and
+  `Connection: close` and then closed the connection. Now it is an ordinary request, which `handleWebSocketMessages`
+  rejects with `400 Bad Request`. A proxy must not add `close` to a WebSocket handshake that it forwards
+  ([PR2625](https://github.com/apache/pekko-http/pull/2625)).
+
 * Periodic WebSocket keep-alive data (`WebSocketSettings.withPeriodicKeepAliveData`) of more than 125 bytes, the
   payload limit of control frames in RFC 6455 section 5.5, now fails the WebSocket stream with an
   `IllegalArgumentException` when the keep-alive frame is due. Before, the over-long Ping or Pong frame was sent

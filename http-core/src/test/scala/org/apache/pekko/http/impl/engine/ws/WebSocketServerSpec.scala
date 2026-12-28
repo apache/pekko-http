@@ -443,6 +443,34 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
           pekko.event.NoLogging).isDefined shouldBe false
       }
     }
+    // The server closes the connection after the response to a request with the close option.
+    "not offer a WebSocket upgrade for a request that asks to close the connection" should {
+      for ((name, connection, extraHeader) <- Seq(
+          ("in the same Connection header", "close, Upgrade", ""),
+          ("in another Connection header", "Upgrade", "Connection: Close\r\n"))) name in Utils.assertAllStagesStopped {
+        new TestSetup {
+          sendWebSocketRequest(extraHeader, connection)
+
+          val request = expectRequest()
+          request.attribute(webSocketUpgrade) shouldBe None
+          request.headers.exists(_.isInstanceOf[WebSocketUpgrade]) shouldBe false
+          responses.sendNext(HttpResponse(entity = "no upgrade"))
+
+          expectResponseWithWipedDate(
+            """HTTP/1.1 200 OK
+              |Server: pekko-http/test
+              |Date: XXXX
+              |Connection: close
+              |Content-Type: text/plain; charset=UTF-8
+              |Content-Length: 10
+              |
+              |no upgrade""")
+          responses.sendComplete()
+          expectNetworkClose()
+          closeNetworkInput()
+        }
+      }
+    }
     "collect application subprotocol offers" should {
       for {
         useJavaApi <- Seq(false, true)

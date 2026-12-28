@@ -289,8 +289,10 @@ private[http] final class HttpRequestParser(
             val requestStart =
               if (method == HttpMethods.GET) {
                 // RFC 6455 section 4.2.1: the opening handshake is "an HTTP/1.1 or higher GET request".
+                // The connection is closed after the response to a request with the close option, so it would not go on
+                // as a WebSocket. RFC 9110 section 7.8 allows a server to ignore the Upgrade header field.
                 val websocketUpgrade: OptionVal[UpgradeToWebSocketLowLevel] =
-                  if (protocol == HttpProtocols.`HTTP/1.1`)
+                  if (protocol == HttpProtocols.`HTTP/1.1` && !closeAfterResponseCompletion)
                     Handshake.Server.websocketUpgrade(headers, hostHeaderPresent, websocketSettings, headerParser.log)
                   else OptionVal.None
                 websocketUpgrade match {
