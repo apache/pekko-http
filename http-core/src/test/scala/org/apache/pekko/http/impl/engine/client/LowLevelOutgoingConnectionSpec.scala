@@ -37,6 +37,7 @@ import pekko.http.scaladsl.model.headers._
 import pekko.http.impl.engine.rendering.{
   DateHeaderRendering,
   HttpResponseRendererFactory,
+  RenderSupport,
   ResponseRenderingContext,
   ResponseRenderingOutput
 }
@@ -733,6 +734,36 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
         netInSub.sendComplete()
         responses.expectComplete()
       }
+    }
+
+    "reuse a connection when the consumer of a chunked response entity stops at the last chunk" in new TestSetup {
+      sendStandardRequest()
+      sendWireData(
+        """HTTP/1.1 200 OK
+          |Transfer-Encoding: chunked
+          |
+          |6
+          |report
+          |0
+          |
+          |""")
+
+      // the rendering of a relayed entity stops at the last chunk, without waiting for the end of the stream
+      inside(expectResponse().entity) {
+        case Chunked(_, chunks) =>
+          chunks.via(RenderSupport.ChunkTransformer.flow).runWith(Sink.fold(ByteString.empty)(_ ++ _))
+            .awaitResult(3.seconds.dilated) shouldEqual ByteString("6\r\nreport\r\n0\r\n\r\n")
+      }
+
+      sendStandardRequest()
+      sendWireData("HTTP/1.1 200 OK\nContent-Length: 4\n\nnext")
+      expectResponse() shouldEqual HttpResponse(entity = HttpEntity.Strict(ContentTypes.`application/octet-stream`,
+        ByteString("next")))
+
+      requestsSub.sendComplete()
+      netOut.expectComplete()
+      closeNetworkInput()
+      responses.expectComplete()
     }
 
     "reuse a connection after a chunked response with a declared trailer" in new TestSetup {

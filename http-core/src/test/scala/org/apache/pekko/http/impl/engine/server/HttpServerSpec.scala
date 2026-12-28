@@ -19,6 +19,7 @@ import pekko.actor.ActorSystem
 import pekko.event.LoggingAdapter
 import pekko.http.{ IllegalRequestContext, ParsingErrorHandler }
 import pekko.http.impl.engine.parsing.ParserOutput
+import pekko.http.impl.engine.rendering.RenderSupport
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http.ServerLayer
@@ -40,6 +41,7 @@ import org.scalatest.Inside
 
 import java.net.{ InetAddress, InetSocketAddress }
 import scala.annotation.tailrec
+import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
 import scala.util.Random
@@ -574,6 +576,42 @@ class HttpServerSpec extends PekkoSpec(
           send("3\r\nghi\r\n")
           dataProbe.expectNext(Chunk(ByteString("ghi")))
           dataProbe.expectNoMessage(50.millis)
+      }
+      shutdownBlueprint()
+    })
+
+    // The rendering of a relayed entity stops at the last chunk, without waiting for the end of the stream.
+    "keep the connection open when the consumer of a chunked request entity stops at the last chunk" in
+    assertAllStagesStopped(new TestSetup {
+      for (i <- 1 to 2) {
+        send("""POST / HTTP/1.1
+               |Host: example.com
+               |Transfer-Encoding: chunked
+               |
+               |6
+               |abcdef
+               |0
+               |
+               |""")
+
+        inside(expectRequest()) {
+          case HttpRequest(POST, _, _, HttpEntity.Chunked(_, data), _) =>
+            Await.result(
+              data.via(RenderSupport.ChunkTransformer.flow).runWith(Sink.fold(ByteString.empty)(_ ++ _)),
+              3.seconds.dilated) shouldEqual ByteString("6\r\nabcdef\r\n0\r\n\r\n")
+        }
+
+        // the application answers later, e.g. when it has the response of the server that it relayed the request to
+        netOut.expectNoBytes(50.millis)
+        responses.sendNext(HttpResponse(entity = s"response $i"))
+        expectResponseWithWipedDate(
+          s"""HTTP/1.1 200 OK
+             |Server: pekko-http/test
+             |Date: XXXX
+             |Content-Type: text/plain; charset=UTF-8
+             |Content-Length: 10
+             |
+             |response $i""")
       }
       shutdownBlueprint()
     })

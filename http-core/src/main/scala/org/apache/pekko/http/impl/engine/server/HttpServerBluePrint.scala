@@ -226,9 +226,18 @@ private[http] object HttpServerBluePrint {
             def onPush(): Unit = {
               grab(in) match {
                 case MessageEnd =>
-                  entitySource.complete()
+                  // already completed after a last chunk, see below
+                  if (!entitySource.isClosed) entitySource.complete()
                   entitySource = null
                   setIdleHandlers()
+
+                case x: EntityChunk if x.chunk.isLastChunk =>
+                  // A consumer can stop at the last chunk, as the rendering of a relayed entity does. Complete the
+                  // entity together with that chunk, so that this does not count as a request entity that was not
+                  // read to its end. The parser always sends the `MessageEnd` right after the last chunk.
+                  entitySource.push(x)
+                  entitySource.complete()
+                  pull(in)
 
                 case x => entitySource.push(x)
               }
