@@ -1197,6 +1197,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Release every inflater when a deflate or gzip decoding stream stops ([PR1915](https://github.com/apache/pekko-http/pull/1915)).
 * Java server builder: a route bound with a custom materializer now runs with that materializer rather than
   the system materializer ([PR1940](https://github.com/apache/pekko-http/pull/1940)).
+* Java DSL: the `cache` and `alwaysCache` directives now bypass the cache for a request that the keyer is not defined
+  for, as documented and as in the Scala DSL. Such a request was answered with `500 Internal Server Error`
+  ([PR2593](https://github.com/apache/pekko-http/pull/2593)).
 * `conditional`: evaluate `If-Match` and `If-None-Match` entity tags that are spread over several header
   lines, not only those on the first line ([PR1974](https://github.com/apache/pekko-http/pull/1974)).
 * Range requests: resolve the end of a byte range against the entity length before converting it to an

@@ -55,12 +55,11 @@ object CachingDirectives {
     }
 
   private def toScalaKeyer[K](
-      keyer: PartialFunction[RequestContext, K]): PartialFunction[pekko.http.scaladsl.server.RequestContext, K] = {
-    case scalaRequestContext: pekko.http.scaladsl.server.RequestContext => {
-      val javaRequestContext = pekko.http.javadsl.server.RoutingJavaMapping.RequestContext.toJava(scalaRequestContext)
-      keyer(javaRequestContext)
+      keyer: PartialFunction[RequestContext, K]): PartialFunction[pekko.http.scaladsl.server.RequestContext, K] =
+    Function.unlift { (scalaRequestContext: pekko.http.scaladsl.server.RequestContext) =>
+      // a request that the keyer is not defined for bypasses the cache
+      keyer.lift(pekko.http.javadsl.server.RoutingJavaMapping.RequestContext.toJava(scalaRequestContext))
     }
-  }
 
   /**
    * Passes only requests to the inner route that explicitly forbid caching with a `Cache-Control` header with either
