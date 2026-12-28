@@ -1119,6 +1119,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: a request that reaches a connection pool just after the materializer of the pool was stopped is sent to a new
   pool, which uses the materializer of the request. Before, the request was never completed
   ([PR2590](https://github.com/apache/pekko-http/pull/2590)).
+* Client: do not send the next request on a pooled connection that closes because the application cancelled the entity
+  of the previous response. The request failed with `SubscriptionWithCancelException$NoMoreElementsNeeded` or with the
+  exception that the application had thrown while it was reading that entity
+  ([PR2588](https://github.com/apache/pekko-http/pull/2588)).
 
 #### HTTP/2
 

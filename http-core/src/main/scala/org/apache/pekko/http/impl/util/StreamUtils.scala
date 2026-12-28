@@ -75,8 +75,14 @@ private[http] object StreamUtils {
     val (newSource, termination, _, _) = captureMaterializationTerminationAndKillSwitch(source)
     (newSource, termination)
   }
+
+  /**
+   * @param failTerminationOnCancel whether the termination future is failed with the cancellation cause, instead of being
+   *                                completed, when the source is cancelled before it has completed
+   */
   def captureMaterializationTerminationAndKillSwitch[T, Mat](
-      source: Source[T, Mat]): (Source[T, Mat], Future[Unit], Future[Unit], KillSwitch) = {
+      source: Source[T, Mat],
+      failTerminationOnCancel: Boolean = false): (Source[T, Mat], Future[Unit], Future[Unit], KillSwitch) = {
     val terminationPromise = Promise[Unit]()
     val materializationPromise = Promise[Unit]()
     val killResult = Promise[Unit]()
@@ -107,6 +113,11 @@ private[http] object StreamUtils {
           override def onUpstreamFailure(ex: Throwable): Unit = {
             terminationPromise.tryFailure(ex)
             failStage(ex)
+          }
+
+          override def onDownstreamFinish(cause: Throwable): Unit = {
+            if (failTerminationOnCancel) terminationPromise.tryFailure(cause)
+            cancelStage(cause)
           }
 
           override def postStop(): Unit = terminationPromise.trySuccess(())
@@ -313,15 +324,22 @@ private[http] object StreamUtils {
       whenTerminated: Future[Unit],
       killSwitch: Option[KillSwitch])
   private val successfulDone = Future.successful(())
-  object CaptureMaterializationAndTerminationOp extends EntityStreamOp[StreamControl] {
+  sealed class CaptureMaterializationAndTerminationOp(failTerminationOnCancel: Boolean)
+      extends EntityStreamOp[StreamControl] {
     val strictM: StreamControl = StreamControl(successfulDone, successfulDone, None)
     def apply[T, Mat](source: Source[T, Mat]): (Source[T, Mat], StreamControl) = {
       val (newSource, completion, materialization, killSwitch) =
-        StreamUtils.captureMaterializationTerminationAndKillSwitch(source)
+        StreamUtils.captureMaterializationTerminationAndKillSwitch(source, failTerminationOnCancel)
 
       (newSource, StreamControl(materialization, completion, Some(killSwitch)))
     }
   }
+  object CaptureMaterializationAndTerminationOp
+      extends CaptureMaterializationAndTerminationOp(failTerminationOnCancel = false)
+
+  /** Like [[CaptureMaterializationAndTerminationOp]], but `whenTerminated` fails if the entity stream is cancelled. */
+  object CaptureMaterializationAndCompletionOp
+      extends CaptureMaterializationAndTerminationOp(failTerminationOnCancel = true)
   object CaptureTerminationOp extends EntityStreamOp[Future[Unit]] {
     val strictM: Future[Unit] = successfulDone
     def apply[T, Mat](source: Source[T, Mat]): (Source[T, Mat], Future[Unit]) = StreamUtils.captureTermination(source)
