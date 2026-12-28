@@ -16,7 +16,7 @@ package org.apache.pekko.http.impl.engine.http2
 import javax.net.ssl.SSLEngine
 
 import scala.concurrent.duration.Duration
-import scala.concurrent.{ ExecutionContext, Future }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
 import scala.util.control.NonFatal
 import scala.util.{ Failure, Success }
 
@@ -36,9 +36,9 @@ import pekko.http.impl.engine.HttpConnectionIdleTimeoutBidi
 import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.impl.engine.server.{
   GracefulTerminatorStage,
+  Http2UpgradeResponseHeader,
   MasterServerTerminator,
-  ServerTerminator,
-  UpgradeToOtherProtocolResponseHeader
+  ServerTerminator
 }
 import pekko.http.impl.util.LogByteStringTools
 import pekko.http.scaladsl.Http.OutgoingConnection
@@ -190,6 +190,12 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       settings: ServerSettings,
       log: LoggingAdapter): HttpRequest => Future[HttpResponse] = { req =>
     req.header[Upgrade] match {
+      // RFC 9110, section 7.8: a server has to ignore `Upgrade` in an HTTP/1.0 request.
+      case Some(upgrade)
+          if upgrade.protocols.exists(_.name.equalsIgnoreCase("h2c")) && req.protocol == HttpProtocols.`HTTP/1.0` =>
+        log.debug("Ignoring h2c upgrade of an HTTP/1.0 request")
+        handler(req)
+
       // The upgrade request becomes stream 1, and HTTP/2 takes over the connection right after the 101 response. The
       // content of a request with a body is still arriving as HTTP/1.1 at that point: it would not reach the handler
       // of stream 1, and the HTTP/2 layer would read it as the connection preface and frames - content that an
@@ -241,14 +247,17 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
             val isHeadRequest =
               req.method == HttpMethods.HEAD || req.attribute(ParserOutput.TranslatedHeadRequest).isDefined
 
-            val serverLayer: Flow[ByteString, ByteString, Future[Done]] = Flow.fromGraph(
+            // The terminator of the HTTP/1.1 stages passes a termination of the binding on to the HTTP/2 stages.
+            val terminator = Promise[ServerTerminator]()
+
+            val serverLayer: Flow[ByteString, ByteString, Any] = Flow.fromGraph(
               Flow[HttpRequest]
-                .watchTermination(Keep.right)
                 .prepend(injectedRequest)
                 .via(http2Handler)
                 // the settings from the header are injected into the blueprint as initial demuxer settings
                 .joinMat(Http2Blueprint.serverStack(settings, log, settingsFromHeader, true, telemetry,
-                  Http().dateHeaderRendering, isHeadRequest))(Keep.left))
+                  Http().dateHeaderRendering, isHeadRequest))(Keep.right)
+                .mapMaterializedValue(terminator.success))
 
             Future.successful(
               HttpResponse(
@@ -256,7 +265,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
                 Seq[HttpHeader](
                   ConnectionUpgradeHeader,
                   UpgradeHeader,
-                  UpgradeToOtherProtocolResponseHeader(serverLayer))))
+                  new Http2UpgradeResponseHeader(serverLayer, terminator.future))))
           case Seq(Failure(e)) =>
             log.warning("Invalid http2-settings header in upgrade [{}], continuing with HTTP/1.1", e.getMessage)
             handler(req)
