@@ -25,7 +25,8 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.util._
 import pekko.http.scaladsl.common._
-import pekko.http.scaladsl.model.{ HttpEntity, RequestEntity }
+import pekko.http.scaladsl.model.{ ContentType, ContentTypes, HttpEntity, MediaRange, RequestEntity }
+import pekko.http.scaladsl.model.MediaTypes.{ `application/x-www-form-urlencoded`, `multipart/form-data` }
 import pekko.http.scaladsl.server.directives.RouteDirectives._
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.UnsupportedContentTypeException
 import pekko.http.scaladsl.util.FastFuture._
@@ -133,6 +134,23 @@ object FormFieldDirectives extends FormFieldDirectives {
       def get: Directive1[T] = toStrictEntity(StrictForm.toStrictTimeout).wrap { directive }
     }
 
+    /**
+     * For a directive that reads a field of a form. An entity that is not a form is rejected because of its content type,
+     * so it is left unread for a route alternative that can handle it: a streamed entity can only be read once.
+     */
+    private def forForm[T](directive: Directive1[T]): FieldSpec.Aux[T] = new FieldSpec {
+      type Out = T
+      private val strictForm = FieldSpec(directive).get
+      def get: Directive1[T] =
+        extractRequestEntity.flatMap(entity => if (mayBeForm(entity.contentType)) strictForm else directive)
+    }
+
+    private val formMediaRanges = List(`application/x-www-form-urlencoded`, `multipart/form-data`).map(MediaRange(_))
+
+    // an entity without a content type is read as a form, see `Unmarshaller.forContentTypes`
+    private def mayBeForm(contentType: ContentType): Boolean =
+      contentType == ContentTypes.NoContentType || formMediaRanges.exists(_.matches(contentType.mediaType))
+
     import Impl._
 
     import pekko.http.scaladsl.unmarshalling.{ FromStrictFormFieldUnmarshaller => FSFFU, _ }
@@ -166,11 +184,11 @@ object FormFieldDirectives extends FormFieldDirectives {
     implicit def forRepVDR[T](r: RepeatedValueUnmarshallerReceptacle[T]): FieldSpec.Aux[Iterable[T]] =
       forNameRepeated(r.name, StrictForm.Field.unmarshallerFromFSU(r.um))
 
-    private def forName[T](name: String, fu: FSFFOU[T]): FieldSpec.Aux[T] = FieldSpec(filter(name, fu))
+    private def forName[T](name: String, fu: FSFFOU[T]): FieldSpec.Aux[T] = forForm(filter(name, fu))
     private def forNameRequired[T](name: String, fsu: FSFFOU[T], requiredValue: T): FieldSpec.Aux[Unit] =
-      FieldSpec(requiredFilter(name, fsu, requiredValue).tmap(_ => Tuple1(())))
+      forForm(requiredFilter(name, fsu, requiredValue).tmap(_ => Tuple1(())))
     private def forNameRepeated[T](name: String, fsu: FSFFU[T]): FieldSpec.Aux[Iterable[T]] =
-      FieldSpec(repeatedFilter(name, fsu))
+      forForm(repeatedFilter(name, fsu))
   }
 
   @InternalApi

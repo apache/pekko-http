@@ -1378,6 +1378,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   strict entity, so that it can read the form again, for instance with `formField`. If the request entity was streamed,
   such a request was answered with `400 Bad Request` or `500 Internal Server Error`
   ([PR2611](https://github.com/apache/pekko-http/pull/2611)).
+* `formField` and `formFields`: do not read the entity of a request that is not a form. Such a request is rejected because
+  of its content type, but if its entity was streamed, a route alternative that can handle it, for instance with
+  `entity(as[String])`, could not read the entity any more, and the request was answered with `400 Bad Request` or
+  `500 Internal Server Error`. If nothing reads the entity, the server now sends the response, for instance
+  `415 Unsupported Media Type`, before the entity has arrived, and may close the connection after it
+  ([PR2622](https://github.com/apache/pekko-http/pull/2622)).
 
 #### Build
 

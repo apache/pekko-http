@@ -25,6 +25,7 @@ import pekko.http.scaladsl.common.StrictForm
 import pekko.http.scaladsl.marshallers.xml.ScalaXmlSupport
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.MediaTypes._
+import pekko.http.scaladsl.server.directives.FormFieldDirectives.FieldSpec
 import pekko.http.scaladsl.unmarshalling.{ FromEntityUnmarshaller, Unmarshaller }
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.HexInt
 import pekko.stream.scaladsl.Source
@@ -398,11 +399,18 @@ class FormFieldDirectivesSpec extends RoutingSpec {
     }
   }
 
-  "The directives that extract all form fields" should {
+  "The directives that extract form fields" should {
     val directives = Seq[(String, Directive1[String])](
       "formFieldMap" -> formFieldMap.map(_("firstName")),
       "formFieldMultiMap" -> formFieldMultiMap.map(_("firstName").mkString),
       "formFieldSeq" -> formFieldSeq.map(_.collect { case ("firstName", value) => value }.mkString))
+
+    val fieldDirectives = Seq[(String, Directive1[String])](
+      "formField" -> formField("firstName"),
+      "formField with an optional field" -> formField("firstName".optional).map(_.toString),
+      "formField with a repeated field" -> formField("firstName".repeated).map(_.toString),
+      "formField with a required value" -> formField("firstName".requiredValue("Mike")).tmap(_ => Tuple1("Mike")),
+      "formFields" -> formFields("firstName", "sex").tmap { case (firstName, sex) => Tuple1(firstName + sex) })
 
     def streamed(request: HttpRequest): HttpRequest = {
       val result = request.transformEntityDataBytes(AllowMaterializationOnlyOnce())
@@ -429,12 +437,21 @@ class FormFieldDirectivesSpec extends RoutingSpec {
       }
     }
 
-    for ((name, directive) <- directives) {
+    for ((name, directive) <- directives ++ fieldDirectives) {
       s"not read a streamed entity of an unsupported type when $name rejects it" in {
         streamed(Post("/", "no form")) ~> {
           concat(directive(complete(_)), entity(as[String])(complete(_)))
         } ~> check { responseAs[String] shouldEqual "no form" }
       }
+    }
+
+    "make a streamed entity of any type strict for a custom FieldSpec" in {
+      val fields = formFields(
+        FieldSpec(entity(as[String]).map(_.take(1))),
+        FieldSpec(entity(as[String]).map(_.drop(1))))
+      streamed(Post("/", "abc")) ~> {
+        fields((first, second) => complete(s"$first-$second"))
+      } ~> check { responseAs[String] shouldEqual "a-bc" }
     }
   }
 }
