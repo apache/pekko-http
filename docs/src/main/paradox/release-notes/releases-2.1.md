@@ -406,6 +406,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   request. Before, it was answered with `101 Switching Protocols`
   ([#2284](https://github.com/apache/pekko-http/issues/2284), [PR2496](https://github.com/apache/pekko-http/pull/2496)).
 
+* The server no longer performs the legacy `h2c` Upgrade for a request whose `Connection` header fields list the
+  `close` connection option, since the connection has to be closed after the response to such a request. The request is
+  handled as a regular HTTP/1.1 request. Before, the server sent `101 Switching Protocols` and closed the connection
+  without a response to the request
+  ([PR2609](https://github.com/apache/pekko-http/pull/2609)).
+
 * An HTTP/2 frame of an unknown type that arrives between the frames of a field block (after a `HEADERS`,
   `PUSH_PROMISE` or `CONTINUATION` frame without `END_HEADERS`) now fails the connection with a `GOAWAY` frame of type
   `PROTOCOL_ERROR`, as [RFC 9113 §5.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-5.5) requires. Before, the
