@@ -38,7 +38,7 @@ import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ConnectionPoolSettings, ServerSettings }
 import pekko.http.scaladsl.{ ClientTransport, ConnectionContext, Http }
 import pekko.stream.Attributes
-import pekko.stream.{ OverflowStrategy, QueueOfferResult }
+import pekko.stream.{ Materializer, OverflowStrategy, QueueOfferResult }
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl._
 import pekko.stream.testkit.Utils.TE
@@ -299,6 +299,22 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       handlerSetter(req => Future.successful(HttpResponse()))
 
       { val (Success(_), _) = responseOut.expectNext() } // extra braces to avoid warning that TestSetup grows fields
+    }
+
+    "fail a request that is in progress when the materializer of the pool is stopped" in new TestSetup {
+      val poolMaterializer = Materializer(system)
+      val pool = Source.empty[(HttpRequest, Int)]
+        .viaMat(Http().newHostConnectionPool[Int](serverHostName, serverPort)(poolMaterializer))(Keep.right)
+        .to(Sink.ignore)
+        .run()
+
+      // the server accepts the connection but never answers
+      val response = Http().poolMaster.dispatchRequest(pool.poolId, HttpRequest(uri = "/"))
+      incomingConnectionsSub.request(1)
+      incomingConnections.expectNext()
+
+      poolMaterializer.shutdown()
+      Await.result(response.failed, 3.seconds.dilated) shouldBe an[IllegalStateException]
     }
 
     "retry failed requests" in new TestSetup(autoAccept = true) {

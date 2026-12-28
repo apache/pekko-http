@@ -502,7 +502,12 @@ private[client] object NewHostConnectionPool {
 
             val exception =
               failure.getOrElse(new IllegalStateException("Connection was closed while response was still in-flight"))
-            ongoingResponseEntity.foreach(_.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer))
+            try ongoingResponseEntity.foreach(_.dataBytes.runWith(Sink.cancelled)(subFusingMaterializer))
+            catch {
+              // Usually because the materializer is already stopped, which stops the entity stream as well. This must not
+              // prevent the rest of the cleanup, here and in the other slots.
+              case NonFatal(ex) => log.debug("Could not cancel the response entity of a closed connection: {}", ex)
+            }
             ongoingResponseEntityKillSwitch.foreach(_.abort(exception))
             // Abort rather than complete a request entity that is still being sent, so that the remaining data is
             // never sent and the request is not framed as complete.
@@ -602,10 +607,16 @@ private[client] object NewHostConnectionPool {
 
           slot.debug("Establishing connection")
           val connection =
-            Source.fromGraph(requestOut.source)
-              .viaMat(connectionFlow)(Keep.right)
-              .to(responseIn.sink)
-              .run()(subFusingMaterializer)
+            try
+              Source.fromGraph(requestOut.source)
+                .viaMat(connectionFlow)(Keep.right)
+                .to(responseIn.sink)
+                .run()(subFusingMaterializer)
+            catch {
+              // The connection flow contains the `ClientTransport`, which can be custom code. Handle an exception like any
+              // other failed connection attempt, so that the request is retried or failed and further attempts back off.
+              case NonFatal(ex) => Future.failed(ex)
+            }
 
           val slotCon = new SlotConnection(slot, requestOut, responseIn)
           requestOut.setHandler(slotCon)
@@ -644,6 +655,10 @@ private[client] object NewHostConnectionPool {
         }
         override def postStop(): Unit = {
           slots.foreach(_.shutdown())
+          // these requests are not assigned to a slot, so nothing else is going to complete their promises
+          while (!retryBuffer.isEmpty)
+            retryBuffer.pollFirst().responsePromise.tryFailure(
+              new IllegalStateException("Pool was shut down before the request was completed") with NoStackTrace)
           log.debug("Pool stopped")
         }
 
