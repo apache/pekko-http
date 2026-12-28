@@ -96,8 +96,9 @@ abstract class HeaderDirectives extends FutureDirectives {
           new HeaderMagnet[T] {
             override def classTag = ClassTag(t)
             override def runtimeClass = t
+            override def headerName = companion.name
             override def extractPF = {
-              case h if h.is(companion.lowercaseName) => companion.apply(h.toString).asInstanceOf[T]
+              case h if h.is(companion.lowercaseName) => companion.apply(h.value).asInstanceOf[T]
             }
           }
         case Failure(ex) => throw new RuntimeException(
