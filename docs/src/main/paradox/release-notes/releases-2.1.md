@@ -1239,6 +1239,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * XML unmarshalling: detect the encoding from the byte order mark or the XML declaration when the `Content-Type`
   has no charset. Such an entity was always decoded as UTF-8. Bytes that are invalid in the detected encoding now
   fail the unmarshalling instead of being replaced ([PR2452](https://github.com/apache/pekko-http/pull/2452)).
+* Java DSL: failures of a `CompletionStage` no longer reach routes as a `CompletionException` when it is returned from
+  `handle`, `completeOrRecoverWith`, an asynchronous authenticator, `Unmarshaller.async`, `Unmarshaller.flatMap`,
+  `mapRouteResultFuture`, `mapRouteResultWith` or `recoverRejectionsWith`. An `ExceptionHandler` now sees the original
+  exception, and a path segment or an entity that an asynchronous unmarshaller refuses with an
+  `IllegalArgumentException` is rejected as it is by a synchronous one. A request is now also answered when
+  a stage passed to `onSuccess`, `onComplete` or `complete` fails with a fatal error such as a `NoClassDefFoundError`
+  ([PR2598](https://github.com/apache/pekko-http/pull/2598)).
 * Accept a typed form field in a multipart part whose `Content-Type` has no charset, such as a plain `text/plain`.
   The request was rejected with `400 Bad Request` ([PR2459](https://github.com/apache/pekko-http/pull/2459)).
 * Leave an HTTP/1.0 message with a strict or other known-length entity unencoded. Encoding it failed with an

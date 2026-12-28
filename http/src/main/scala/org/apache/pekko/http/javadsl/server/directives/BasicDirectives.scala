@@ -103,7 +103,7 @@ abstract class BasicDirectives {
     D.mapRouteResultFuture(stage =>
       CompletionStageOps(
         f(stage.fast.map(_.asJava)(ExecutionContext.parasitic).asJava)).asScala.fast.map(_.asScala)(
-        ExecutionContext.parasitic)) {
+        ExecutionContext.parasitic).recover(unwrapCompletionException)(ExecutionContext.parasitic)) {
       inner.get.delegate
     }
   }
@@ -111,7 +111,8 @@ abstract class BasicDirectives {
   def mapRouteResultWith(f: JFunction[RouteResult, CompletionStage[RouteResult]], inner: Supplier[Route]): Route =
     RouteAdapter {
       D.mapRouteResultWith(r =>
-        CompletionStageOps(f(r.asJava)).asScala.fast.map(_.asScala)(ExecutionContext.parasitic)) {
+        CompletionStageOps(f(r.asJava)).asScala.fast.map(_.asScala)(ExecutionContext.parasitic)
+          .recover(unwrapCompletionException)(ExecutionContext.parasitic)) {
         inner.get.delegate
       }
     }
@@ -175,7 +176,9 @@ abstract class BasicDirectives {
       f: JFunction[JIterable[Rejection], CompletionStage[RouteResult]], inner: Supplier[Route]): Route = RouteAdapter {
     D.recoverRejectionsWith(rs =>
       CompletionStageOps(f.apply(Util.javaArrayList(rs.map(_.asJava)))).asScala.fast.map(_.asScala)(
-        ExecutionContext.parasitic)) { inner.get.delegate }
+        ExecutionContext.parasitic).recover(unwrapCompletionException)(ExecutionContext.parasitic)) {
+      inner.get.delegate
+    }
   }
 
   /**

@@ -13,7 +13,6 @@
 
 package org.apache.pekko.http.javadsl.server.directives
 
-import java.util.concurrent.CompletionException
 import java.util.concurrent.CompletionStage
 import java.util.function.{ BiFunction, Function => JFunction }
 import java.util.function.Supplier
@@ -26,6 +25,7 @@ import org.apache.pekko
 import pekko.http.javadsl.marshalling.Marshaller
 import pekko.http.javadsl.model.RequestEntity
 import pekko.http.javadsl.server.Route
+import pekko.http.javadsl.server.RoutingJavaMapping.unwrapCompletionException
 import pekko.http.scaladsl.server.directives.{ CompleteOrRecoverWithMagnet, FutureDirectives => D }
 import pekko.pattern.CircuitBreaker
 
@@ -161,22 +161,14 @@ abstract class FutureDirectives extends FormFieldDirectives {
    */
   def completeOrRecoverWith[T](f: Supplier[CompletionStage[T]], marshaller: Marshaller[T, RequestEntity],
       inner: JFunction[Throwable, Route]): Route = RouteAdapter {
-    val magnet = CompleteOrRecoverWithMagnet(f.get.asScala)(Marshaller.asScalaEntityMarshaller(marshaller))
+    val magnet = CompleteOrRecoverWithMagnet(f.get.asScala.recover(unwrapCompletionException[T]))(
+      Marshaller.asScalaEntityMarshaller(marshaller))
     D.completeOrRecoverWith(magnet) { ex => inner(ex).delegate }
   }
 
   private def handle[T](value: Try[T], inner: BiFunction[T, Throwable, Route]): Route = value match {
     case Success(v)  => inner.apply(v, null)
     case Failure(ex) => inner.apply(null.asInstanceOf[T], ex)
-  }
-
-  // TODO: This might need to be raised as an issue to scala-java8-compat instead.
-  // Right now, having this in Java:
-  //     CompletableFuture.supplyAsync(() -> { throw new IllegalArgumentException("always failing"); })
-  // will in fact fail the future with CompletionException.
-  private def unwrapCompletionException[T]: PartialFunction[Throwable, T] = {
-    case x: CompletionException if x.getCause ne null =>
-      throw x.getCause
   }
 
 }

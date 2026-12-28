@@ -15,6 +15,9 @@ package org.apache.pekko.http.javadsl.server.directives;
 
 import static org.apache.pekko.http.javadsl.server.Directives.*;
 
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionStage;
 import org.apache.pekko.http.javadsl.model.ContentTypes;
 import org.apache.pekko.http.javadsl.model.HttpEntity;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
@@ -24,6 +27,7 @@ import org.apache.pekko.http.javadsl.server.ExceptionHandler;
 import org.apache.pekko.http.javadsl.server.MethodRejection;
 import org.apache.pekko.http.javadsl.server.RejectionHandler;
 import org.apache.pekko.http.javadsl.server.Route;
+import org.apache.pekko.http.javadsl.server.RouteResult;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.http.javadsl.testkit.TestRoute;
 import org.apache.pekko.http.javadsl.unmarshalling.StringUnmarshallers;
@@ -157,5 +161,47 @@ public class ExecutionDirectivesTest extends JUnitJupiterRouteTest {
         .assertStatusCode(StatusCodes.BAD_REQUEST)
         .assertContentType(ContentTypes.APPLICATION_JSON)
         .assertEntity("{\"rejection\": \"Whoops, bad request!\"}");
+  }
+
+  private static CompletionStage<RouteResult> failingStage() {
+    // supplyAsync wraps the exception in a CompletionException, which must be unwrapped
+    return CompletableFuture.supplyAsync(
+        () -> {
+          throw new IllegalStateException("boom");
+        });
+  }
+
+  @Test
+  public void testExceptionHandlerGetsOriginalFailureOfTransformedRouteResult() {
+    final ExceptionHandler handler =
+        ExceptionHandler.newBuilder()
+            .match(IllegalStateException.class, e -> complete(StatusCodes.CONFLICT, e.getMessage()))
+            .build();
+    TestRoute route =
+        testRoute(
+            handleExceptions(
+                handler,
+                () ->
+                    concat(
+                        path(
+                            "future",
+                            () ->
+                                mapRouteResultFuture(
+                                    // thenApply wraps the exception of the inner route
+                                    result -> result.thenApply(r -> r),
+                                    () -> failWith(new IllegalStateException("boom")))),
+                        path(
+                            "with",
+                            () -> mapRouteResultWith(r -> failingStage(), () -> complete("ok"))),
+                        path(
+                            "recover",
+                            () -> recoverRejectionsWith(r -> failingStage(), () -> reject())))));
+
+    for (String path : List.of("future", "with", "recover")) {
+      route
+          .run(HttpRequest.GET("/" + path))
+          .assertStatusCode(StatusCodes.CONFLICT)
+          .assertEntity("boom");
+    }
   }
 }

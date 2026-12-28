@@ -29,6 +29,7 @@ import pekko.http.impl.model.JavaQuery
 import pekko.http.impl.util.JavaMapping
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.javadsl.model._
+import pekko.http.javadsl.server.RoutingJavaMapping.unwrapCompletionException
 import pekko.http.scaladsl.model.{ ContentTypeRange, ContentTypes }
 import pekko.http.scaladsl.unmarshalling
 import pekko.http.scaladsl.unmarshalling.FromEntityUnmarshaller
@@ -55,7 +56,9 @@ object Unmarshaller extends pekko.http.javadsl.unmarshalling.Unmarshallers {
    * Creates an unmarshaller from an asynchronous Java function.
    */
   override def async[A, B](f: java.util.function.Function[A, CompletionStage[B]]): Unmarshaller[A, B] =
-    unmarshalling.Unmarshaller[A, B] { ctx => a => f(a).asScala }
+    unmarshalling.Unmarshaller[A, B] { ctx => a =>
+      f(a).asScala.recover(unwrapCompletionException)(ExecutionContext.parasitic)
+    }
 
   /**
    * Creates an unmarshaller from a Java function.
@@ -210,7 +213,9 @@ abstract class Unmarshaller[-A, B] extends UnmarshallerBase[A, B] {
   def thenApply[C](f: java.util.function.Function[B, C]): Unmarshaller[A, C] = asScala.map(f.apply)
 
   def flatMap[C](f: java.util.function.Function[B, CompletionStage[C]]): Unmarshaller[A, C] =
-    asScala.flatMap { ctx => mat => b => f.apply(b).asScala }
+    asScala.flatMap { ctx => mat => b =>
+      f.apply(b).asScala.recover(unwrapCompletionException)(ExecutionContext.parasitic)
+    }
 
   def flatMap[C](u: Unmarshaller[? >: B, C]): Unmarshaller[A, C] =
     asScala.flatMap { ctx => mat => b => u.asScala.apply(b)(ctx, mat) }

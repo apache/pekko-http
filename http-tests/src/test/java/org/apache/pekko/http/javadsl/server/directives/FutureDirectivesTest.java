@@ -21,6 +21,7 @@ import static org.apache.pekko.http.javadsl.server.Directives.*;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import org.apache.pekko.http.javadsl.marshalling.Marshaller;
 import org.apache.pekko.http.javadsl.model.HttpRequest;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.server.Route;
@@ -100,5 +101,33 @@ public class FutureDirectivesTest extends JUnitJupiterRouteTest {
                 CompletableFuture.completedFuture("ok"),
                 (value, failure) -> complete("bi: " + value + ", " + failure)));
     biRoute.run(HttpRequest.GET("/")).assertEntity("bi: ok, null");
+  }
+
+  @Test
+  public void testCompleteOrRecoverWithUnwrapsCompletionException() {
+    TestRoute route =
+        testRoute(
+            completeOrRecoverWith(
+                FutureDirectivesTest::failingStage,
+                Marshaller.stringToEntity(),
+                failure -> handle(null, failure)));
+    route
+        .run(HttpRequest.GET("/"))
+        .assertStatusCode(StatusCodes.INTERNAL_SERVER_ERROR)
+        .assertEntity("failed: boom");
+  }
+
+  @Test
+  public void testOnSuccessAnswersWhenStageFailsWithFatalError() {
+    TestRoute route =
+        testRoute(
+            onSuccess(
+                () ->
+                    CompletableFuture.<String>supplyAsync(
+                        () -> {
+                          throw new NoClassDefFoundError("x");
+                        }),
+                value -> complete(value)));
+    route.run(HttpRequest.GET("/")).assertStatusCode(StatusCodes.INTERNAL_SERVER_ERROR);
   }
 }

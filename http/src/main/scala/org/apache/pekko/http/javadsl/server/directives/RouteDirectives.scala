@@ -13,7 +13,7 @@
 
 package org.apache.pekko.http.javadsl.server.directives
 
-import java.util.concurrent.{ CompletionException, CompletionStage }
+import java.util.concurrent.CompletionStage
 
 import scala.annotation.varargs
 import scala.concurrent.ExecutionContext
@@ -311,6 +311,7 @@ abstract class RouteDirectives extends RespondWithDirectives {
     import pekko.http.impl.util.JavaMapping._
     RouteAdapter { ctx =>
       handler(ctx.request).asScala.fast.map((response: HttpResponse) => RouteResult.Complete(response.asScala))
+        .recover(unwrapCompletionException)
     }
   }
 
@@ -327,14 +328,5 @@ abstract class RouteDirectives extends RespondWithDirectives {
 
   // the stage is only read, so widening its result type is safe
   private def widen[T](stage: CompletionStage[? <: T]): CompletionStage[T] = stage.asInstanceOf[CompletionStage[T]]
-
-  // TODO: This might need to be raised as an issue to scala-java8-compat instead.
-  // Right now, having this in Java:
-  //     CompletableFuture.supplyAsync(() -> { throw new IllegalArgumentException("always failing"); })
-  // will in fact fail the future with CompletionException.
-  private def unwrapCompletionException[T]: PartialFunction[Throwable, T] = {
-    case x: CompletionException if x.getCause ne null =>
-      throw x.getCause
-  }
 
 }
