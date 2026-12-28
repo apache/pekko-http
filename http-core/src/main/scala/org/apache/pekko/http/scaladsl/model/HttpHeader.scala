@@ -88,7 +88,7 @@ object HttpHeader {
    */
   def parse(
       name: String, value: String, settings: HeaderParser.Settings = HeaderParser.DefaultSettings): ParsingResult =
-    if (name.forall(c => CharacterClasses.tchar(c))) {
+    if (name.nonEmpty && name.forall(c => CharacterClasses.tchar(c))) {
       import org.parboiled2.Parser.DeliveryScheme.Try
       val parser = new HeaderParser(value, settings)
       parser.`header-field-value`.run() match {

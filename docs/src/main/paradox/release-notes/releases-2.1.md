@@ -155,6 +155,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   HTTP/2 fields are not affected ([#2246](https://github.com/apache/pekko-http/issues/2246),
   [PR2477](https://github.com/apache/pekko-http/pull/2477)).
 
+* `HttpHeader.parse` now returns an error for an empty header name (and throws an `IllegalHeaderException` in Java), as
+  for a name with an illegal character. Before, it returned a `RawHeader` with an empty name. The `addHeader` request
+  building helper that takes a name and a value fails for such a name as well
+  ([PR2624](https://github.com/apache/pekko-http/pull/2624)).
+
 * The HTTP/1 server now rejects a request line without a request target, such as `GET  HTTP/1.1` with two spaces,
   with `400 Bad Request`. Before, the empty target was accepted and the request was dispatched as a request for the
   root path. No form of the request target is empty
