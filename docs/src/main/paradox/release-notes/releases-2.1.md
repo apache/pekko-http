@@ -1197,7 +1197,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   entity of that request was streamed, that is when it came after the request header or was chunked. Before, the
   requests of the connection completed as soon as the response was started, and the connection was closed after the
   `linger-timeout`, which cut off a streamed response that took longer. The same applies to an HTTP/1.0 request without
-  `Connection: keep-alive`
+  `Connection: keep-alive`, and the connection can now be used for further requests after such a request when the
+  application answers it with `Connection: Keep-Alive`, as it already could when the entity came with the header
   ([PR2619](https://github.com/apache/pekko-http/pull/2619)).
 * Server: with `pekko.http.server.enable-http2 = on`, an HTTP/1.1 connection now ends in the same way as without HTTP/2.
   A client that finishes sending after its request (TCP half-close) without TLS still gets the response. Before, the
