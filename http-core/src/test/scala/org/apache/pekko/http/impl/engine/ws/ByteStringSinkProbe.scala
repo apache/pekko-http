@@ -47,6 +47,7 @@ private[http] trait ByteStringSinkProbe {
   def ensureSubscription(): Unit
   def request(n: Long): Unit
   def cancel(): Unit
+  def cancel(cause: Throwable): Unit
 
   def within[T](max: FiniteDuration)(f: => T): T
 }
@@ -116,6 +117,7 @@ private[http] object ByteStringSinkProbe {
       def ensureSubscription(): Unit = probe.ensureSubscription()
       def request(n: Long): Unit = probe.request(n)
       def cancel(): Unit = probe.cancel()
+      def cancel(cause: Throwable): Unit = probe.cancel(cause)
 
       def within[T](max: FiniteDuration)(f: => T): T = probe.within(max)(f)
     }

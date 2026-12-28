@@ -26,6 +26,7 @@ import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosed
 import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
 import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.macros.LogHelper
+import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.stage.{ GraphStageLogic, InHandler, OutHandler }
@@ -577,6 +578,21 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       retained.shutdown()
       streamClosed(streamId)
     case _ =>
+  }
+
+  // What the entities of streams that are still open fail with when the connection is torn down
+  private var abortException: IllegalStateException = Http2StreamHandling.ConnectionWasAbortedException
+  protected def connectionWasAbortedException: IllegalStateException = abortException
+
+  /**
+   * To be called before `shutdownStreamHandling` if the reason why the connection is torn down is known, so that the
+   * entities of the streams that are still open fail with that reason as the cause. The first reason is kept.
+   */
+  protected def connectionAbortedBy(reason: Throwable): Unit = reason match {
+    case _: SubscriptionWithCancelException.NonFailureCancellation => // a regular cancellation, not a failure
+    case _                                                         =>
+      if (abortException eq Http2StreamHandling.ConnectionWasAbortedException)
+        abortException = Http2StreamHandling.connectionWasAborted(reason)
   }
 
   /** Called to cleanup any state when the connection is torn down */
@@ -1688,7 +1704,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
      * `onDataFrame` resets a single stream and leaves the connection running, so anything kept counted there would
      * stall the whole connection for good.
      */
-    def shutdown(): Unit = fail(Http2StreamHandling.ConnectionWasAbortedException)
+    def shutdown(): Unit = fail(connectionWasAbortedException)
 
     def fail(cause: Throwable): Unit = {
       discardBuffer()
@@ -1915,7 +1931,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // case object ReservedRemote extends IncomingStreamState
 }
 private[http2] object Http2StreamHandling {
-  val ConnectionWasAbortedException =
-    new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing")
+
+  /** Used if the reason why the connection was shut down is not known. */
+  val ConnectionWasAbortedException: IllegalStateException = connectionWasAborted(null)
+
+  def connectionWasAborted(reason: Throwable): IllegalStateException =
+    new IllegalStateException("The HTTP/2 connection was shut down while the request was still ongoing", reason)
       with NoStackTrace
 }

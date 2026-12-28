@@ -436,6 +436,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   @ref[HTTP/2 server documentation](../server-side/http2.md)
   ([#2397](https://github.com/apache/pekko-http/issues/2397), [PR2556](https://github.com/apache/pekko-http/pull/2556)).
 
+* HTTP/2: when an entity fails because its connection was shut down, the exception now has the reason as its cause, if
+  the reason is known: a `TimeoutException` for a deadline like the `completion-timeout` of the client or the one
+  passed to `ServerBinding.terminate()`, or the failure with which the network side was cancelled. The type
+  (`IllegalStateException`) and the message are unchanged
+  ([#1502](https://github.com/apache/pekko-http/issues/1502))
+  ([PR2584](https://github.com/apache/pekko-http/pull/2584)).
+
 * The server no longer performs the legacy `h2c` Upgrade for a request whose `Connection` header fields do not list
   both the `Upgrade` and the `HTTP2-Settings` connection option, which
   [RFC 7540 §3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1) requires the client to send. Such a

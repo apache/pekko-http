@@ -3222,6 +3222,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             Http2StreamHandling.ConnectionWasAbortedException)
         })
 
+      "keep the cause of a connection cancellation in the delivered entity and the response outlet".inAssertAllStagesStopped(
+        new ReceivingResponseEntity {
+          receiveEntityData()
+          val cause = new IOException("network side failure marker")
+          network.toNet.cancel(cause)
+          for (error <- Seq(entity.expectError(), user.responseIn.expectError())) {
+            error shouldBe an[IllegalStateException]
+            error.getMessage shouldBe Http2StreamHandling.ConnectionWasAbortedException.getMessage
+            error.getCause shouldBe theSameInstanceAs(cause)
+          }
+        })
+
       "fail the response outlet when the network side cancels with a request awaiting its response".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
           user.emitRequest(HttpRequest(uri = "https://www.example.com/"))

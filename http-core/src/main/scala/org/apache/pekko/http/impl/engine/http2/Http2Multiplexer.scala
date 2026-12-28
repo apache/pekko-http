@@ -109,7 +109,7 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
   def distributeWindowDeltaToAllStreams(delta: Int): Unit
 
   /** Called by the multiplexer before canceling the stage on outlet cancellation */
-  def frameOutFinished(): Unit
+  def frameOutFinished(cause: Throwable): Unit
 
   def pushFrameOut(event: FrameEvent): Unit
 
@@ -169,7 +169,7 @@ private[http2] trait Http2MultiplexerSupport { logic: GraphStageLogic with Stage
       def onPull(): Unit = updateState(_.onPull())
 
       override def onDownstreamFinish(cause: Throwable): Unit = {
-        frameOutFinished()
+        frameOutFinished(cause)
         super.onDownstreamFinish(cause)
       }
 

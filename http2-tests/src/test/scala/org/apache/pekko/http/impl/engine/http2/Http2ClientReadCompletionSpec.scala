@@ -18,6 +18,7 @@
 package org.apache.pekko.http.impl.engine.http2
 
 import java.net.InetSocketAddress
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
@@ -227,7 +228,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
 
       val chunks = readFirstRetainedByte(response)
       advanceToDrainDeadline()
-      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectDrainDeadlineFailure(chunks)
     }
 
     "honor an earlier connection completion deadline while draining after read completion" in
@@ -245,7 +246,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
 
       val chunks = readFirstRetainedByte(response)
       advanceTime(earlier)
-      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectDrainDeadlineFailure(chunks)
       Await.result(terminated, 3.seconds) shouldBe Http.HttpConnectionTerminated
     }
 
@@ -264,7 +265,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       val chunks = readFirstRetainedByte(response)
       // The read completion deadline is a full drain timeout away; only the earlier one is due now.
       advanceTime(drainTimeout - beforeReadCompletion)
-      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectDrainDeadlineFailure(chunks)
     }
 
     "keep a retained entity when the connection is terminated after read completion" in assertAllStagesStopped {
@@ -1249,7 +1250,7 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
       expectReciprocalGoAwayBeforeClose(client.wire)
       val chunks = readFirstRetainedByte(response)
       advanceToDrainDeadline()
-      chunks.expectError() shouldBe theSameInstanceAs(Http2StreamHandling.ConnectionWasAbortedException)
+      expectDrainDeadlineFailure(chunks)
       client.requests.expectCancellation()
     }
 
@@ -1951,6 +1952,12 @@ class Http2ClientReadCompletionSpec extends PekkoSpecWithMaterializer(
     // A one-byte chunk size and bounded prefetch leave part of the response undrained.
     chunks.expectNext(HttpEntity.Chunk(ByteString("b")))
     chunks
+  }
+
+  private def expectDrainDeadlineFailure(chunks: TestSubscriber.Probe[HttpEntity.ChunkStreamPart]): Unit = {
+    val error = chunks.expectError()
+    error.getMessage shouldBe Http2StreamHandling.ConnectionWasAbortedException.getMessage
+    error.getCause shouldBe a[TimeoutException]
   }
 
   private def headers(streamId: Int, endStream: Boolean, fields: (String, String)*): ParsedHeadersFrame =
