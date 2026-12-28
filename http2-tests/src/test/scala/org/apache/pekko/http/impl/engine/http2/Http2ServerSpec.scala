@@ -2394,10 +2394,19 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             entityDataIn.expectBytes(data1)
             expectInitialWindowUpdates()
 
-            // A zero-increment stream WINDOW_UPDATE triggers resetStream -> RST_STREAM(PROTOCOL_ERROR) and removes
-            // the stream from streamStates while leaving the incoming entity outlet open.
-            network.sendFrame(WindowUpdateFrame(TheStreamId, 0))
-            network.expectRST_STREAM(TheStreamId, ErrorCode.PROTOCOL_ERROR)
+            // the response has started and is not complete yet
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            user.emitResponse(TheStreamId,
+              HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+                Source.fromPublisher(entityDataOut))))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+
+            // An increment that takes the window of the stream above 2^31-1 is a stream error (RFC 9113, section 6.9.1).
+            // Sent as a raw frame, since the test side's window tracking would reject it.
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            entityDataOut.expectCancellation()
 
             // Cancelling the entity afterwards must not push another RST_STREAM on the already-closed stream.
             entityDataIn.cancel()
@@ -3818,9 +3827,13 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         new TestSetup with RequestResponseProbes {
           // making sure we don't handle stream 0 and others differently here
           network.sendHEADERS(1, endStream = false, endHeaders = true, HPackSpecExamples.C41FirstRequestWithHuffman)
+          val entityData = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
           network.sendWINDOW_UPDATE(1, 0) // illegal
 
-          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          val (_, errorCode) = network.expectGOAWAY(1)
+          errorCode should ===(ErrorCode.PROTOCOL_ERROR)
+          network.expectComplete()
+          entityData.expectError()
         })
 
       "ignore the reserved bit of a WINDOW_UPDATE increment (6.9)".inAssertAllStagesStopped(
@@ -4731,13 +4744,20 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         new TestSetup with RequestResponseProbes {
           network.sendRequest(1, HttpRequest())
           user.expectRequest()
+          val dataStream = TestPublisher.probe[ByteString]()
+          user.emitResponse(1,
+            HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+              Source.fromPublisher(dataStream))))
+          network.expectDecodedHEADERS(1, endStream = false)
           val terminated = serverTerminator.terminate(1.minute)
           network.expectGOAWAY(1)
 
           // Resetting the last open stream is what allows the connection to close, so the RST_STREAM has to be
-          // handed to the multiplexer before the stream is closed.
-          network.sendWINDOW_UPDATE(1, 0) // illegal
-          network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+          // handed to the multiplexer before the stream is closed. The increment takes the window of the stream above
+          // 2^31-1, which is a stream error.
+          network.sendFrame(WindowUpdateFrame(1, Int.MaxValue))
+          network.expectRST_STREAM(1, ErrorCode.FLOW_CONTROL_ERROR)
+          dataStream.expectCancellation()
 
           network.expectComplete()
           terminated.futureValue

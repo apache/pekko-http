@@ -95,21 +95,20 @@ private[http2] object Http2Compliance {
   final class InvalidConnectionPreface
       extends Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "Expected initial non-ACK SETTINGS frame")
 
-  class Http2ProtocolStreamException(val streamId: Int, val errorCode: ErrorCode, message: String)
-      extends IllegalStateException(message)
-
   final def requireZeroStreamId(id: Int): Unit =
     if (id != 0) throw new IllegalHttp2StreamIdException(id, "MUST BE == 0.")
 
   final def requireNonZeroStreamId(id: Int): Unit =
     if (id == 0) throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "Stream ID MUST be > 0") // cause GOAWAY
 
-  final def requirePositiveWindowUpdateIncrement(streamId: Int, increment: Int): Unit =
+  /**
+   * A connection error for every stream. RFC 9113, section 6.9 makes this a stream error for a stream other than 0, and
+   * section 5.4.1 allows an endpoint to treat a stream error as a connection error. The connection cannot go on here,
+   * because frame parsing ends with the exception.
+   */
+  final def requirePositiveWindowUpdateIncrement(increment: Int): Unit =
     if (increment <= 0)
-      if (streamId == 0)
-        throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause GOAWAY
-      else throw new Http2ProtocolStreamException(streamId, ErrorCode.PROTOCOL_ERROR,
-        "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause RST_STREAM
+      throw new Http2ProtocolException(ErrorCode.PROTOCOL_ERROR, "WINDOW_UPDATE MUST be > 0, was: " + increment) // cause GOAWAY
 
   /** checks if the stream id was client initiated, by checking if the stream id was odd-numbered */
   final def isClientInitiatedStreamId(id: Int): Boolean = id % 2 != 0
