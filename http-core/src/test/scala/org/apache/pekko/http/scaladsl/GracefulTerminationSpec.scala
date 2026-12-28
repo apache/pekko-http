@@ -18,7 +18,7 @@ import java.util.concurrent.{ ArrayBlockingQueue, TimeUnit }
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.ActorSystem
-import pekko.http.impl.engine.server.GracefulTerminatorStage
+import pekko.http.impl.engine.server.{ GracefulTerminatorStage, ServerTerminationDeadlineReached }
 import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model._
@@ -294,6 +294,86 @@ class GracefulTerminationSpec
         netOut.expectComplete()
         termination.futureValue shouldBe Http.HttpConnectionTerminated
       }
+    }
+
+    "meet the deadline when the network side has no demand for the pending response" in {
+      StreamTestKit.assertAllStagesStopped {
+        val userFlow = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both)
+          .joinMat(GracefulTerminatorStage(system, ServerSettings(system)))(Keep.both)
+        val ((netIn, ((userIn, _), terminator)), netOut) =
+          TestSource[HttpRequest]()
+            .viaMat(userFlow)(Keep.both)
+            .toMat(TestSink[HttpResponse]())(Keep.both)
+            .run()
+
+        netOut.ensureSubscription()
+        userIn.request(1)
+        netIn.sendNext(HttpRequest())
+        userIn.expectNext()
+
+        val termination = terminator.terminate(100.millis)(ExecutionContext.parasitic)
+        netOut.expectError() shouldBe a[ServerTerminationDeadlineReached]
+        termination.futureValue shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "keep the pending response when a request arrives during termination without demand from the network side" in {
+      StreamTestKit.assertAllStagesStopped {
+        val userFlow = Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both)
+          .joinMat(GracefulTerminatorStage(system, ServerSettings(system)))(Keep.both)
+        val ((netIn, ((userIn, userOut), terminator)), netOut) =
+          TestSource[HttpRequest]()
+            .viaMat(userFlow)(Keep.both)
+            .toMat(TestSink[HttpResponse]())(Keep.both)
+            .run()
+
+        netOut.ensureSubscription()
+        userIn.request(2)
+        netIn.sendNext(HttpRequest())
+        userIn.expectNext()
+
+        // the parasitic context signals the stage before the request below is sent
+        val termination = terminator.terminate(10.seconds)(ExecutionContext.parasitic)
+        netIn.sendNext(HttpRequest(uri = "/late"))
+        // the completion reaches the user side after the late request was handled
+        netIn.sendComplete()
+        userIn.expectComplete()
+
+        netOut.request(1)
+        userOut.sendNext(HttpResponse(StatusCodes.Accepted))
+        val response = netOut.expectNext()
+        response.status should ===(StatusCodes.Accepted)
+        response.header[Connection] shouldBe Some(Connection("close"))
+        netOut.expectComplete()
+        termination.futureValue shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    "meet the deadline when a request is pending behind an unfinished streamed response" in {
+      val pendingRequestReceived = Promise[Done]()
+      val binding = Http().newServerAt("localhost", 0).bind { request =>
+        request.uri.path.toString match {
+          case "/streamed" =>
+            val data = Source.single(ByteString("first")).concat(Source.maybe[ByteString])
+            Future.successful(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, data)))
+          case "/answered" => Future.successful(HttpResponse())
+          case _           =>
+            pendingRequestReceived.trySuccess(Done)
+            Future.never
+        }
+      }.futureValue
+
+      val requests = List("/streamed", "/answered", "/pending")
+        .map(path => s"GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n").mkString
+      val clientDone = Source.single(ByteString(requests)).concat(Source.maybe[ByteString])
+        .via(Tcp(system).outgoingConnection(binding.localAddress))
+        .runWith(Sink.ignore)
+
+      // the response to `/answered` waits for the streamed one, so there is no demand for the response to `/pending`
+      pendingRequestReceived.future.futureValue
+
+      Await.result(binding.terminate(500.millis), 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      Await.ready(clientDone, 5.seconds.dilated)
     }
 
     "allow configuring the automatic termination response (in config)" in {
