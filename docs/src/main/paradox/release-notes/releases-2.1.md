@@ -778,6 +778,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   representations and can return `406 Not Acceptable` if none is available. See
   @ref[Marshalling](../common/marshalling.md) for application-controlled charset selection ([PR1766](https://github.com/apache/pekko-http/pull/1766)).
 
+* A marshaller that is created with `Marshaller.wrap`, like the one for XML `NodeSeq` values, now uses UTF-8 if the
+  request only accepts a charset that the JVM does not support, as the `String` marshaller already did. Before, the
+  body was encoded with UTF-8 but the `Content-Type` named the unsupported charset
+  ([#585](https://github.com/apache/pekko-http/issues/585))
+  ([PR2585](https://github.com/apache/pekko-http/pull/2585)).
+
 * The default rejection handler now returns `415 Unsupported Media Type` instead of `400 Bad Request`
   for an unsupported request content coding. When the route reports supported concrete codings, the
   `Accept-Encoding` response field lists them and adds `identity;q=0` if uncoded requests are not accepted.
