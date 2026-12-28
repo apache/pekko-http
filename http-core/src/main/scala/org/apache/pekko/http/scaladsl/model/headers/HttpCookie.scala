@@ -150,6 +150,20 @@ final class HttpCookie private (
     case _ => false
   }
 
+  override def hashCode(): Int = {
+    var result = name.hashCode
+    result = 31 * result + value.hashCode
+    result = 31 * result + expires.hashCode
+    result = 31 * result + maxAge.hashCode
+    result = 31 * result + domain.hashCode
+    result = 31 * result + path.hashCode
+    result = 31 * result + secure.hashCode
+    result = 31 * result + httpOnly.hashCode
+    result = 31 * result + extension.hashCode
+    result = 31 * result + sameSite.hashCode
+    31 * result + partitioned.hashCode
+  }
+
   /** Returns the name/value pair for this cookie, to be used in [[Cookie]] headers. */
   def pair: HttpCookiePair = HttpCookiePair(name, value)
 

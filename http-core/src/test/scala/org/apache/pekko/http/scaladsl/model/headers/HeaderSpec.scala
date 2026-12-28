@@ -53,6 +53,39 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
     }
   }
 
+  "HttpCookie should" - {
+    "have the same hash code as an equal cookie" in {
+      def plain = HttpCookie("theme", "blue")
+      def full = plain
+        .withExpires(DateTime(2027, 1, 2, 3, 4, 5))
+        .withMaxAge(10L)
+        .withDomain("example.com")
+        .withPath("/a")
+        .withSecure(true)
+        .withHttpOnly(true)
+        .withExtension("ext")
+        .withSameSite(SameSite.Strict)
+        .withPartitioned(true)
+
+      Seq(() => plain, () => full).foreach { cookie =>
+        cookie() shouldEqual cookie()
+        cookie().hashCode shouldEqual cookie().hashCode
+        Set(cookie(), cookie()) should have size 1
+        `Set-Cookie`(cookie()).hashCode shouldEqual `Set-Cookie`(cookie()).hashCode
+      }
+      Set(plain, full) should have size 2
+    }
+  }
+
+  "ErrorInfo should" - {
+    "have the same hash code as an equal one" in {
+      def info = new ErrorInfo("summary", "detail", "header")
+      info shouldEqual info
+      info.hashCode shouldEqual info.hashCode
+      Set(info, info, info.withSummary("other")) should have size 2
+    }
+  }
+
   "Cookie factories should" - {
     import pekko.http.javadsl.model.headers.{ Cookie => JavaCookie }
 

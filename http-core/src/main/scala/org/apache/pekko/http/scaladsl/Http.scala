@@ -1027,6 +1027,8 @@ object Http extends ExtensionId[HttpExt] with ExtensionIdProvider {
       case i: HostConnectionPoolImpl if i.poolId == poolId => true
       case _                                               => false
     }
+
+    override def hashCode(): Int = poolId.hashCode
   }
 
   //////////////////// EXTENSION SETUP ///////////////////
