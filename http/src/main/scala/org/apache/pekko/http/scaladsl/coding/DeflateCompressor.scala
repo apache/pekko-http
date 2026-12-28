@@ -55,10 +55,7 @@ private[coding] class DeflateCompressor private[coding] (compressionLevel: Int) 
     deflater.setInput(input.toArrayUnsafe())
     drainDeflater(deflater, buffer)
   }
-  protected def flushWithBuffer(buffer: Array[Byte]): ByteString = {
-    val written = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
-    ByteString.fromArray(buffer, 0, written)
-  }
+  protected def flushWithBuffer(buffer: Array[Byte]): ByteString = flushDeflater(deflater, buffer)
   protected def finishWithBuffer(buffer: Array[Byte]): ByteString = {
     deflater.finish()
     val res = drainDeflater(deflater, buffer)
@@ -93,6 +90,16 @@ private[coding] class DeflateCompressor private[coding] (compressionLevel: Int) 
 private[coding] object DeflateCompressor {
   val MinBufferSize = 1024
   val DefaultCompressionLevel = 6
+
+  @tailrec
+  private def flushDeflater(
+      deflater: Deflater, buffer: Array[Byte], flushed: ByteString = ByteString.empty): ByteString = {
+    val written = deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)
+    val result = flushed ++ ByteString.fromArray(buffer, 0, written)
+    // the flush is complete only when the deflater leaves room in the buffer
+    if (written == buffer.length) flushDeflater(deflater, buffer, result)
+    else result
+  }
 
   @tailrec
   def drainDeflater(
