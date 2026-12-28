@@ -316,6 +316,12 @@ private[http] final class HttpRequestParser(
             emit(requestStart)
           }
 
+          // RFC 9112 section 9.6: a server must not process any further requests on a connection after it has received a
+          // request with the close option. An HTTP/1.0 request that merely does not ask for keep-alive is not meant
+          // here, the application can still keep the connection open after it.
+          def isLastRequest =
+            closeAfterResponseCompletion && (protocol == HttpProtocols.`HTTP/1.1` || explicitHttp10Close)
+
           if (!isChunked) {
             val contentLength = clh match {
               case Some(`Content-Length`(len)) => len
@@ -324,14 +330,16 @@ private[http] final class HttpRequestParser(
             if (contentLength == 0) {
               emitRequestStart(emptyEntity(cth))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNextMessage(input, bodyStart)
+              if (isLastRequest) ignoreRemainingInput()
+              else startNextMessage(input, bodyStart)
             } else if (!method.isEntityAccepted) {
               failMessageStart(UnprocessableContent, s"${method.name} requests must not have an entity")
             } else if (contentLength <= input.size - bodyStart) {
               val cl = contentLength.toInt
               emitRequestStart(strictEntity(cth, input, bodyStart, cl))
               setCompletionHandling(HttpMessageParser.CompletionOk)
-              startNextMessage(input, bodyStart + cl)
+              if (isLastRequest) ignoreRemainingInput()
+              else startNextMessage(input, bodyStart + cl)
             } else {
               emitRequestStart(defaultEntity(cth, contentLength))
               parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)

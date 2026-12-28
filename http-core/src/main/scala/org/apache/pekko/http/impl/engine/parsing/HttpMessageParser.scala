@@ -601,6 +601,12 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     done()
   }
 
+  /** Reads on until the end of the input, but drops everything that comes. */
+  protected final def ignoreRemainingInput(): StateResult = {
+    state = _ => done()
+    done()
+  }
+
   /**
    * Use [[continue]] or [[terminate]] to suspend or terminate processing.
    * Do not call this directly.
