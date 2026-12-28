@@ -78,6 +78,12 @@ private[http] final class HttpRequestParser(
 
       override protected def onExplicitHttp10Close(): Unit = explicitHttp10Close = true
 
+      // The server is still sending the response when the last request has been read, and the client is still
+      // connected and reading it. Completing here would report that the client is gone, and would cancel the
+      // connection's input, which starts the `linger-timeout` that cuts the response off. So read on until the
+      // client closes the connection, as after a last request whose entity is strict.
+      override protected def endOfLastMessage(): StateResult = ignoreRemainingInput()
+
       override def onPush(): Unit = handleParserOutput(parseSessionBytes(grab(in)))
       override def onPull(): Unit = handleParserOutput(doPull())
 
@@ -342,7 +348,7 @@ private[http] final class HttpRequestParser(
               else startNextMessage(input, bodyStart + cl)
             } else {
               emitRequestStart(defaultEntity(cth, contentLength))
-              parseFixedLengthBody(contentLength, closeAfterResponseCompletion)(input, bodyStart)
+              parseFixedLengthBody(contentLength, isLastRequest)(input, bodyStart)
             }
           } else {
             if (!method.isEntityAccepted) {
@@ -350,7 +356,7 @@ private[http] final class HttpRequestParser(
             } else {
               if (clh.isEmpty) {
                 emitRequestStart(chunkedEntity(cth), headers)
-                parseChunk(input, bodyStart, closeAfterResponseCompletion, totalBytesRead = 0L)
+                parseChunk(input, bodyStart, isLastRequest, totalBytesRead = 0L)
               } else failMessageStart("A chunked request must not contain a Content-Length header")
             }
           }
