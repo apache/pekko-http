@@ -50,8 +50,9 @@ private[http] trait PoolInterface {
   /**
    * Submit request to pool. After completion the pool will complete the promise with the response.
    * If the queue in front of the pool is full, the promise will be failed with a BufferOverflowException.
+   * If the pool has already stopped, the request is sent to a new pool that is started with the given materializer.
    */
-  def request(request: HttpRequest, responsePromise: Promise[HttpResponse]): Unit
+  def request(request: HttpRequest, responsePromise: Promise[HttpResponse])(implicit fm: Materializer): Unit
   def shutdown()(implicit ec: ExecutionContext): Future[PoolInterface.ShutdownReason]
   def whenShutdown: Future[PoolInterface.ShutdownReason]
 }
@@ -224,11 +225,13 @@ private[http] object PoolInterface {
     }
 
     // PoolInterface implementations
-    override def request(request: HttpRequest, responsePromise: Promise[HttpResponse]): Unit =
+    override def request(request: HttpRequest, responsePromise: Promise[HttpResponse])(
+        implicit fm: Materializer): Unit =
       requestCallback.invokeWithFeedback((request, responsePromise)).failed.foreach { _ =>
         debug(
           "Request was sent to pool which was already closed, retrying through the master to create new pool instance")
-        responsePromise.completeWith(master.dispatchRequest(poolId, request)(materializer))
+        // not the materializer of this stage, which could be the reason why this pool was closed
+        responsePromise.completeWith(master.dispatchRequest(poolId, request)(fm))
       }
     override def shutdown()(implicit ec: ExecutionContext): Future[ShutdownReason] = {
       shutdownCallback.invoke(())

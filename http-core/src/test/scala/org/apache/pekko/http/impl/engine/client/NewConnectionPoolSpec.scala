@@ -570,6 +570,34 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "restart with the materializer of the request if the materializer of the pool was stopped" in new TestSetup(
+      autoAccept = true) {
+      val poolMaterializer = Materializer(system)
+      val poolId = Source.empty[(HttpRequest, Int)]
+        .viaMat(Http().newHostConnectionPool[Int](serverHostName, serverPort)(poolMaterializer))(Keep.right)
+        .to(Sink.ignore)
+        .run()
+        .poolId
+      val Some(PoolInterfaceRunning(pool)) = Await.result(poolId.poolStatus(), 3.seconds.dilated): @unchecked
+
+      // Keep the pool master busy, so that the request is in its mailbox before it is told that the pool has stopped.
+      val masterIsBusy, continue = Promise[Unit]()
+      val status = Promise[Option[PoolInterfaceStatus]]()
+      status.future.onComplete { _ =>
+        masterIsBusy.success(())
+        Await.ready(continue.future, 10.seconds.dilated)
+      }(ExecutionContext.parasitic)
+      Http().poolMaster.ref ! PoolStatus(poolId, status)
+      Await.result(masterIsBusy.future, 3.seconds.dilated)
+
+      val response = Http().poolMaster.dispatchRequest(poolId, HttpRequest(uri = "/"))
+      poolMaterializer.shutdown()
+      Await.ready(pool.whenShutdown, 3.seconds.dilated)
+      continue.success(())
+
+      requestUri(Await.result(response, 3.seconds.dilated)) should endWith("/")
+    }
+
     "shutdown if idle and min connection has been set to 0" in new TestSetup() {
       val (_, _, _, hcp) = cachedHostConnectionPool[Int](idleTimeout = 1.second, minConnections = 0)
       val gateway = hcp.poolId
