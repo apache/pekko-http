@@ -2465,6 +2465,8 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     "not accept illegal header names" in {
       parse("X:", "a") shouldEqual ParsingResult.Error(ErrorInfo("Illegal HTTP header name", "X:"))
       parse(" X", "a") shouldEqual ParsingResult.Error(ErrorInfo("Illegal HTTP header name", " X"))
+      parse("", "a") shouldEqual ParsingResult.Error(ErrorInfo("Illegal HTTP header name", ""))
+      an[IllegalHeaderException] should be thrownBy pekko.http.javadsl.model.HttpHeader.parse("", "a")
     }
     "not accept illegal header values" in {
       parse("Foo", "ba\u0000r") shouldEqual ParsingResult.Error(ErrorInfo(
