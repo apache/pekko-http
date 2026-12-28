@@ -1450,6 +1450,14 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
               Seq(regularHeader, RawHeader(":status", "200")))
             network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
           })
+      // RFC 9113 section 8.2.2: only a request may have a TE field
+      for (teValue <- Seq("trailers", "Trailers"))
+        s"fail the connection if a response has the header 'te: $teValue'"
+          .inAssertAllStagesStopped(new WaitingForResponse {
+            network.sendHEADERS(TheStreamId, endStream = true,
+              Seq(RawHeader(":status", "200"), RawHeader("te", teValue)))
+            network.expectGOAWAY()._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          })
       for (length <- Seq("+6", "-6", "six", "9223372036854775808"))
         s"reject a response with the invalid content-length '$length'"
           .inAssertAllStagesStopped(new WaitingForResponse {

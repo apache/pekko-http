@@ -385,6 +385,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   header fields. Before, only `Connection`, `Transfer-Encoding` and a `TE` other than `trailers` were rejected
   ([#2233](https://github.com/apache/pekko-http/issues/2233), [PR2474](https://github.com/apache/pekko-http/pull/2474)).
 
+* The HTTP/2 client now also treats a response with a `TE: trailers` header as malformed and fails the connection with
+  a `GOAWAY` frame of type `PROTOCOL_ERROR`, as it does for any other `TE` value. Only a request may have a `TE`
+  header, see [RFC 9113 §8.2.2](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.2.2). Before, the header was
+  passed on to the application ([PR2579](https://github.com/apache/pekko-http/pull/2579)).
+
 * HTTP/2 `WINDOW_UPDATE` frames that arrive for a stream before its response has started, and together take the
   stream's flow-control window above 2^31-1, now reset the stream with `FLOW_CONTROL_ERROR` when the overflowing frame
   arrives, see [RFC 9113 §6.9.1](https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.1). Before, the sum of two
