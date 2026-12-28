@@ -196,6 +196,24 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         })
     }
 
+    "answer a CONNECT request with a 400 on its stream and keep the other requests".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        network.sendRequest(1,
+          HttpRequest(HttpMethods.GET, "https://www.example.com/", protocol = HttpProtocols.`HTTP/2.0`))
+        user.expectRequest()
+
+        user.requestIn.request(1)
+        network.sendHEADERS(3, endStream = false, endHeaders = true,
+          network.encodeHeaderPairs(Seq(":method" -> "CONNECT", ":authority" -> "www.example.com:443")))
+        network.expectDecodedResponseHEADERSPairs(3, endStream = false).toMap should contain(":status" -> "400")
+        network.expectDATA(3, endStream = true, ByteString("CONNECT requests are not supported"))
+        // The request is well-formed, so the code is not PROTOCOL_ERROR.
+        network.expectRST_STREAM(3, ErrorCode.NO_ERROR)
+
+        user.emitResponse(1, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(1).toMap should contain(":status" -> "200")
+      })
+
     "reset a malformed request stream with PROTOCOL_ERROR after the 400 if the request is still open" should {
       // RFC 9113 section 8.1.1: a malformed request is a stream error of type PROTOCOL_ERROR, and a server may send
       // a response before resetting the stream

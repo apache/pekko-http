@@ -411,15 +411,28 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       // pseudo-header field that appears in a header block after a regular
       // header field MUST be treated as malformed...
 
-      // Neither the CONNECT method of RFC 9113 section 8.5 nor the extended CONNECT of RFC 8441 is supported: a
-      // CONNECT request omits ":scheme" and ":path", which the parser rejects as mandatory. Pinned here so that the
-      // CONNECT specific rule in HttpMethods.contentLengthAllowed is understood to be unreachable over HTTP/2.
-      "not accept a CONNECT request" in {
-        val ex = parseExpectProtocolError(
-          keyValuePairs = Vector(
-            ":method" -> "CONNECT",
-            ":authority" -> "www.example.com:443"))
-        ex.getMessage should ===("Malformed request: Mandatory pseudo-header ':scheme' missing")
+      // Neither the CONNECT method of RFC 9113 section 8.5 nor the extended CONNECT of RFC 8441 is supported. Pinned
+      // here so that the CONNECT specific rule in HttpMethods.contentLengthAllowed is understood to be unreachable over
+      // HTTP/2.
+      "refuse a CONNECT request" in {
+        parse(Vector(":method" -> "CONNECT", ":authority" -> "www.example.com:443"), Source.empty, Attributes(),
+          Uri.ParsingMode.Relaxed, ServerSettings(system)) match {
+          case RequestParsing.RefusedRequest(status, info, _, _) =>
+            status shouldBe StatusCodes.BadRequest
+            info.summary shouldBe "CONNECT requests are not supported"
+          case other => fail(s"Expected the request to be refused but got $other")
+        }
+      }
+
+      "reject a CONNECT request without ':authority' or with ':scheme' or ':path'" in {
+        val authority = ":authority" -> "www.example.com:443"
+        for (pseudoHeaders <- Seq(
+            Vector.empty,
+            Vector(":scheme" -> "https", authority),
+            Vector(":path" -> "/", authority),
+            Vector(":scheme" -> "https", ":path" -> "/", authority)))
+          parseExpectError((":method" -> "CONNECT") +: pseudoHeaders).summary should ===(
+            "Malformed request: A CONNECT request must have an ':authority' pseudo-header, but no ':scheme' and ':path'")
       }
 
       "not accept pseudo-header fields after regular headers" in {

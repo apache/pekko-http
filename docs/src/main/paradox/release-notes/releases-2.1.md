@@ -292,6 +292,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   unchanged, and recognized methods unsupported by a route continue to use normal routing rejections.
   See @ref[Request methods](../server-side/http2.md#request-methods) ([PR1813](https://github.com/apache/pekko-http/pull/1813)).
 
+* HTTP/2 servers now answer a `CONNECT` request with `400 Bad Request` on its stream, as HTTP/1.1 servers do. Before, a
+  well-formed one, which has no `:scheme` and `:path`
+  ([RFC 9113 §8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5)), closed the connection and failed the
+  other requests on it, and a malformed one with `:scheme` and `:path` was passed on to the application. `CONNECT` is
+  still not supported ([#2392](https://github.com/apache/pekko-http/issues/2392),
+  [PR2620](https://github.com/apache/pekko-http/pull/2620)).
+
 * HTTP/2 client: a request with a known-empty entity only gets an automatic `content-length: 0` when its method
   expects content, as the HTTP/1.1 renderer already does. Empty `GET`, `HEAD` and `DELETE` requests are sent
   without `content-length`; an empty `POST` still carries it ([PR1888](https://github.com/apache/pekko-http/pull/1888)).
