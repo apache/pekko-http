@@ -1223,6 +1223,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   the first event is not lost ([PR2082](https://github.com/apache/pekko-http/pull/2082)).
 * Java file listing directives: accept a `DirectoryRenderer` that is given as a lambda. The route failed
   unless the renderer also implemented the Scala interface ([PR2208](https://github.com/apache/pekko-http/pull/2208)).
+* Java DSL: `mapRouteResultPF` and `mapRouteResultWithPF` now pass a route result on unchanged when the partial function
+  is not defined for it, as in the Scala DSL. Such a request was answered with `500 Internal Server Error`
+  ([PR2594](https://github.com/apache/pekko-http/pull/2594)).
 * `EncodingNegotiator.pickEncoding` returns `identity` when it is the only coding on offer and the request
   accepts it, also when `Accept-Encoding` names other codings only ([PR2220](https://github.com/apache/pekko-http/pull/2220)).
 * XML unmarshalling: detect the encoding from the byte order mark or the XML declaration when the `Content-Type`
