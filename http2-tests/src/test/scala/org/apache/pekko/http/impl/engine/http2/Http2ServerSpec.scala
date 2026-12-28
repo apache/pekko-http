@@ -24,6 +24,7 @@ import pekko.NotUsed
 import pekko.http.impl.engine.http2.FrameEvent._
 import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, Flags, FrameType, SettingIdentifier }
 import pekko.http.impl.engine.http2.framing.FrameRenderer
+import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
 import pekko.http.scaladsl.Http
@@ -1094,6 +1095,89 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           headerPayload shouldBe dynamicTableUpdateTo8192 ++ HPackSpecExamples.C61FirstResponseWithHuffman
         })
     }
+
+    "advertise a conditional representation length on native GET but not transparent HEAD".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        import pekko.http.scaladsl.model.headers.{ EntityTag, `If-None-Match` }
+        import pekko.http.scaladsl.server.Directives.{ complete, conditionalWithRepresentationLength }
+        import pekko.http.scaladsl.server.Route
+
+        override def settings: ServerSettings = super.settings.withTransparentHeadRequests(true)
+
+        val tag = EntityTag("current")
+        val selected = HttpResponse(entity = HttpEntity("Current representation"))
+        val length = 22L // ASCII octets in the 200 representation.
+        val handle = Route.toFunction(conditionalWithRepresentationLength(Some(tag), None, length) {
+          complete(selected)
+        })(system)
+        val expectedRequest = HttpRequest(uri = "https://www.example.com/document",
+          headers = List(`If-None-Match`(tag)), protocol = HttpProtocols.`HTTP/2.0`)
+
+        for ((streamId, wireMethod, expectedLength) <- Seq(
+            (1, HttpMethods.GET, Vector("content-length" -> length.toString)),
+            (3, HttpMethods.HEAD, Vector.empty))) {
+          val requestFields = network.headerPairsForRequest(expectedRequest.withMethod(wireMethod))
+          network.sendHEADERS(streamId, endStream = true, endHeaders = true, network.encodeHeaderPairs(requestFields))
+          val request = user.expectRequestRaw()
+          val received = expectedRequest.addAttribute(Http2.streamId, streamId)
+          request shouldBe (
+            if (wireMethod == HttpMethods.HEAD) received.addAttribute(ParserOutput.TranslatedHeadRequest, ())
+            else received)
+          user.emitResponse(streamId, handle(request).futureValue)
+          val fields = network.expectDecodedResponseHEADERSPairs(streamId)
+          fields should contain(":status" -> "304")
+          fields.filter(_._1 == "content-length") shouldBe expectedLength
+        }
+      })
+
+    "advertise the selected 304 length before the empty GET stream has ended".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        import pekko.http.scaladsl.model.headers.EntityTag
+        import pekko.http.scaladsl.server.Directives.{ complete, conditionalWithRepresentationLength }
+        import pekko.http.scaladsl.server.Route
+
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+        val handle = Route.toFunction(conditionalWithRepresentationLength(Some(EntityTag("v1")), None, 5L) {
+          complete("abcde")
+        })(system)
+        val fields = Seq(":method" -> "GET", ":scheme" -> "https", ":authority" -> "www.example.com",
+          ":path" -> "/document", "if-none-match" -> "\"v1\"")
+        network.sendHEADERS(1, endStream = false, endHeaders = true, network.encodeHeaderPairs(fields))
+        val request = user.expectRequestRaw()
+        val drained = request.discardEntityBytes().future
+        // A stream credit update replaces the waiting state. Observe the ACK to the next frame before replying.
+        network.sendWINDOW_UPDATE(1, 64)
+        val ping = ByteString("metadata")
+        network.sendFrame(PingFrame(ack = false, ping))
+        network.expectFrame(FrameType.PING, Flags.ACK, 0, ping)
+        user.emitResponse(1, handle(request).futureValue)
+
+        // The only request DATA frame is empty and deliberately comes after the final response.
+        val response = network.expectDecodedResponseHEADERSPairs(1, endStream = true)
+        response should contain(":status" -> "304")
+        response.filter(_._1 == "content-length") shouldBe Vector("content-length" -> "5")
+        drained.isCompleted shouldBe false
+        network.sendDATA(1, endStream = true, ByteString.empty)
+        drained.futureValue shouldBe pekko.Done
+      })
+
+    "not advertise a conditional representation length if the 304 was replaced".inAssertAllStagesStopped(
+      new TestSetup with RequestResponseProbes {
+        val marked = HttpResponse(StatusCodes.NotModified)
+          .addAttribute(Http2.notModifiedRepresentationLength, SimpleRequestResponseAttribute(5L))
+
+        for ((streamId, status, expectedLength) <- Seq(
+            (1, StatusCodes.NotModified, Vector("content-length" -> "5")),
+            (3, StatusCodes.NoContent, Vector.empty))) {
+          network.sendRequest(streamId, HttpRequest(uri = "https://www.example.com/document"))
+          user.expectRequestRaw().method shouldBe HttpMethods.GET
+          user.emitResponse(streamId, marked.withStatus(status))
+          val fields = network.expectDecodedResponseHEADERSPairs(streamId, endStream = true)
+          fields should contain(":status" -> status.intValue.toString)
+          fields.filter(_._1 == "content-length") shouldBe expectedLength
+        }
+      })
 
     "support HEAD requests" should {
       abstract class HeadRequestSetup extends TestSetup with RequestResponseProbes {

@@ -34,7 +34,10 @@ import pekko.http.scaladsl.model.{
   ResponseEntity,
   StatusCodes
 }
+import pekko.http.scaladsl.model.headers.{ `If-None-Match`, EntityTag }
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
+import pekko.http.scaladsl.server.Directives.{ complete, conditionalWithRepresentationLength }
+import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.{ ActorAttributes, Materializer }
 import pekko.stream.scaladsl.{ Flow, Source, Tcp }
@@ -418,6 +421,52 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
           network.sendRequest(3, HttpRequest(uri = "http://localhost/"))
           network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = entity.isKnownEmpty) should contain(
             ":status" -> "200")
+        } finally network.plainDataProbe.cancel()
+      } finally binding.terminate(1.second).awaitResult(5.seconds)
+    }
+
+    "advertise a conditional representation length for an HTTP/2 request, but not for the upgrade request" in {
+      val handler = Route.toFunction(
+        conditionalWithRepresentationLength(Some(EntityTag("v1")), None, 7L) { complete("content") })(system)
+      val settingsAcknowledged = Promise[Unit]()
+      val binding = Http2().bindAndHandleAsync(
+        request => settingsAcknowledged.future.flatMap(_ => handler(request))(system.dispatcher),
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext()).awaitResult(5.seconds)
+
+      val outgoing = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+      }
+      try {
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          network.sendBytes(ByteString(Seq("GET / HTTP/1.1", "Host: localhost", "If-None-Match: \"v1\"",
+            "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}", "", "").mkString(
+            "\r\n")))
+          expectSwitchingProtocols(network)
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          network.expectSETTINGS()
+
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+          settingsAcknowledged.success(())
+
+          // the upgrade request was received as HTTP/1.1
+          val upgraded = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true)
+          upgraded should contain(":status" -> "304")
+          upgraded.filter(_._1 == "content-length") shouldBe empty
+
+          network.sendRequest(3,
+            HttpRequest(uri = "http://localhost/", headers = List(`If-None-Match`(EntityTag("v1")))))
+          val native = network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true)
+          native should contain(":status" -> "304")
+          native.filter(_._1 == "content-length") shouldBe Vector("content-length" -> "7")
         } finally network.plainDataProbe.cancel()
       } finally binding.terminate(1.second).awaitResult(5.seconds)
     }

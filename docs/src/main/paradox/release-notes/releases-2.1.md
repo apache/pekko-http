@@ -1007,6 +1007,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A typed `Content-Language` header model ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
 * WebSocket client: the close code and reason sent when the outgoing messages complete normally can be set
   with `WebSocketSettings.withClientCompletionClose`. The default stays `1000` without a reason ([PR1830](https://github.com/apache/pekko-http/pull/1830)).
+* HTTP/2 server: the `conditionalWithRepresentationLength` directive works like `conditional` and also sends the known
+  length of the representation as `content-length` in a `304 Not Modified` response to a `GET`. Responses over HTTP/1.x
+  are the same as with `conditional`. The directive is `@ApiMayChange`. See the
+  @ref[HTTP/2 server documentation](../server-side/http2.md#known-representation-size-on-a-304-response)
+  ([PR1804](https://github.com/apache/pekko-http/pull/1804)).
 * HTTP/2 client: `http2WithResult()` and `http2WithPriorKnowledgeAndResult()` on `OutgoingConnectionBuilder`
   give a direct connection a result per request, paired with a caller-defined context. A stream reset or
   upload failure before the response headers is reported as the failure of that request only. These

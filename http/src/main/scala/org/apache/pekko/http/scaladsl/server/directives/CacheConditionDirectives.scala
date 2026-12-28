@@ -15,6 +15,8 @@ package org.apache.pekko.http.scaladsl.server
 package directives
 
 import org.apache.pekko
+import pekko.annotation.ApiMayChange
+import pekko.http.impl.engine.http2.Http2
 import pekko.http.impl.engine.parsing.ParserOutput
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.DateTime
@@ -91,14 +93,49 @@ trait CacheConditionDirectives {
    *
    * @group cachecondition
    */
-  def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 = {
+  def conditional(eTag: Option[EntityTag], lastModified: Option[DateTime]): Directive0 =
+    conditionalImpl(eTag, lastModified, None)
+
+  /**
+   * Like [[conditional]], but on a 304 produced for a conditional GET received directly as HTTP/2, advertise the
+   * known content length of the selected representation. The octet count must match the 200 response the same
+   * request would otherwise receive, after any content coding. Use [[conditional]] if the size is unknown.
+   * The 304 has no content, and HTTP/1.x behavior, including for the initial h2c upgrade request, is unchanged.
+   *
+   * @group cachecondition
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def conditionalWithRepresentationLength(
+      eTag: Option[EntityTag],
+      lastModified: Option[DateTime],
+      representationLength: Long): Directive0 = {
+    require(representationLength >= 0L, "representationLength must be non-negative")
+    conditionalImpl(eTag, lastModified, Some(SimpleRequestResponseAttribute(representationLength)))
+  }
+
+  private def conditionalImpl(
+      eTag: Option[EntityTag],
+      lastModified: Option[DateTime],
+      representationLength: Option[SimpleRequestResponseAttribute[Long]]): Directive0 = {
     def addDefaultValidators(response: HttpResponse): HttpResponse =
       response.withDefaultHeaders(eTag.map(ETag(_)).toList ++ lastModified.map(`Last-Modified`(_)).toList)
 
     def addResponseHeaders: Directive0 = mapResponse(addDefaultValidators)
 
     // TODO: also handle Cache-Control and Vary
-    def complete304(): Route = addResponseHeaders(complete(HttpResponse(NotModified)))
+    def complete304(request: HttpRequest): Route = {
+      val response = HttpResponse(NotModified)
+      val withLength = representationLength match {
+        case Some(length)
+            if request.method == GET && request.protocol == HttpProtocols.`HTTP/2.0` &&
+            request.attribute(Http2.streamId).isDefined =>
+          // The HTTP/2 stream stage still has to verify the original method.
+          response.addAttribute(Http2.notModifiedRepresentationLength, length)
+        case _ => response
+      }
+      addResponseHeaders(complete(withLength))
+    }
     def complete412(): Route = _.complete(PreconditionFailed)
 
     extractRequest.flatMap { request =>
@@ -173,7 +210,7 @@ trait CacheConditionDirectives {
               val matched = matchesRange(tag, inm, weakComparison = true) ||
                 matchesAdditionalTagRanges("if-none-match", tag, weakComparison = true)
               if (!matched) step5()
-              else if (isGetHeadOrQuery) complete304()
+              else if (isGetHeadOrQuery) complete304(request)
               else complete412()
             case Some(`If-None-Match`(_: EntityTagRange.Default)) if isGetHeadOrQuery =>
               // A concrete tag list cannot match without an ETag, but still takes precedence over the date.
@@ -181,7 +218,7 @@ trait CacheConditionDirectives {
             case Some(`If-None-Match`(EntityTagRange.`*`)) if lastModified.isDefined =>
               // The wildcard matches any current representation, which the modification date shows to exist,
               // and If-None-Match takes precedence over If-Modified-Since.
-              if (isGetHeadOrQuery) complete304() else complete412()
+              if (isGetHeadOrQuery) complete304(request) else complete412()
             case _ => step4()
           }
         def step4(): Route =
@@ -189,7 +226,7 @@ trait CacheConditionDirectives {
             header[`If-Modified-Since`] match {
               case Some(`If-Modified-Since`(ims))
                   if lastModified.isDefined && unmodified(ims) && !isRepeated("if-modified-since") =>
-                complete304()
+                complete304(request)
               case _ => step5()
             }
           } else step5()
