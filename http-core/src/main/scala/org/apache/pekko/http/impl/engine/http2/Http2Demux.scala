@@ -609,8 +609,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         new InHandler {
 
           override def onUpstreamFinish(): Unit =
-            if (isServer) super.onUpstreamFinish()
-            else beginClientReadDrain()
+            if (isServer) {
+              // Completing the stage would complete the request entities that are still open, so that an upload which
+              // was cut off would look complete to the application.
+              shutdownStreamHandling()
+              super.onUpstreamFinish()
+            } else beginClientReadDrain()
 
           def onPush(): Unit = {
             val frame = grab(frameIn)

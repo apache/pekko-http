@@ -1950,6 +1950,27 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           entityDataIn.expectBytes(ByteString("x" * 1337))
           entityDataIn.expectComplete()
         })
+        "fail entity stream if the connection ends before the request is complete"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            val data1 = ByteString("abcdef")
+            network.sendDATA(TheStreamId, endStream = false, data1)
+            entityDataIn.expectBytes(data1)
+
+            network.fromNet.sendComplete()
+            entityDataIn.expectError() shouldBe Http2StreamHandling.ConnectionWasAbortedException
+          })
+        "fail entity stream if the connection ends before the application has read the complete request"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // small chunks, so that most of the request stays buffered as long as nobody reads it
+            override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withRequestEntityChunkSize(6))
+
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef" * 10))
+            entityDataIn.expectUtf8EncodedString("abcdef")
+            network.sendDATA(TheStreamId, endStream = true, ByteString("ghijkl"))
+
+            network.fromNet.sendComplete()
+            entityDataIn.expectError() shouldBe Http2StreamHandling.ConnectionWasAbortedException
+          })
         "fail entity stream if peer sends RST_STREAM frame".inAssertAllStagesStopped(new WaitingForRequestData {
           val data1 = ByteString("abcdef")
           network.sendDATA(TheStreamId, endStream = false, data1)

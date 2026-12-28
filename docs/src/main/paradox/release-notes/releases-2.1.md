@@ -450,6 +450,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([#1502](https://github.com/apache/pekko-http/issues/1502))
   ([PR2584](https://github.com/apache/pekko-http/pull/2584)).
 
+* HTTP/2 server: when the client closes the connection before the application has read the complete request, the request
+  entity now fails with an `IllegalStateException`. Before, it completed, so that an upload that was cut off looked
+  complete, as it already did not over HTTP/1.1 and for a response entity of the HTTP/2 client. This also applies to a
+  request that was received completely but was not read yet: before, the part that was not read was lost without an error
+  ([PR2621](https://github.com/apache/pekko-http/pull/2621)).
+
 * The server no longer performs the legacy `h2c` Upgrade for a request whose `Connection` header fields do not list
   both the `Upgrade` and the `HTTP2-Settings` connection option, which
   [RFC 7540 §3.2.1](https://www.rfc-editor.org/rfc/rfc7540.html#section-3.2.1) requires the client to send. Such a
