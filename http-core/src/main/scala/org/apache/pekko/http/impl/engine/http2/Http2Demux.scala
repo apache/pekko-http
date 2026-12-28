@@ -129,8 +129,10 @@ private[http2] class Http2ServerDemux(
     http2Settings: Http2ServerSettings,
     initialRemoteSettings: Seq[Setting],
     upgraded: Boolean,
-    requestParser: Option[(ServerSettings, HttpHeaderParser)] = None)
-    extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true) {
+    requestParser: Option[(ServerSettings, HttpHeaderParser)] = None,
+    upgradedFromHead: Boolean = false)
+    extends Http2Demux[Http2SubStream](http2Settings, initialRemoteSettings, upgraded, isServer = true,
+      upgradedFromHead = upgradedFromHead) {
   // We don't provide access to incoming trailing request headers on the server side
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[ChunkStreamPart] = None
 
@@ -299,6 +301,8 @@ private[http2] object ConfigurablePing {
  * @param initialRemoteSettings sequence of settings received on the initial header sent from
  *                              the client in an ' HTTP2-Settings:' header. This parameter should only be used
  *                              on the server end of a connection.
+ * @param upgradedFromHead whether the request that upgraded the connection from HTTP/1.1 is a HEAD request. It is
+ *                         stream 1, but its header section is never seen here.
  */
 @InternalApi
 private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingStreamEvent](
@@ -306,7 +310,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
     initialRemoteSettings: Seq[Setting],
     upgraded: Boolean,
     isServer: Boolean,
-    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None)
+    failureOutput: Option[Http2ClientStreamFailure <:< Out] = None,
+    upgradedFromHead: Boolean = false)
     extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out], ServerTerminator] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
@@ -498,6 +503,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         }
 
         if (awaitingServerSettings) setMaxConcurrentStreams(Http2Protocol.MaxConcurrentStreamsBeforeSettings)
+
+        if (upgradedFromHead) registerHeadRequest(streamId = 1)
 
         pullFrameIn()
         tryPullSubStreams()

@@ -24,7 +24,16 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
 import pekko.http.scaladsl.{ Http, HttpConnectionContext }
-import pekko.http.scaladsl.model.{ HttpMethods, HttpRequest, HttpResponse, StatusCodes }
+import pekko.http.scaladsl.model.{
+  ContentTypes,
+  HttpEntity,
+  HttpMethod,
+  HttpMethods,
+  HttpRequest,
+  HttpResponse,
+  ResponseEntity,
+  StatusCodes
+}
 import pekko.http.scaladsl.model.http2.Http2SettingsHeader
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.{ ActorAttributes, Materializer }
@@ -327,6 +336,64 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
           network.decoder.getMaxHeaderTableSize shouldBe size
         } finally network.plainDataProbe.cancel()
       }
+    }
+
+    // RFC 9110, section 9.3.2: the response to HEAD has no content, but it can have the content-length that the response
+    // to GET would have.
+    for {
+      transparentHeadRequests <- Seq(false, true)
+      (name, entity, contentLength) <- Seq[(String, ResponseEntity, Option[String])](
+        ("a strict entity", HttpEntity("content"), Some("7")),
+        ("a chunked entity",
+          HttpEntity(ContentTypes.`application/octet-stream`, Source.single(ByteString("content"))), None),
+        ("an empty entity", HttpEntity.Empty, None))
+    } s"not send the content of $name for a HEAD upgrade request with transparent-head-requests = $transparentHeadRequests" in {
+      val receivedMethod = Promise[HttpMethod]()
+      val applicationResponse = Promise[HttpResponse]()
+      val binding = Http2().bindAndHandleAsync(
+        request => {
+          receivedMethod.trySuccess(request.method)
+          applicationResponse.future
+        },
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext(),
+        ServerSettings(system).withTransparentHeadRequests(transparentHeadRequests)).awaitResult(5.seconds)
+
+      val outgoing = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+      }
+      try {
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(binding.localAddress.getHostString, binding.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          network.sendBytes(ByteString(Seq("HEAD / HTTP/1.1", "Host: localhost",
+            "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}", "", "").mkString(
+            "\r\n")))
+          expectSwitchingProtocols(network)
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          network.expectSETTINGS()
+
+          network.sendFrame(SettingsAckFrame(Nil))
+          network.expectSettingsAck()
+
+          receivedMethod.future.awaitResult(5.seconds) shouldBe (
+            if (transparentHeadRequests) HttpMethods.GET else HttpMethods.HEAD)
+          applicationResponse.success(HttpResponse(entity = entity))
+          val response = network.expectDecodedResponseHEADERSPairs(streamId = 1, endStream = true)
+          response should contain(":status" -> "200")
+          response.collectFirst { case ("content-length", value) => value } shouldBe contentLength
+
+          // the response to a later GET request is not affected
+          network.sendRequest(3, HttpRequest(uri = "http://localhost/"))
+          network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = entity.isKnownEmpty) should contain(
+            ":status" -> "200")
+        } finally network.plainDataProbe.cancel()
+      } finally binding.terminate(1.second).awaitResult(5.seconds)
     }
 
     "upgrade a POST request with Content-Length: 0" in {

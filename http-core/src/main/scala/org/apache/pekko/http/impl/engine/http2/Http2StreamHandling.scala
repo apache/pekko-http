@@ -91,6 +91,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   // client the `content-length` of the response must not be compared with the DATA received. Entries are removed when
   // the response is created (server) or when the stream is closed.
   private val headRequestStreamIds = mutable.Set.empty[Int]
+
+  /** Called for a HEAD request whose header section is not received as a frame of this connection. */
+  protected def registerHeadRequest(streamId: Int): Unit = headRequestStreamIds += streamId
+
   // Server side: stream ids whose response is the 400 generated for a malformed request and is still being sent.
   // Entries are removed when that response has been sent or when the stream is closed.
   private val malformedRequestStreamIds = mutable.Set.empty[Int]
