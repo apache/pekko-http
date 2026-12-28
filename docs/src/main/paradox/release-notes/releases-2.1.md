@@ -913,6 +913,15 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   value could not be parsed. A raw value without codings is not counted
   ([PR2536](https://github.com/apache/pekko-http/pull/2536)).
 
+* `.optional` and `.withAnonymousUser` of an `AuthenticationDirective` that combines alternatives, such as
+  `val auth: AuthenticationDirective[User] = authenticateBasic(...) | authenticateOAuth2(...)`, now reject a request that
+  no alternative accepts if any of them rejects its credentials. Before, only the first rejection was looked at, so a
+  request with a wrong bearer token was passed on as anonymous when the first alternative was for Basic credentials.
+  The default `401` text is now "The supplied authentication is invalid" whenever any of the authentication
+  rejections has the cause `CredentialsRejected`, also without `.optional`; before, the first one decided
+  ([#2258](https://github.com/apache/pekko-http/issues/2258),
+  [PR2617](https://github.com/apache/pekko-http/pull/2617)).
+
 * The `cors` directive now rejects an `OPTIONS` request with an `Origin` header as malformed when its
   `Access-Control-Request-Method` or `Access-Control-Request-Headers` value cannot be parsed. Before, such a
   request reached the inner route, or was answered as a successful preflight

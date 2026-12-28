@@ -385,9 +385,17 @@ trait AuthenticationDirective[T] extends Directive1[T] {
    * were supplied and otherwise `None`.
    */
   def optional: Directive1[Option[T]] =
-    this.map(Some(_): Option[T]).recover {
-      case AuthenticationFailedRejection(CredentialsMissing, _) +: _ => provide(None)
-      case rejs                                                      => reject(rejs: _*)
+    this.map(Some(_): Option[T]).recover { rejections =>
+      // With alternatives (`a | b`) every one of them adds its rejections. The request had credentials if any
+      // of the alternatives rejected them, not only the first one.
+      val credentialsRejected = rejections.exists {
+        case AuthenticationFailedRejection(CredentialsRejected, _) => true
+        case _                                                     => false
+      }
+      rejections match {
+        case AuthenticationFailedRejection(CredentialsMissing, _) +: _ if !credentialsRejected => provide(None)
+        case _                                                                                 => reject(rejections: _*)
+      }
     }
 
   /**

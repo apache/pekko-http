@@ -172,6 +172,11 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   a request with more than one content coding ([PR2536](https://github.com/apache/pekko-http/pull/2536)).
 * Periodic WebSocket keep-alive data of more than 125 bytes fails the WebSocket stream when the keep-alive frame is
   due. Before, the over-long frame was sent ([PR2546](https://github.com/apache/pekko-http/pull/2546)).
+* `.optional` and `.withAnonymousUser` of an `AuthenticationDirective` that combines alternatives (`a | b`) reject a
+  request that no alternative accepts if any of them rejects its credentials. Before, only the first rejection counted,
+  and such a request could be passed on as anonymous. The default `401` text of combined authentication directives
+  says in this case that the authentication is invalid, whatever their order
+  ([PR2617](https://github.com/apache/pekko-http/pull/2617)).
 
 ### Java route testkit
 
