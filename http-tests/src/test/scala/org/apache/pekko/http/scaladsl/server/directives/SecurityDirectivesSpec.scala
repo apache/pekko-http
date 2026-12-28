@@ -166,6 +166,95 @@ class SecurityDirectivesSpec extends RoutingSpec {
       }
     }
   }
+
+  "alternative authentication directives" should {
+    val oAuth2WithSecret =
+      authenticateOAuth2PF("MyRealm", { case p @ Credentials.Provided(_) if p.verify("secret") => "OAuth2 user" })
+    val basicWithSecret = doBasicAuthVerify("secret")
+
+    val wrongBasic = Authorization(BasicHttpCredentials("Alice", "wrong"))
+    val wrongBearer = Authorization(OAuth2BearerToken("wrong"))
+    val validBasic = Authorization(BasicHttpCredentials("Alice", "secret"))
+    val validBearer = Authorization(OAuth2BearerToken("secret"))
+
+    val basicMissing = AuthenticationFailedRejection(CredentialsMissing, basicChallenge)
+    val basicRejected = AuthenticationFailedRejection(CredentialsRejected, basicChallenge)
+    val oAuth2Missing = AuthenticationFailedRejection(CredentialsMissing, oAuth2Challenge)
+    val oAuth2Rejected = AuthenticationFailedRejection(CredentialsRejected, oAuth2Challenge)
+
+    val basicFirst: AuthenticationDirective[String] = basicWithSecret | oAuth2WithSecret
+    val oAuth2First: AuthenticationDirective[String] = oAuth2WithSecret | basicWithSecret
+
+    "not treat a request as anonymous if any alternative rejects its credentials" in {
+      val optionalBasicFirst = basicFirst.optional
+      val optionalOAuth2First = oAuth2First.optional
+
+      Get() ~> wrongBearer ~> optionalBasicFirst { echoComplete } ~> check {
+        rejections shouldEqual Seq(basicMissing, oAuth2Rejected)
+      }
+      Get("/?access_token=wrong") ~> optionalBasicFirst { echoComplete } ~> check {
+        rejections shouldEqual Seq(basicMissing, oAuth2Rejected)
+      }
+      Get() ~> wrongBasic ~> optionalBasicFirst { echoComplete } ~> check {
+        rejections shouldEqual Seq(basicRejected, oAuth2Missing)
+      }
+      Get() ~> wrongBasic ~> optionalOAuth2First { echoComplete } ~> check {
+        rejections shouldEqual Seq(oAuth2Missing, basicRejected)
+      }
+      Get() ~> wrongBearer ~> optionalOAuth2First { echoComplete } ~> check {
+        rejections shouldEqual Seq(oAuth2Rejected, basicMissing)
+      }
+    }
+    "not use the anonymous user if any alternative rejects the credentials" in {
+      val withAnonymous = basicFirst.withAnonymousUser("We are Legion")
+
+      Get() ~> wrongBearer ~> withAnonymous { echoComplete } ~> check {
+        rejections shouldEqual Seq(basicMissing, oAuth2Rejected)
+      }
+      Get() ~> withAnonymous { echoComplete } ~> check { responseAs[String] shouldEqual "We are Legion" }
+    }
+    "treat a request as anonymous if it has no credentials for any alternative" in {
+      for (directive <- Seq(basicFirst.optional, oAuth2First.optional)) {
+        Get() ~> directive { echoComplete }                              ~> check { responseAs[String] shouldEqual "None" }
+        Get() ~> Authorization(GenericHttpCredentials("Other", "token")) ~> directive { echoComplete } ~> check {
+          responseAs[String] shouldEqual "None"
+        }
+      }
+    }
+    "extract the user of the alternative that accepts the credentials" in {
+      for (directive <- Seq(basicFirst.optional, oAuth2First.optional)) {
+        Get() ~> validBasic  ~> directive { echoComplete } ~> check { responseAs[String] shouldEqual "Some(Alice)" }
+        Get() ~> validBearer ~> directive { echoComplete } ~> check {
+          responseAs[String] shouldEqual "Some(OAuth2 user)"
+        }
+      }
+    }
+    "accept a request if one alternative accepts it although another one rejects credentials" in {
+      for (directive <- Seq(basicFirst.optional, oAuth2First.optional))
+        Get("/?access_token=secret") ~> wrongBasic ~> directive { echoComplete } ~> check {
+          responseAs[String] shouldEqual "Some(OAuth2 user)"
+        }
+    }
+    "say that the credentials are invalid if any alternative rejects them" in {
+      val routes = Seq(
+        basicFirst.optional { echoComplete },
+        oAuth2First.optional { echoComplete },
+        basicFirst { echoComplete },
+        oAuth2First { echoComplete })
+      for (route <- routes; header <- Seq(wrongBasic, wrongBearer))
+        Get() ~> header ~> Route.seal(route) ~> check {
+          status shouldEqual StatusCodes.Unauthorized
+          responseAs[String] shouldEqual "The supplied authentication is invalid"
+          headers.collect { case `WWW-Authenticate`(challenges) => challenges }.flatten should contain theSameElementsAs
+          Seq(basicChallenge, oAuth2Challenge)
+        }
+      Get() ~> Route.seal(basicFirst { echoComplete }) ~> check {
+        status shouldEqual StatusCodes.Unauthorized
+        responseAs[String] shouldEqual "The resource requires authentication, which was not supplied with the request"
+      }
+    }
+  }
+
   "authentication directives" should {
     "properly stack" in {
       val otherChallenge = HttpChallenge("MyAuth", Some("MyRealm2"))

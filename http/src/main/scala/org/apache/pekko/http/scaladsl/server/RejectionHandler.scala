@@ -294,10 +294,9 @@ object RejectionHandler {
             unsatisfiableRanges.mkString("None of the following requested Ranges were satisfiable:\n", "\n", "")))
       }
       .handleAll[AuthenticationFailedRejection] { rejections =>
-        val rejectionMessage = rejections.head.cause match {
-          case CredentialsMissing  => "The resource requires authentication, which was not supplied with the request"
-          case CredentialsRejected => "The supplied authentication is invalid"
-        }
+        val rejectionMessage =
+          if (rejections.exists(_.cause == CredentialsRejected)) "The supplied authentication is invalid"
+          else "The resource requires authentication, which was not supplied with the request"
         // Multiple challenges per WWW-Authenticate header are allowed per spec,
         // however, it seems many browsers will ignore all challenges but the first.
         // Therefore, multiple WWW-Authenticate headers are rendered, instead.
