@@ -19,7 +19,9 @@ import scala.reflect.ClassTag
 import scala.util.Success
 
 import org.apache.pekko
+import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.impl.util._
+import pekko.http.scaladsl.model.HttpRequest
 import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.server.AuthenticationFailedRejection.{ CredentialsMissing, CredentialsRejected }
 import pekko.http.scaladsl.util.FastFuture
@@ -235,9 +237,32 @@ trait SecurityDirectives {
       onSuccess(authenticator(cred)).flatMap {
         case Right(user)     => provide(user)
         case Left(challenge) =>
-          val cause = if (cred.isEmpty) CredentialsMissing else CredentialsRejected
-          reject(AuthenticationFailedRejection(cause, challenge)): Directive1[T]
+          if (cred.isDefined) reject(AuthenticationFailedRejection(CredentialsRejected, challenge)): Directive1[T]
+          else
+            extractRequest.flatMap { request =>
+              val cause =
+                if (hasUnusableCredentials(request, challenge.scheme)) CredentialsRejected else CredentialsMissing
+              reject(AuthenticationFailedRejection(cause, challenge)): Directive1[T]
+            }
       }
+    }
+
+  /**
+   * Whether credentials for the given scheme were supplied, although no usable ones could be extracted. This looks
+   * at the same header as `extractCredentials`. Only if there is none, it looks at `Authorization` headers that could
+   * not be parsed: those name the scheme, or do not start with a scheme name. A header with another scheme is left to
+   * a directive for that scheme.
+   */
+  private def hasUnusableCredentials(request: HttpRequest, scheme: String): Boolean =
+    request.header[Authorization] match {
+      case Some(Authorization(credentials)) => credentials.scheme.equalsIgnoreCase(scheme)
+      case None                             =>
+        request.headers.exists { header =>
+          header.is("authorization") && {
+            val received = header.value.trim.takeWhile(c => c != ' ' && c != '\t')
+            received.isEmpty || received.equalsIgnoreCase(scheme) || !CharacterClasses.tchar.matchesAll(received)
+          }
+        }
     }
 
   /**
@@ -245,6 +270,10 @@ trait SecurityDirectives {
    * `Authorization` header of the request. If the function returns `Right(user)` the user object is provided
    * to the inner route. If the function returns `Left(challenge)` the request is rejected with an
    * [[AuthenticationFailedRejection]] that contains this challenge to be added to the response.
+   *
+   * An `Authorization` header that could not be parsed is passed to the function as `None`. The cause of a
+   * resulting rejection is then `CredentialsMissing` if the header names another scheme than the challenge, and
+   * `CredentialsRejected` otherwise.
    *
    * @group security
    */
@@ -255,6 +284,10 @@ trait SecurityDirectives {
   /**
    * Lifts an authenticator function into a directive. Same as `authenticateOrRejectWithChallenge`
    * but only applies the authenticator function with a certain type of credentials.
+   *
+   * Credentials of another type, and an `Authorization` header that could not be parsed, are passed to the function
+   * as `None`. The cause of a resulting rejection is then `CredentialsMissing` if the header names another scheme
+   * than the challenge, and `CredentialsRejected` otherwise.
    *
    * @group security
    */
@@ -383,6 +416,10 @@ trait AuthenticationDirective[T] extends Directive1[T] {
   /**
    * Returns a copy of this [[AuthenticationDirective]] that will provide `Some(user)` if credentials
    * were supplied and otherwise `None`.
+   *
+   * A request without an `Authorization` header, or with credentials of another scheme, counts as a request
+   * without credentials. A request whose `Authorization` header names the scheme of this directive without usable
+   * credentials, or does not start with a scheme name, is rejected like a request with wrong credentials.
    */
   def optional: Directive1[Option[T]] =
     this.map(Some(_): Option[T]).recover { rejections =>

@@ -25,6 +25,7 @@ import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.model.headers.Authorization;
 import org.apache.pekko.http.javadsl.model.headers.BasicHttpCredentials;
 import org.apache.pekko.http.javadsl.model.headers.HttpChallenge;
+import org.apache.pekko.http.javadsl.model.headers.RawHeader;
 import org.apache.pekko.http.javadsl.server.*;
 import org.apache.pekko.http.javadsl.server.directives.SecurityDirectives.ProvidedCredentials;
 import org.apache.pekko.http.javadsl.testkit.*;
@@ -46,6 +47,10 @@ public class SecurityDirectivesTest extends JUnitJupiterRouteTest {
 
     return CompletableFuture.completedFuture(
         creds.filter(c -> c.verify("myToken")).map(c -> "myToken"));
+  }
+
+  private Optional<String> authenticateUserSync(Optional<ProvidedCredentials> creds) {
+    return creds.filter(c -> c.identifier().equals("sina") && c.verify("1234")).map(c -> "sina");
   }
 
   public Route securedRoute(String identifier) {
@@ -134,6 +139,39 @@ public class SecurityDirectivesTest extends JUnitJupiterRouteTest {
         .run(authenticatedRequest)
         .assertStatusCode(StatusCodes.UNAUTHORIZED)
         .assertEntity("The supplied authentication is invalid");
+  }
+
+  @Test
+  public void testOptionalAuthenticationRejectsUnusableCredentials() {
+    TestRoute route =
+        testRoute(
+            authenticateBasicOptional(
+                "test-realm",
+                this::authenticateUserSync,
+                user -> complete("Identified as " + user.orElse("nobody") + "!")));
+
+    route
+        .run(HttpRequest.GET("/"))
+        .assertStatusCode(StatusCodes.OK)
+        .assertEntity("Identified as nobody!");
+
+    route
+        .run(HttpRequest.GET("/").addHeader(Authorization.basic("sina", "1234")))
+        .assertStatusCode(StatusCodes.OK)
+        .assertEntity("Identified as sina!");
+
+    // Credentials of another scheme are not looked at, so the request is anonymous.
+    route
+        .run(HttpRequest.GET("/").addHeader(Authorization.oauth2("myToken")))
+        .assertStatusCode(StatusCodes.OK)
+        .assertEntity("Identified as nobody!");
+
+    // Basic credentials that could not be parsed are not a request without credentials.
+    route
+        .run(HttpRequest.GET("/").addHeader(RawHeader.create("Authorization", "Basic !!!")))
+        .assertStatusCode(StatusCodes.UNAUTHORIZED)
+        .assertEntity("The supplied authentication is invalid")
+        .assertHeaderExists("WWW-Authenticate", "Basic realm=\"test-realm\",charset=UTF-8");
   }
 
   @Test

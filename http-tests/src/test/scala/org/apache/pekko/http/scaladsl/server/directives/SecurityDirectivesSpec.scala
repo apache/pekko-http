@@ -285,6 +285,137 @@ class SecurityDirectivesSpec extends RoutingSpec {
     }
   }
 
+  "authentication directives given an Authorization header without usable credentials" should {
+    val basic = Authorization(BasicHttpCredentials("Alice", ""))
+    val bearer = Authorization(OAuth2BearerToken("myToken"))
+    val basicRejected = AuthenticationFailedRejection(CredentialsRejected, basicChallenge)
+    val oAuth2Rejected = AuthenticationFailedRejection(CredentialsRejected, oAuth2Challenge)
+    val basicMissing = AuthenticationFailedRejection(CredentialsMissing, basicChallenge)
+    val oAuth2Missing = AuthenticationFailedRejection(CredentialsMissing, oAuth2Challenge)
+
+    // Header values that name the scheme and are not modeled as credentials of that scheme when they are received
+    val unusableBasic = List(
+      RawHeader("Authorization", "Basic !!!"),
+      RawHeader("Authorization", "basic\t!!!"),
+      Authorization(GenericHttpCredentials("Basic", "")))
+    val unusableBearer = List(
+      RawHeader("Authorization", "Bearer a:b"),
+      RawHeader("Authorization", "BEARER"),
+      Authorization(GenericHttpCredentials("Bearer", "")))
+    // The first word is not a scheme
+    val withoutScheme = List("a.b:c", "", "(Basic) QWxpY2U6").map(RawHeader("Authorization", _))
+    // Valid values of other schemes that are kept as raw headers because the parser does not support them
+    val rawOtherScheme = List(
+      "AWS4-HMAC-SHA256 Credential=AKID/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host",
+      "SharedKey account:c2ln=",
+      "BasicX a:b").map(RawHeader("Authorization", _))
+
+    "reject the header as rejected credentials" in {
+      for (header <- unusableBasic ++ withoutScheme)
+        Get() ~> header ~> dontBasicAuth { echoComplete } ~> check { rejection shouldEqual basicRejected }
+      for (header <- unusableBearer ++ withoutScheme)
+        Get() ~> header ~> dontOAuth2Auth { echoComplete } ~> check { rejection shouldEqual oAuth2Rejected }
+    }
+    "still report credentials of another scheme as missing" in {
+      for (header <- bearer :: unusableBearer ++ rawOtherScheme)
+        Get() ~> header ~> dontBasicAuth { echoComplete } ~> check { rejection shouldEqual basicMissing }
+      for (header <- basic :: unusableBasic ++ rawOtherScheme)
+        Get() ~> header ~> dontOAuth2Auth { echoComplete } ~> check { rejection shouldEqual oAuth2Missing }
+    }
+    "not treat the request as anonymous for an optional directive" in {
+      val optionalBasic = doBasicAuth.optional
+      val optionalOAuth2 = doOAuth2Auth.optional
+
+      // Controls: no header is anonymous, usable credentials authenticate.
+      Get() ~> optionalBasic { echoComplete }  ~> check { responseAs[String] shouldEqual "None" }
+      Get() ~> basic                           ~> optionalBasic { echoComplete }  ~> check { responseAs[String] shouldEqual "Some(Alice)" }
+      Get() ~> optionalOAuth2 { echoComplete } ~> check { responseAs[String] shouldEqual "None" }
+      Get() ~> bearer                          ~> optionalOAuth2 { echoComplete } ~> check { responseAs[String] shouldEqual "Some(myToken)" }
+
+      for (header <- unusableBasic)
+        Get() ~> header ~> optionalBasic { echoComplete } ~> check { rejection shouldEqual basicRejected }
+      for (header <- unusableBearer)
+        Get() ~> header ~> optionalOAuth2 { echoComplete } ~> check { rejection shouldEqual oAuth2Rejected }
+    }
+    "leave credentials of another scheme to a nested optional directive" in {
+      val nested = doBasicAuth.optional { basicUser =>
+        doOAuth2Auth.optional { oAuth2User => complete(s"$basicUser $oAuth2User") }
+      }
+
+      Get()                                ~> nested ~> check { responseAs[String] shouldEqual "None None" }
+      Get()                                ~> basic  ~> nested ~> check { responseAs[String] shouldEqual "Some(Alice) None" }
+      Get()                                ~> bearer ~> nested ~> check { responseAs[String] shouldEqual "None Some(myToken)" }
+      for (header <- rawOtherScheme) Get() ~> header ~> nested ~> check { responseAs[String] shouldEqual "None None" }
+      for (header <- unusableBasic) Get()  ~> header ~> nested ~> check { rejection shouldEqual basicRejected }
+      for (header <- unusableBearer) Get() ~> header ~> nested ~> check { rejection shouldEqual oAuth2Rejected }
+    }
+    "look only at the first Authorization header with credentials that could be parsed" in {
+      val nested = doBasicAuth.optional { basicUser =>
+        doOAuth2Auth.optional { oAuth2User => complete(s"$basicUser $oAuth2User") }
+      }
+
+      Get().withHeaders(basic, bearer)                                   ~> nested ~> check { responseAs[String] shouldEqual "Some(Alice) None" }
+      Get().withHeaders(bearer, basic)                                   ~> nested ~> check { responseAs[String] shouldEqual "None Some(myToken)" }
+      Get().withHeaders(RawHeader("Authorization", "Bearer a:b"), basic) ~> nested ~> check {
+        responseAs[String] shouldEqual "Some(Alice) None"
+      }
+    }
+    "not fall back to the anonymous user" in {
+      for (unusable <- unusableBasic)
+        Get() ~> unusable ~> Route.seal(authWithAnonymous { echoComplete }) ~> check {
+          status shouldEqual StatusCodes.Unauthorized
+          responseAs[String] shouldEqual "The supplied authentication is invalid"
+          header[`WWW-Authenticate`] shouldEqual Some(`WWW-Authenticate`(basicChallenge))
+        }
+    }
+    "answer 401 for an optional directive over HTTP/1.1" in {
+      val route = Route.seal(doBasicAuthVerify("secret").optional { echoComplete })
+      def request(authorization: String) = Get().withHeaders(RawHeader("Authorization", authorization))
+
+      Get() ~!> route ~> check {
+        status shouldEqual StatusCodes.OK
+        responseAs[String] shouldEqual "None"
+      }
+      request("Basic QWxpY2U6c2VjcmV0") ~!> route ~> check { // Alice:secret
+        status shouldEqual StatusCodes.OK
+        responseAs[String] shouldEqual "Some(Alice)"
+      }
+      // "QWxpY2U=" is "Alice" without a colon and a password
+      for (value <- List("Basic !!!", "Basic", "Basic QWxpY2U=", "a.b:c")) {
+        request(value) ~!> route ~> check {
+          status shouldEqual StatusCodes.Unauthorized
+          header[`WWW-Authenticate`] shouldEqual Some(`WWW-Authenticate`(basicChallenge))
+        }
+      }
+      // The directive for Basic does not look at credentials of another scheme, parsed or not.
+      for (value <- List("Bearer myToken", "bob alice", "SharedKey account:c2ln=")) {
+        request(value) ~!> route ~> check {
+          status shouldEqual StatusCodes.OK
+          responseAs[String] shouldEqual "None"
+        }
+      }
+    }
+    "report rejected credentials from authenticateOrRejectWithChallenge" in {
+      val untyped: Directive1[String] = authenticateOrRejectWithChallenge { (_: Option[HttpCredentials]) =>
+        Future.successful(Left(basicChallenge))
+      }
+      val typed: Directive1[String] =
+        authenticateOrRejectWithChallenge[BasicHttpCredentials, String] { _ =>
+          Future.successful(Left(basicChallenge))
+        }
+
+      for (directive <- List(untyped, typed)) {
+        Get() ~> directive { echoComplete } ~> check { rejection shouldEqual basicMissing }
+        for (header <- unusableBasic ++ withoutScheme)
+          Get() ~> header ~> directive { echoComplete } ~> check { rejection shouldEqual basicRejected }
+        for (header <- rawOtherScheme)
+          Get() ~> header ~> directive { echoComplete } ~> check { rejection shouldEqual basicMissing }
+      }
+      // Credentials of another type are not passed to the typed function and count as missing.
+      Get() ~> bearer ~> typed { echoComplete } ~> check { rejection shouldEqual basicMissing }
+    }
+  }
+
   "authorization directives" should {
     "authorize" in {
       Get() ~> {

@@ -173,6 +173,9 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   ([PR2484](https://github.com/apache/pekko-http/pull/2484), [PR2533](https://github.com/apache/pekko-http/pull/2533)).
 * `decodeRequest` and `decodeRequestWith` also count the codings of a raw `Content-Encoding` header when they reject
   a request with more than one content coding ([PR2536](https://github.com/apache/pekko-http/pull/2536)).
+* The optional authentication directives answer `401 Unauthorized` when the `Authorization` header names their scheme
+  without credentials they can use, or does not start with a scheme name. Before, such a request was passed on as
+  anonymous ([#2258](https://github.com/apache/pekko-http/issues/2258)).
 * Periodic WebSocket keep-alive data of more than 125 bytes fails the WebSocket stream when the keep-alive frame is
   due. Before, the over-long frame was sent ([PR2546](https://github.com/apache/pekko-http/pull/2546)).
 * `.optional` and `.withAnonymousUser` of an `AuthenticationDirective` that combines alternatives (`a | b`) reject a

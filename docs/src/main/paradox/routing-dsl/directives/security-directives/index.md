@@ -60,6 +60,24 @@ credentials. You can see the currently registered schemes at [IANA HTTP Authenti
 At this point, Apache Pekko HTTP only implements the "'Basic' HTTP Authentication Scheme" whose most current specification can be
 found here: <https://datatracker.ietf.org/doc/rfc7617/>.
 
+## Missing and rejected credentials
+
+When authentication fails, the `authenticateBasic` and `authenticateOAuth2` directives reject the request with an
+@apidoc[AuthenticationFailedRejection]. Its cause is `CredentialsMissing` if the request has no credentials for the
+directive: it has no `Authorization` header, or it has credentials of another scheme, for example a `Bearer` token
+sent to `authenticateBasic`. The cause is `CredentialsRejected` for a wrong password or token, and also for an
+`Authorization` header that names the scheme of the directive without credentials it can use, such as
+`Authorization: Basic` without a value, or that does not start with a scheme name. A header with a single word, such
+as `Authorization: abc123`, names a scheme, so it counts as credentials of another scheme.
+
+The optional variants (@scala[`.optional` and `.withAnonymousUser` of an `AuthenticationDirective`]@java[`authenticateBasicOptional`, `authenticateOAuth2Optional` and their `Async` forms])
+pass a request on without a user when the cause is `CredentialsMissing`. When it is `CredentialsRejected`, they
+reject the request, which the default rejection handler answers with `401 Unauthorized` and the challenge.
+
+The authenticator function itself is not told about a header without usable credentials: it is called as for a
+request without an `Authorization` header (@scala[`Credentials.Missing`]@java[an empty `Optional`]). An
+authenticator that accepts that case therefore still accepts such a request.
+
 ## Low-level OAuth2 "Bearer Token" directives
 
 The OAuth2 directives currently provided in Apache Pekko HTTP are not a full OAuth2 protocol implementation,

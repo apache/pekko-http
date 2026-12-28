@@ -932,6 +932,17 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `Accept-Ranges: bytes` header then, also when the request has no `Range` header
   ([#2243](https://github.com/apache/pekko-http/issues/2243), [PR2528](https://github.com/apache/pekko-http/pull/2528)).
 
+* `authenticateBasic`, `authenticateOAuth2` and their variants now reject a request with `CredentialsRejected` and not
+  `CredentialsMissing` if its `Authorization` header names the scheme of the directive without credentials it can
+  use, such as `Basic` with a value that cannot be parsed, or does not start with a scheme name. The optional variants
+  (`.optional`, `.withAnonymousUser`, the Java `...Optional` directives) therefore answer such a request with
+  `401 Unauthorized` and no longer pass it on as anonymous, and the default `401` text of the other variants changes to
+  "The supplied authentication is invalid". Credentials of another scheme still count as missing. The causes that
+  `authenticateOrRejectWithChallenge` gives change in the same way. With `modeled-header-parsing = off`, no credentials
+  can be used, so the rule applies to every request that names the scheme of the directive
+  ([#2258](https://github.com/apache/pekko-http/issues/2258),
+  [PR2615](https://github.com/apache/pekko-http/pull/2615)).
+
 * `withRangeSupport` now ignores a `Range` field that is sent as more than one field line and sends the full
   response, as it does for a single line with the combined value. Before, the first field line was applied.
   [RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2) allows a server to ignore the field
