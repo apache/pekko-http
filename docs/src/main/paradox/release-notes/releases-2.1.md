@@ -665,6 +665,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `:authority` is kept as it was sent ([#2251](https://github.com/apache/pekko-http/issues/2251),
   [PR2502](https://github.com/apache/pekko-http/pull/2502)).
 
+* `Uri.withPort`, `Uri.withAuthority` and `Uri.Authority` now reject a port that is not between 0 and 65535 with an
+  `IllegalUriException`, as `Uri.apply` and `Uri.from` do. This includes the `-1` that `Uri.effectivePort` returns for a
+  scheme without a known default port. Before, `Uri("http://example.com/").withPort(70000)` returned a URI that
+  `Uri.apply` cannot parse ([#2251](https://github.com/apache/pekko-http/issues/2251),
+  [PR2623](https://github.com/apache/pekko-http/pull/2623)).
+
 * An empty port and a port with leading zeros are now accepted wherever a URI authority is parsed, as the grammar of
   [RFC 3986 §3.2.3](https://www.rfc-editor.org/rfc/rfc3986.html#section-3.2.3) allows: `Uri("http://example.com:/")`
   no longer throws, and `Host: example.com:` is modeled as `Host(example.com)`. An empty port means no port. Before,

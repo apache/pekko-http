@@ -705,8 +705,12 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
         val response = Http().singleRequest(HttpRequest(uri = "http://example.org/"), settings = poolSettings)
         Await.result(response.failed, 3.seconds.dilated) should be(failure)
       }
-      val invalidPort = Http().singleRequest(HttpRequest(uri = Uri("http://example.org/").withPort(99999)))
-      Await.result(invalidPort.failed, 3.seconds.dilated) shouldBe an[IllegalArgumentException]
+      val invalidPortPool = EventFilter[IllegalArgumentException](occurrences = 1).intercept {
+        Http().cachedHostConnectionPool[Int]("example.org", 99999)
+      }
+      val (invalidPort, _) = Await.result(
+        Source.single(HttpRequest() -> 1).via(invalidPortPool).runWith(Sink.head), 3.seconds.dilated)
+      invalidPort.failed.get shouldBe an[IllegalArgumentException]
       otherPool() should be(otherPoolBefore)
 
       // creating the host-level pool starts it without a request
