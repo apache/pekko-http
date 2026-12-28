@@ -16,6 +16,7 @@ package org.apache.pekko.http.impl.engine.client
 import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
 import scala.concurrent.Promise
+import scala.concurrent.duration.Duration
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -29,6 +30,8 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.headers
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, IllegalResponseException, ResponseEntity }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ParserSettings }
+import pekko.stream.Attributes.CancellationStrategy
+import pekko.stream.Attributes.CancellationStrategy.{ AfterDelay, PropagateFailure }
 import pekko.stream.TLSProtocol._
 import pekko.stream._
 import pekko.stream.scaladsl._
@@ -80,7 +83,14 @@ private[http] object OutgoingConnectionBlueprint {
         }
       }
 
-      val bypassFanout = b.add(Broadcast[RequestRenderingContext](2, eagerCancel = true))
+      // When the peer closes a TLS connection, the request side is cancelled right away, but the end of a response may
+      // still wait to be read. The cancellation is only passed on to the response side if it is caused by a failure.
+      // Otherwise, `responseParsingMerge` is just told that there are no more requests, so that it finishes the response.
+      val bypassFanout = b.add(Broadcast[RequestRenderingContext](2, eagerCancel = true)
+        .addAttributes(Attributes(CancellationStrategy(streamCancellationDelay match {
+          case Duration.Zero => PropagateFailure
+          case delay         => AfterDelay(delay, PropagateFailure)
+        }))))
 
       val terminationMerge = b.add(TerminationMerge)
 
