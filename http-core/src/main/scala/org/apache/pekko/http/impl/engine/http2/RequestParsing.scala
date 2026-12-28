@@ -99,6 +99,19 @@ private[http2] object RequestParsing {
           cookies: StringBuilder,
           headers: VectorBuilder[HttpHeader],
           hostHeaders: List[HttpHeader]): ParseRequestResult = {
+        // CONNECT is not supported, as with HTTP/1.1. Refuse it on its own stream, the connection stays usable. It has
+        // an ':authority' but no ':scheme' and ':path': https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5
+        if (method == HttpMethods.CONNECT) {
+          if ((authority eq null) || (scheme ne null) || (pathAndRawQuery ne null))
+            parseError("A CONNECT request must have an ':authority' pseudo-header, but no ':scheme' and ':path'",
+              ":method")
+          return RefusedRequest(
+            StatusCodes.BadRequest,
+            ErrorInfo("CONNECT requests are not supported"),
+            subStream.streamId,
+            subStream.createEntity(contentLength, contentType))
+        }
+
         // Required for ordinary requests: https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3.1
         checkRequiredPseudoHeader(":scheme", scheme)
         checkRequiredPseudoHeader(":method", method)

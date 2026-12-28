@@ -147,6 +147,10 @@ Built-in and registered methods still have to pass HTTP/2 request parsing and re
 before the request reaches the application. If the selected resource does not support a recognized method,
 the default routing rejection handler can return `405 Method Not Allowed` with an `Allow` header.
 
+`CONNECT` requests are not supported. As over HTTP/1.1, the server answers them with `400 Bad Request` and does not
+dispatch them to the application. An extended `CONNECT` request, which has a `:protocol` pseudo-header, still closes the
+connection. The server does not announce support for it, so clients should not send one.
+
 ## Requests with both `:authority` and `Host`
 
 The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty
