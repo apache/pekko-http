@@ -546,6 +546,38 @@ class NewConnectionPoolSpec extends PekkoSpecWithMaterializer("""
         Http().singleRequest(request, settings = settings)
     }
 
+    "fail the request and keep the other pools if the connection flow cannot be built" in new LocalTestSetup {
+      val (_, _, _, hcp) = cachedHostConnectionPool[Int](idleTimeout = 30.seconds)
+      def otherPool() = Await.result(hcp.poolId.poolStatus(), 3.seconds.dilated)
+      val otherPoolBefore = otherPool()
+      otherPoolBefore.get shouldBe a[PoolInterfaceRunning]
+
+      val failure = new IllegalStateException("cannot connect")
+      val failingTransport = new ClientTransport {
+        def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: ActorSystem): Flow[ByteString, ByteString, Future[OutgoingConnection]] = throw failure
+      }
+      val poolSettings = ConnectionPoolSettings(system)
+        .withConnectionSettings(ClientConnectionSettings(system).withTransport(failingTransport))
+
+      (1 to 2).foreach { _ =>
+        val response = Http().singleRequest(HttpRequest(uri = "http://example.org/"), settings = poolSettings)
+        Await.result(response.failed, 3.seconds.dilated) should be(failure)
+      }
+      val invalidPort = Http().singleRequest(HttpRequest(uri = Uri("http://example.org/").withPort(99999)))
+      Await.result(invalidPort.failed, 3.seconds.dilated) shouldBe an[IllegalArgumentException]
+      otherPool() should be(otherPoolBefore)
+
+      // creating the host-level pool starts it without a request
+      val failingPool = EventFilter[IllegalStateException](occurrences = 1).intercept {
+        Http().cachedHostConnectionPool[Int]("example.org", 80, poolSettings)
+      }
+      val (result, 1) = Await.result(
+        Source.single(HttpRequest() -> 1).via(failingPool).runWith(Sink.head), 3.seconds.dilated): @unchecked
+      result should be(Failure(failure))
+      otherPool() should be(otherPoolBefore)
+    }
+
     "support receiving a response before the request is complete" in new LocalTestSetup {
       val sourceQueuePromise = Promise[SourceQueueWithComplete[ChunkStreamPart]]()
       val source = Source.queue(8, OverflowStrategy.fail).mapMaterializedValue(sourceQueuePromise.success)

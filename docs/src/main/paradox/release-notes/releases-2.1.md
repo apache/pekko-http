@@ -1014,6 +1014,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: do not reuse a pooled connection after an error response to a request with `Expect: 100-continue`, which
   the client closes. The next request could be sent to the closing connection and fail with `Connection was shutdown.`
   ([PR2463](https://github.com/apache/pekko-http/pull/2463)).
+* Client: fail the request when its connection pool cannot be started, for example because a custom `ClientTransport`
+  throws an exception. The request was never completed, and the client lost track of all other running pools
+  ([PR2575](https://github.com/apache/pekko-http/pull/2575)).
 
 #### HTTP/2
 
