@@ -376,8 +376,6 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       override def settings: Http2CommonSettings = http2Settings
 
-      override def isUpgraded: Boolean = upgraded
-
       override protected def logSource: Class[?] =
         if (isServer) classOf[Http2ServerDemux] else classOf[Http2ClientDemux]
 
@@ -501,6 +499,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           applyRemoteSettings(initialRemoteSettings)
           closeOnConnectionError()
         }
+
+        if (upgraded) openUpgradeRequestStream()
 
         if (awaitingServerSettings) setMaxConcurrentStreams(Http2Protocol.MaxConcurrentStreamsBeforeSettings)
 

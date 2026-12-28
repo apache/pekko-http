@@ -18,8 +18,8 @@ import scala.concurrent.duration._
 import scala.concurrent.{ Future, Promise }
 
 import org.apache.pekko
-import pekko.http.impl.engine.http2.FrameEvent.{ Setting, SettingsAckFrame, SettingsFrame }
-import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
+import pekko.http.impl.engine.http2.FrameEvent.{ GoAwayFrame, Setting, SettingsAckFrame, SettingsFrame }
+import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier._
 import pekko.http.impl.engine.http2.framing.FrameRenderer
 import pekko.http.impl.util._
@@ -39,6 +39,7 @@ import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream.{ ActorAttributes, Materializer }
 import pekko.stream.scaladsl.{ Flow, Source, Tcp }
 import pekko.stream.testkit.TestPublisher
+import pekko.testkit.TestProbe
 import pekko.util.ByteString
 
 class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
@@ -467,6 +468,68 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
           network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
         } finally network.plainDataProbe.cancel()
       } finally binding.terminate(1.second).awaitResult(5.seconds)
+    }
+
+    // RFC 7540, section 3.2: the upgrade request is stream 1, which is half-closed on the side of the client.
+    "answer the upgrade request after a later request" in new UpgradedConnection {
+      network.sendRequest(3, HttpRequest(uri = "http://localhost/later"))
+      expectRequest("/later").success(HttpResponse(StatusCodes.Accepted))
+      network.expectDecodedResponseHEADERSPairs(streamId = 3) should contain(":status" -> "202")
+
+      upgradeResponse.success(HttpResponse())
+      network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
+      terminateBinding()
+    }
+
+    "answer the upgrade request after a GOAWAY of the client" in new UpgradedConnection {
+      network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+      network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+
+      upgradeResponse.success(HttpResponse())
+      network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
+      network.plainDataProbe.expectComplete()
+      terminateBinding()
+    }
+
+    /** A connection whose upgrade request has reached the handler, which has not answered it yet. */
+    abstract class UpgradedConnection {
+      private val requests = TestProbe()
+      val server: Http.ServerBinding = Http2().bindAndHandleAsync(
+        request => {
+          val response = Promise[HttpResponse]()
+          requests.ref ! (request.uri.path.toString -> response)
+          response.future
+        },
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext()).awaitResult(5.seconds)
+
+      private val outgoing = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+      }
+      Source.fromPublisher(outgoing)
+        .via(Tcp(system).outgoingConnection(server.localAddress.getHostString, server.localAddress.getPort))
+        .runWith(network.sink)
+
+      network.sendBytes(ByteString(Seq("GET /upgrade HTTP/1.1", "Host: localhost",
+        "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c", s"HTTP2-Settings: ${encode(Nil)}", "", "").mkString(
+        "\r\n")))
+      expectSwitchingProtocols(network)
+      network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+      network.expectSETTINGS()
+      network.sendFrame(SettingsAckFrame(Nil))
+      network.expectSettingsAck()
+      val upgradeResponse: Promise[HttpResponse] = expectRequest("/upgrade")
+
+      def expectRequest(path: String): Promise[HttpResponse] = {
+        val (receivedPath, response) = requests.expectMsgType[(String, Promise[HttpResponse])]
+        receivedPath shouldBe path
+        response
+      }
+
+      def terminateBinding(): Unit = server.terminate(1.second).awaitResult(5.seconds)
     }
 
     def testWith(settings: String, server: Http.ServerBinding = binding) = {

@@ -37,7 +37,6 @@ class Http2StreamAdmissionSpec extends PekkoSpec {
       override def settings: Http2CommonSettings = Http2ClientSettings(system)
       override def activeStreamCount(): Int = activeCount
       override def isServer: Boolean = false
-      override def isUpgraded: Boolean = false
       override def isClientReadClosed: Boolean = false
       override def isClientRetiring: Boolean = false
       override def log: LoggingAdapter = system.log
