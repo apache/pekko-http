@@ -677,6 +677,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   without whitespace after `Basic` or `Bearer` is no longer modeled as Basic or Bearer credentials
   ([#2347](https://github.com/apache/pekko-http/issues/2347), [PR2505](https://github.com/apache/pekko-http/pull/2505)).
 
+* Received `Basic` credentials whose decoded value has no colon are no longer modeled as `BasicHttpCredentials` with an
+  empty password, but as `GenericHttpCredentials` with the scheme `Basic`.
+  [RFC 7617 §2](https://www.rfc-editor.org/rfc/rfc7617.html#section-2) builds the value from the user-id, a colon and
+  the password, so `user:` is the form for an empty password. `authenticateBasic` therefore no longer passes such a
+  value to the authenticator. `BasicHttpCredentials.apply(String)` is unchanged
+  ([#2261](https://github.com/apache/pekko-http/issues/2261),
+  [PR2616](https://github.com/apache/pekko-http/pull/2616)).
+
 * A received `Strict-Transport-Security` header with a directive whose name only starts with `includeSubDomains`,
   such as `includeSubDomainsX`, is now modeled, and that directive is ignored like any other unrecognized directive
   ([RFC 6797 §6.1](https://www.rfc-editor.org/rfc/rfc6797.html#section-6.1)). Before, the header was kept as a

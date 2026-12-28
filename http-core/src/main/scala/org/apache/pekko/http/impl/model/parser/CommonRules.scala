@@ -298,8 +298,10 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   // RFC 9110 section 11.4: the scheme is a whole token and whitespace separates it from the credentials, so a
   // longer scheme name that only starts with `Basic` or `Bearer` is left to `generic-credentials`.
-  def `basic-credential-def` = rule {
-    ignoreCase("basic") ~ RWS ~ `basic-cookie` ~> (BasicHttpCredentials(_))
+  // Likewise a `Basic` value that does not decode to a user-pass with a colon (RFC 7617 section 2).
+  def `basic-credential-def`: Rule1[HttpCredentials] = rule {
+    ignoreCase("basic") ~ RWS ~ `basic-cookie` ~> (BasicHttpCredentials.fromUserPass(_)) ~>
+    ((credentials: Option[BasicHttpCredentials]) => test(credentials.isDefined) ~ push(credentials.get))
   }
 
   def `basic-cookie` = rule { `token68` }

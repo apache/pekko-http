@@ -59,8 +59,11 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * `ServerSentEvent.retry` can now be zero ([PR2456](https://github.com/apache/pekko-http/pull/2456)).
 * Some received header values are modeled differently. An `Authorization` or `Proxy-Authorization` value whose scheme
   only starts with `Basic` or `Bearer`, such as `BearerX`, is `GenericHttpCredentials` and no longer Basic or Bearer
-  credentials. `0` in `If-Modified-Since`, `If-Unmodified-Since`, `Last-Modified` and `Date` gives a `RawHeader` and
-  no longer a date. A `Set-Cookie` header with `Secure=true` or an attribute like `Secure-Foo`, and a
+  credentials. So is a `Basic` value that decodes to a text without a colon, which was a user with an empty password
+  before, and one with parameters such as `Basic realm="x"`, which was a `RawHeader`
+  ([#2261](https://github.com/apache/pekko-http/issues/2261)).
+  `0` in `If-Modified-Since`, `If-Unmodified-Since`, `Last-Modified` and `Date` gives a `RawHeader` and no longer a
+  date. A `Set-Cookie` header with `Secure=true` or an attribute like `Secure-Foo`, and a
   `Strict-Transport-Security` header with a directive like `includeSubDomainsX`, are modeled and no longer a
   `RawHeader` ([PR2505](https://github.com/apache/pekko-http/pull/2505), [PR2483](https://github.com/apache/pekko-http/pull/2483),
   [PR2488](https://github.com/apache/pekko-http/pull/2488), [PR2506](https://github.com/apache/pekko-http/pull/2506)).

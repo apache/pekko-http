@@ -16,6 +16,7 @@ package org.apache.pekko.http.scaladsl.model.headers
 import org.parboiled2.util.Base64
 
 import org.apache.pekko
+import pekko.annotation.InternalApi
 import pekko.http.impl.util.JavaMapping.Implicits._
 import pekko.http.impl.util.{ Rendering, ValueRenderable }
 import pekko.http.javadsl.{ model => jm }
@@ -45,13 +46,29 @@ final case class BasicHttpCredentials(username: String, password: String) extend
 
 object BasicHttpCredentials {
   def apply(credentials: String): BasicHttpCredentials = {
-    val bytes = Base64.rfc2045().decodeFast(credentials.toCharArray)
-    val userPass = new String(bytes, `UTF-8`.nioCharset)
-    userPass.indexOf(':') match {
-      case -1 => apply(userPass, "")
-      case ix => apply(userPass.substring(0, ix), userPass.substring(ix + 1))
-    }
+    val userPass = decodeUserPass(credentials)
+    split(userPass).getOrElse(apply(userPass, ""))
   }
+
+  /**
+   * INTERNAL API
+   *
+   * Decodes the value of received `Basic` credentials. RFC 7617 section 2 builds the user-pass from the user-id, a
+   * colon and the password, so the result is `None` if there is no colon (`user:` is the form with an empty
+   * password).
+   */
+  @InternalApi
+  private[http] def fromUserPass(credentials: String): Option[BasicHttpCredentials] =
+    split(decodeUserPass(credentials))
+
+  private def decodeUserPass(credentials: String): String =
+    new String(Base64.rfc2045().decodeFast(credentials.toCharArray), `UTF-8`.nioCharset)
+
+  private def split(userPass: String): Option[BasicHttpCredentials] =
+    userPass.indexOf(':') match {
+      case -1 => None
+      case ix => Some(apply(userPass.substring(0, ix), userPass.substring(ix + 1)))
+    }
 }
 
 final case class OAuth2BearerToken(token: String) extends jm.headers.OAuth2BearerToken {
