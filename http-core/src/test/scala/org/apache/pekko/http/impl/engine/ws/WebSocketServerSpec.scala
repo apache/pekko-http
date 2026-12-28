@@ -1341,6 +1341,72 @@ class WebSocketServerSpec extends PekkoSpecWithMaterializer("pekko.http.server.w
         }
       }
 
+      // RFC 7692 section 7.2.3.4: a sender can end the data of a message with a final DEFLATE block (BFINAL = 1)
+      "inflate the data that follows a final DEFLATE block" in Utils.assertAllStagesStopped {
+        val finalBlock = ByteString(0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
+        val padding = ByteString(0x00)
+
+        def messageFrame(data: ByteString) =
+          FrameEvent.fullFrame(Protocol.Opcode.Text, None, data, fin = true, rsv1 = true)
+        val frames = List[FrameEventOrError](
+          messageFrame(finalBlock ++ padding),
+          messageFrame(finalBlock ++ padding),
+          messageFrame(finalBlock ++ finalBlock ++ CompressedHello),
+          FrameEvent.fullFrame(Protocol.Opcode.Text, None, finalBlock, fin = false, rsv1 = true),
+          FrameEvent.fullFrame(Protocol.Opcode.Continuation, None, finalBlock ++ padding, fin = true),
+          // without the padding, and so with nothing left that needs the tail
+          messageFrame(finalBlock),
+          messageFrame(CompressedHello),
+          messageFrame(CompressedHelloWithContext))
+
+        val decoded = Source(frames)
+          .via(inflaterFlow(new TrackingCompression))
+          .runWith(Sink.seq)
+          .futureValue
+          .map(_.asInstanceOf[FrameStart].data.utf8String)
+        decoded shouldEqual Seq("Hello", "Hello", "HelloHelloHello", "Hello", "Hello", "Hello", "Hello", "Hello")
+      }
+
+      // RFC 7692 section 7.2.2: with context takeover, a message can refer back to the data of the messages before it
+      "inflate data that refers back to the data before a final DEFLATE block" in Utils.assertAllStagesStopped {
+        val finalBlock = ByteString(0xF3, 0x48, 0xCD, 0xC9, 0xC9, 0x07, 0x00)
+        val padding = ByteString(0x00)
+        val windowSize = 32 * 1024
+
+        // Repeats data that was sent almost a full window before, and wraps around the end of the window.
+        val large = new Array[Byte](windowSize + 1000)
+        new java.util.Random(0).nextBytes(large)
+        val repeated = large.slice(2000, 3000)
+        val deflater = new Deflater(Deflater.DEFAULT_COMPRESSION, true)
+        val buffer = new Array[Byte](2 * windowSize)
+        deflater.setInput(large)
+        deflater.finish()
+        val compressedLarge = ByteString.fromArray(buffer, 0, deflater.deflate(buffer))
+        deflater.reset()
+        deflater.setDictionary(large.takeRight(windowSize))
+        deflater.setInput(repeated)
+        val compressedRepeated =
+          ByteString.fromArray(buffer, 0, deflater.deflate(buffer, 0, buffer.length, Deflater.SYNC_FLUSH)).dropRight(4)
+        deflater.end()
+        compressedRepeated.length should be < 50
+
+        val frames = List(
+          finalBlock ++ padding,
+          CompressedHelloWithContext,
+          finalBlock ++ CompressedHelloWithContext,
+          compressedLarge ++ padding,
+          compressedRepeated)
+          .map(FrameEvent.fullFrame(Protocol.Opcode.Binary, None, _, fin = true, rsv1 = true))
+
+        val decoded = Source[FrameEventOrError](frames)
+          .via(inflaterFlow(new TrackingCompression))
+          .runWith(Sink.seq)
+          .futureValue
+          .map(_.asInstanceOf[FrameStart].data)
+        decoded shouldEqual Seq(ByteString("Hello"), ByteString("Hello"), ByteString("HelloHello"),
+          ByteString(large), ByteString(repeated))
+      }
+
       "inflate an empty final fragment after a fragment that already ended with a sync flush" in
       Utils.assertAllStagesStopped {
         // as sent by peers that do not add the empty block header to an empty final fragment
