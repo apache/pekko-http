@@ -558,6 +558,77 @@ class H2cUpgradeSpec extends PekkoSpecWithMaterializer("""
       terminated.awaitResult(5.seconds)
     }
 
+    // The response that upgrades the connection waits behind the responses to earlier pipelined requests.
+    "upgrade a connection and terminate it when the termination starts before the response to the upgrade request" in {
+      val firstEntity = TestPublisher.probe[ByteString]()
+      val upgradeResponse = Promise[HttpResponse]()
+      val lastRequestHandled = Promise[Unit]()
+      val server = Http2().bindAndHandleAsync(
+        request =>
+          if (request.uri.path.toString == "/first")
+            Future.successful(HttpResponse(entity =
+              HttpEntity.Default(ContentTypes.`application/octet-stream`, 2, Source.fromPublisher(firstEntity))))
+          else if (request.uri.path.toString == "/second") Future.successful(HttpResponse(entity = "second"))
+          else if (request.uri.path.toString == "/last") {
+            lastRequestHandled.success(())
+            Future.successful(HttpResponse())
+          } else upgradeResponse.future,
+        "127.0.0.1",
+        port = 0,
+        HttpConnectionContext(),
+        ServerSettings(system).withPipeliningLimit(4)).awaitResult(5.seconds)
+
+      val outgoing = TestPublisher.probe[ByteString]()
+      val network = new Http2FrameHpackSupport {
+        override val frameProbeDelegate: Http2FrameProbe = Http2FrameProbe()
+        override def sendBytes(bytes: ByteString): Unit = outgoing.sendNext(bytes)
+      }
+      try {
+        Source.fromPublisher(outgoing)
+          .via(Tcp(system).outgoingConnection(server.localAddress.getHostString, server.localAddress.getPort))
+          .runWith(network.sink)
+
+        try {
+          network.sendBytes(ByteString("GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+          firstEntity.sendNext(ByteString("1"))
+          readToEndOfHeader(network.frameProbeDelegate) should startWith("HTTP/1.1 200 OK")
+          network.plainDataProbe.expectBytes(ByteString("1"))
+
+          network.sendBytes(ByteString(Seq("GET /second HTTP/1.1", "Host: localhost", "", "GET /upgrade HTTP/1.1",
+            "Host: localhost", "Connection: Upgrade, HTTP2-Settings", "Upgrade: h2c",
+            s"HTTP2-Settings: ${encode(Nil)}", "", "GET /last HTTP/1.1", "Host: localhost", "", "").mkString("\r\n")))
+          // the server has read the upgrade request by then, but cannot send its response yet
+          lastRequestHandled.future.awaitResult(5.seconds)
+
+          val terminated = server.terminate(1.minute)
+          server.whenTerminationSignalIssued.awaitResult(5.seconds)
+          network.plainDataProbe.expectNoBytes(200.millis)
+          firstEntity.sendNext(ByteString("2")).sendComplete()
+          network.plainDataProbe.expectBytes(ByteString("2"))
+          readToEndOfHeader(network.frameProbeDelegate) should startWith("HTTP/1.1 200 OK")
+          network.plainDataProbe.expectBytes(ByteString("second"))
+
+          expectSwitchingProtocols(network)
+          network.expectSETTINGS()
+          // only then the client goes on, so that the order of the frames is known
+          network.expectGOAWAY(1)._2 shouldBe ErrorCode.NO_ERROR
+          network.sendBytes(Http2Protocol.ClientConnectionPreface ++ FrameRenderer.render(SettingsFrame(Nil)))
+          network.expectSettingsAck()
+          network.sendRequest(3, HttpRequest(uri = "http://localhost/too-late"))
+          network.expectRST_STREAM(3, ErrorCode.REFUSED_STREAM)
+          terminated.isCompleted shouldBe false
+
+          upgradeResponse.success(HttpResponse())
+          network.expectDecodedResponseHEADERSPairs(streamId = 1) should contain(":status" -> "200")
+          network.plainDataProbe.expectComplete()
+          terminated.awaitResult(5.seconds)
+        } finally {
+          outgoing.sendComplete()
+          network.plainDataProbe.cancel()
+        }
+      } finally server.terminate(1.second).awaitResult(5.seconds)
+    }
+
     /**
      * A connection whose upgrade request has reached the handler, which has not answered it yet.
      *

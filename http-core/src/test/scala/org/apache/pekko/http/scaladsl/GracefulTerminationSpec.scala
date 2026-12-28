@@ -567,11 +567,15 @@ class GracefulTerminationSpec
       }
     }
 
-    for (upgradeCompletes <- Seq(true, false)) {
+    for {
+      upgradeCompletes <- Seq(true, false)
+      terminateFirst <- Seq(false, true)
+    } {
       val name =
         if (upgradeCompletes) "terminate the HTTP/2 stages if they take over the connection after termination started"
         else "complete if the connection is closed after termination started and before the HTTP/2 stages take over"
-      name in {
+      val responseName = if (terminateFirst) "during the termination" else "before the termination"
+      s"$name, with an upgrade response $responseName" in {
         StreamTestKit.assertAllStagesStopped {
           val http2Stages = Promise[ServerTerminator]()
           val http2Deadline = Promise[FiniteDuration]()
@@ -582,24 +586,40 @@ class GracefulTerminationSpec
           responses.request(1)
           requests.sendNext(HttpRequest())
           userRequests.requestNext()
-          userResponses.sendNext(HttpResponse(StatusCodes.SwitchingProtocols,
-            List(new Http2UpgradeResponseHeader(Flow[ByteString], http2Stages.future))))
-          responses.expectNext().status shouldBe StatusCodes.SwitchingProtocols
 
+          val upgradeResponse = HttpResponse(StatusCodes.SwitchingProtocols,
+            List(Connection("Upgrade"), new Http2UpgradeResponseHeader(Flow[ByteString], http2Stages.future)))
+          // parasitic, so the termination signal is enqueued before a response that is sent next
+          def terminate() = terminator.terminate(1.minute)(ExecutionContext.parasitic)
+          def upgrade(): Unit = {
+            userResponses.sendNext(upgradeResponse)
+            responses.expectNext(upgradeResponse)
+          }
+
+          val termination =
+            if (terminateFirst) {
+              val result = terminate()
+              upgrade()
+              result
+            } else {
+              upgrade()
+              terminate()
+            }
           // The response has not been rendered yet, so the connection must not be closed.
-          val termination = terminator.terminate(1.minute)(ExecutionContext.parasitic)
           responses.expectNoMessage(100.millis)
+          termination.isCompleted shouldBe false
 
           if (upgradeCompletes) {
             http2Stages.success(new ServerTerminator {
               override def terminate(deadline: FiniteDuration)(
                   implicit ex: ExecutionContext): Future[Http.HttpTerminated] = {
-                http2Deadline.success(deadline)
+                // told at once, and again when the stage under test has ended
+                http2Deadline.trySuccess(deadline)
                 http2Terminated.future
               }
             })
-            responses.cancel()
             http2Deadline.future.futureValue should (be <= 1.minute and be > 30.seconds)
+            responses.cancel()
             termination.isCompleted shouldBe false
             http2Terminated.success(Http.HttpConnectionTerminated)
           } else responses.cancel()

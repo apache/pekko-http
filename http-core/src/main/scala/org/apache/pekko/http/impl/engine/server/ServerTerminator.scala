@@ -222,6 +222,11 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       /** Whether the response that upgrades the connection was sent, but the HTTP/2 stages have not taken over yet. */
       private def isUpgrading: Boolean = http2Upgrade.exists(!_.isCompleted)
 
+      private def upgradeOf(response: HttpResponse): Option[Future[ServerTerminator]] =
+        if (response.status eq StatusCodes.SwitchingProtocols)
+          response.header[Http2UpgradeResponseHeader].map(_.terminator)
+        else None
+
       // error callback, in case an asynchronous operation needs to pipe back a failure back to this stage
       // this could happen during draining of incoming http requests during termination phase for example
       lazy val failureCallback: AsyncCallback[Throwable] = getAsyncCallback((ex: Throwable) => failStage(ex))
@@ -267,8 +272,7 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
             val response = grab(fromUser)
             pendingUserHandlerResponse = false
             // Keep it if another response follows, to an HTTP/1.1 request that was sent together with the upgrade request.
-            if (http2Upgrade.isEmpty && (response.status eq StatusCodes.SwitchingProtocols))
-              http2Upgrade = response.header[Http2UpgradeResponseHeader].map(_.terminator)
+            if (http2Upgrade.isEmpty) http2Upgrade = upgradeOf(response)
             push(toNet, response)
           }
 
@@ -304,10 +308,20 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           }
         })
 
+      /**
+       * Tells the HTTP/2 stages about the termination as soon as they are there. This stage can end considerably later,
+       * if another HTTP/1.1 request followed the upgrade request.
+       */
+      private def terminateUpgraded(deadline: Deadline): Unit =
+        http2Upgrade.foreach(_.foreach(
+          _.terminate(deadline.timeLeft.max(Duration.Zero))(ExecutionContext.parasitic))(ExecutionContext.parasitic))
+
       def installTerminationHandlers(deadline: Deadline): Unit = {
+        terminateUpgraded(deadline)
+
         // when no inflight requests, fail stage right away, could probably be a complete
         // when https://github.com/akka/akka-http/issues/3209 is fixed
-        // An upgrade under way ends this stage as soon as the HTTP/2 stages are there, which are terminated then.
+        // An upgrade under way ends this stage once the HTTP/2 stages have taken over.
         if (!pendingUserHandlerResponse && !isUpgrading) failStage(new ServerTerminationDeadlineReached)
 
         setHandler(fromUser,
@@ -323,12 +337,21 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
               pendingUserHandlerResponse = false
 
-              // send response to pending in-flight request with Connection: close
-              val lastResponse =
-                response.withHeaders(Connection("close") +: response.headers.filterNot(_.is(Connection.lowercaseName)))
-              if (lastResponse.entity.isStrict || lastResponse.entity.isKnownEmpty)
-                emit(toNet, lastResponse, () => completeStage())
-              else emitLastStreamedResponse(lastResponse)
+              val upgrade = if (http2Upgrade.isEmpty) upgradeOf(response) else None
+              if (upgrade.isDefined) {
+                // It upgrades the connection to HTTP/2, so it is not the last response. This stage ends when the HTTP/2
+                // stages have taken over, or at the deadline, as if the response had been sent before the termination.
+                http2Upgrade = upgrade
+                terminateUpgraded(deadline)
+                emit(toNet, response)
+              } else {
+                // send response to pending in-flight request with Connection: close
+                val lastResponse = response.withHeaders(
+                  Connection("close") +: response.headers.filterNot(_.is(Connection.lowercaseName)))
+                if (lastResponse.entity.isStrict || lastResponse.entity.isKnownEmpty)
+                  emit(toNet, lastResponse, () => completeStage())
+                else emitLastStreamedResponse(lastResponse)
+              }
             }
           })
 
