@@ -851,6 +851,17 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
 
+    "establish connection when modeled header parsing is disabled" in new TestSetup with ClientEchoes {
+      override def settings = withoutModeledHeaderParsing(super.settings)
+
+      expectWireData(UpgradeRequestBytes)
+      sendWireData(UpgradeResponseBytes)
+      response.awaitResult(1.second.dilated) shouldBe a[ValidUpgrade]
+
+      sendWSFrame(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+      expectMaskedFrameOnNetwork(Protocol.Opcode.Text, ByteString("Message 1"), fin = true)
+    }
+
     Seq(
       "keep-alive, UpGrAdE",
       "upgrade, keep-alive",
@@ -1500,6 +1511,25 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
         expectInvalidUpgradeResponseCause(
           "WebSocket server at ws://example.org/ws returned response with invalid `Sec-WebSocket-Accept` header.")
       }
+      "wrong Sec-WebSocket-Accept hash when modeled header parsing is disabled" in new TestSetup with ClientEchoes {
+        override def settings = withoutModeledHeaderParsing(super.settings)
+
+        expectWireData(UpgradeRequestBytes)
+
+        sendWireData(
+          """HTTP/1.1 101 Switching Protocols
+            |Upgrade: websocket
+            |Sec-WebSocket-Accept: s3pPLMBiTxhZRbK+xOo=
+            |Sec-WebSocket-Version: 13
+            |Server: pekko-http/test
+            |Connection: upgrade
+            |
+            |""")
+
+        expectNetworkAbort()
+        expectInvalidUpgradeResponseCause(
+          "WebSocket server at ws://example.org/ws returned response with invalid `Sec-WebSocket-Accept` header.")
+      }
       "missing `Upgrade` header" in new TestSetup with ClientEchoes {
         expectWireData(UpgradeRequestBytes)
 
@@ -1894,6 +1924,9 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
       }
     }
   }
+
+  private def withoutModeledHeaderParsing(settings: ClientConnectionSettings): ClientConnectionSettings =
+    settings.withParserSettings(settings.parserSettings.withModeledHeaderParsing(false))
 
   private def settingsForSubprotocols =
     ClientConnectionSettings(system).withWebsocketRandomFactory(() => new Random(0))

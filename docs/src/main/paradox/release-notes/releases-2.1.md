@@ -1280,6 +1280,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   [RFC 7692, section 7.2.3.4](https://www.rfc-editor.org/rfc/rfc7692.html#section-7.2.3.4) allows a sender to use.
   Before, the first message with such a block was received, but every compressed message after it was delivered empty
   ([PR2599](https://github.com/apache/pekko-http/pull/2599)).
+* Client: accept a valid opening handshake with `modeled-header-parsing = off`. Before, every upgrade failed with
+  "invalid `Sec-WebSocket-Accept` header" ([PR2637](https://github.com/apache/pekko-http/pull/2637)).
 
 #### Headers and model
 
