@@ -1637,6 +1637,55 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
       }
     }
 
+    "stop sending the request entity when the application cancels the response entity" should {
+      abstract class ResponseDuringUpload(requestEntity: Source[ByteString, ?] => RequestEntity)
+          extends TestSetup with NetProbes {
+        val entityDataOut = TestPublisher.probe[ByteString]()
+        user.emitRequest(Post("/", requestEntity(Source.fromPublisher(entityDataOut))))
+        val TheStreamId = network.expect[HeadersFrame]().streamId
+        network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+        val responseData = user.expectResponse().entity.dataBytes.runWith(TestSink[ByteString]())
+
+        // the stream-level window allows more than the connection-level window, so the stream waits in the multiplexer
+        def fillConnectionWindow(): Unit = {
+          network.sendWINDOW_UPDATE(TheStreamId, 10000)
+          network.expectDATA(TheStreamId, endStream = false, Http2Protocol.InitialWindowSize)
+        }
+
+        def cancelResponse(): Unit = {
+          responseData.cancel()
+          network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+        }
+      }
+      val streamed = HttpEntity(ContentTypes.`application/octet-stream`, _: Source[ByteString, ?])
+      val moreThanTheWindow = ByteString(new Array[Byte](Http2Protocol.InitialWindowSize + 5000))
+
+      "while it waits for more data".inAssertAllStagesStopped(new ResponseDuringUpload(streamed) {
+        entityDataOut.expectRequest()
+        cancelResponse()
+        entityDataOut.expectCancellation()
+        connectionShouldStillBeUsable()
+      })
+      "while data is waiting for the connection window".inAssertAllStagesStopped(new ResponseDuringUpload(streamed) {
+        entityDataOut.sendNext(moreThanTheWindow)
+        fillConnectionWindow()
+        cancelResponse()
+        entityDataOut.expectCancellation()
+
+        // the rest of the data must not be sent any more
+        network.sendWINDOW_UPDATE(0, 10000)
+        connectionShouldStillBeUsable()
+      })
+      "while a strict entity is waiting for the connection window".inAssertAllStagesStopped(
+        new ResponseDuringUpload(_ => HttpEntity(moreThanTheWindow)) {
+          fillConnectionWindow()
+          cancelResponse()
+
+          network.sendWINDOW_UPDATE(0, 10000)
+          connectionShouldStillBeUsable()
+        })
+    }
+
     "respect flow-control" should {
       "accept window updates when done sending the request".inAssertAllStagesStopped(new TestSetup {
         user.emitRequest(Get("/"))

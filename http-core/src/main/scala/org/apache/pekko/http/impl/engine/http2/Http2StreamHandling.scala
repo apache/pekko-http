@@ -1574,7 +1574,10 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
           else ErrorCode.CANCEL
         multiplexer.pushControlFrame(RstStreamFrame(streamId, errorCode))
       }
-      if (isClientRetiring) state match {
+      // The stream is closed for the request as well, so stop sending a request entity. An `OutStream` that still produced
+      // data for a stream that is gone would fail the connection. On a server `onDownstreamFinish` keeps a stream whose
+      // response is not finished.
+      state match {
         case sending: Sending => sending.cancelSending()
         case _                =>
       }
