@@ -127,11 +127,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
           try {
             httpPlusSwitching(http1, http2).addAttributes(prepareServerAttributes(settings, incoming))
               .watchTermination {
-                case (connectionTerminatorF, future) =>
-                  connectionTerminatorF.foreach { connectionTerminator =>
-                    masterTerminator.registerConnection(connectionTerminator)(fm.executionContext)
-                    future.onComplete(_ => masterTerminator.removeConnection(connectionTerminator))(fm.executionContext)
-                  }(fm.executionContext)
+                case (connectionTerminator, future) =>
+                  masterTerminator.registerConnection(connectionTerminator)(fm.executionContext)
+                  future.onComplete(_ => masterTerminator.removeConnection(connectionTerminator))(fm.executionContext)
                   future // drop the terminator matValue, we already registered is which is all we need to do here
               }
               .join(HttpConnectionIdleTimeoutBidi(settings.idleTimeout, Some(incoming.remoteAddress)).join(
@@ -304,7 +302,7 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
   val UpgradeHeader = Upgrade(List(UpgradeProtocol("h2c")))
 
   def httpsWithAlpn(httpsContext: HttpsConnectionContext)(
-      http1: HttpImplementation, http2: HttpImplementation): Flow[ByteString, ByteString, Future[ServerTerminator]] = {
+      http1: HttpImplementation, http2: HttpImplementation): Flow[ByteString, ByteString, ServerTerminator] = {
     // Mutable cell to transport the chosen protocol from the SSLEngine to
     // the switch stage.
     // Doesn't need to be volatile because there's a happens-before relationship (enforced by memory barriers)
@@ -433,10 +431,10 @@ private[http] object Http2 extends ExtensionId[Http2Ext] with ExtensionIdProvide
 
   private[http] type HttpImplementation = Flow[SslTlsInbound, SslTlsOutbound, ServerTerminator]
   private[http] type HttpPlusSwitching =
-    (HttpImplementation, HttpImplementation) => Flow[ByteString, ByteString, Future[ServerTerminator]]
+    (HttpImplementation, HttpImplementation) => Flow[ByteString, ByteString, ServerTerminator]
 
   private[http] def priorKnowledge(
-      http1: HttpImplementation, http2: HttpImplementation): Flow[ByteString, ByteString, Future[ServerTerminator]] =
+      http1: HttpImplementation, http2: HttpImplementation): Flow[ByteString, ByteString, ServerTerminator] =
     TLSPlacebo().reversed.joinMat(
       ProtocolSwitch.byPreface(http1, http2))(Keep.right)
 }
