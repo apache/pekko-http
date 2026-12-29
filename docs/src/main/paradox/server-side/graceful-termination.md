@@ -88,6 +88,10 @@ The `whenTerminated` (exposed by `ServerBinding`) @java[CompletionStage]@scala[f
 graceful termination (of the `ActorSystem` or entire JVM itself can be safely performed, as by then it is known that no
 connections remain alive to this server).
 
+If the server is started with `connectionSource()`, the application materializes the flow of each connection itself.
+A connection whose flow is started only after the termination has begun is terminated in the same way, with the
+time that is left. `whenTerminated` does not wait for connections whose flow has not been started.
+
 Note that the termination response is configurable in `ServerSettings`, and by default is an `503 Service Unavailable`,
 with an empty response entity.
 

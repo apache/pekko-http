@@ -46,6 +46,12 @@ private[http] trait ServerTerminator {
    * Initiate the termination sequence of this server.
    */
   def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[HttpTerminated]
+
+  /**
+   * Completes when the stages of this terminator have started. If they never do, because the materialization of the
+   * stream failed, then the result of `terminate` does not complete either.
+   */
+  def whenStarted: Future[Any] = Future.unit
 }
 
 /** INTERNAL API */
@@ -200,6 +206,8 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
         callback(deadline)
       })
     }
+
+    override def whenStarted: Future[Any] = triggerTermination.future
   }
 
   override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
