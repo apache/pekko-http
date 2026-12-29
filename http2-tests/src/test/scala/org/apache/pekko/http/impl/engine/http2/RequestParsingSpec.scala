@@ -411,9 +411,9 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
       // pseudo-header field that appears in a header block after a regular
       // header field MUST be treated as malformed...
 
-      // Neither the CONNECT method of RFC 9113 section 8.5 nor the extended CONNECT of RFC 8441 is supported. Pinned
-      // here so that the CONNECT specific rule in HttpMethods.contentLengthAllowed is understood to be unreachable over
-      // HTTP/2.
+      // The CONNECT method of RFC 9113 section 8.5 is not supported. Pinned here to show why HTTP/2 does not need the
+      // CONNECT specific rule in HttpMethods.contentLengthAllowed. The extended CONNECT of RFC 8441, which is tested
+      // below, does not need it either: the response that accepts a WebSocket never has a length.
       "refuse a CONNECT request" in {
         parse(Vector(":method" -> "CONNECT", ":authority" -> "www.example.com:443"), Source.empty, Attributes(),
           Uri.ParsingMode.Relaxed, ServerSettings(system)) match {
@@ -433,6 +433,98 @@ class RequestParsingSpec extends PekkoSpecWithMaterializer with Inside with Insp
             Vector(":scheme" -> "https", ":path" -> "/", authority)))
           parseExpectError((":method" -> "CONNECT") +: pseudoHeaders).summary should ===(
             "Malformed request: A CONNECT request must have an ':authority' pseudo-header, but no ':scheme' and ':path'")
+      }
+
+      // RFC 8441 section 4: the extended CONNECT method
+      val acceptWebSockets = ServerSettings("pekko.http.server.http2.accept-websockets = on")
+      val webSocketPseudoHeaders = Vector(
+        ":method" -> "CONNECT",
+        ":protocol" -> "websocket",
+        ":scheme" -> "https",
+        ":path" -> "/chat?room=1",
+        ":authority" -> "www.example.com")
+      val webSocketVersion = "sec-websocket-version" -> "13"
+
+      "offer a WebSocket upgrade for an extended CONNECT request if WebSockets are accepted" in {
+        for (protocol <- Seq("websocket", "WebSocket")) {
+          val request = parseExpectOk(
+            webSocketPseudoHeaders.updated(1, ":protocol" -> protocol) ++ Vector(
+              webSocketVersion,
+              "sec-websocket-protocol" -> "chat, superchat",
+              "sec-websocket-protocol" -> "v2",
+              "origin" -> "https://www.example.com"),
+            data = Source.maybe, settings = acceptWebSockets)
+
+          request.method shouldBe HttpMethods.CONNECT
+          request.uri shouldBe Uri("https://www.example.com/chat?room=1")
+          request.protocol shouldBe HttpProtocols.`HTTP/2.0`
+          request.headers.map(_.lowercaseName) shouldBe
+          Seq("sec-websocket-version", "sec-websocket-protocol", "sec-websocket-protocol", "origin")
+          request.entity shouldBe HttpEntity.Empty
+          request.attribute(AttributeKeys.webSocketUpgrade).get.requestedProtocols shouldBe
+          Seq("chat", "superchat", "v2")
+        }
+      }
+
+      "not offer a WebSocket upgrade for an extended CONNECT request without a supported Sec-WebSocket-Version" in {
+        for (version <- Seq(Vector.empty, Vector("sec-websocket-version" -> "8"))) {
+          val request =
+            parseExpectOk(webSocketPseudoHeaders ++ version, data = Source.maybe, settings = acceptWebSockets)
+          request.method shouldBe HttpMethods.CONNECT
+          request.attribute(AttributeKeys.webSocketUpgrade) shouldBe None
+        }
+      }
+
+      "refuse an extended CONNECT request for another protocol" in {
+        parse(webSocketPseudoHeaders.updated(1, ":protocol" -> "connect-udp") :+ webSocketVersion, Source.maybe,
+          Attributes(), Uri.ParsingMode.Relaxed, acceptWebSockets) match {
+          case RequestParsing.RefusedRequest(status, info, _, _) =>
+            status shouldBe StatusCodes.NotImplemented
+            info.summary shouldBe "The protocol of the CONNECT request is not supported"
+          case other => fail(s"Expected the request to be refused but got $other")
+        }
+      }
+
+      "reject a malformed extended CONNECT request" in {
+        def protocolError(headers: Vector[(String, String)]): String =
+          parseExpectProtocolError(headers, data = Source.maybe, settings = acceptWebSockets).getMessage
+
+        for (name <- Seq(":scheme", ":path", ":authority"))
+          protocolError(webSocketPseudoHeaders.filterNot(_._1 == name) :+ webSocketVersion) shouldBe
+          s"Malformed request: Mandatory pseudo-header '$name' missing"
+
+        protocolError(webSocketPseudoHeaders ++ Vector(":protocol" -> "websocket", webSocketVersion)) shouldBe
+        "Malformed request: Pseudo-header ':protocol' must not occur more than once"
+
+        protocolError(webSocketPseudoHeaders.patch(1, Nil, 1) ++
+          Vector(webSocketVersion, ":protocol" -> "websocket")) shouldBe
+        "Malformed request: Pseudo-header field ':protocol' must not appear after a regular header"
+
+        for (method <- Seq("GET", "POST", "FOO"))
+          parseExpectError(webSocketPseudoHeaders.updated(0, ":method" -> method) :+ webSocketVersion,
+            data = Source.maybe, settings = acceptWebSockets).summary shouldBe
+          "Malformed request: The ':protocol' pseudo-header is only allowed in a CONNECT request"
+
+        // the length of the data of a tunnel is not known up front
+        for (length <- Seq("0", "42"))
+          parseExpectError(webSocketPseudoHeaders ++ Vector(webSocketVersion, "content-length" -> length),
+            data = Source.maybe, settings = acceptWebSockets).summary shouldBe
+          "Malformed request: A CONNECT request must not have a content-length header"
+      }
+
+      "keep refusing a CONNECT request without ':protocol' if WebSockets are accepted" in {
+        parse(Vector(":method" -> "CONNECT", ":authority" -> "www.example.com:443"), Source.empty, Attributes(),
+          Uri.ParsingMode.Relaxed, acceptWebSockets) match {
+          case RequestParsing.RefusedRequest(status, info, _, _) =>
+            status shouldBe StatusCodes.BadRequest
+            info.summary shouldBe "CONNECT requests are not supported"
+          case other => fail(s"Expected the request to be refused but got $other")
+        }
+      }
+
+      "reject the ':protocol' pseudo-header unless WebSockets are accepted" in {
+        parseExpectProtocolError(webSocketPseudoHeaders :+ webSocketVersion).getMessage shouldBe
+        "Malformed request: Unexpected pseudo-header ':protocol' in request"
       }
 
       "not accept pseudo-header fields after regular headers" in {

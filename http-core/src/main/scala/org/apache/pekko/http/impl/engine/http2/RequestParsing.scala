@@ -25,6 +25,7 @@ import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.UnregisteredMethod
 import pekko.http.impl.engine.parsing.{ HttpHeaderParser, ParserOutput }
 import pekko.http.impl.engine.server.HttpAttributes
+import pekko.http.impl.engine.ws.Handshake
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.`Tls-Session-Info`
@@ -98,10 +99,12 @@ private[http2] object RequestParsing {
           contentLength: Long,
           cookies: StringBuilder,
           headers: VectorBuilder[HttpHeader],
-          hostHeaders: List[HttpHeader]): ParseRequestResult = {
+          hostHeaders: List[HttpHeader],
+          protocol: String): ParseRequestResult = {
         // CONNECT is not supported, as with HTTP/1.1. Refuse it on its own stream, the connection stays usable. It has
         // an ':authority' but no ':scheme' and ':path': https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5
-        if (method == HttpMethods.CONNECT) {
+        // Only with a ':protocol' it is an extended CONNECT request, which is handled below.
+        if (method == HttpMethods.CONNECT && (protocol eq null)) {
           if ((authority eq null) || (scheme ne null) || (pathAndRawQuery ne null))
             parseError("A CONNECT request must have an ':authority' pseudo-header, but no ':scheme' and ':path'",
               ":method")
@@ -116,6 +119,22 @@ private[http2] object RequestParsing {
         checkRequiredPseudoHeader(":scheme", scheme)
         checkRequiredPseudoHeader(":method", method)
         checkRequiredPseudoHeader(":path", pathAndRawQuery)
+
+        // The extended CONNECT method: https://www.rfc-editor.org/rfc/rfc8441.html#section-4
+        if (protocol ne null) {
+          checkRequiredPseudoHeader(":authority", authority)
+          if (method != HttpMethods.CONNECT)
+            parseError("The ':protocol' pseudo-header is only allowed in a CONNECT request", ":protocol")
+          // What follows is not the content of the request but the data of the protocol, which has no length.
+          if (contentLength >= 0)
+            parseError("A CONNECT request must not have a content-length header", "content-length")
+          if (!protocol.equalsIgnoreCase("websocket"))
+            return RefusedRequest(
+              StatusCodes.NotImplemented,
+              ErrorInfo("The protocol of the CONNECT request is not supported"),
+              subStream.streamId,
+              subStream.createEntity(contentLength, contentType))
+        }
 
         // A `:path` longer than `max-uri-length` was not parsed. It is only looked at here, once the whole header
         // list went through the pseudo-header checks above and in `rec`: those are connection errors and stay so.
@@ -169,8 +188,11 @@ private[http2] object RequestParsing {
             MethodNotImplemented(subStream.streamId, subStream.createEntity(contentLength, contentType))
           case supported: HttpMethod =>
             val entity =
-              subStream.createEntity(contentLength, contentType, serverSettings.parserSettings.maxContentLength,
-                contentLengthEnforced = true)
+              // The model allows no entity for CONNECT. The DATA of the stream is only available through the upgrade.
+              if (protocol ne null) subStream.createEntity(0, contentType)
+              else
+                subStream.createEntity(contentLength, contentType, serverSettings.parserSettings.maxContentLength,
+                  contentLengthEnforced = true)
 
             // mirrors HttpServerBluePrint's ControllerStage for HTTP/1.1: the handler sees a GET, while the substream
             // handling in Http2StreamHandling still knows the request was a HEAD and strips the response body
@@ -183,8 +205,18 @@ private[http2] object RequestParsing {
               if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
             val attributes =
               if (rewriteHead) withAsterisk.updated(ParserOutput.TranslatedHeadRequest, ()) else withAsterisk
+            val requestHeaders = headers.result()
+            val withUpgrade =
+              if (protocol eq null) attributes
+              else
+                Handshake.Server.http2WebsocketUpgrade(requestHeaders,
+                  subStream.createEntity(-1, OptionVal.None).dataBytes, serverSettings.websocketSettings,
+                  httpHeaderParser.log) match {
+                  case OptionVal.Some(upgrade) => attributes.updated(AttributeKeys.webSocketUpgrade, upgrade)
+                  case _                       => attributes
+                }
 
-            OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity,
+            OkRequest(new HttpRequest(effectiveMethod, uri, requestHeaders, withUpgrade, entity,
               HttpProtocols.`HTTP/2.0`))
           case _ => throw new IllegalStateException("Expected a parsed HTTP/2 method")
         }
@@ -203,10 +235,11 @@ private[http2] object RequestParsing {
           cookies: StringBuilder = null,
           seenRegularHeader: Boolean = false,
           headers: VectorBuilder[HttpHeader] = new VectorBuilder[HttpHeader],
-          hostHeaders: List[HttpHeader] = Nil): ParseRequestResult =
+          hostHeaders: List[HttpHeader] = Nil,
+          protocol: String = null): ParseRequestResult =
         if (offset == incomingHeaders.size)
           createRequest(method, scheme, authority, pathAndRawQuery, contentType, contentLength, cookies, headers,
-            hostHeaders)
+            hostHeaders, protocol)
         else {
           import hpack.Http2HeaderParsing._
           val (name, value) = incomingHeaders(offset)
@@ -215,32 +248,38 @@ private[http2] object RequestParsing {
               checkUniquePseudoHeader(":scheme", scheme)
               checkNoRegularHeadersBeforePseudoHeader(":scheme", seenRegularHeader)
               rec(incomingHeaders, offset + 1, method, Scheme.get(value), authority, pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders, protocol)
 
             case ":method" =>
               checkUniquePseudoHeader(":method", method)
               checkNoRegularHeadersBeforePseudoHeader(":method", seenRegularHeader)
 
               rec(incomingHeaders, offset + 1, value, scheme, authority, pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders, protocol)
 
             case ":path" =>
               checkUniquePseudoHeader(":path", pathAndRawQuery)
               checkNoRegularHeadersBeforePseudoHeader(":path", seenRegularHeader)
               rec(incomingHeaders, offset + 1, method, scheme, authority, PathAndQuery.get(value), contentType,
-                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders, protocol)
 
             case ":authority" =>
               checkUniquePseudoHeader(":authority", authority)
               checkNoRegularHeadersBeforePseudoHeader(":authority", seenRegularHeader)
 
               rec(incomingHeaders, offset + 1, method, scheme, Authority.get(value), pathAndRawQuery, contentType,
-                contentLength, cookies, seenRegularHeader, headers, hostHeaders)
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders, protocol)
+
+            case ":protocol" if serverSettings.http2Settings.acceptWebSockets =>
+              checkUniquePseudoHeader(":protocol", protocol)
+              checkNoRegularHeadersBeforePseudoHeader(":protocol", seenRegularHeader)
+              rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType,
+                contentLength, cookies, seenRegularHeader, headers, hostHeaders, value.asInstanceOf[String])
 
             case "content-type" =>
               if (contentType.isEmpty)
                 rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery,
-                  OptionVal.Some(ContentType.get(value)), contentLength, cookies, true, headers, hostHeaders)
+                  OptionVal.Some(ContentType.get(value)), contentLength, cookies, true, headers, hostHeaders, protocol)
               else
                 parseError("HTTP message must not contain more than one content-type header", "content-type")
 
@@ -257,7 +296,7 @@ private[http2] object RequestParsing {
                   parseError(
                     s"content-length must be a non-negative number of at most ${Long.MaxValue}", "content-length")
                 rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType,
-                  contentLengthValue, cookies, true, headers, hostHeaders)
+                  contentLengthValue, cookies, true, headers, hostHeaders, protocol)
               } else parseError("HTTP message must not contain more than one content-length header", "content-length")
 
             case "cookie" =>
@@ -269,16 +308,16 @@ private[http2] object RequestParsing {
               }
               cookiesBuilder.append(Cookie.get(value))
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
-                cookiesBuilder, true, headers, hostHeaders)
+                cookiesBuilder, true, headers, hostHeaders, protocol)
 
             case "host" =>
               val header = OtherHeader.get(value)
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
-                cookies, true, headers += header, header :: hostHeaders)
+                cookies, true, headers += header, header :: hostHeaders, protocol)
 
             case _ =>
               rec(incomingHeaders, offset + 1, method, scheme, authority, pathAndRawQuery, contentType, contentLength,
-                cookies, true, headers += OtherHeader.get(value), hostHeaders)
+                cookies, true, headers += OtherHeader.get(value), hostHeaders, protocol)
           }
         }
 

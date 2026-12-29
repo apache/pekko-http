@@ -24,7 +24,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.rendering.DateHeaderRendering
 import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
 import pekko.http.scaladsl.model.{ AttributeKey, EntityStreamException, ErrorInfo, HttpEntity, HttpMethods }
-import pekko.http.scaladsl.settings.Http2CommonSettings
+import pekko.http.scaladsl.settings.{ Http2CommonSettings, Http2ServerSettings }
 import pekko.macros.LogHelper
 import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -74,6 +74,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
   private def isHeadRequest(frame: ParsedHeadersFrame): Boolean =
     frame.keyValuePairs.exists { case (name, value) => name == ":method" && (value eq HttpMethods.HEAD) }
+
+  /** Whether the client can use the extended CONNECT method of RFC 8441. */
+  protected def acceptExtendedConnect: Boolean = settings match {
+    case serverSettings: Http2ServerSettings => serverSettings.acceptWebSockets
+    case _                                   => false
+  }
+
+  /** The client only sends DATA for such a request after it has received the response. */
+  private def isExtendedConnectRequest(frame: ParsedHeadersFrame): Boolean =
+    acceptExtendedConnect && frame.keyValuePairs.exists(_._1 == ":protocol")
 
   /**
    * Tries to generate demand of SubStreams on the inlet from the user handler. The
@@ -819,7 +829,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
                 dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
                 noContent
               case None =>
-                if (settings.minCollectStrictEntitySize > 0)
+                if (settings.minCollectStrictEntitySize > 0 && !isExtendedConnectRequest(frame))
                   CollectingIncomingData(frame, correlationAttributes, ByteString.empty, extraInitialWindow = 0)
                 else
                   dispatchStream(streamId, frame, correlationAttributes, nextStateStream)

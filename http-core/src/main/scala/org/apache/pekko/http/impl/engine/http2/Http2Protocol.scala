@@ -234,20 +234,28 @@ private[http] object Http2Protocol {
      */
     case object SETTINGS_MAX_HEADER_LIST_SIZE extends SettingIdentifier(0x6)
 
+    /**
+     * SETTINGS_ENABLE_CONNECT_PROTOCOL (0x8):  Sent by a server with the
+     *    value 1 to allow the client to use the extended CONNECT method,
+     *    which has the pseudo-header field ':protocol'. The initial value
+     *    is 0. Defined in RFC 8441 (Section 3).
+     */
+    case object SETTINGS_ENABLE_CONNECT_PROTOCOL extends SettingIdentifier(0x8)
+
     val All =
-      Array( // must start with id = 1 and don't have holes between ids
+      Array(
         SETTINGS_HEADER_TABLE_SIZE,
         SETTINGS_ENABLE_PUSH,
         SETTINGS_MAX_CONCURRENT_STREAMS,
         SETTINGS_INITIAL_WINDOW_SIZE,
         SETTINGS_MAX_FRAME_SIZE,
-        SETTINGS_MAX_HEADER_LIST_SIZE).toSeq
+        SETTINGS_MAX_HEADER_LIST_SIZE,
+        SETTINGS_ENABLE_CONNECT_PROTOCOL).toSeq
 
-    // make sure that lookup works and `All` ordering isn't broken
+    // make sure that lookup works, that is, that no id is used twice
     All.foreach(f => require(OptionVal.Some(f) == byId(f.id), s"SettingIdentifier $f with id ${f.id} must be found"))
 
-    def byId(id: Int): OptionVal[SettingIdentifier] =
-      if (id > 0 && id <= All.size) OptionVal.Some(All(id - 1)) else OptionVal.None
+    def byId(id: Int): OptionVal[SettingIdentifier] = OptionVal(All.find(_.id == id).orNull)
   }
 
   sealed abstract class ErrorCode(val id: Int) extends Product

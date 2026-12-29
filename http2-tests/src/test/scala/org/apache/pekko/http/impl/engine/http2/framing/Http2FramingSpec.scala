@@ -480,6 +480,24 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
       }
       // 6.5.3: An endpoint that receives a SETTINGS frame with any unknown or unsupported identifier MUST ignore that setting
       "with an unsupported setting" in {
+        b"""xxxxxxxx
+            xxxxxxxx
+            xxxxxxxx=6   # length
+            00000100     # type = 0x4 = SETTINGS
+            00000000     # no flags
+            xxxxxxxx
+            xxxxxxxx
+            xxxxxxxx
+            xxxxxxxx=0   # no stream ID
+            xxxxxxxx
+            xxxxxxxx=9   # SETTINGS_NO_RFC7540_PRIORITIES https://www.iana.org/assignments/http2-parameters/http2-parameters.xhtml#settings
+            xxxxxxxx
+            xxxxxxxx
+            xxxxxxxx
+            xxxxxxxx=1
+         """ should parseTo(SettingsFrame(Nil), checkRendering = false)
+      }
+      "with SETTINGS_ENABLE_CONNECT_PROTOCOL" in {
         // As observed being sent by envoy 1.14.1 in the first SETTINGS frame:
         b"""xxxxxxxx
             xxxxxxxx
@@ -491,12 +509,13 @@ class Http2FramingSpec extends PekkoSpecWithMaterializer {
             xxxxxxxx
             xxxxxxxx=0   # no stream ID
             xxxxxxxx
-            xxxxxxxx=8   # SETTINGS_ENABLE_CONNECT_PROTOCOL https://www.iana.org/assignments/http2-parameters/http2-parameters.xhtml#settings
+            xxxxxxxx=8
             xxxxxxxx
             xxxxxxxx
             xxxxxxxx
             xxxxxxxx=0
-         """ should parseTo(SettingsFrame(Nil), checkRendering = false)
+         """ should parseTo(SettingsFrame(List(
+          Http2Protocol.SettingIdentifier.SETTINGS_ENABLE_CONNECT_PROTOCOL -> 0)))
       }
       "ack" in {
         b"""xxxxxxxx

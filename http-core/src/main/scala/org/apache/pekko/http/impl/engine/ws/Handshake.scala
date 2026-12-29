@@ -15,6 +15,8 @@ package org.apache.pekko.http.impl.engine.ws
 
 import java.util.Random
 
+import scala.collection.immutable
+
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
@@ -26,7 +28,8 @@ import pekko.http.scaladsl.model.headers._
 import pekko.http.scaladsl.model.ws.Message
 import pekko.http.scaladsl.settings.WebSocketSettings
 import pekko.stream.{ FlowShape, Graph }
-import pekko.util.OptionVal
+import pekko.stream.scaladsl.{ Flow, Source }
+import pekko.util.{ ByteString, OptionVal }
 
 /**
  * Server-side implementation of the WebSocket handshake
@@ -86,82 +89,117 @@ private[http] object Handshake {
       if (hostHeaderPresent && hasAllRequiredWebsocketUpgradeHeaders) {
         val key = HttpHeader.fastFind(classOf[`Sec-WebSocket-Key`], headers)
         if (key.isDefined && key.get.isValid) {
-          // Request offers can span multiple field lines (RFC 6455 section 11.3.4).
-          val clientSupportedSubprotocols = headers.flatMap {
-            case protocol: `Sec-WebSocket-Protocol` => protocol.protocols
-            case _                                  => Nil
-          }
-          val clientRequestedExtensions = headers.flatMap {
-            case extensions: `Sec-WebSocket-Extensions` => extensions.extensions
-            case _                                      => Nil
-          }
-          val perMessageDeflate =
-            settings match {
-              case impl: WebSocketSettingsImpl =>
-                PerMessageDeflate.negotiate(clientRequestedExtensions, impl.compression)
-              case _ => None
-            }
-
-          val header = new UpgradeToWebSocketLowLevel {
-            def requestedProtocols: Seq[String] = clientSupportedSubprotocols
-
-            def handle(
-                handler: Either[Graph[FlowShape[FrameEvent, FrameEvent], Any], Graph[FlowShape[Message, Message], Any]],
-                subprotocol: Option[String],
-                compressionEnabled: Boolean,
-                shouldCompressMessage: Message => Boolean = CompressEveryMessage,
-                shouldCompressFrame: FrameStart => Boolean = CompressEveryFrame): HttpResponse = {
-              require(
-                subprotocol.forall(chosen => clientSupportedSubprotocols.contains(chosen)),
-                s"Tried to choose invalid subprotocol '$subprotocol' which wasn't offered by the client: [${requestedProtocols.mkString(", ")}]")
-              val acceptedPerMessageDeflate = if (compressionEnabled) perMessageDeflate else None
-              buildResponse(
-                key.get,
-                handler,
-                subprotocol,
-                acceptedPerMessageDeflate,
-                settings,
-                log,
-                shouldCompressMessage,
-                shouldCompressFrame)
-            }
-
-            def handleFrames(
-                handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any], subprotocol: Option[String]): HttpResponse =
-              handle(Left(handlerFlow), subprotocol, compressionEnabled = true)
-
-            override private[http] def handleFrames(
-                handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any],
-                subprotocol: Option[String],
-                compressionEnabled: Boolean): HttpResponse =
-              handle(Left(handlerFlow), subprotocol, compressionEnabled)
-
-            override private[http] def handleFrames(
-                handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any],
-                subprotocol: Option[String],
-                compressionEnabled: Boolean,
-                shouldCompress: FrameStart => Boolean): HttpResponse =
-              handle(Left(handlerFlow), subprotocol, compressionEnabled, shouldCompressFrame = shouldCompress)
-
-            override def handleMessages(handlerFlow: Graph[FlowShape[Message, Message], Any],
-                subprotocol: Option[String] = None): HttpResponse =
-              handle(Right(handlerFlow), subprotocol, compressionEnabled = true)
-
-            override def handleMessages(
-                handlerFlow: Graph[FlowShape[Message, Message], Any],
-                subprotocol: Option[String],
-                compressionEnabled: Boolean): HttpResponse =
-              handle(Right(handlerFlow), subprotocol, compressionEnabled)
-
-            override def handleMessages(
-                handlerFlow: Graph[FlowShape[Message, Message], Any],
-                subprotocol: Option[String],
-                shouldCompress: Message => Boolean): HttpResponse =
-              handle(Right(handlerFlow), subprotocol, compressionEnabled = true, shouldCompressMessage = shouldCompress)
-          }
-          OptionVal.Some(header)
+          OptionVal.Some(createUpgrade(headers, settings, log, switchingProtocols(key.get)))
         } else OptionVal.None
       } else OptionVal.None
+    }
+
+    /**
+     * Checks the headers of an extended CONNECT request of HTTP/2 for a WebSocket and returns an upgrade handler if they
+     * are accepted.
+     *
+     * WebSockets over HTTP/2 use none of the headers `Connection`, `Upgrade`, `Sec-WebSocket-Key` and
+     * `Sec-WebSocket-Accept`: RFC 8441 section 5 (https://www.rfc-editor.org/rfc/rfc8441.html#section-5).
+     *
+     * @param data what arrives on the stream of the request, which takes the place of the TCP connection. What is sent
+     *             on it is the entity of the response.
+     */
+    def http2WebsocketUpgrade(headers: immutable.Seq[HttpHeader], data: Source[ByteString, Any],
+        settings: WebSocketSettings, log: LoggingAdapter): OptionVal[UpgradeToWebSocketLowLevel] = {
+      val hasSupportedVersion = headers.exists {
+        case v: `Sec-WebSocket-Version` => v.hasVersion(CurrentWebSocketVersion)
+        case _                          => false
+      }
+      if (hasSupportedVersion)
+        OptionVal.Some(createUpgrade(headers, settings, log,
+          (protocolHeader, extensionsHeader, handler) =>
+            HttpResponse(StatusCodes.OK, protocolHeader ::: extensionsHeader,
+              HttpEntity.CloseDelimited(ContentTypes.NoContentType, data.via(handler)))))
+      else OptionVal.None
+    }
+
+    /**
+     * Creates the response that opens a WebSocket from the header for the chosen subprotocol, the header for the accepted
+     * extensions, and the handler for the bytes on the wire.
+     */
+    private type CreateResponse =
+      (List[HttpHeader], List[HttpHeader], Flow[ByteString, ByteString, Any]) => HttpResponse
+
+    private def createUpgrade(headers: immutable.Seq[HttpHeader], settings: WebSocketSettings, log: LoggingAdapter,
+        createResponse: CreateResponse): UpgradeToWebSocketLowLevel = {
+      // Request offers can span multiple field lines (RFC 6455 section 11.3.4).
+      val clientSupportedSubprotocols = headers.flatMap {
+        case protocol: `Sec-WebSocket-Protocol` => protocol.protocols
+        case _                                  => Nil
+      }
+      val clientRequestedExtensions = headers.flatMap {
+        case extensions: `Sec-WebSocket-Extensions` => extensions.extensions
+        case _                                      => Nil
+      }
+      val perMessageDeflate =
+        settings match {
+          case impl: WebSocketSettingsImpl =>
+            PerMessageDeflate.negotiate(clientRequestedExtensions, impl.compression)
+          case _ => None
+        }
+
+      new UpgradeToWebSocketLowLevel {
+        def requestedProtocols: Seq[String] = clientSupportedSubprotocols
+
+        def handle(
+            handler: Either[Graph[FlowShape[FrameEvent, FrameEvent], Any], Graph[FlowShape[Message, Message], Any]],
+            subprotocol: Option[String],
+            compressionEnabled: Boolean,
+            shouldCompressMessage: Message => Boolean = CompressEveryMessage,
+            shouldCompressFrame: FrameStart => Boolean = CompressEveryFrame): HttpResponse = {
+          require(
+            subprotocol.forall(chosen => clientSupportedSubprotocols.contains(chosen)),
+            s"Tried to choose invalid subprotocol '$subprotocol' which wasn't offered by the client: [${requestedProtocols.mkString(", ")}]")
+          val acceptedPerMessageDeflate = if (compressionEnabled) perMessageDeflate else None
+          buildResponse(
+            createResponse,
+            handler,
+            subprotocol,
+            acceptedPerMessageDeflate,
+            settings,
+            log,
+            shouldCompressMessage,
+            shouldCompressFrame)
+        }
+
+        def handleFrames(
+            handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any], subprotocol: Option[String]): HttpResponse =
+          handle(Left(handlerFlow), subprotocol, compressionEnabled = true)
+
+        override private[http] def handleFrames(
+            handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any],
+            subprotocol: Option[String],
+            compressionEnabled: Boolean): HttpResponse =
+          handle(Left(handlerFlow), subprotocol, compressionEnabled)
+
+        override private[http] def handleFrames(
+            handlerFlow: Graph[FlowShape[FrameEvent, FrameEvent], Any],
+            subprotocol: Option[String],
+            compressionEnabled: Boolean,
+            shouldCompress: FrameStart => Boolean): HttpResponse =
+          handle(Left(handlerFlow), subprotocol, compressionEnabled, shouldCompressFrame = shouldCompress)
+
+        override def handleMessages(handlerFlow: Graph[FlowShape[Message, Message], Any],
+            subprotocol: Option[String] = None): HttpResponse =
+          handle(Right(handlerFlow), subprotocol, compressionEnabled = true)
+
+        override def handleMessages(
+            handlerFlow: Graph[FlowShape[Message, Message], Any],
+            subprotocol: Option[String],
+            compressionEnabled: Boolean): HttpResponse =
+          handle(Right(handlerFlow), subprotocol, compressionEnabled)
+
+        override def handleMessages(
+            handlerFlow: Graph[FlowShape[Message, Message], Any],
+            subprotocol: Option[String],
+            shouldCompress: Message => Boolean): HttpResponse =
+          handle(Right(handlerFlow), subprotocol, compressionEnabled = true, shouldCompressMessage = shouldCompress)
+      }
     }
 
     // WebSocket response headers: RFC 6455 section 4.2.2 (https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2.2).
@@ -174,7 +212,7 @@ private[http] object Handshake {
         settings: WebSocketSettings,
         log: LoggingAdapter): HttpResponse =
       buildResponse(
-        key,
+        switchingProtocols(key),
         handler,
         subprotocol,
         perMessageDeflate,
@@ -183,8 +221,18 @@ private[http] object Handshake {
         CompressEveryMessage,
         CompressEveryFrame)
 
+    private def switchingProtocols(key: `Sec-WebSocket-Key`): CreateResponse =
+      (protocolHeader, extensionsHeader, handler) => {
+        val accept = `Sec-WebSocket-Accept`.forKey(key)
+        HttpResponse(StatusCodes.SwitchingProtocols,
+          protocolHeader :::
+          List(UpgradeHeader, ConnectionUpgradeHeader, accept) :::
+          extensionsHeader :::
+          List(new WebSocketUpgradeResponseHeader(handler, accept)))
+      }
+
     private def buildResponse(
-        key: `Sec-WebSocket-Key`,
+        createResponse: CreateResponse,
         handler: Either[Graph[FlowShape[FrameEvent, FrameEvent], Any], Graph[FlowShape[Message, Message], Any]],
         subprotocol: Option[String],
         perMessageDeflate: Option[PerMessageDeflate.Negotiated],
@@ -202,15 +250,10 @@ private[http] object Handshake {
             .join(messageHandler)
       }
 
-      val accept = `Sec-WebSocket-Accept`.forKey(key)
-      val extensionHeaders = perMessageDeflate.map(p => `Sec-WebSocket-Extensions`(Seq(p.responseExtension))).toList
-      val responseHeaders =
-        subprotocol.map(p => `Sec-WebSocket-Protocol`(Seq(p))).toList :::
-        List(UpgradeHeader, ConnectionUpgradeHeader, accept) :::
-        extensionHeaders :::
-        List(new WebSocketUpgradeResponseHeader(WebSocket.framing.join(frameHandler), accept))
-
-      HttpResponse(StatusCodes.SwitchingProtocols, responseHeaders)
+      createResponse(
+        subprotocol.map(p => `Sec-WebSocket-Protocol`(Seq(p))).toList,
+        perMessageDeflate.map(p => `Sec-WebSocket-Extensions`(Seq(p.responseExtension))).toList,
+        WebSocket.framing.join(frameHandler))
     }
   }
 

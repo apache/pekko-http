@@ -151,6 +151,11 @@ the default routing rejection handler can return `405 Method Not Allowed` with a
 dispatch them to the application. An extended `CONNECT` request, which has a `:protocol` pseudo-header, still closes the
 connection. The server does not announce support for it, so clients should not send one.
 
+This is different if @ref[WebSockets over HTTP/2](websocket-support.md#websocket-http2) are enabled with
+`pekko.http.server.http2.accept-websockets = on`. The server then announces support for extended `CONNECT` requests. It
+dispatches those for a WebSocket and answers those for any other protocol with `501 Not Implemented`. One without an
+`:authority` still closes the connection.
+
 ## Requests with both `:authority` and `Host`
 
 The URI of an HTTP/2 request is built from the `:authority` pseudo-header. If a request has both a non-empty

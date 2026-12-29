@@ -87,9 +87,10 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       initial.internalSettings shouldBe Some(marker)
       initial.acceptAsteriskOptions shouldBe false
       initial.hpackPolicyOptions shouldBe empty
+      initial.acceptWebSockets shouldBe false
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
-      val configured = initial.withAcceptAsteriskOptions(true)
+      val configured = initial.withAcceptAsteriskOptions(true).withAcceptWebSockets(true)
         .withHpackIndexingPolicy(policy).asInstanceOf[Http2ServerSettingsImpl]
       // A method value of the released arity cannot use the new copy with a default policy argument.
       val releasedCopy: Function19[Int, Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
@@ -109,6 +110,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       copied.maxConcurrentStreams shouldBe 32
       copied.internalSettings shouldBe Some(marker)
       copied.acceptAsteriskOptions shouldBe true
+      copied.acceptWebSockets shouldBe true
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
     }
 

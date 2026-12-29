@@ -24,6 +24,7 @@ import pekko.http.impl.engine.http2.FrameEvent.ParsedHeadersFrame
 import pekko.http.impl.engine.http2.client.ResponseParsing
 import pekko.http.impl.engine.http2.hpack.HeaderCompression
 import pekko.http.impl.engine.rendering.DateHeaderRendering
+import pekko.http.impl.engine.ws.FrameOutHandler
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ Host, `Raw-Request-URI` }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
@@ -58,7 +59,14 @@ private[http2] class ResponseRendering(settings: ServerSettings, val log: Loggin
         "final response of a stream. Sending 500 response instead.", response.status)
       super.apply(
         HttpResponse(StatusCodes.InternalServerError).withAttributes(response.attributes - AttributeKeys.trailer))
-    } else super.apply(response)
+    } else {
+      val stream = super.apply(response)
+      // The data is the WebSocket if the response accepts one. ProtocolSwitchResponseHeader does the same for HTTP/1.1.
+      response.attribute(FrameOutHandler.completionCloseKey) match {
+        case Some(close) => stream.copy(data = stream.data.map(_.addAttributes(Attributes(close))))
+        case None        => stream
+      }
+    }
 
   protected override def initialHeaderPairs(response: HttpResponse): VectorBuilder[(String, String)] = {
     val headerPairs = new VectorBuilder[(String, String)]()
