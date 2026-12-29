@@ -20,7 +20,6 @@ import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.japi.JavaPartialFunction;
 import org.junit.jupiter.api.Test;
-import scala.PartialFunction;
 import scala.util.Either;
 import scala.util.Left;
 import scala.util.Right;
@@ -142,7 +141,7 @@ public class SecurityDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void testAuthenticateBasicPF() {
     // #authenticateBasicPF
-    final PartialFunction<Optional<ProvidedCredentials>, String> myUserPassAuthenticator =
+    final JavaPartialFunction<Optional<ProvidedCredentials>, String> myUserPassAuthenticator =
         new JavaPartialFunction<Optional<ProvidedCredentials>, String>() {
           @Override
           public String apply(Optional<ProvidedCredentials> opt, boolean isCheck) throws Exception {
@@ -213,7 +212,7 @@ public class SecurityDirectivesExamplesTest extends JUnitJupiterRouteTest {
       }
     }
 
-    final PartialFunction<Optional<ProvidedCredentials>, CompletionStage<User>>
+    final JavaPartialFunction<Optional<ProvidedCredentials>, CompletionStage<User>>
         myUserPassAuthenticator =
             new JavaPartialFunction<Optional<ProvidedCredentials>, CompletionStage<User>>() {
               @Override

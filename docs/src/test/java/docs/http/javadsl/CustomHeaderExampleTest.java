@@ -23,7 +23,6 @@ import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.japi.JavaPartialFunction;
 import org.junit.jupiter.api.Test;
-import scala.PartialFunction;
 
 import java.util.Optional;
 
@@ -102,7 +101,7 @@ public class CustomHeaderExampleTest extends JUnitJupiterRouteTest {
   public void testExtraction() {
     // #header-value-pf
     final ApiTokenHeaderFactory apiTokenHeaderFactory = new ApiTokenHeaderFactory();
-    final PartialFunction<HttpHeader, String> extractFromCustomHeader =
+    final JavaPartialFunction<HttpHeader, String> extractFromCustomHeader =
         new JavaPartialFunction<HttpHeader, String>() {
 
           @Override
