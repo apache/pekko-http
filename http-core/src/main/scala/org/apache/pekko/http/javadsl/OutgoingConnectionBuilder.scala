@@ -28,7 +28,8 @@ import pekko.japi.Pair
 import pekko.stream.javadsl.Flow
 
 /**
- * Builder for setting up a flow that will create one single connection per materialization to the specified host.
+ * Builder for setting up a flow that will create one single connection per materialization to the specified host,
+ * unless it is a managed persistent HTTP/2 flow that is asked to use several of them.
  * When customization is done, the flow is created using `http()`, `https()`, `http2()` or `http2WithPriorKnowledge()`.
  *
  * Not for user extension
@@ -79,6 +80,32 @@ trait OutgoingConnectionBuilder {
   def managedPersistentHttp2(): Flow[HttpRequest, HttpResponse, NotUsed]
 
   /**
+   * Create a flow that when materialized manages the given number of HTTP/2 TLS connections with a default port 443
+   * and spreads the requests over them.
+   *
+   * A request is sent on the established connection with the fewest requests that are waiting for a response. If
+   * several connections are equally loaded, they take turns. Connections that are down or being retired get no requests.
+   *
+   * The first request opens all connections. Each of them is set up by the configured
+   * [[pekko.http.javadsl.ClientTransport]], so a custom resolver is asked once per connection and can return a different
+   * address each time. The connections will be re-established as needed. If `max-persistent-attempts` is set, a
+   * connection that has used up its attempts is given up. The flow fails when that has happened to all of them.
+   *
+   * With one connection, this is the same as `managedPersistentHttp2()`.
+   *
+   * Note that the responses are not guaranteed to arrive in the same order as the requests go out
+   * so therefore requests needs to have a [[pekko.http.scaladsl.model.RequestResponseAssociation]]
+   * which Pekko HTTP will carry over to the corresponding response for a request.
+   *
+   * @param connections the number of connections, must be greater than 0
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def managedPersistentHttp2(connections: Int): Flow[HttpRequest, HttpResponse, NotUsed] =
+    // not abstract to stay binary compatible
+    throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
+
+  /**
    * Create a flow that when materialized creates a single HTTP/2 with 'Prior Knowledge' plaintext connection with a default port 80
    *
    * Note that the responses are not guaranteed to arrive in the same order as the requests go out (In the case of a HTTP/2 connection)
@@ -98,6 +125,25 @@ trait OutgoingConnectionBuilder {
    */
   @ApiMayChange
   def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed]
+
+  /**
+   * Create a flow that when materialized manages the given number of HTTP/2 with 'Prior Knowledge' plaintext
+   * connections with a default port 80 and spreads the requests over them in the same way as
+   * `managedPersistentHttp2(connections)`.
+   *
+   * With one connection, this is the same as `managedPersistentHttp2WithPriorKnowledge()`.
+   *
+   * Note that the responses are not guaranteed to arrive in the same order as the requests go out
+   * so therefore requests needs to have a [[pekko.http.scaladsl.model.RequestResponseAssociation]]
+   * which Pekko HTTP will carry over to the corresponding response for a request.
+   *
+   * @param connections the number of connections, must be greater than 0
+   * @since 2.2.0
+   */
+  @ApiMayChange
+  def managedPersistentHttp2WithPriorKnowledge(connections: Int): Flow[HttpRequest, HttpResponse, NotUsed] =
+    // not abstract to stay binary compatible
+    throw new UnsupportedOperationException("Use the builder returned by Http.connectionTo")
 
   /**
    * Opens one TLS HTTP/2 connection and returns final responses and the failures described below with their request contexts.

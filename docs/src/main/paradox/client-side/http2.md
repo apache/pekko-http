@@ -82,6 +82,27 @@ Java
 
 The Apache Pekko HTTP client doesn't support HTTP/1 to HTTP/2 negotiation over plaintext using the `Upgrade` mechanism.
 
+## Spreading requests over several managed connections
+
+`managedPersistentHttp2(connections)` and `managedPersistentHttp2WithPriorKnowledge(connections)` create a flow that
+manages a fixed number of connections instead of a single one and spreads the requests over them. Each connection is
+set up by the configured @ref[client transport](./client-transport.md), so a
+@ref[custom resolver](./client-transport.md#custom-host-name-resolution-transport) that returns a different address for
+each lookup balances the requests over several server instances.
+
+A request is sent on the established connection with the fewest requests that are waiting for a response. If several
+connections are equally loaded, they take turns. A connection that is down, waiting to reconnect or being retired gets
+no requests. While no connection is established, requests are backpressured.
+
+The HTTP/2 processing of all connections runs in one actor, so more connections do not spread that work over several
+cores. TLS and TCP of each connection run in actors of their own by default.
+
+The first request opens all connections. As with a single managed connection, one that is lost is re-established when
+the next request arrives. The requests that were in flight on it get the usual `502 Bad Gateway`, the other connections
+are not affected. `pekko.http.client.http2.max-persistent-attempts` applies to each connection: one that has used up its
+attempts is given up while the flow continues with the others, and the flow fails when all of them are given up. By
+default, connections are attempted indefinitely.
+
 ## Limiting managed persistent connection lifetime
 
 Managed persistent HTTP/2 clients can periodically retire long-lived connections so that later requests establish
@@ -95,14 +116,16 @@ pekko.http.client.http2.persistent-connection-max-age = 10m
 pekko.http.client.http2.persistent-connection-max-age-jitter = 0.1
 ```
 
-The setting applies to `managedPersistentHttp2()` and `managedPersistentHttp2WithPriorKnowledge()`. Each
+The setting applies to all variants of `managedPersistentHttp2` and `managedPersistentHttp2WithPriorKnowledge`. Each
 connection gets an independently jittered age; with the default jitter of `0.1`, retirement happens between 90%
 and 110% of the configured maximum age. Set the jitter to `0` to disable it.
 
 Retirement is currently **break-before-make**. When a connection reaches its age, the managed client stops
 assigning new requests to it and lets requests already in flight drain before closing the connection. New requests
 are backpressured until the old connection disconnects, then a replacement connection is established. As a result,
-a retiring connection can add its drain time plus TCP/TLS/HTTP2 setup time to new-request latency.
+a retiring connection can add its drain time plus TCP/TLS/HTTP2 setup time to new-request latency. With
+[several managed connections](#spreading-requests-over-several-managed-connections), new requests are sent on the
+other ones in the meantime, unless they are retired at the same time.
 
 The existing `completion-timeout` bounds the drain period. If that timeout expires, the old connection is closed
 even when requests are still in flight, terminating long-lived requests such as streaming responses.

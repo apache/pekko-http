@@ -58,12 +58,30 @@ private[http2] object PersistentConnection {
    */
   def managedConnection(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] =
-    Flow.fromGraph(new Stage(connectionFlow,
-      settings.maxPersistentAttempts match {
-        case 0 => None
-        case n => Some(n)
-      }, settings.baseConnectionBackoff, settings.maxConnectionBackoff,
-      settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter))
+    Flow.fromGraph(stage(connectionFlow, settings, onReady = None))
+
+  /**
+   * Spreads requests over a fixed number of managed connections. Each of them behaves like one created by
+   * [[managedConnection]], except that the last connection to use up its attempts is the one that fails the flow.
+   * See [[MultiConnectionStage]] for how requests are assigned.
+   */
+  def managedConnections(connections: Int, connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
+      settings: Http2ClientSettings): Flow[HttpRequest, HttpResponse, NotUsed] = {
+    require(connections > 0, s"connections must be greater than 0, but was $connections")
+    if (connections == 1) managedConnection(connectionFlow, settings)
+    else Flow.fromGraph(new MultiConnectionStage(connections, connectionFlow, settings))
+  }
+
+  private def stage(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
+      settings: Http2ClientSettings, onReady: Option[Connection => Unit]): Stage =
+    new Stage(connectionFlow, maxAttempts(settings), settings.baseConnectionBackoff, settings.maxConnectionBackoff,
+      settings.persistentConnectionMaxAge, settings.persistentConnectionMaxAgeJitter, onReady)
+
+  private def maxAttempts(settings: Http2ClientSettings): Option[Int] =
+    settings.maxPersistentAttempts match {
+      case 0 => None
+      case n => Some(n)
+    }
 
   private class AssociationTag extends RequestResponseAssociation
   private val associationTagKey = AttributeKey[AssociationTag]("PersistentConnection.associationTagKey")
@@ -72,9 +90,29 @@ private[http2] object PersistentConnection {
       StatusCodes.BadGateway,
       entity = "The server closed the connection before delivering a response.")
 
+  private def attemptsExhaustedResponse(request: HttpRequest, maxAttempts: Option[Int]): HttpResponse =
+    HttpResponse(
+      StatusCodes.ServiceUnavailable,
+      entity = s"Connection failed after $maxAttempts attempts")
+      .withAttributes(request.attributes)
+
+  /** An established connection as seen by [[MultiConnectionStage]] */
+  private trait Connection {
+
+    /** Whether the connection is up, is not being retired and has demand for a request */
+    def canDispatch: Boolean
+    def dispatchRequest(request: HttpRequest): Unit
+  }
+
+  /**
+   * @param onReady If defined, the stage does not take requests from its inlet but reports each time that its connection
+   *                has demand, and requests are dispatched on the reported [[Connection]]. The inlet is then only pulled
+   *                while there is no connection, and an element in it asks for one.
+   */
   private class Stage(connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]],
       maxAttempts: Option[Int], baseEmbargo: FiniteDuration, _maxBackoff: FiniteDuration,
-      persistentConnectionMaxAge: Duration, persistentConnectionMaxAgeJitter: Double)
+      persistentConnectionMaxAge: Duration, persistentConnectionMaxAgeJitter: Double,
+      onReady: Option[Connection => Unit])
       extends GraphStage[FlowShape[HttpRequest, HttpResponse]] {
     val requestIn = Inlet[HttpRequest]("PersistentConnection.requestIn")
     val responseOut = Outlet[HttpResponse]("PersistentConnection.responseOut")
@@ -92,11 +130,14 @@ private[http2] object PersistentConnection {
 
         trait State extends InHandler with OutHandler
 
+        // With `onReady`, an element in the inlet only asks for a connection and must not keep the stage alive.
+        def hasBufferedRequest: Boolean = onReady.isEmpty && isAvailable(requestIn)
+
         // A connection attempt, including one in backoff, can still have an unsent request in the inlet
         // after the source has completed. Keep the stage alive until that request is dispatched or failed.
         trait WaitingForConnection extends State {
           final override def onUpstreamFinish(): Unit =
-            if (!isAvailable(requestIn)) completeStage()
+            if (!hasBufferedRequest) completeStage()
         }
 
         object Unconnected extends WaitingForConnection {
@@ -221,14 +262,9 @@ private[http2] object PersistentConnection {
             }
 
             if (connectsLeft.contains(0)) {
-              if (isAvailable(requestIn)) {
+              if (hasBufferedRequest) {
                 // fail the triggering request before failing the stream
-                val request = grab(requestIn)
-                val response = HttpResponse(
-                  StatusCodes.ServiceUnavailable,
-                  entity = s"Connection failed after $maxAttempts attempts")
-                  .withAttributes(request.attributes)
-                emit(responseOut, response,
+                emit(responseOut, attemptsExhaustedResponse(grab(requestIn), maxAttempts),
                   () => failStage(new RuntimeException(s"Connection failed after $maxAttempts attempts", cause)))
               } else {
                 failStage(new RuntimeException(s"Connection failed after $maxAttempts attempts", cause))
@@ -271,7 +307,7 @@ private[http2] object PersistentConnection {
         class Connected(
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse],
-            retirementSignal: Http2Demux.RequestAdmissionRetirement) extends State {
+            retirementSignal: Http2Demux.RequestAdmissionRetirement) extends State with Connection {
           private var ongoingRequests: Map[AssociationTag, Map[AttributeKey[?], RequestResponseAssociation]] = Map.empty
           private var retiring = false
           private var disconnected = false
@@ -297,6 +333,7 @@ private[http2] object PersistentConnection {
                 if (!disconnected) stopAcceptingRequests()
               } else if (isAvailable(requestIn)) dispatchBufferedRequest()
               else if (isClosed(requestIn)) requestOut.complete()
+              else if (onReady.isDefined) onReady.get(Connected.this)
               else if (!hasBeenPulled(requestIn)) pull(requestIn)
 
             override def onDownstreamFinish(cause: Throwable): Unit =
@@ -332,7 +369,7 @@ private[http2] object PersistentConnection {
               else requestOut.fail(new RuntimeException("connection broken"))
             }
 
-            if (isClosed(requestIn) && !isAvailable(requestIn)) {
+            if (isClosed(requestIn) && !hasBufferedRequest) {
               // user closed PersistentConnection before and there is no buffered request left to dispatch
               completeStage()
             } else {
@@ -356,9 +393,16 @@ private[http2] object PersistentConnection {
             }
 
           def dispatchBufferedRequest(): Unit = {
-            dispatchRequest(grab(requestIn))
+            val request = grab(requestIn)
+            onReady match {
+              case Some(report) => report(this) // the element only asked for the connection
+              case None         => dispatchRequest(request)
+            }
             if (isClosed(requestIn)) requestOut.complete()
           }
+
+          override def canDispatch: Boolean =
+            !disconnected && !retiring && !retirementSignal.isRetired && requestOut.isAvailable
 
           private def stopAcceptingRequests(): Unit = if (!retiring) {
             retiring = true
@@ -374,7 +418,7 @@ private[http2] object PersistentConnection {
               })
           }
 
-          private def dispatchRequest(req: HttpRequest): Unit = {
+          override def dispatchRequest(req: HttpRequest): Unit = {
             retiredDuringSetup = false
             val tag = new AssociationTag
             // Some cross-compilation woes here:
@@ -407,6 +451,157 @@ private[http2] object PersistentConnection {
             responseIn.cancel()
             super.onDownstreamFinish(cause)
           }
+        }
+      }
+  }
+
+  // Any element serves to ask a managed connection stage for its connection, it is never sent
+  private val connectRequest = HttpRequest()
+
+  /**
+   * Spreads requests over several managed connections:
+   *
+   *  * A request goes to the established connection with the fewest requests that are waiting for a response. Between
+   *    equally loaded ones, the connections take turns. A connection that is down, waiting to reconnect or being retired
+   *    gets no requests.
+   *  * As with a single managed connection, nothing is connected before there is a request. The first request opens all
+   *    connections, so that the load is spread from the start, and any later request opens the ones that were lost.
+   *  * While no connection is established, one request is held back until there is one.
+   *  * A connection that has used up its attempts is given up. If it was the last one, the request that is held back and
+   *    then the flow fail as they do for a single managed connection.
+   *  * Responses are only pulled if there is outer demand. If several connections respond to the same demand, their
+   *    responses are passed on in the order of their arrival.
+   *
+   * The connections are run by one [[Stage]] each. These are fused with this stage and therefore run in the same actor.
+   * That is why this stage can look at the state of a connection and dispatch a request on it with plain method calls,
+   * in one step. A request that was sent to the inlet of a `Stage` instead could find the connection lost on arrival,
+   * and would then have to wait there for as long as reconnecting takes, even if other connections are available.
+   */
+  private class MultiConnectionStage(connections: Int,
+      connectionFlow: Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]], settings: Http2ClientSettings)
+      extends GraphStage[FlowShape[HttpRequest, HttpResponse]] {
+    val requestIn = Inlet[HttpRequest]("MultiConnection.requestIn")
+    val responseOut = Outlet[HttpResponse]("MultiConnection.responseOut")
+    private val attempts = maxAttempts(settings)
+
+    val shape: FlowShape[HttpRequest, HttpResponse] = FlowShape(requestIn, responseOut)
+    override def createLogic(inheritedAttributes: Attributes): GraphStageLogic =
+      new GraphStageLogic(shape) with InHandler with OutHandler with StageLogging {
+        private val slots = Vector.fill(connections)(new Slot)
+        private val slotsWithResponse = new java.util.ArrayDeque[Slot](connections)
+        private var nextSlot = 0
+
+        setHandlers(requestIn, responseOut, this)
+
+        override def preStart(): Unit = slots.foreach(_.start())
+
+        override def onPush(): Unit = dispatch()
+        override def onUpstreamFinish(): Unit = if (!isAvailable(requestIn)) completeSlots()
+        override def onUpstreamFailure(ex: Throwable): Unit = {
+          slots.foreach(_.fail(ex))
+          failStage(ex)
+        }
+
+        override def onPull(): Unit = slotsWithResponse.poll() match {
+          case null => slots.foreach(_.pullResponse())
+          case slot =>
+            push(responseOut, slot.grabResponse())
+            completeIfDone()
+        }
+        override def onDownstreamFinish(cause: Throwable): Unit = {
+          slots.foreach(_.cancel())
+          super.onDownstreamFinish(cause)
+        }
+
+        private def dispatch(): Unit = {
+          if (isAvailable(requestIn)) {
+            slots.foreach(_.connectIfNeeded())
+            leastLoadedSlot().foreach { slot =>
+              slot.dispatchRequest(grab(requestIn))
+              if (isClosed(requestIn)) completeSlots()
+            }
+          }
+          if (!isClosed(requestIn) && !isAvailable(requestIn) && !hasBeenPulled(requestIn) &&
+            slots.exists(slot => slot.canDispatch || slot.canConnect)) pull(requestIn)
+        }
+
+        private def leastLoadedSlot(): Option[Slot] =
+          Iterator.range(0, connections).map(n => (nextSlot + n) % connections)
+            .filter(slots(_).canDispatch)
+            .minByOption(slots(_).outstanding)
+            .map { index =>
+              nextSlot = (index + 1) % connections
+              slots(index)
+            }
+
+        private def completeSlots(): Unit = slots.foreach(_.complete())
+
+        private def completeIfDone(): Unit =
+          if (slotsWithResponse.isEmpty && slots.forall(_.hasEnded)) completeStage()
+
+        private final class Slot extends InHandler with OutHandler {
+          private val requestOut = new SubSourceOutlet[HttpRequest]("MultiConnection.requestOut")
+          private val responseIn = new SubSinkInlet[HttpResponse]("MultiConnection.responseIn")
+          private var connection: Option[Connection] = None
+          private val connectionReady = getAsyncCallback[Connection] { ready =>
+            connection = Some(ready)
+            dispatch()
+          }
+
+          /** Number of requests that are waiting for a response */
+          var outstanding = 0
+
+          def start(): Unit = {
+            requestOut.setHandler(this)
+            responseIn.setHandler(this)
+            Source.fromGraph(requestOut.source)
+              .via(stage(connectionFlow, settings, onReady = Some(connectionReady.invoke)))
+              .runWith(responseIn.sink)(subFusingMaterializer)
+          }
+
+          def hasEnded: Boolean = responseIn.isClosed
+
+          /** The connection is down, and nobody has asked for it to be established again */
+          def canConnect: Boolean = requestOut.isAvailable
+          def connectIfNeeded(): Unit = if (canConnect) requestOut.push(connectRequest)
+
+          def canDispatch: Boolean = !hasEnded && connection.exists(_.canDispatch)
+          def dispatchRequest(request: HttpRequest): Unit = {
+            outstanding += 1
+            connection.get.dispatchRequest(request)
+          }
+
+          def complete(): Unit = if (!requestOut.isClosed) requestOut.complete()
+          def fail(cause: Throwable): Unit = if (!requestOut.isClosed) requestOut.fail(cause)
+          def cancel(): Unit = {
+            complete()
+            responseIn.cancel()
+          }
+
+          def pullResponse(): Unit = if (!hasEnded && !responseIn.hasBeenPulled) responseIn.pull()
+          def grabResponse(): HttpResponse = responseIn.grab()
+
+          override def onPull(): Unit = {
+            connection = None
+            dispatch()
+          }
+          override def onDownstreamFinish(cause: Throwable): Unit = () // the response side tells how the slot ended
+
+          override def onPush(): Unit = {
+            outstanding -= 1
+            if (isAvailable(responseOut)) push(responseOut, grabResponse())
+            else slotsWithResponse.add(this)
+          }
+          override def onUpstreamFinish(): Unit = completeIfDone()
+          override def onUpstreamFailure(cause: Throwable): Unit =
+            // A slot that has used up its attempts has no outstanding requests. Any other failure is unexpected.
+            if (attempts.isEmpty || outstanding > 0) failStage(cause)
+            else if (!slots.forall(_.hasEnded))
+              log.warning("Giving up one of {} HTTP/2 connections: {}", connections, cause.getMessage)
+            else if (isAvailable(requestIn))
+              emit(responseOut, attemptsExhaustedResponse(grab(requestIn), attempts), () => failStage(cause))
+            else if (isClosed(requestIn)) completeIfDone()
+            else failStage(cause)
         }
       }
   }

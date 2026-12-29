@@ -17,6 +17,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.typesafe.config.Config;
@@ -32,7 +33,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
+import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.http.impl.util.ExampleHttpContexts;
 import org.apache.pekko.http.javadsl.model.HttpEntities;
@@ -46,6 +49,7 @@ import org.apache.pekko.japi.Pair;
 import org.apache.pekko.japi.function.Function;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.SystemMaterializer;
+import org.apache.pekko.stream.javadsl.Flow;
 import org.apache.pekko.stream.javadsl.Sink;
 import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.testkit.javadsl.TestKit;
@@ -78,6 +82,57 @@ public class Http2JavaServerTest {
         .bind(handler);
 
     // TODO what about unencrypted http2?
+  }
+
+  @ParameterizedTest(name = "several managed connections with TLS = {0}")
+  @ValueSource(booleans = {true, false})
+  public void sendsRequestsOverSeveralManagedConnections(boolean tls) throws Exception {
+    ActorSystem system = ActorSystem.create("java-managed-http2");
+    try {
+      Http http = Http.get(system);
+      ServerBuilder server = http.newServerAt("127.0.0.1", 0);
+      ServerBinding binding =
+          (tls ? server.enableHttps(ExampleHttpContexts.getExampleServerContext()) : server)
+              .bindSync(request -> HttpResponse.create().withStatus(StatusCodes.ACCEPTED))
+              .toCompletableFuture()
+              .get(5, SECONDS);
+
+      try {
+        AtomicInteger lookups = new AtomicInteger();
+        OutgoingConnectionBuilder builder =
+            http.connectionTo("pekko.example.org")
+                .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext())
+                .withClientConnectionSettings(
+                    ClientConnectionSettings.create(system)
+                        .withTransport(
+                            ClientTransport.withCustomResolver(
+                                (host, port) -> {
+                                  lookups.incrementAndGet();
+                                  return CompletableFuture.completedFuture(binding.localAddress());
+                                })));
+        Flow<HttpRequest, HttpResponse, NotUsed> client =
+            tls
+                ? builder.managedPersistentHttp2(2)
+                : builder.managedPersistentHttp2WithPriorKnowledge(2);
+
+        List<HttpResponse> responses =
+            Source.repeat(HttpRequest.GET("/managed"))
+                .take(4)
+                .via(client)
+                .runWith(Sink.seq(), system)
+                .toCompletableFuture()
+                .get(5, SECONDS);
+
+        assertEquals(4, responses.size());
+        responses.forEach(response -> assertEquals(StatusCodes.ACCEPTED, response.status()));
+        assertEquals(2, lookups.get());
+        assertThrows(IllegalArgumentException.class, () -> builder.managedPersistentHttp2(0));
+      } finally {
+        binding.terminate(Duration.ofSeconds(1)).toCompletableFuture().get(5, SECONDS);
+      }
+    } finally {
+      TestKit.shutdownActorSystem(system);
+    }
   }
 
   @ParameterizedTest(name = "direct result with TLS = {0}")
