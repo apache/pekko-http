@@ -35,7 +35,7 @@ addSbtPlugin("com.github.sbt" % "sbt-java-formatter" % "0.14.0")
 addSbtPlugin("com.github.sbt.junit" % "sbt-jupiter-interface" % "0.20.0")
 
 // used in ValidatePullRequest to check github PR comments whether to build all subprojects
-libraryDependencies += "org.kohsuke" % "github-api" % "1.330"
+libraryDependencies += "org.kohsuke" % "github-api" % "1.331"
 
 // used for @unidoc directive
 libraryDependencies += "io.github.lukehutch" % "fast-classpath-scanner" % "3.1.15"
