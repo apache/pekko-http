@@ -1166,6 +1166,17 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   of the previous response. The request failed with `SubscriptionWithCancelException$NoMoreElementsNeeded` or with the
   exception that the application had thrown while it was reading that entity
   ([PR2588](https://github.com/apache/pekko-http/pull/2588)).
+* Client: a pooled request now fails with the actual failure of its connection, for example an `SSLException`, an
+  `IllegalResponseException` or an `IOException` of a custom `ClientTransport`, also when that failure only reaches the
+  pool as a cancellation. Before, it could fail with a `StreamTcpException` that only said "Connection was cancelled
+  (caused by a failure of the underlying HTTP connection)", most often with
+  `pekko.http.client.stream-cancellation-delay = 0`. A connection that is cancelled without a failure is still reported
+  in that way. On a direct connection, the source of the requests is cancelled with that failure as well
+  ([PR2642](https://github.com/apache/pekko-http/pull/2642)).
+* Client: a connection pool now also backs off after a failed connection attempt with
+  `pekko.http.client.stream-cancellation-delay = 0`. Before, `base-connection-backoff` was ignored then, for example
+  when the server refused the connection, and all retries were used up at once
+  ([PR2642](https://github.com/apache/pekko-http/pull/2642)).
 
 #### HTTP/2
 

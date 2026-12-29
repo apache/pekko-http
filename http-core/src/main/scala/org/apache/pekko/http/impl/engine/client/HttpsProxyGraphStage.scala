@@ -214,7 +214,7 @@ private final class HttpsProxyGraphStage(
             }
           }
 
-          override def onDownstreamFinish(cause: Throwable): Unit = cancel(sslIn)
+          override def onDownstreamFinish(cause: Throwable): Unit = cancel(sslIn, cause)
 
         })
 

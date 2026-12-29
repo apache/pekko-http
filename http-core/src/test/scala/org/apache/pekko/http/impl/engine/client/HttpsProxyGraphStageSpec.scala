@@ -24,6 +24,7 @@ import pekko.stream.testkit.{ TestPublisher, TestSubscriber, Utils }
 import pekko.util.ByteString
 
 import scala.concurrent.duration._
+import scala.util.control.NoStackTrace
 
 class HttpsProxyGraphStageSpec extends PekkoSpecWithMaterializer {
 
@@ -368,6 +369,17 @@ class HttpsProxyGraphStageSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    "pass on the cause if the connection to the proxy is cancelled" in new Context {
+      testCase() { (source, flowInProbe, flowOutProbe, sink) =>
+        val cause = new RuntimeException("connection to the proxy failed") with NoStackTrace
+        flowInProbe.ensureSubscription()
+        flowInProbe.cancel(cause)
+        source.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
+
+        sink.cancel()
+        flowOutProbe.expectCancellation()
+      }
+    }
   }
 
   trait Context {
