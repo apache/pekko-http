@@ -1461,10 +1461,6 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
     }
 
     "complete a request/response when request has `Connection: close` set" in Utils.assertAllStagesStopped {
-      // FIXME: There seems to be a potential connection leak here in the ProtocolSwitch stage?
-      // https://github.com/akka/akka-http/issues/3963
-      if (http2) pending
-
       // In akka/akka#19542 / akka/akka-http#459 it was observed that when an akka-http closes the connection after
       // a request, the TCP connection is sometimes aborted. Aborting means that `socket.close` is called with SO_LINGER = 0
       // which removes the socket immediately from the OS network stack. This might happen with or without having sent
@@ -1549,23 +1545,18 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
 
     "complete a request/response when the request side immediately closes the connection after sending the request" in
     Utils.assertAllStagesStopped {
-      // FIXME: with HTTP/2 enabled the connection is closed directly after receiving closing from client (i.e. half-closed
-      // HTTP connections are not allowed (whether they should be is a completely different question))
-      // https://github.com/akka/akka-http/issues/3964
-      if (http2) pending
-
-      val (hostname, port) = ("localhost", 8080)
+      val hostname = "localhost"
       val responsePromise = Promise[HttpResponse]()
 
       // settings adapting network buffer sizes
       val serverSettings = ServerSettings(system)
 
       val server =
-        Http().newServerAt(hostname, port).withSettings(serverSettings).bind(_ => responsePromise.future).futureValue
+        Http().newServerAt(hostname, 0).withSettings(serverSettings).bind(_ => responsePromise.future).futureValue
 
       try {
         val result = Source.single(ByteString("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"))
-          .via(Tcp(system).outgoingConnection(hostname, port))
+          .via(Tcp(system).outgoingConnection(server.localAddress))
           .runWith(Sink.reduce[ByteString](_ ++ _))
         Try(Await.result(result, 2.seconds).utf8String) match {
           case scala.util.Success(body)                => fail(body)
@@ -1575,6 +1566,34 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
       } finally {
         responsePromise.failure(new TimeoutException())
         server.unbind()
+      }
+    }
+
+    "deliver a response that is created after the client has finished sending" in Utils.assertAllStagesStopped {
+      val requestReceived = Promise[HttpRequest]()
+      val responsePromise = Promise[HttpResponse]()
+      val body = "x" * 100000
+      val server = Http().newServerAt("127.0.0.1", 0).bind { request =>
+        requestReceived.success(request)
+        responsePromise.future
+      }.futureValue
+
+      val socket = new Socket("127.0.0.1", server.localAddress.getPort)
+      try {
+        socket.setSoTimeout(5.seconds.dilated.toMillis.toInt)
+        socket.getOutputStream.write("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".getBytes(US_ASCII))
+        socket.shutdownOutput()
+        requestReceived.future.futureValue
+        // give the end of the client's data a chance to reach the server first
+        pekko.pattern.after(200.millis)(responsePromise.success(HttpResponse(entity = body)).future)
+
+        // `readAllBytes` also shows that the server closes the connection after the response
+        val received = new String(socket.getInputStream.readAllBytes(), US_ASCII)
+        received should startWith("HTTP/1.1 200 OK\r\n")
+        received should endWith(s"\r\n\r\n$body")
+      } finally {
+        socket.close()
+        server.unbind().futureValue
       }
     }
 
@@ -1632,6 +1651,35 @@ abstract class ClientServerSpecBase(http2: Boolean) extends PekkoSpecWithMateria
 
       serverBinding.unbind().futureValue
       Http().shutdownAllConnectionPools().futureValue
+    }
+
+    "deliver the last response over https to a client that reads slowly, and close the connection" in
+    Utils.assertAllStagesStopped {
+      val data = ByteString(new Array[Byte](8 * 1024 * 1024))
+      val octets = ContentTypes.`application/octet-stream`
+      val server = Http().newServerAt("127.0.0.1", 0).enableHttps(ExampleHttpContexts.exampleServerContext).bindSync {
+        request =>
+          if (request.uri.path.toString == "/strict")
+            HttpResponse(headers = headers.Connection("close") :: Nil, entity = HttpEntity(octets, data))
+          else // ends when the connection is closed
+            HttpResponse(entity = CloseDelimited(octets, Source.fromIterator(() => data.grouped(10000))))
+      }.futureValue
+
+      val clientSettings =
+        ConnectionPoolSettings(system).withTransport(ExampleHttpContexts.proxyTransport(server.localAddress))
+
+      try Seq("strict", "close-delimited").foreach { kind =>
+          val response = Http().singleRequest(HttpRequest(uri = s"https://pekko.example.org/$kind"),
+            ExampleHttpContexts.exampleClientContext, clientSettings).futureValue
+          val received = response.entity.withoutSizeLimit().dataBytes
+            .initialDelay(1.second) // so that the server is done while most of the response is still on its way
+            .runFold(0L)(_ + _.size)
+          withClue(s"$kind: ")(Await.result(received, 10.seconds.dilated) shouldEqual data.size)
+        }
+      finally {
+        server.unbind().futureValue
+        Http().shutdownAllConnectionPools().futureValue
+      }
     }
 
     "complete a request/response over https when request has `Connection: close` set" in Utils.assertAllStagesStopped {

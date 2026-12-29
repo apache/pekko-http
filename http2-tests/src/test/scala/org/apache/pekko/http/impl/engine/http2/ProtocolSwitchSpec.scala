@@ -28,7 +28,7 @@ import pekko.http.impl.util.ExampleHttpContexts
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse }
 import pekko.http.scaladsl.settings.ServerSettings
-import pekko.stream.OverflowStrategy
+import pekko.stream.{ Attributes, OverflowStrategy }
 import pekko.stream.QueueOfferResult.Enqueued
 import pekko.stream.TLSProtocol._
 import pekko.stream.scaladsl.Flow
@@ -36,6 +36,8 @@ import pekko.stream.scaladsl.Keep
 import pekko.stream.scaladsl.Sink
 import pekko.stream.scaladsl.Source
 import pekko.stream.scaladsl.TLSPlacebo
+import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
+import pekko.stream.testkit.Utils.{ assertAllStagesStopped, TE }
 import pekko.testkit._
 import pekko.util.ByteString
 
@@ -203,6 +205,158 @@ class ProtocolSwitchSpec extends PekkoSpec {
       result.success(Http.HttpConnectionTerminated)
       termination.futureValue should be(Http.HttpConnectionTerminated)
     }
+
+    "let the server respond after the client has finished sending" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+
+      netIn.sendComplete()
+      serverIn.expectComplete()
+
+      netOut.request(2)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      serverOut.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "deliver the first bytes when the client has finished sending before the server reads them" in
+    assertAllStagesStopped(new ConnectionSetup {
+      netIn.sendNext(request)
+      netIn.sendComplete()
+      serverIn.ensureSubscription()
+      // the response shows that the stage has handled the completion, which was sent before
+      netOut.request(1)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+
+      serverIn.requestNext(request)
+      serverIn.expectComplete()
+      serverOut.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "let the server receive data after it has finished sending" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+
+      serverOut.sendComplete()
+      netOut.expectSubscriptionAndComplete()
+
+      netIn.sendNext(request)
+      serverIn.requestNext(request)
+      netIn.sendComplete()
+      serverIn.expectComplete()
+    })
+
+    "let the server respond after it has cancelled reading" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+
+      serverIn.cancel()
+      netIn.expectCancellation()
+
+      netOut.request(1)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      serverOut.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "let the server respond after it has cancelled reading before the first bytes" in
+    assertAllStagesStopped(new ConnectionSetup {
+      netIn.sendNext(request)
+
+      serverIn.cancel()
+      netIn.expectCancellation()
+
+      netOut.request(1)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      serverOut.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "let the server respond if the client finishes while the cancellation of reading is delayed" in
+    assertAllStagesStopped(new ConnectionSetup(Attributes(Attributes.CancellationStrategy(
+      Attributes.CancellationStrategy.AfterDelay(1.second, Attributes.CancellationStrategy.FailStage)))) {
+      receiveRequest()
+
+      serverIn.cancel()
+      netIn.sendComplete()
+
+      netOut.request(2)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      netOut.expectNoMessage(100.millis)
+      serverOut.sendNext(response)
+      netOut.expectNext(response)
+      serverOut.sendComplete()
+      netOut.expectComplete()
+    })
+
+    "stop the server and the connection when receiving fails" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+      netOut.ensureSubscription()
+
+      netIn.sendError(failure)
+      serverIn.expectError(failure)
+      netOut.expectError(failure)
+      serverOut.expectCancellation()
+    })
+
+    "stop the server and the connection when receiving fails after the server has finished sending" in
+    assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+      serverOut.sendComplete()
+      netOut.expectSubscriptionAndComplete()
+
+      netIn.sendError(failure)
+      serverIn.expectError(failure)
+    })
+
+    "stop the server and the connection when the client cancels" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+
+      netOut.cancel()
+      serverOut.expectCancellation()
+      netIn.expectCancellation()
+      serverIn.expectComplete()
+    })
+
+    "stop the server and the connection when the client cancels after it has finished sending" in
+    assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+      netIn.sendComplete()
+      serverIn.expectComplete()
+
+      netOut.cancel()
+      serverOut.expectCancellation()
+    })
+
+    "stop the connection when the server fails" in assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+
+      serverOut.sendError(failure)
+      netOut.expectSubscriptionAndError(failure)
+      netIn.expectCancellation()
+      serverIn.expectError(failure)
+    })
+
+    "stop the connection when the server fails after the client has finished sending" in
+    assertAllStagesStopped(new ConnectionSetup {
+      receiveRequest()
+      netIn.sendComplete()
+      serverIn.expectComplete()
+
+      serverOut.sendError(failure)
+      netOut.expectSubscriptionAndError(failure)
+    })
+
+    "close the connection when the client has finished without sending anything" in
+    assertAllStagesStopped(new ConnectionSetup {
+      netIn.sendComplete()
+      netOut.expectSubscriptionAndComplete()
+    })
   }
 
   /** A server with HTTP/2 enabled and blocking clients on the socket level. */
@@ -244,6 +398,33 @@ class ProtocolSwitchSpec extends PekkoSpec {
           }
         } finally other.close()
       } finally socket.close()
+  }
+
+  /** A connection whose four ends - two of the network and two of the chosen server - are controlled by the test. */
+  private class ConnectionSetup(attributes: Attributes = Attributes.none) {
+    val request = SessionBytes(TLSPlacebo.dummySession, ByteString("GET / HTTP/1.1\r\n\r\n"))
+    val response = SendBytes(ByteString("HTTP/1.1 200 OK\r\n\r\n"))
+    val failure = TE("connection failed")
+
+    val netIn = TestPublisher.probe[SslTlsInbound]()
+    val netOut = TestSubscriber.probe[SslTlsOutbound]()
+    val serverIn = TestSubscriber.probe[SslTlsInbound]()
+    val serverOut = TestPublisher.probe[SslTlsOutbound]()
+
+    private val http1 =
+      Flow.fromSinkAndSource(Sink.fromSubscriber(serverIn), Source.fromPublisher(serverOut))
+        .mapMaterializedValue(_ => DummyTerminator)
+    private val http2 = Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => SendBytes(bytes) }
+      .mapMaterializedValue(_ => DummyTerminator)
+
+    Source.fromPublisher(netIn)
+      .via(ProtocolSwitch.byPreface(http1, http2).addAttributes(attributes))
+      .runWith(Sink.fromSubscriber(netOut))
+
+    def receiveRequest(): Unit = {
+      netIn.sendNext(request)
+      serverIn.requestNext(request)
+    }
   }
 
   object DummyTerminator extends ServerTerminator {

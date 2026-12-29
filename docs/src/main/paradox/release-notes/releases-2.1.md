@@ -1134,6 +1134,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `linger-timeout`, which cut off a streamed response that took longer. The same applies to an HTTP/1.0 request without
   `Connection: keep-alive`
   ([PR2619](https://github.com/apache/pekko-http/pull/2619)).
+* Server: with `pekko.http.server.enable-http2 = on`, an HTTP/1.1 connection now ends in the same way as without HTTP/2.
+  A client that finishes sending after its request (TCP half-close) without TLS still gets the response. Before, the
+  connection was closed at once. Over HTTPS, the last response of a connection, such as one with `Connection: close`,
+  is no longer cut off when the client reads it slowly, within the `linger-timeout`. As without HTTP/2, the server now
+  only notices that a client without TLS has closed the connection while a response is pending when it sends data or when
+  a timeout expires
+  ([PR2639](https://github.com/apache/pekko-http/pull/2639)).
 * Client: when a connection pool stops unexpectedly, for example because its materializer was stopped, the requests
   that are in progress or wait for a retry now fail. Before, they were never completed
   ([PR2577](https://github.com/apache/pekko-http/pull/2577)).

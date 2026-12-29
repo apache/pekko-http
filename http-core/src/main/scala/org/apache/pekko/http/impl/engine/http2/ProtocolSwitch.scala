@@ -115,13 +115,24 @@ private[http] object ProtocolSwitch {
             }
 
             // helpers to connect inlets and outlets also binding completion signals of given ports
+            //
+            // The two directions of the connection complete independently of each other, as they do without this stage:
+            // the server may still have to send a response when the client has finished sending, and what the server has
+            // sent last may still be on its way when it is done. The stage stops when both directions are done.
             def connect[T](in: Inlet[T], out: SubSourceOutlet[T], initialElement: Option[T]): Unit = {
+              def cancelReading(): Unit = {
+                cancel(in)
+                // While the cancellation is delayed, the end of the input must not stop the other direction.
+                if (!isClosed(in)) setHandler(in, GraphStageLogic.IgnoreTerminateInput)
+              }
+
               val propagatePull =
                 new OutHandler {
                   override def onPull(): Unit = pull(in)
 
-                  override def onDownstreamFinish(cause: Throwable): Unit = cancel(in)
+                  override def onDownstreamFinish(cause: Throwable): Unit = cancelReading()
                 }
+              var initialElementPending = false
 
               val firstHandler =
                 initialElement match {
@@ -129,11 +140,16 @@ private[http] object ProtocolSwitch {
                     out.push(initial)
                     propagatePull
                   case Some(initial) =>
+                    initialElementPending = true
                     new OutHandler {
                       override def onPull(): Unit = {
+                        initialElementPending = false
                         out.push(initial)
-                        out.setHandler(propagatePull)
+                        if (isClosed(in)) out.complete()
+                        else out.setHandler(propagatePull)
                       }
+
+                      override def onDownstreamFinish(cause: Throwable): Unit = cancelReading()
                     }
                   case None => propagatePull
                 }
@@ -143,10 +159,8 @@ private[http] object ProtocolSwitch {
                 new InHandler {
                   override def onPush(): Unit = out.push(grab(in))
 
-                  override def onUpstreamFinish(): Unit = {
-                    out.complete()
-                    super.onUpstreamFinish()
-                  }
+                  // otherwise completed after the initial element
+                  override def onUpstreamFinish(): Unit = if (!initialElementPending) out.complete()
 
                   override def onUpstreamFailure(ex: Throwable): Unit = {
                     out.fail(ex)
@@ -160,6 +174,8 @@ private[http] object ProtocolSwitch {
             def connect[T](in: SubSinkInlet[T], out: Outlet[T]): Unit = {
               val handler = new InHandler {
                 override def onPush(): Unit = push(out, in.grab())
+
+                override def onUpstreamFinish(): Unit = complete(out)
               }
 
               val outHandler = new OutHandler {
