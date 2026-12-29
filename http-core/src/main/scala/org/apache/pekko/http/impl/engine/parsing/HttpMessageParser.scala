@@ -26,6 +26,7 @@ import pekko.annotation.InternalApi
 import pekko.http.IllegalRequestContext
 import ParserOutput._
 import pekko.http.impl.model.parser.CharacterClasses
+import pekko.http.impl.util.BoundedSlice
 import pekko.http.impl.util.HttpConstants._
 import pekko.http.scaladsl.model.HttpProtocols._
 import pekko.http.scaladsl.model.headers._
@@ -332,11 +333,11 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
     val remainingInputBytes = input.length - bodyStart
     if (remainingInputBytes > 0) {
       if (remainingInputBytes < remainingBodyBytes) {
-        emit(EntityPart(input.drop(bodyStart).compact))
+        emit(EntityPart(BoundedSlice(input, bodyStart, input.length)))
         continue(parseFixedLengthBody(remainingBodyBytes - remainingInputBytes, isLastMessage))
       } else {
         val offset = bodyStart + remainingBodyBytes.toInt
-        emit(EntityPart(input.slice(bodyStart, offset).compact))
+        emit(EntityPart(BoundedSlice(input, bodyStart, offset)))
         emit(MessageEnd)
         setCompletionHandling(CompletionOk)
         if (isLastMessage) endOfLastMessage()
@@ -410,7 +411,7 @@ private[http] trait HttpMessageParser[Output >: MessageOutput <: ParserOutput] {
       else if (end + 1 >= input.length) waitForMore()
       else if (input(end.toInt + 1) != LF_BYTE) failEntityStream("Illegal chunk termination")
       else {
-        emit(EntityChunk(HttpEntity.Chunk(input.slice(start, end.toInt).compact, extension)))
+        emit(EntityChunk(HttpEntity.Chunk(BoundedSlice(input, start, end.toInt), extension)))
         Trampoline(_ =>
           parseChunk(input, end.toInt + 2, isLastMessage, totalBytesRead + chunkSize, chunkCount + 1))
       }

@@ -23,6 +23,7 @@ import org.apache.pekko
 import pekko.annotation.InternalApi
 import ParserOutput._
 import pekko.http.impl.model.parser.CharacterClasses
+import pekko.http.impl.util.BoundedSlice
 import pekko.http.impl.util.HttpConstants._
 import pekko.http.impl.util.LogByteStringTools
 import pekko.http.scaladsl.model.headers._
@@ -297,7 +298,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
   private def parseToCloseBody(input: ByteString, bodyStart: Int, totalBytesRead: Long): StateResult = {
     val newTotalBytes = totalBytesRead + math.max(0, input.length - bodyStart)
     if (input.length > bodyStart)
-      emit(EntityPart(input.drop(bodyStart).compact))
+      emit(EntityPart(BoundedSlice(input, bodyStart, input.length)))
     continue(parseToCloseBody(_, _, newTotalBytes))
   }
 }

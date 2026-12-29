@@ -1426,6 +1426,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   content, without starting again at their beginning on every read ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
 * Multipart: encode the boundary once when detecting the line end in use, and search for it as a byte array
   ([PR2442](https://github.com/apache/pekko-http/pull/2442)).
+* HTTP/1.1 and WebSocket: do not copy a body part, a chunk or the first frame of a network read if it makes up at least
+  half of that read ([PR2632](https://github.com/apache/pekko-http/pull/2632)).
 
 ### Dependency Changes
 

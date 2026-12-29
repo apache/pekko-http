@@ -18,6 +18,7 @@ import java.nio.ByteOrder
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
+import pekko.http.impl.util.BoundedSlice
 import pekko.stream.Attributes
 import pekko.stream.impl.io.ByteStringParser
 import pekko.util.ByteString
@@ -63,6 +64,9 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
       override def parse(reader: ByteReader): ParseResult[FrameEvent] = {
         import Protocol._
 
+        // nothing has been read from it yet, so this is all of the input
+        val input = reader.remainingData
+
         val flagsAndOp = reader.readByte()
         val maskAndLength = reader.readByte()
 
@@ -106,14 +110,16 @@ private[http] object FrameEventParser extends ByteStringParser[FrameEvent] {
             rsv3 = isFlagSet(RSV3_MASK))
 
         val takeNow = (header.length min reader.remainingSize).toInt
-        val thisFrameData = reader.take(takeNow)
+        val dataStart = reader.currentOffset
+        reader.skip(takeNow)
+        val thisFrameData = BoundedSlice(input, dataStart, dataStart + takeNow)
         val noMoreData = thisFrameData.length == length
 
         val nextState =
           if (noMoreData) ReadFrameHeader
           else new ReadData(length - thisFrameData.length)
 
-        ParseResult(Some(FrameStart(header, thisFrameData.compact)), nextState, true)
+        ParseResult(Some(FrameStart(header, thisFrameData)), nextState, true)
       }
     }
 
