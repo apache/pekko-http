@@ -504,6 +504,11 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
         "hmpf")
       parseAndCache(s"X-Forwarded-Host: localhost:8888${newLine}x")(
         s"X-FORWARDED-Host: localhost:8888${newLine}x") shouldEqual RawHeader("X-Forwarded-Host", "localhost:8888")
+      // only modeled in the body parts of a multipart entity
+      parseAndCache(s"Content-Disposition: form-data; name=a${newLine}x")() shouldEqual RawHeader(
+        "Content-Disposition", "form-data; name=a")
+      parseAndCache(s"Content-Range: bytes 0-2/26${newLine}x")() shouldEqual RawHeader("Content-Range",
+        "bytes 0-2/26")
     }
     "disables the logging of warning message when set the whitelist for illegal headers" in new TestSetup(
       testSetupMode = TestSetupMode.Default,

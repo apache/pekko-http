@@ -531,8 +531,13 @@ private[http] object HttpHeaderParser {
     "transfer-encoding",
     "upgrade")
 
-  def apply(settings: HttpHeaderParser.Settings, log: LoggingAdapter) =
-    prime(unprimed(settings, log, defaultIllegalHeaderHandler(settings, log)))
+  /**
+   * @param additionalParsedHeaders the lower-case names of headers to parse into their model classes, in addition to
+   *                                `alwaysParsedHeaders`, even if `modeled-header-parsing = off`
+   */
+  def apply(settings: HttpHeaderParser.Settings, log: LoggingAdapter,
+      additionalParsedHeaders: Set[String] = Set.empty) =
+    prime(unprimed(settings, log, defaultIllegalHeaderHandler(settings, log)), additionalParsedHeaders)
 
   def defaultIllegalHeaderHandler(settings: HttpHeaderParser.Settings, log: LoggingAdapter): ErrorInfo => Unit =
     if (settings.illegalHeaderWarnings)
@@ -545,10 +550,10 @@ private[http] object HttpHeaderParser {
   def unprimed(settings: HttpHeaderParser.Settings, log: LoggingAdapter, warnOnIllegalHeader: ErrorInfo => Unit) =
     new HttpHeaderParser(settings, log, warnOnIllegalHeader)
 
-  def prime(parser: HttpHeaderParser): HttpHeaderParser = {
+  def prime(parser: HttpHeaderParser, additionalParsedHeaders: Set[String] = Set.empty): HttpHeaderParser = {
     val headerParserFilter: String => Boolean =
       if (parser.settings.modeledHeaderParsing) _ => true // parse all
-      else alwaysParsedHeaders // only parse essential subset of headers
+      else alwaysParsedHeaders ++ additionalParsedHeaders // only parse essential subset of headers
 
     val valueParsers: Seq[HeaderValueParser] =
       HeaderParser.ruleNames

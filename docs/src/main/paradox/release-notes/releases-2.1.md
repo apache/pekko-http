@@ -1310,6 +1310,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalStateException` or the parts after it did not arrive ([PR2413](https://github.com/apache/pekko-http/pull/2413)).
 * Multipart: render a streamed message without any parts with only the closing boundary, as a strict one. The entity
   was empty, or never completed ([PR2457](https://github.com/apache/pekko-http/pull/2457)).
+* Multipart: read the `Content-Disposition` and `Content-Range` headers of body parts even with
+  `modeled-header-parsing = off`. With that setting, unmarshalling `multipart/form-data` and `multipart/byteranges`
+  entities failed, and so did form fields and file uploads. The parts of a `Multipart.General` now also contain the
+  models of these two headers instead of a `RawHeader` ([PR2638](https://github.com/apache/pekko-http/pull/2638)).
 * `Age` and the `max-age`, `max-stale`, `min-fresh` and `s-maxage` cache directives: render a negative number of
   seconds, such as a computed lifetime that has already ended, as `0` and not as a value like `-1` that is not
   allowed there. The model keeps the value that the application set

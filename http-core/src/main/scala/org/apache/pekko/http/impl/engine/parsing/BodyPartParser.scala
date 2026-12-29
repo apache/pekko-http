@@ -55,7 +55,7 @@ private[http] final class BodyPartParser(
   private val maxBoundaryLineLength = "\r\n--".length + boundary.length + maxTransportPaddingLength + 2
 
   // TODO: prevent re-priming header parser from scratch
-  private val headerParser = HttpHeaderParser(settings, log)
+  private val headerParser = HttpHeaderParser(settings, log, alwaysParsedPartHeaders)
 
   val in = Inlet[ByteString]("BodyPartParser.in")
   val out = Outlet[BodyPartParser.Output]("BodyPartParser.out")
@@ -440,6 +440,9 @@ private[http] object BodyPartParser {
       if (ix - offset < maxTransportPaddingLength && isTransportPadding(byteAt(input, ix))) rec(ix + 1) else ix
     rec(offset)
   }
+
+  // `Multipart` reads the disposition and the range of a part from the models of these headers
+  private val alwaysParsedPartHeaders = Set("content-disposition", "content-range")
 
   private object BoundaryHeader extends HttpHeader {
     def renderInRequests = false
