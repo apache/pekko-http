@@ -172,6 +172,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([RFC 9112 §3.2.4](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.4),
   [#2331](https://github.com/apache/pekko-http/issues/2331), [PR2479](https://github.com/apache/pekko-http/pull/2479)).
 
+* The HTTP/1 server now rejects a request whose request target is only an authority, such as `GET 127.0.0.1:80`, and
+  whose method is not `CONNECT` with `400 Bad Request`. Before, an IP address or a host name without a port was accepted
+  and became the authority of the request URI. The authority-form is only used for `CONNECT` requests ([RFC 9112 §3.2.3](https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.3),
+  [PR2657](https://github.com/apache/pekko-http/pull/2657)).
+
 * An HTTP/1.1 message with a `Transfer-Encoding` header that the application set, such as `Transfer-Encoding: gzip`,
   is now sent without `Content-Length`, also when its entity has a known length: `chunked` is added as the final
   coding and the body is sent in chunks. Before, both `Transfer-Encoding` and `Content-Length` were rendered, which

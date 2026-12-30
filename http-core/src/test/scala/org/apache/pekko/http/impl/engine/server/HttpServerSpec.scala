@@ -2668,9 +2668,9 @@ class HttpServerSpec extends PekkoSpec(
            |Date: XXXX
            |Connection: close
            |Content-Type: text/plain; charset=UTF-8
-           |Content-Length: 26
+           |Content-Length: 19
            |
-           |GET user@[::1]:80 HTTP/1.0""")
+           |GET user@[::1]:80 -""")
 
       netIn.sendComplete()
       netOut.expectComplete()
