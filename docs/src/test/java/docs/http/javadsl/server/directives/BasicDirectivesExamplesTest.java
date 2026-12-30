@@ -15,6 +15,7 @@ package docs.http.javadsl.server.directives;
 
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.dispatch.ExecutionContexts;
 import org.apache.pekko.event.Logging;
 import org.apache.pekko.event.LoggingAdapter;
 import org.apache.pekko.http.javadsl.model.ContentTypes;
@@ -38,7 +39,6 @@ import org.apache.pekko.stream.javadsl.Source;
 import org.apache.pekko.util.ByteString;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
-import scala.concurrent.ExecutionContext;
 import scala.concurrent.ExecutionContextExecutor;
 
 import java.time.Duration;
@@ -350,7 +350,7 @@ public class BasicDirectivesExamplesTest extends JUnitJupiterRouteTest {
     // #withExecutionContext
 
     final ExecutionContextExecutor special =
-        ExecutionContext.fromExecutor(Executors.newFixedThreadPool(1));
+        ExecutionContexts.fromExecutor(Executors.newFixedThreadPool(1));
 
     final Route sample =
         path(

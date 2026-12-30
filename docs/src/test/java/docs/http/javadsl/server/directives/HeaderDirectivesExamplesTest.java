@@ -30,7 +30,6 @@ import org.apache.pekko.http.javadsl.server.Route;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.apache.pekko.japi.JavaPartialFunction;
 import org.apache.pekko.http.javadsl.testkit.TestRoute;
-import scala.PartialFunction;
 
 import static org.apache.pekko.http.javadsl.common.PartialApplication.*;
 
@@ -185,7 +184,7 @@ public class HeaderDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void testHeaderValuePF() {
     // #headerValuePF
-    final PartialFunction<HttpHeader, Integer> extractHostPort =
+    final JavaPartialFunction<HttpHeader, Integer> extractHostPort =
         new JavaPartialFunction<HttpHeader, Integer>() {
           @Override
           public Integer apply(HttpHeader x, boolean isCheck) throws Exception {
@@ -302,7 +301,7 @@ public class HeaderDirectivesExamplesTest extends JUnitJupiterRouteTest {
   @Test
   public void testOptionalHeaderValuePF() {
     // #optionalHeaderValuePF
-    final PartialFunction<HttpHeader, Integer> extractHostPort =
+    final JavaPartialFunction<HttpHeader, Integer> extractHostPort =
         new JavaPartialFunction<HttpHeader, Integer>() {
           @Override
           public Integer apply(HttpHeader x, boolean isCheck) throws Exception {

@@ -29,7 +29,7 @@ import org.apache.pekko.http.javadsl.model.StatusCode;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.server.AllDirectives;
 import org.apache.pekko.http.javadsl.server.Route;
-import org.apache.pekko.testkit.TestKit;
+import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
@@ -85,8 +85,7 @@ public class TimeoutDirectivesExamplesTest extends AllDirectives {
 
   @AfterEach
   public void shutDown() {
-    TestKit.shutdownActorSystem(
-        system, scala.concurrent.duration.Duration.create(1, TimeUnit.SECONDS), false);
+    TestKit.shutdownActorSystem(system, Duration.ofSeconds(1), false);
   }
 
   @Test

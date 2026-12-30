@@ -21,7 +21,6 @@ import org.apache.pekko.http.javadsl.server.directives.DirectoryRenderer;
 import org.apache.pekko.http.javadsl.testkit.JUnitJupiterRouteTest;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
-import scala.NotImplementedError;
 
 import static org.apache.pekko.http.javadsl.server.PathMatchers.segment;
 
@@ -128,7 +127,7 @@ public class FileAndResourceDirectivesExamplesTest extends JUnitJupiterRouteTest
                   // implement your custom renderer here
                   final DirectoryRenderer renderer =
                       renderVanityFooter -> {
-                        throw new NotImplementedError();
+                        throw new UnsupportedOperationException("Not implemented yet");
                       };
                   return listDirectoryContents(renderer, "/tmp");
                 }));
