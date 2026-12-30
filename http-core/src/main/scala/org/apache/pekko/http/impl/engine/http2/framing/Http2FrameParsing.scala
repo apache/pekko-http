@@ -144,7 +144,7 @@ private[http] object Http2FrameParsing {
         // of the stream identifier and of the GOAWAY Last-Stream-ID. Without masking it a positive increment whose
         // reserved bit is set reads as a negative value and is rejected.
         val increment = payload.readIntBE() & 0x7FFFFFFF
-        Http2Compliance.requirePositiveWindowUpdateIncrement(streamId, increment)
+        Http2Compliance.requirePositiveWindowUpdateIncrement(increment)
 
         WindowUpdateFrame(streamId, increment)
 

@@ -598,21 +598,13 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
-  def resetStream(streamId: Int, errorCode: ErrorCode): Unit =
-    updateState(streamId, closeOnLocalReset(_, streamId, errorCode), "resetStream")
-
-  private def closeOnLocalReset(state: StreamState, streamId: Int, code: ErrorCode): StreamState = {
+  private def closeOnLocalReset(state: Sending, streamId: Int, code: ErrorCode): StreamState = {
     // Queue the reset and the result before closing the last stream can complete the outlets or admit a sibling.
     multiplexer.pushControlFrame(RstStreamFrame(streamId, code))
-    state match {
-      case sending: Sending => sending.cancelSending()
-      case _                =>
-    }
+    state.cancelSending()
     if (isClientResultAware) state match {
-      // Only these states still own a request result. Informational headers leave that ownership intact.
+      // Of the states that can still send, only this one owns a request result. Informational headers leave that intact.
       case waiting: OpenSendingData =>
-        dispatchClientLocalReset(streamId, code, waiting.correlationAttributes)
-      case waiting: HalfClosedLocalWaitingForPeerStream =>
         dispatchClientLocalReset(streamId, code, waiting.correlationAttributes)
       case _ => // Final headers already created the result, or no outstanding result.
     }
@@ -1557,12 +1549,11 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       val readClosed = isClientReadClosed
       // Do not send another reset for an already wire-closed response or after a client read EOF.
       // RFC 9113, section 5.1: the stream is closed once both sides have ended it, and nothing but PRIORITY may be
-      // sent on a closed stream. `state eq null` means the stream was already closed and removed from `streamStates`
-      // (for example via `resetStream` or an outgoing failure/window overflow). `HalfClosedLocal` means that this side
-      // has ended it, and `wasClosed` that the peer has as well - the stream is only still here because data of it is
-      // buffered and unread. In the other states with `wasClosed` set this side has not ended the stream, so the reset
-      // is still due there. A drained completed response (e.g. retained after a local upload failure) has no live
-      // wire stream either.
+      // sent on a closed stream. `state eq null` means the stream was already closed and removed from `streamStates`.
+      // `HalfClosedLocal` means that this side has ended it, and `wasClosed` that the peer has as well - the stream is
+      // only still here because data of it is buffered and unread. In the other states with `wasClosed` set this side
+      // has not ended the stream, so the reset is still due there. A drained completed response (e.g. retained after a
+      // local upload failure) has no live wire stream either.
       val closedByBothSides = wasClosed && state.isInstanceOf[HalfClosedLocal]
       if ((state ne null) && !isClientReadClosed && !state.isInstanceOf[DrainingCompletedClientResponse] &&
         !closedByBothSides) {

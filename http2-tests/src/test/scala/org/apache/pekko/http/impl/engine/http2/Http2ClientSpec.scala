@@ -1649,6 +1649,18 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.encodeHeaderPairs(Seq((":status", "200"))))
         user.expectResponse()
       })
+
+      for (streamId <- Seq(0, 1))
+        s"close the connection after a WINDOW_UPDATE with a zero increment on stream $streamId".inAssertAllStagesStopped(
+          new TestSetup {
+            user.emitRequest(Get("/"))
+            network.expect[HeadersFrame]().streamId shouldBe 1
+            network.sendWINDOW_UPDATE(streamId, 0)
+
+            network.expectGOAWAY(1)._2 shouldBe ErrorCode.PROTOCOL_ERROR
+            network.toNet.expectComplete()
+            user.responseIn.expectSubscriptionAndError() shouldBe a[Http2Compliance.Http2ProtocolException]
+          })
     }
 
     "send settings" should {

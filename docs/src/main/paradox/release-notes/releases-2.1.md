@@ -1245,6 +1245,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Ignore the reserved bit of the window size increment in an HTTP/2 `WINDOW_UPDATE` frame, as RFC 9113 section 6.9
   requires. A positive increment with that bit set was read as a negative number and rejected, with a `GOAWAY` on
   stream 0 and a `RST_STREAM` on other streams ([PR2523](https://github.com/apache/pekko-http/pull/2523)).
+* Close the connection with `GOAWAY(PROTOCOL_ERROR)` right after a `WINDOW_UPDATE` frame with a zero increment on a
+  stream. Before, only the stream was reset, although no further frame was read, and the connection ended only later
+  ([PR2629](https://github.com/apache/pekko-http/pull/2629)).
 * Client: treat a `GOAWAY` with an error code like a graceful one. The client stops sending requests on that
   connection, fails the requests above the `Last-Stream-ID` that have no complete response yet, and closes the
   connection once the others have ended.

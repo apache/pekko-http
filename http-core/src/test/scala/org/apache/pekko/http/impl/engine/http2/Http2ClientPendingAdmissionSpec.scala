@@ -63,25 +63,9 @@ import pekko.http.scaladsl.model.{
 import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.model.http2.LocallyResetStreamException
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ServerSettings }
-import pekko.stream.{
-  AbruptTerminationException,
-  Attributes,
-  BidiShape,
-  Inlet,
-  Materializer,
-  Outlet,
-  SinkShape,
-  SourceShape
-}
-import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source }
-import pekko.stream.stage.{
-  AsyncCallback,
-  GraphStage,
-  GraphStageLogic,
-  GraphStageWithMaterializedValue,
-  InHandler,
-  OutHandler
-}
+import pekko.stream.{ AbruptTerminationException, Attributes, Inlet, Materializer, Outlet, SinkShape, SourceShape }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.stage.{ GraphStage, GraphStageLogic, GraphStageWithMaterializedValue, InHandler, OutHandler }
 import pekko.stream.testkit.TestPublisher
 import pekko.stream.testkit.Utils.assertAllStagesStopped
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -215,89 +199,10 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       }
     }
 
-    "report local resets before final headers once per admitted request and keep a sibling usable" in
-    assertAllStagesStopped {
-      val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
-      val demux = localResetDemux(settings)
-      val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("local-reset-context")
-      val sending = SimpleRequestResponseAttribute("sending")
-      val waiting = SimpleRequestResponseAttribute("waiting")
-      val sibling = SimpleRequestResponseAttribute("sibling")
-      val upload = TestPublisher.probe[ByteString]()
-      val requests = List(
-        HttpRequest(
-          method = HttpMethods.POST,
-          uri = Uri("https://witness.invalid/upload"),
-          entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
-          .addAttribute(contextKey, sending),
-        HttpRequest(uri = Uri("https://witness.invalid/waiting")).addAttribute(contextKey, waiting),
-        HttpRequest(uri = Uri("https://witness.invalid/sibling")).addAttribute(contextKey, sibling))
-      val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-      val ((reset, (wire, peer)), results) = Source(requests)
-        .map(new RequestRendering(settings, system.log))
-        .viaMat(demux.joinMat(transport)(Keep.both))(Keep.right)
-        .toMat(TestSink[Http2IncomingStreamEvent]())(Keep.both)
-        .run()
-
-      try {
-        wire.request(10)
-        wire.expectNext() shouldBe a[SettingsFrame]
-        wire.expectNext() match {
-          case request: ParsedHeadersFrame =>
-            request.streamId shouldBe 1
-            request.endStream shouldBe false
-          case other => fail(s"expected upload headers, got $other")
-        }
-        (upload.expectRequest() > 0L) shouldBe true
-        expectRequest(wire.expectNext(), "/waiting") shouldBe 3
-        expectRequest(wire.expectNext(), "/sibling") shouldBe 5
-        peer.sendNext(SettingsFrame(Nil))
-        wire.expectNext() shouldBe SettingsAckFrame(Nil)
-        peer.sendNext(SettingsAckFrame(Nil))
-
-        awaitWitness(reset.invokeWithFeedback(3)) shouldBe Done
-        wire.expectNext() shouldBe RstStreamFrame(3, ErrorCode.CANCEL)
-        awaitWitness(reset.invokeWithFeedback(1)) shouldBe Done
-        wire.expectNext() shouldBe RstStreamFrame(1, ErrorCode.CANCEL)
-        val render = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering())
-        val reply = render(HttpResponse(status = StatusCodes.NoContent).addAttribute(Http2.streamId, 5))
-        peer.sendNext(reply.initialHeaders)
-
-        results.request(4)
-        for ((id, context) <- List(3 -> waiting, 1 -> sending)) {
-          results.expectNext() match {
-            case failure: Http2ClientStreamFailure =>
-              failure.streamId shouldBe id
-              failure.cause match {
-                case cause: LocallyResetStreamException =>
-                  cause.streamId shouldBe id
-                  cause.errorCode shouldBe ErrorCode.CANCEL.toString
-                  cause.numericErrorCode shouldBe ErrorCode.CANCEL.id
-                case other => fail(s"expected a local reset, got $other")
-              }
-              (failure.correlationAttributes(contextKey).asInstanceOf[AnyRef] eq context) shouldBe true
-            case other => fail(s"expected a failure for stream $id, got $other")
-          }
-        }
-        results.expectNext() match {
-          case success: Http2SubStream =>
-            success.streamId shouldBe 5
-            (success.correlationAttributes(contextKey).asInstanceOf[AnyRef] eq sibling) shouldBe true
-          case other => fail(s"expected the sibling response, got $other")
-        }
-        results.expectComplete()
-        upload.expectCancellation()
-        wire.expectComplete()
-      } finally {
-        wire.cancel()
-        results.cancel()
-      }
-    }
-
     "report one failure when a WINDOW_UPDATE overflows the stream window of an admitted upload" in
     assertAllStagesStopped {
       val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
-      val demux = localResetDemux(settings)
+      val demux = clientResultDemux(settings)
       val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("window-overflow-context")
       val context = SimpleRequestResponseAttribute("overflow")
       val siblingContext = SimpleRequestResponseAttribute("overflow-sibling")
@@ -310,9 +215,9 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
           .addAttribute(contextKey, context),
         HttpRequest(uri = Uri("https://witness.invalid/sibling")).addAttribute(contextKey, siblingContext))
       val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-      val ((_, (wire, peer)), results) = Source(requests)
+      val ((wire, peer), results) = Source(requests)
         .map(new RequestRendering(settings, system.log))
-        .viaMat(demux.joinMat(transport)(Keep.both))(Keep.right)
+        .viaMat(demux.joinMat(transport)(Keep.right))(Keep.right)
         .toMat(TestSink[Http2IncomingStreamEvent]())(Keep.both)
         .run()
 
@@ -335,6 +240,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         // stream window resets it locally and must settle exactly one correlated failure.
         peer.sendNext(WindowUpdateFrame(1, Int.MaxValue))
         wire.expectNext() shouldBe RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR)
+        upload.expectCancellation()
 
         val render = new ResponseRendering(ServerSettings(system), system.log, DateHeaderRendering())
         val reply = render(HttpResponse(status = StatusCodes.NoContent).addAttribute(Http2.streamId, 3))
@@ -361,7 +267,6 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
           case other => fail(s"expected the sibling response, got $other")
         }
         results.expectComplete()
-        upload.expectCancellation()
         wire.expectComplete()
       } finally {
         wire.cancel()
@@ -369,9 +274,10 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       }
     }
 
-    "fail the response entity when an Open stream is reset locally" in assertAllStagesStopped {
+    "fail the response entity when a WINDOW_UPDATE overflows the window of an Open stream" in
+    assertAllStagesStopped {
       val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
-      val demux = localResetDemux(settings)
+      val demux = clientResultDemux(settings)
       val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("open-reset-context")
       val context = SimpleRequestResponseAttribute("open-reset")
       val upload = TestPublisher.probe[ByteString]()
@@ -381,9 +287,9 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
         .addAttribute(contextKey, context)
       val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-      val ((reset, (wire, peer)), results) = Source.single(request)
+      val ((wire, peer), results) = Source.single(request)
         .map(new RequestRendering(settings, system.log))
-        .viaMat(demux.joinMat(transport)(Keep.both))(Keep.right)
+        .viaMat(demux.joinMat(transport)(Keep.right))(Keep.right)
         .toMat(TestSink[Http2IncomingStreamEvent]())(Keep.both)
         .run()
 
@@ -421,7 +327,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         }
         body.requestNext() shouldBe ByteString("x")
 
-        awaitWitness(reset.invokeWithFeedback(1)) shouldBe Done
+        peer.sendNext(WindowUpdateFrame(1, Int.MaxValue))
         // a connection WINDOW_UPDATE replenishing the consumed DATA may precede the reset frame
         var resetFrame: FrameEvent = null
         while (resetFrame == null) wire.expectNext() match {
@@ -429,13 +335,13 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
           case frame: RstStreamFrame => resetFrame = frame
           case other                 => fail(s"expected RST_STREAM, got $other")
         }
-        resetFrame shouldBe RstStreamFrame(1, ErrorCode.CANCEL)
+        resetFrame shouldBe RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR)
 
         body.request(1)
         body.expectError() match {
           case cause: LocallyResetStreamException =>
             cause.streamId shouldBe 1
-            cause.errorCode shouldBe ErrorCode.CANCEL.toString
+            cause.errorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR.toString
           case other => fail(s"expected a local reset on the entity, got $other")
         }
         results.expectComplete()
@@ -447,7 +353,7 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
       }
     }
 
-    "retire a locally cancelled upload without a second result after a final response" in assertAllStagesStopped {
+    "retire a locally reset upload without a second result after a final response" in assertAllStagesStopped {
       val settings = ClientConnectionSettings(system).mapHttp2Settings(_.withPingInterval(Duration.Zero))
       val upload = TestPublisher.probe[ByteString]()
       val contextKey = AttributeKey[SimpleRequestResponseAttribute[String]]("settled-context")
@@ -458,9 +364,9 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(upload)))
         .addAttribute(contextKey, context)
       val transport = Flow.fromSinkAndSourceMat(TestSink[FrameEvent](), TestSource[FrameEvent]())(Keep.both)
-      val ((reset, (wire, peer)), results) = Source.single(request)
+      val ((wire, peer), results) = Source.single(request)
         .map(new RequestRendering(settings, system.log))
-        .viaMat(localResetDemux(settings).joinMat(transport)(Keep.both))(Keep.right)
+        .viaMat(clientResultDemux(settings).joinMat(transport)(Keep.right))(Keep.right)
         .toMat(TestSink[Http2IncomingStreamEvent]())(Keep.both)
         .run()
 
@@ -485,8 +391,8 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
         }
 
         // The request entity is still open, but the final response has already settled its context.
-        awaitWitness(reset.invokeWithFeedback(1)) shouldBe Done
-        wire.expectNext() shouldBe RstStreamFrame(1, ErrorCode.CANCEL)
+        peer.sendNext(WindowUpdateFrame(1, Int.MaxValue))
+        wire.expectNext() shouldBe RstStreamFrame(1, ErrorCode.FLOW_CONTROL_ERROR)
         upload.expectCancellation()
         results.expectComplete()
         wire.expectComplete()
@@ -1067,21 +973,8 @@ class Http2ClientPendingAdmissionSpec extends PekkoSpecWithMaterializer(
     }
   }
 
-  private def localResetDemux(settings: ClientConnectionSettings)
-      : BidiFlow[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent, AsyncCallback[Int]] = {
-    val parser = HttpHeaderParser(settings.parserSettings, system.log)
-    val client = new Http2ClientResultDemux(settings.http2Settings, parser, settings.parserSettings.customStatusCodes)
-    // Drive the real local reset on the stage thread. The transport neither rejects nor resets a request.
-    type ClientShape = BidiShape[Http2SubStream, FrameEvent, FrameEvent, Http2IncomingStreamEvent]
-    BidiFlow.fromGraph(new GraphStageWithMaterializedValue[ClientShape, AsyncCallback[Int]] {
-      override val shape: ClientShape = client.shape
-      override def createLogicAndMaterializedValue(attrs: Attributes): (GraphStageLogic, AsyncCallback[Int]) = {
-        val (logic, _) = client.createLogicAndMaterializedValue(attrs)
-        val streams = logic.asInstanceOf[Http2StreamHandling]
-        (logic, logic.getAsyncCallback[Int](id => streams.resetStream(id, ErrorCode.CANCEL)))
-      }
-    })
-  }
+  private def clientResultDemux(settings: ClientConnectionSettings) =
+    Http2Blueprint.clientResultDemux(settings, HttpHeaderParser(settings.parserSettings, system.log))
 
   private def inMemoryResultFlow(clientSettings: ClientConnectionSettings, serverSettings: ServerSettings)(
       answer: HttpRequest => Future[HttpResponse]): Flow[HttpRequest, Http2Blueprint.ClientResult, NotUsed] = {
