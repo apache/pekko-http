@@ -66,6 +66,7 @@ import pekko.stream.stage.{
   TimerGraphStageLogic
 }
 import pekko.util.ByteString
+import pekko.util.NanoTimeTokenBucket
 import pekko.util.OptionVal
 
 /**
@@ -164,6 +165,11 @@ private[http2] class Http2ServerDemux(
 
   def completionTimeout: FiniteDuration =
     throw new IllegalArgumentException("Completion timeout not supported for servers")
+
+  override def createStreamErrorThrottle(): Option[Http2Demux.StreamErrorThrottle] =
+    if (Http2Blueprint.throttlesResets(http2Settings.frameTypeThrottleFrameTypes))
+      Some(new Http2Demux.StreamErrorThrottle(http2Settings))
+    else None
 
   def maxConnectionAge: Duration = http2Settings.maxConnectionAge
   def maxConnectionAgeGrace: Duration = http2Settings.maxConnectionAgeGrace
@@ -331,6 +337,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
   // Only clients interpret response status codes.
   def isContentFreeFinalStatus(status: String): Boolean = false
+
+  /** Called once per connection. Only servers limit the streams that they reset for stream errors of the peer. */
+  def createStreamErrorThrottle(): Option[Http2Demux.StreamErrorThrottle] = None
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
@@ -540,6 +549,12 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
           // connection once it is done.
           connectionError =
             OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+
+      private val streamErrorThrottle: Option[Http2Demux.StreamErrorThrottle] = stage.createStreamErrorThrottle()
+      override def onClientStreamError(): Unit =
+        streamErrorThrottle.foreach { throttle =>
+          if (!throttle.tryAcquire()) pushGOAWAY(ErrorCode.ENHANCE_YOUR_CALM, throttle.exceededMessage)
+        }
 
       /**
        * Closes the connection if handling the current event raised a connection error. Failing the stage shuts down
@@ -1159,6 +1174,29 @@ private[pekko] object Http2Demux {
     def isRetired: Boolean = retired.get()
     def retire(): Unit =
       if (retired.compareAndSet(false, true)) onRetired()
+  }
+
+  /**
+   * Limits how many streams of a connection a server resets for stream errors of the client, with the rate of
+   * `frame-type-throttle`. This budget is separate from the one for the frames of the client, which
+   * `Http2Blueprint.frameTypeThrottle` counts before they get to the demux.
+   */
+  final class StreamErrorThrottle(settings: Http2ServerSettings) {
+    import settings.{
+      frameTypeThrottleBurst => burst,
+      frameTypeThrottleCost => cost,
+      frameTypeThrottleInterval => interval
+    }
+
+    private val budget = new NanoTimeTokenBucket(burst, interval.toNanos / cost)
+    budget.init()
+
+    /** Counts one more stream. Returns `false` if that is more than the budget allows. */
+    def tryAcquire(): Boolean = budget.offer(1) == 0
+
+    def exceededMessage: String =
+      s"Peer exceeded the configured frame-type-throttle rate of $cost per $interval (burst $burst) " +
+      "for streams reset because of a stream error"
   }
 
   case object CompletionTimeout

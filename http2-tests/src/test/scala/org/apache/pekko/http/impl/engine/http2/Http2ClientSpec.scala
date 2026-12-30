@@ -59,7 +59,7 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.model.http2.PeerClosedStreamException
+import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
 import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
@@ -1519,6 +1519,30 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           entityDataOut.expectCancellation()
           expectResetResponse(TheStreamId, ErrorCode.REFUSED_STREAM, StatusCodes.ServiceUnavailable)
 
+          connectionShouldStillBeUsable()
+        })
+      "give back the connection-level credit of unread response data if a WINDOW_UPDATE overflow resets the stream"
+        .inAssertAllStagesStopped(new WaitingForRequestData {
+          // The data sent below takes up more than half of this buffer, so the client only grants connection-level
+          // credit again once that data has stopped counting as buffered.
+          override def settings: ClientConnectionSettings =
+            super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(100000))
+
+          // the response starts while the request is still being sent, and its entity is not read
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val responseEntity = user.expectResponse().entity
+          (1 to 4).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("0" * 15000)))
+
+          // An increment that takes the window of the stream above 2^31-1 is a stream error (RFC 9113, section 6.9.1).
+          // Sent as a raw frame, since the test side's window tracking would reject it.
+          network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+          network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+          entityDataOut.expectCancellation()
+
+          network.expectWindowUpdate()
+          network.remainingWindowForIncomingDataOnConnection shouldBe 100000
+
+          ByteStringSinkProbe(responseEntity.dataBytes).expectError() shouldBe a[LocallyResetStreamException]
           connectionShouldStillBeUsable()
         })
       "handle RST_STREAM while waiting for a window update".inAssertAllStagesStopped(new WaitingForRequestData {
