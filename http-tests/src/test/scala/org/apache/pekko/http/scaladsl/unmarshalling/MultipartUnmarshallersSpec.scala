@@ -715,6 +715,76 @@ trait MultipartUnmarshallersSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    "with `modeled-header-parsing = off`" should {
+      implicit val parserSettings: ParserSettings = ParserSettings(system).withModeledHeaderParsing(false)
+
+      for ((entityName, buildEntity) <- entityBuilders) {
+        s"unmarshal the parts of a 'multipart/form-data' entity ($entityName)" in {
+          val entity = buildEntity(
+            `multipart/form-data`.withBoundary("XYZABC"),
+            ByteString("""--XYZABC
+                         |Content-Disposition: form-data; name=email
+                         |
+                         |test@there.com
+                         |--XYZABC
+                         |content-disposition: form-data; name="userfile"; filename="test.dat"
+                         |Content-Type: application/octet-stream
+                         |Age: 12
+                         |X-Part: other
+                         |
+                         |filecontent
+                         |--XYZABC--""".stripMarginWithNewline(lineFeed)))
+          Unmarshal(entity).to[Multipart.FormData] should haveParts(
+            Multipart.FormData.BodyPart.Strict("email", HttpEntity("test@there.com")),
+            Multipart.FormData.BodyPart.Strict(
+              "userfile",
+              HttpEntity(`application/octet-stream`, ByteString("filecontent")),
+              Map("filename" -> "test.dat"),
+              List(RawHeader("Age", "12"), RawHeader("X-Part", "other"))))
+        }
+
+        s"unmarshal the parts of a 'multipart/byteranges' entity ($entityName)" in {
+          val entity = buildEntity(
+            `multipart/byteranges`.withBoundary("XYZABC"),
+            ByteString("""--XYZABC
+                         |Content-Range: bytes 0-2/26
+                         |Content-Type: text/plain; charset=UTF-8
+                         |
+                         |ABC
+                         |--XYZABC
+                         |content-range: bytes 23-25/26
+                         |Content-Type: text/plain; charset=UTF-8
+                         |Age: 12
+                         |
+                         |XYZ
+                         |--XYZABC--""".stripMarginWithNewline(lineFeed)))
+          Unmarshal(entity).to[Multipart.ByteRanges] should haveParts(
+            Multipart.ByteRanges.BodyPart.Strict(ContentRange(0, 2, 26), HttpEntity("ABC")),
+            Multipart.ByteRanges.BodyPart.Strict(ContentRange(23, 25, 26), HttpEntity("XYZ"), RangeUnits.Bytes,
+              List(RawHeader("Age", "12"))))
+        }
+
+        s"give the disposition of the parts of a 'multipart/mixed' entity ($entityName)" in {
+          val entity = buildEntity(
+            `multipart/mixed`.withBoundary("XYZABC"),
+            ByteString("""--XYZABC
+                         |Content-Disposition: attachment; filename="test.dat"
+                         |Age: 12
+                         |
+                         |filecontent
+                         |--XYZABC--""".stripMarginWithNewline(lineFeed)))
+          val part = Await.result(
+            Unmarshal(entity).to[Multipart.General].flatMap(_.toStrict(1.second.dilated)), 1.second.dilated)
+            .strictParts.head
+          part.dispositionType shouldEqual Some(ContentDispositionTypes.attachment)
+          part.dispositionParams shouldEqual Map("filename" -> "test.dat")
+          part.headers shouldEqual List(
+            `Content-Disposition`(ContentDispositionTypes.attachment, Map("filename" -> "test.dat")),
+            RawHeader("Age", "12"))
+        }
+      }
+    }
+
     "multipartFormDataUnmarshaller should correctly unmarshal 'multipart/form-data' content" should {
       "accept a mixed-case boundary parameter name without changing its value" in {
         val boundary = "Example-Boundary-aB"
