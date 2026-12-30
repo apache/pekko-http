@@ -176,7 +176,11 @@ object MediaRange {
     override def isText = mediaType.isText
     override def isVideo = mediaType.isVideo
     def matches(mediaType: MediaType) = matchesOne(this.mediaType, mediaType, ignoreNameCase = false)
-    def withParams(params: Map[String, String]) = copy(mediaType = mediaType.withParams(params))
+    def withParams(params: Map[String, String]) = {
+      // "q" is the weight of the range, not a parameter of the media type
+      val (mediaTypeParams, q) = splitOffQValue(params, qValue)
+      copy(mediaType = mediaType.withParams(mediaTypeParams), qValue = q)
+    }
     def withQValue(qValue: Float) = copy(qValue = qValue)
     def render[R <: Rendering](r: R): r.type = if (qValue < 1.0f) r ~~ mediaType ~~ ";q=" ~~ qValue else r ~~ mediaType
   }
