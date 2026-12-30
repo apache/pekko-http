@@ -91,7 +91,7 @@ private[http] object One2OneBidiFlow {
           override def onPull(): Unit =
             if (insideWrappedFlow < maxPending || maxPending == -1) pull(in)
             else pullSuppressed = true
-          override def onDownstreamFinish(cause: Throwable): Unit = cancel(in)
+          override def onDownstreamFinish(cause: Throwable): Unit = cancel(in, cause)
         })
 
       setHandler(fromWrapped,

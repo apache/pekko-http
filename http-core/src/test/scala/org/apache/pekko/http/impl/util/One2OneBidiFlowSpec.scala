@@ -22,6 +22,7 @@ import pekko.stream.testkit.Utils._
 import pekko.stream.testkit._
 import scala.concurrent.Await
 import scala.concurrent.duration._
+import scala.util.control.NoStackTrace
 
 import pekko.testkit._
 import org.scalatest.concurrent.Eventually
@@ -102,6 +103,18 @@ class One2OneBidiFlowSpec extends PekkoSpec with Eventually {
 
         inOut.cancel()
         inIn.expectCancellation()
+      }
+    }
+
+    "pass on the cause if the wrapped flow cancels its input" in assertAllStagesStopped {
+      new Test() {
+        val cause = new RuntimeException("wrapped flow failed") with NoStackTrace
+        inOut.ensureSubscription()
+        inOut.cancel(cause)
+        inIn.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
+
+        outOut.cancel()
+        outIn.expectCancellation()
       }
     }
 

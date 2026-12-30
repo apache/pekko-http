@@ -32,7 +32,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpRequest, HttpResponse }
 import pekko.http.scaladsl.settings.ConnectionPoolSettings
-import pekko.stream.Materializer
+import pekko.stream.{ Materializer, StreamTcpException, SubscriptionWithCancelException }
 import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.{ TestSink, TestSource }
@@ -42,7 +42,7 @@ import pekko.util.ByteString
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
-import scala.util.{ Failure, Success }
+import scala.util.{ Failure, Success, Try }
 import scala.util.control.NoStackTrace
 
 object NewHostConnectionPoolSpec {
@@ -197,6 +197,126 @@ class NewHostConnectionPoolSpec extends PekkoSpecWithMaterializer(
       succeeded.response shouldBe Success(HttpResponse())
       connectionAttempts.get() shouldBe 3
     }
+
+    "fail a request with the failure that caused the connection to be cancelled" in {
+      val cause = new RuntimeException("connection failed") with NoStackTrace
+      responseAfterConnectionIsCancelled(cause) shouldBe Failure(cause)
+    }
+
+    "not fail a request with the cause if the connection was cancelled without a failure" in {
+      Seq(SubscriptionWithCancelException.NoMoreElementsNeeded, SubscriptionWithCancelException.StageWasCompleted)
+        .foreach { cause =>
+          val failure = responseAfterConnectionIsCancelled(cause).failed.get
+          failure shouldBe a[StreamTcpException]
+          failure.getMessage shouldBe
+          "Connection was cancelled (caused by a failure of the underlying HTTP connection)"
+        }
+    }
+
+    "retry a request if the connection was cancelled because of a failure" in {
+      val cause = new RuntimeException("connection failed") with NoStackTrace
+      val connections = TestSubscriber.probe[TestSubscriber.Probe[HttpRequest]]()
+      val (connectionQueue, _) =
+        Source.queue[TestSubscriber.Probe[HttpRequest]](2).toMat(Sink.fromSubscriber(connections))(Keep.both).run()
+      val connectionFlow =
+        Flow.lazyFlow { () =>
+          val connectionRequests = TestSubscriber.probe[HttpRequest]()
+          connectionQueue.offer(connectionRequests)
+          Flow.fromSinkAndSource(Sink.fromSubscriber(connectionRequests), Source.maybe[HttpResponse])
+        }.mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+
+      val (requestsIn, responsesOut) = runPool(connectionFlow)
+      requestsIn.sendNext(RequestContext(HttpRequest(uri = "/"), Promise[HttpResponse](), 1))
+      (1 to 2).foreach { _ =>
+        val connectionRequests = connections.requestNext()
+        connectionRequests.requestNext().uri.path.toString shouldBe "/"
+        connectionRequests.cancel(cause)
+      }
+      responsesOut.requestNext().response shouldBe Failure(cause)
+      responsesOut.cancel()
+    }
+
+    "back off if the connection is cancelled before it was established" in {
+      val cause = new RuntimeException("connection refused") with NoStackTrace
+      val connectionRequests = TestSubscriber.probe[HttpRequest]()
+      val connectionFlow =
+        Flow.fromSinkAndSource(Sink.fromSubscriber(connectionRequests), Source.maybe[HttpResponse])
+          .mapMaterializedValue(_ => Promise[Http.OutgoingConnection]().future)
+
+      val (requestsIn, responsesOut) = runPool(connectionFlow,
+        _.withBaseConnectionBackoff(5.minutes).withMaxConnectionBackoff(20.minutes))
+      requestsIn.sendNext(RequestContext(HttpRequest(uri = "/"), Promise[HttpResponse](), 1))
+      connectionRequests.ensureSubscription()
+      EventFilter.debug(start = "Connection attempt failed. Backing off new connection attempts for at least 5 minutes",
+        occurrences = 1).intercept {
+        connectionRequests.cancel(cause)
+      }
+      responsesOut.cancel()
+    }
+
+    "handle a cancellation before the failure of the connection attempt only once" in
+    new PendingConnection().endWith(_.cancel(), _.fail(), expected = cancellationCause)
+
+    "handle a cancellation after the failure of the connection attempt only once" in
+    new PendingConnection().endWith(_.fail(), _.cancel(), expected = attemptFailure)
+
+    "ignore that a connection was established after it was cancelled" in
+    new PendingConnection().endWith(_.cancel(), _.succeed(), expected = cancellationCause)
+  }
+
+  private val cancellationCause = new RuntimeException("cancelled") with NoStackTrace
+  private val attemptFailure = new RuntimeException("attempt failed") with NoStackTrace
+
+  /** A pool with one request, whose connection is not established yet */
+  private class PendingConnection {
+    private val requests = TestSubscriber.probe[HttpRequest]()
+    private val established = Promise[Http.OutgoingConnection]()
+    private val (requestsIn, responsesOut) = runPool(
+      Flow.fromSinkAndSource(Sink.fromSubscriber(requests), Source.maybe[HttpResponse])
+        .mapMaterializedValue(_ => established.future),
+      _.withBaseConnectionBackoff(5.minutes).withMaxConnectionBackoff(20.minutes))
+
+    def cancel(): Unit = requests.cancel(cancellationCause)
+    def fail(): Unit = established.failure(attemptFailure)
+    def succeed(): Unit = established.success(Http.OutgoingConnection(address, address))
+
+    def endWith(first: PendingConnection => Unit, second: PendingConnection => Unit, expected: Throwable): Unit = {
+      requestsIn.sendNext(RequestContext(HttpRequest(uri = "/"), Promise[HttpResponse](), 0))
+      requests.ensureSubscription()
+
+      // without demand for the result, the slot keeps the connection, so that it also gets the second signal
+      EventFilter.debug(pattern = "Connection attempt failed", occurrences = 2).intercept(first(this))
+      EventFilter.error(occurrences = 0).intercept {
+        second(this)
+        responsesOut.requestNext().response shouldBe Failure(expected)
+      }
+      responsesOut.cancel()
+    }
+  }
+
+  private def runPool(
+      connectionFlow: Flow[HttpRequest, HttpResponse, Future[Http.OutgoingConnection]],
+      configure: ConnectionPoolSettings => ConnectionPoolSettings = identity) =
+    TestSource[RequestContext]()
+      .via(NewHostConnectionPool(connectionFlow,
+        configure(ConnectionPoolSettings(system).withMaxConnections(1).withMinConnections(0)), system.log))
+      .toMat(TestSink[ResponseContext]())(Keep.both)
+      .run()
+
+  /** Cancels the request side of a pooled connection while a request is in progress and leaves the response side open */
+  private def responseAfterConnectionIsCancelled(cause: Throwable): Try[HttpResponse] = {
+    val connectionRequests = TestSubscriber.probe[HttpRequest]()
+    val connectionFlow =
+      Flow.fromSinkAndSource(Sink.fromSubscriber(connectionRequests), Source.maybe[HttpResponse])
+        .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+
+    val (requestsIn, responsesOut) = runPool(connectionFlow)
+    requestsIn.sendNext(RequestContext(HttpRequest(uri = "/"), Promise[HttpResponse](), 0))
+    connectionRequests.requestNext()
+    connectionRequests.cancel(cause)
+    val result = responsesOut.requestNext().response
+    responsesOut.cancel()
+    result
   }
 
   private def address = new InetSocketAddress("127.0.0.1", 1)

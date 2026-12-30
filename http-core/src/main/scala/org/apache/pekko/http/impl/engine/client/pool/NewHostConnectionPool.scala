@@ -455,17 +455,43 @@ private[client] object NewHostConnectionPool {
 
         final class SlotConnection(
             _slot: Slot,
+            embargoLevelAtStart: FiniteDuration,
             requestOut: SubSourceOutlet[HttpRequest],
             responseIn: SubSinkInlet[HttpResponse]) extends InHandler with OutHandler { connection =>
           var responseEntityCompleted: Future[Unit] = Future.unit
           var ongoingResponseEntity: Option[HttpEntity] = None
           var ongoingResponseEntityKillSwitch: Option[KillSwitch] = None
           var ongoingRequestEntityKillSwitch: Option[KillSwitch] = None
-          var connectionEstablished: Boolean = false
+          private var connectionEstablished: Boolean = false
+          private var connectionAttemptFailed: Boolean = false
 
           /** Will only be executed if this connection is still the current connection for its slot */
           def withSlot(f: Slot => Unit): Unit =
             if (_slot.isCurrentConnection(this)) f(_slot)
+
+          def onConnectionAttemptSucceeded(outgoingConnection: Http.OutgoingConnection): Unit =
+            withSlot { slot =>
+              if (!connectionAttemptFailed) {
+                connectionEstablished = true
+                slot.debug("Connection attempt succeeded")
+                logic.onConnectionAttemptSucceeded()
+                slot.onConnectionAttemptSucceeded(outgoingConnection)
+              }
+            }
+
+          /**
+           * The failure of an attempt is reported by the materialized value of the connection and, if the connection
+           * is cancelled before that arrives, also by the cancellation. Only the first one counts.
+           */
+          def onConnectionAttemptFailed(cause: Throwable): Unit =
+            withSlot { slot =>
+              if (!connectionAttemptFailed) {
+                connectionAttemptFailed = true
+                slot.debug(s"Connection attempt failed with ${cause.getMessage}")
+                logic.onConnectionAttemptFailed(embargoLevelAtStart)
+                slot.onConnectionAttemptFailed(cause)
+              }
+            }
 
           def pushRequest(request: HttpRequest): Unit = {
             val newRequest =
@@ -573,7 +599,7 @@ private[client] object NewHostConnectionPool {
                 slot.debug("Connection failed")
                 slot.onConnectionFailed(ex)
               }
-              // otherwise, rely on connection.onComplete to fail below
+              // otherwise, rely on connection.onComplete to fail below, or on the cancellation of the request side
               // (connection error is sent through matValue future and through the stream)
             }
 
@@ -582,11 +608,17 @@ private[client] object NewHostConnectionPool {
           override def onDownstreamFinish(cause: Throwable): Unit =
             withSlot { slot =>
               slot.debug("Connection cancelled")
-              // Let's use StreamTcpException for now.
-              // FIXME: after moving to Akka 2.6.x only, we can use cancelation cause propagation which would probably also report
-              // a StreamTcpException here
-              slot.onConnectionFailed(new StreamTcpException(
-                "Connection was cancelled (caused by a failure of the underlying HTTP connection)"))
+              val failure = cause match {
+                // cancelled without a failure: this cause would not tell the user anything
+                case _: SubscriptionWithCancelException.NonFailureCancellation =>
+                  new StreamTcpException(
+                    "Connection was cancelled (caused by a failure of the underlying HTTP connection)")
+                // the same exception that `onUpstreamFailure` reports if it is called first
+                case failure => failure
+              }
+              if (connectionEstablished) slot.onConnectionFailed(failure)
+              // Do not wait for connection.onComplete here: nothing else would end the attempt if it never completes
+              else onConnectionAttemptFailed(failure)
               responseIn.cancel()
             }
 
@@ -625,24 +657,13 @@ private[client] object NewHostConnectionPool {
               case NonFatal(ex) => Future.failed(ex)
             }
 
-          val slotCon = new SlotConnection(slot, requestOut, responseIn)
+          val slotCon = new SlotConnection(slot, currentEmbargoLevel, requestOut, responseIn)
           requestOut.setHandler(slotCon)
           responseIn.setHandler(slotCon)
 
           connection.onComplete(safely {
-            case Success(outgoingConnection) =>
-              slotCon.withSlot { sl =>
-                slotCon.connectionEstablished = true
-                slot.debug("Connection attempt succeeded")
-                onConnectionAttemptSucceeded()
-                sl.onConnectionAttemptSucceeded(outgoingConnection)
-              }
-            case Failure(cause) =>
-              slotCon.withSlot { sl =>
-                slot.debug(s"Connection attempt failed with ${cause.getMessage}")
-                onConnectionAttemptFailed(currentEmbargoLevel)
-                sl.onConnectionAttemptFailed(cause)
-              }
+            case Success(outgoingConnection) => slotCon.onConnectionAttemptSucceeded(outgoingConnection)
+            case Failure(cause)              => slotCon.onConnectionAttemptFailed(cause)
           })(ExecutionContext.parasitic)
 
           slotCon
