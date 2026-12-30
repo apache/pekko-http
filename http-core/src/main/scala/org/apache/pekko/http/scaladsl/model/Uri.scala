@@ -716,7 +716,9 @@ object Uri {
       def startsWithSlash = true
       def isEmpty = false
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment, this)
-      override def ++(suffix: Path): Slash = Slash(tail ++ suffix)
+      // not `tail ++ suffix`, which would call this method again for every slash that follows
+      override def ++(suffix: Path): Slash =
+        if (suffix.isEmpty) this else Slash(tail.reverse.reverseAndPrependTo(suffix))
     }
     final case class Segment(head: String, tail: SlashOrEmpty) extends Path {
       if (head.isEmpty) throw new IllegalArgumentException("Path segment must not be empty")

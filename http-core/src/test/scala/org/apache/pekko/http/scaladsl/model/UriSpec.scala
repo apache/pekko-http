@@ -1242,6 +1242,25 @@ class UriSpec extends AnyWordSpec with Matchers {
       JavaUri(uri).pathSegments().asScala.size shouldEqual count
     }
 
+    "support all path operations for a path with many slashes in a row" in {
+      val count = 100000
+      val string = "/" * count
+      val path = Path(string)
+
+      path.length shouldEqual count
+      path.charCount shouldEqual count
+      (path == Path(string)) shouldEqual true
+      path.hashCode shouldEqual Path(string).hashCode
+      path.startsWith(Path(string)) shouldEqual true
+      path.dropChars(count - 1).toString shouldEqual "/"
+      (path.reverse == path) shouldEqual true
+      ((path ++ Path("a/b")).toString == string + "a/b") shouldEqual true
+      ((path ++ path).toString == string + string) shouldEqual true
+      ((path / "c").toString == string + "/c") shouldEqual true
+      ((path ?/ "c").toString == string + "c") shouldEqual true
+      (Uri("c").resolvedAgainst(Uri("http://host" + string)).path.toString == string + "c") shouldEqual true
+    }
+
     "keep the results of the path operations for short paths" in {
       val paths = for {
         a <- Seq("", "/", "//", "a", "ab", "a/", "/a", "/ab", "a/b", "/a/b", "/a/b/", "a//b")
