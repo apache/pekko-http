@@ -1116,6 +1116,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `connectionSource()`. Before, it only unbound the port and completed at once, while open connections were still
   served. Each materialization of the source is terminated on its own
   ([PR2641](https://github.com/apache/pekko-http/pull/2641)).
+* Server: `ServerBinding.terminate` lets HTTP/1.1 responses that are being sent complete until the hard deadline, as
+  documented. Before, a connection was closed at once in the middle of such a response unless another request was still
+  with the handler, or, with `pekko.http.server.stream-cancellation-delay = 0`, the response was not ended at the
+  deadline. With `pekko.http.server.pipelining-limit` above 1, all requests that are with the handler now get their
+  responses, and a request that arrives during the termination no longer takes the place of one of them: it is dropped.
+  Idle connections are still closed at once, now without a connection reset if they were used before
+  ([PR2655](https://github.com/apache/pekko-http/pull/2655)).
 * Apply the check for CR, LF and NUL to the `Content-Type` line of an entity, as for the other rendered
   headers ([PR2381](https://github.com/apache/pekko-http/pull/2381)).
 * Server: send `Content-Length: 0` for a response with a custom status code that does not allow an entity and an

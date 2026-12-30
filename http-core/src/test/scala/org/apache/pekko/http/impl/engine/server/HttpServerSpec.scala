@@ -2704,6 +2704,52 @@ class HttpServerSpec extends PekkoSpec(
       netOut.expectComplete()
     })
 
+    "close the connection when the user flow ends both sides, also when the client keeps its side open" in
+    assertAllStagesStopped(new TestSetup {
+      // the network side is cancelled after this time
+      override def settings: ServerSettings = super.settings.mapTimeouts(_.withLingerTimeout(100.millis))
+
+      send("""GET / HTTP/1.1
+             |Host: example.com
+             |
+             |""")
+      expectRequest()
+      simpleResponse()
+
+      responses.sendComplete()
+      netOut.expectComplete()
+      requests.cancel()
+      netIn.expectCancellation()
+    })
+
+    "close the connection after all responses when the user flow ends while the first one is still being sent" in
+    assertAllStagesStopped(new TestSetup {
+      // the network side is cancelled after the linger timeout
+      override def settings: ServerSettings =
+        super.settings
+          .withPipeliningLimit(2)
+          .withStreamCancellationDelay(20.millis)
+          .mapTimeouts(_.withLingerTimeout(100.millis))
+
+      requests.request(2)
+      send(List("/first", "/second").map(path => s"GET $path HTTP/1.1\nHost: example.com\n\n").mkString)
+      requests.expectNextN(2)
+      val entity = TestPublisher.probe[ByteString]()
+      responses.sendNext(
+        HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, 2, Source.fromPublisher(entity))))
+      responses.sendNext(HttpResponse(StatusCodes.Accepted))
+      responses.sendComplete()
+      requests.expectComplete()
+
+      netOut.expectUtf8EncodedString("HTTP/1.1 200 OK\r\n")
+      // the cancellation of the request side reaches the controller later than the end of the response side
+      netIn.expectNoMessage(300.millis)
+      netOut.request(10)
+      entity.sendNext(ByteString("ok"))
+      entity.sendComplete()
+      netIn.expectCancellation()
+    })
+
     "pass the rejected request to the parsing error handler when the Host header does not match" in
     assertAllStagesStopped(new TestSetup {
       override def settings: ServerSettings =

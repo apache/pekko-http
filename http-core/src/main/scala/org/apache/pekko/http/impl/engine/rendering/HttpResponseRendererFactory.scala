@@ -69,7 +69,7 @@ private[http] class HttpResponseRendererFactory(
           render(grab(in)) match {
             case Strict(outElement) =>
               push(out, outElement)
-              if (close) completeStage()
+              if (close) completeAfterLastResponse()
             case HeadersAndStreamedEntity(headerData, outStream) =>
               try transfer(headerData, outStream)
               catch {
@@ -81,7 +81,7 @@ private[http] class HttpResponseRendererFactory(
                   push(out,
                     render(ResponseRenderingContext(HttpResponse(500,
                       entity = StatusCodes.InternalServerError.defaultMessage))).asInstanceOf[Strict].bytes)
-                  if (close) completeStage()
+                  if (close) completeAfterLastResponse()
               }
           }
 
@@ -95,6 +95,12 @@ private[http] class HttpResponseRendererFactory(
         }
 
         setHandler(in, this)
+
+        /** The demand tells the controller that the response was sent. The cancellation can reach it much later. */
+        def completeAfterLastResponse(): Unit = {
+          tryPull(in)
+          completeStage()
+        }
 
         private val waitForDemandHandler = new OutHandler {
           def onPull(): Unit = if (!hasBeenPulled(in)) tryPull(in)
@@ -114,7 +120,7 @@ private[http] class HttpResponseRendererFactory(
           sinkIn.setHandler(new InHandler {
             override def onPush(): Unit = push(out, ResponseRenderingOutput.HttpData(sinkIn.grab()))
             override def onUpstreamFinish(): Unit =
-              if (close) completeStage()
+              if (close) completeAfterLastResponse()
               else stopTransfer()
           })
 

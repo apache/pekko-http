@@ -54,9 +54,10 @@ connections, this does mean that these can delay the termination of your system 
 A better and more graceful solution to terminate an Apache Pekko HTTP server is to use the
 @java[@javadoc[ServerBinding.terminate(Duration)](org.apache.pekko.http.javadsl.ServerBinding#terminate-java.time.Duration-)]
 @scala[@scaladoc[ServerBinding.terminate(FiniteDuration)](org.apache.pekko.http.scaladsl.Http$$ServerBinding#terminate%28FiniteDuration%29:Future[HttpTerminated])]
-method, which not only performs the unbinding, but also
-handles replying to new incoming requests with (configurable) "terminating" HTTP responses.
-It also allows setting a deadline after which any connections that are still alive will be shut down forcefully.
+method, which not only performs the unbinding, but also closes idle connections and lets requests and responses in
+progress complete. It takes a deadline after which any connections that are still alive will be shut down forcefully.
+If a request has not been answered by then, the server tries to send a (configurable) "terminating" HTTP response before
+it closes the connection.
 More precisely, termination works by following these steps:
 
 First, the server port is unbound and no new connections will be accepted (same as invoking `unbind()`).
@@ -70,18 +71,18 @@ Note also that for more advanced shut down scenarios you may want to use the @ex
 Next, all in flight requests will be handled. If a request is "in-flight" (being handled by user code), it is given `hardDeadline` time to complete.
 If the request stream completes while a response is pending, the server continues waiting for that response until the deadline.
 
-- if a connection has no "in-flight" request, it is terminated immediately  
+- if a connection has no "in-flight" request, it is terminated immediately, or once the responses that are still being sent have ended
 - if user code emits a response within the timeout, then this response is sent to the client with a `Connection: close` header and connection is closed.
 - if it is a streaming response, it is also mandated that it shall complete within the deadline, and if it does not
   the connection will be terminated regardless of status of the streaming response. This is because such response could be infinite,
   which could trap the server in a situation where it could not terminate if it were to wait for a response to "finish".
     - existing streaming responses must complete before the deadline as well.
       When the deadline is reached the connection will be terminated regardless of status of the streaming responses.
-- if user code does not reply with a response within the deadline we produce a special @java[`org.apache.pekko.http.javadsl.settings.ServerSettings.getTerminationDeadlineExceededResponse`]@scala[`org.apache.pekko.http.scaladsl.settings.ServerSettings.terminationDeadlineExceededResponse`] 
-HTTP response (e.g. `503 Service Unavailable`) with a `Connection: close` header and close connection.
+- if user code does not reply with a response within the deadline the server tries to send a special @java[`org.apache.pekko.http.javadsl.settings.ServerSettings.getTerminationDeadlineExceededResponse`]@scala[`org.apache.pekko.http.scaladsl.settings.ServerSettings.terminationDeadlineExceededResponse`] 
+HTTP response (e.g. `503 Service Unavailable`). It closes the connection right after that, so the response can get lost.
 
-During that time incoming requests continue to be served. The existing connections will remain alive until the 
-`hardDeadline` is exceeded, yet no new requests will be delivered to the user handler. All such drained responses will be replied to with an termination response (as explained in step 2).
+During that time no new requests will be delivered to the user handler. Requests that arrive on an existing connection are
+dropped: the connection is closed after the responses to the requests that were received before.
 
 Finally, all remaining alive connections are forcefully terminated once the `hardDeadline` is exceeded.
 The `whenTerminated` (exposed by `ServerBinding`) @java[CompletionStage]@scala[future] is completed as well, so the

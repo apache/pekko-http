@@ -18,13 +18,12 @@ import java.util.concurrent.atomic.AtomicReference
 import scala.annotation.tailrec
 import scala.concurrent.duration.{ Deadline, Duration, FiniteDuration }
 import scala.concurrent.{ ExecutionContext, Future, Promise }
-import scala.util.{ Failure, Success }
+import scala.util.control.NoStackTrace
 
 import org.apache.pekko
 import pekko.actor.ActorSystem
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
-import pekko.http.impl.util.StreamUtils
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.Http.{ HttpConnectionTerminated, HttpServerTerminated, HttpTerminated }
 import pekko.http.scaladsl.model.headers.Connection
@@ -164,6 +163,18 @@ private[http] final class ServerTerminationDeadlineReached()
     extends RuntimeException(
       "Server termination deadline reached, shutting down all connections and terminating server...")
 
+/**
+ * INTERNAL API
+ *
+ * The terminator fails the response side of the HTTP/1.1 stages with this when no other response will follow. The
+ * controller then ends the connection when the responses that it got before were sent, at the latest at the deadline.
+ * A completion does not tell the deadline, and a cancellation of the request side would be delayed at every stage, see
+ * `pekko.http.server.stream-cancellation-delay`.
+ */
+@InternalApi
+private[http] final class NoMoreResponses(val deadline: Deadline)
+    extends RuntimeException("The server is terminating") with NoStackTrace
+
 object GracefulTerminatorStage {
   def apply(system: ActorSystem, serverSettings: ServerSettings)
       : BidiFlow[HttpResponse, HttpResponse, HttpRequest, HttpRequest, ServerTerminator] = {
@@ -235,16 +246,11 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           response.header[Http2UpgradeResponseHeader].map(_.terminator)
         else None
 
-      // error callback, in case an asynchronous operation needs to pipe back a failure back to this stage
-      // this could happen during draining of incoming http requests during termination phase for example
-      lazy val failureCallback: AsyncCallback[Throwable] = getAsyncCallback((ex: Throwable) => failStage(ex))
+      // the number of requests that were delivered to the user-handler, and to which no response was sent yet
+      // if there are any when the termination timeout triggers, we will need to render a synthetic response to the client.
+      var pendingUserHandlerResponses: Int = 0
 
-      // true, if a request was delivered to the user-handler, and no response was sent yet
-      // in that case, if the termination timeout triggers, we will need to render a synthetic response to the client.
-      var pendingUserHandlerResponse: Boolean = false
-
-      // stops the entity of a streamed response that was sent during the termination
-      var lastResponseKillSwitch: Option[KillSwitch] = None
+      private var requestReceived: Boolean = false
 
       override def preStart(): Unit = {
         val terminateSignal = getAsyncCallback[FiniteDuration] { deadline =>
@@ -253,9 +259,6 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
           scheduleOnce(TerminationDeadlineTimerKey, deadline)
         }
-
-        // force initialization of lazy val:
-        val _ = failureCallback
 
         // this way we expose the termination signal invocation to the external world, in a type safe fashion
         triggerTermination.success { d =>
@@ -278,16 +281,17 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
         new InHandler {
           override def onPush(): Unit = {
             val response = grab(fromUser)
-            pendingUserHandlerResponse = false
+            pendingUserHandlerResponses -= 1
             // Keep it if another response follows, to an HTTP/1.1 request that was sent together with the upgrade request.
             if (http2Upgrade.isEmpty) http2Upgrade = upgradeOf(response)
             push(toNet, response)
           }
 
-          override def onUpstreamFinish(): Unit = {
+          override def onUpstreamFinish(): Unit =
+            // The client has closed its side. The network side cancels `toNet` when the last response is sent.
+            if (isClosed(fromNet) && pendingUserHandlerResponses == 0) awaitConnectionEnd(() => completeStage())
             // don't finish the whole bidi stage, just propagate the completion:
-            complete(toNet)
-          }
+            else complete(toNet)
         })
       setHandler(toUser,
         new OutHandler {
@@ -300,7 +304,8 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           override def onPush(): Unit = {
             val request = grab(fromNet)
 
-            pendingUserHandlerResponse = true
+            requestReceived = true
+            pendingUserHandlerResponses += 1
             push(toUser, request)
           }
 
@@ -327,11 +332,18 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       def installTerminationHandlers(deadline: Deadline): Unit = {
         terminateUpgraded(deadline)
 
-        // when no inflight requests, fail stage right away, could probably be a complete
-        // when https://github.com/akka/akka-http/issues/3209 is fixed
         // An upgrade under way ends this stage once the HTTP/2 stages have taken over.
-        if (!pendingUserHandlerResponse && !isUpgrading) failStage(new ServerTerminationDeadlineReached)
+        if (pendingUserHandlerResponses > 0 || isUpgrading) installPendingResponseHandlers(deadline)
+        else if (requestReceived) {
+          // Only responses that were passed on before can be left to be sent. The controller closes an idle connection at once.
+          awaitConnectionEnd(() => failStage(new ServerTerminationDeadlineReached))
+          signalNoMoreResponses(deadline)
+        } else
+          // Nothing was sent yet. An orderly end could take long if the TLS handshake has not finished.
+          failStage(new ServerTerminationDeadlineReached)
+      }
 
+      private def installPendingResponseHandlers(deadline: Deadline): Unit = {
         setHandler(fromUser,
           new InHandler {
             override def onPush(): Unit = {
@@ -343,7 +355,7 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
                   settings.terminationDeadlineExceededResponse
                 } else grab(fromUser)
 
-              pendingUserHandlerResponse = false
+              pendingUserHandlerResponses -= 1
 
               val upgrade = if (http2Upgrade.isEmpty) upgradeOf(response) else None
               if (upgrade.isDefined) {
@@ -352,13 +364,14 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
                 http2Upgrade = upgrade
                 terminateUpgraded(deadline)
                 emit(toNet, response)
-              } else {
+              } else if (pendingUserHandlerResponses > 0 && !overdue) emit(toNet, response) // others follow
+              else {
                 // send response to pending in-flight request with Connection: close
                 val lastResponse = response.withHeaders(
                   Connection("close") +: response.headers.filterNot(_.is(Connection.lowercaseName)))
-                if (lastResponse.entity.isStrict || lastResponse.entity.isKnownEmpty)
-                  emit(toNet, lastResponse, () => completeStage())
-                else emitLastStreamedResponse(lastResponse)
+                awaitConnectionEnd(() => completeStage())
+                complete(toUser)
+                emit(toNet, lastResponse, () => signalNoMoreResponses(deadline))
               }
             }
           })
@@ -376,30 +389,14 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           new InHandler {
             override def onPush(): Unit = {
               val request = grab(fromNet)
-              // Without demand an earlier response is still waiting to be sent, so there is no room for a termination
-              // response. The request is dropped then, so that the pending reply can still be sent until the deadline.
-              // Once the response that upgrades the connection is sent, no other HTTP/1.1 response must follow either.
-              // This stage then ends when the HTTP/2 stages take over, or at the deadline.
-              val canReply = isAvailable(toNet) && http2Upgrade.isEmpty
-              log.warning(
-                if (canReply) "Terminating server ({}), attempting to send termination reply to incoming [{} {}]"
-                else "Terminating server ({}), dropping incoming [{} {}]",
+              // Responses are sent in the order of the requests, so a termination response would take the place of the reply
+              // to an earlier request. The request is dropped instead, so that pending replies can still be sent until the
+              // deadline. Once the response that upgrades the connection is sent, no other HTTP/1.1 response must follow
+              // either. This stage then ends when the HTTP/2 stages take over, or at the deadline.
+              log.warning("Terminating server ({}), dropping incoming [{} {}]",
                 formatTimeLeft(deadline), request.method, request.uri.path)
 
-              // on purpose discard all incoming bytes for requests
-              // could discard with the deadline.timeLeft completion timeout, but not necessarily needed
-              request.entity.discardBytes()(interpreter.subFusingMaterializer).future.onComplete {
-                case Success(_)  => // ignore
-                case Failure(ex) =>
-                  // we do want to cause this failure to fail the termination eagerly
-                  failureCallback.invoke(ex)
-              }(interpreter.materializer.executionContext)
-
-              if (canReply) {
-                // we can reply right away with a termination response since the user handler will never emit a response anymore
-                push(toNet, settings.terminationDeadlineExceededResponse.withHeaders(Connection("close")))
-                completeStage()
-              }
+              discardEntity(request)
             }
 
             // keep the response side open for the pending reply until the termination deadline
@@ -410,36 +407,43 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
         setHandler(toNet,
           new OutHandler {
             override def onPull(): Unit = {
-              if (pendingUserHandlerResponse) {
+              if (pendingUserHandlerResponses > 0) {
                 if (!hasBeenPulled(fromUser)) pull(fromUser)
               }
             }
           })
       }
 
-      // Keeps the deadline timer active until the entity of the response has ended. The ports do not tell: the network
-      // side can cancel `toNet` while it is still sending the entity.
-      def emitLastStreamedResponse(response: HttpResponse): Unit = {
-        val (entity, control) =
-          StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndTerminationOp)
-        lastResponseKillSwitch = control.killSwitch
-        val entityEnded = getAsyncCallback[Unit](_ => completeStage())
-        control.whenTerminated.onComplete(_ => entityEnded.invoke(()))(ExecutionContext.parasitic)
+      /**
+       * Discards all incoming bytes of a request that is dropped, on purpose without a limit: to stop in the middle of the
+       * entity would close the connection, while replies to earlier requests can still be pending.
+       */
+      private def discardEntity(request: HttpRequest): Unit =
+        request.entity.withoutSizeLimit.discardBytes()(interpreter.subFusingMaterializer)
 
-        setKeepGoing(true)
+      /**
+       * Tells the controller that no other response follows. If the request side is closed already, there is no idle
+       * connection to be closed, and this stage takes care of the deadline itself, so `toNet` stays open to see its end.
+       */
+      private def signalNoMoreResponses(deadline: Deadline): Unit =
+        if (!isClosed(fromNet)) fail(toNet, new NoMoreResponses(deadline))
+
+      /**
+       * Keeps this stage, and so its deadline timer, until the last response was sent or the connection is closed. The
+       * controller closes the request side then if it got the signal above. Otherwise the network side cancels `toNet`.
+       */
+      private def awaitConnectionEnd(onEnd: () => Unit): Unit = {
         setHandler(toNet,
           new OutHandler {
             override def onPull(): Unit = ()
-            override def onDownstreamFinish(cause: Throwable): Unit =
-              // An entity that was not started by now was most likely dropped, so do not wait for its end.
-              if (!control.whenMaterialized.isCompleted) completeStage()
+            override def onDownstreamFinish(cause: Throwable): Unit = onEnd()
           })
         setHandler(fromNet,
           new InHandler {
             // no other response can follow, so drop a request that was requested before
-            override def onPush(): Unit = grab(fromNet).entity.discardBytes()(interpreter.subFusingMaterializer)
-            override def onUpstreamFinish(): Unit = ()
-            override def onUpstreamFailure(ex: Throwable): Unit = ()
+            override def onPush(): Unit = discardEntity(grab(fromNet))
+            override def onUpstreamFinish(): Unit = if (isClosed(toNet)) onEnd()
+            override def onUpstreamFailure(ex: Throwable): Unit = if (isClosed(toNet)) onEnd()
           })
         setHandler(fromUser,
           new InHandler {
@@ -447,8 +451,12 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
             override def onUpstreamFinish(): Unit = ()
             override def onUpstreamFailure(ex: Throwable): Unit = ()
           })
-        emit(toNet, response.mapEntity(_ => entity))
-        complete(toUser)
+        setHandler(toUser,
+          new OutHandler {
+            override def onPull(): Unit = ()
+            override def onDownstreamFinish(cause: Throwable): Unit = ()
+          })
+        if (isClosed(toNet)) onEnd()
       }
 
       override def postStop(): Unit = {
@@ -460,15 +468,10 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           val ex = new ServerTerminationDeadlineReached
           // Without demand an earlier response is still waiting to be sent, or the response side is closed already.
           // Demand may never come then, for example behind an infinite response, so fail right away to keep the deadline.
-          if (pendingUserHandlerResponse && isAvailable(toNet)) {
+          if (pendingUserHandlerResponses > 0 && isAvailable(toNet)) {
             // sending the reply here is a "nice to try", but the stage failure will likely overtake it and terminate the connection first
             emit(toNet, settings.terminationDeadlineExceededResponse, () => failStage(ex))
-          } else {
-            // the failure does not reach the response if the network side has cancelled `toNet` already
-            val networkSideCancelled = isClosed(toNet)
-            failStage(ex)
-            if (networkSideCancelled) lastResponseKillSwitch.foreach(_.abort(ex))
-          }
+          } else failStage(ex)
 
         case unexpected =>
           // should not happen
