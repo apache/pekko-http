@@ -486,7 +486,8 @@ object ContentTypeResolver {
         val lastDotIx = fileName.lastIndexOf('.')
         val mediaType = if (lastDotIx >= 0) {
           fileName.substring(lastDotIx + 1) match {
-            case "gz" => fileName.lastIndexOf('.', lastDotIx - 1) match {
+            case ext if ext.equalsIgnoreCase("gz") =>
+              fileName.lastIndexOf('.', lastDotIx - 1) match {
                 case -1 => MediaTypes.`application/octet-stream`
                 case x  => forExtension(fileName.substring(x + 1, lastDotIx)).withComp(MediaType.Gzipped)
               }
