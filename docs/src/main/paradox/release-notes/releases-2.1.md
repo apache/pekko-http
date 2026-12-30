@@ -1112,6 +1112,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Server: with `pekko.http.server.enable-http2 = on`, `ServerBinding.terminate` also closes connections on which the
   client has not sent anything yet, including TLS connections without a request. Before, such a connection stayed
   open until the idle timeout ([PR2640](https://github.com/apache/pekko-http/pull/2640)).
+* Server: `ServerBinding.terminate` now also terminates the connections of a server that was started with
+  `connectionSource()`. Before, it only unbound the port and completed at once, while open connections were still
+  served. Each materialization of the source is terminated on its own
+  ([PR2641](https://github.com/apache/pekko-http/pull/2641)).
 * Apply the check for CR, LF and NUL to the `Content-Type` line of an entity, as for the other rendered
   headers ([PR2381](https://github.com/apache/pekko-http/pull/2381)).
 * Server: send `Content-Length: 0` for a response with a custom status code that does not allow an entity and an

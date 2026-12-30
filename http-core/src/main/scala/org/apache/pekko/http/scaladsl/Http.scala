@@ -188,22 +188,38 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
 
     val fullLayer: ServerLayerBidiFlow = fuseServerBidiFlow(settings, connectionContext, log)
 
-    val masterTerminator = new MasterServerTerminator(log)
+    val ec = systemMaterializer.executionContext
 
-    tcpBind(interface, choosePort(port, connectionContext, settings), settings)
-      .map(incoming => {
-        val preparedLayer: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] =
-          fullLayer.addAttributes(prepareAttributes(settings, incoming))
-        val serverFlow: Flow[HttpResponse, HttpRequest, ServerTerminator] = preparedLayer.join(incoming.flow)
-        IncomingConnection(incoming.localAddress, incoming.remoteAddress, serverFlow)
-      })
-      .mapMaterializedValue {
-        _.map(tcpBinding =>
-          ServerBinding(tcpBinding.localAddress)(
-            () => tcpBinding.unbind(),
-            timeout => masterTerminator.terminate(timeout)(systemMaterializer.executionContext)))(
-          systemMaterializer.executionContext)
-      }
+    val connections = tcpBind(interface, choosePort(port, connectionContext, settings), settings)
+
+    // every materialization is a binding of its own, so each of them needs its own terminator
+    Source.fromMaterializer { (_, _) =>
+      val masterTerminator = new MasterServerTerminator(log)
+
+      connections
+        .map(incoming => {
+          val preparedLayer: BidiFlow[HttpResponse, ByteString, ByteString, HttpRequest, ServerTerminator] =
+            fullLayer.addAttributes(prepareAttributes(settings, incoming))
+          val network = Flow[ByteString].watchTermination(Keep.right).via(incoming.flow)
+          val serverFlow: Flow[HttpResponse, HttpRequest, ServerTerminator] =
+            preparedLayer.joinMat(network) { (connectionTerminator, whenTerminates) =>
+              // The user materializes the connection together with a handler, which can still fail at this point. Nothing
+              // is started then, and a termination would wait forever for that connection if it was registered already.
+              connectionTerminator.whenStarted.foreach { _ =>
+                masterTerminator.registerConnection(connectionTerminator)(ec)
+                whenTerminates.onComplete(_ => masterTerminator.removeConnection(connectionTerminator))(ec)
+              }(ExecutionContext.parasitic)
+              connectionTerminator
+            }
+          IncomingConnection(incoming.localAddress, incoming.remoteAddress, serverFlow)
+        })
+        .mapMaterializedValue {
+          _.map(tcpBinding =>
+            ServerBinding(tcpBinding.localAddress)(
+              () => tcpBinding.unbind(),
+              timeout => masterTerminator.terminate(timeout)(ec)))(ec)
+        }
+    }.mapMaterializedValue(_.flatten)
   }
 
   /**

@@ -32,7 +32,7 @@ import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.{ ConnectionPoolSettings, ServerSettings }
 import pekko.stream.scaladsl._
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
-import pekko.stream.testkit.TestSubscriber.OnError
+import pekko.stream.testkit.TestSubscriber.{ OnComplete, OnError, OnNext }
 import pekko.stream.testkit.scaladsl.{ StreamTestKit, TestSink, TestSource }
 import pekko.stream.{ Server => _, _ }
 import pekko.testkit._
@@ -42,6 +42,7 @@ import org.scalatest.concurrent.Eventually
 
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
+import scala.util.control.NoStackTrace
 import scala.util.{ Failure, Success, Try }
 
 class GracefulTerminationSpec
@@ -67,6 +68,89 @@ class GracefulTerminationSpec
       }
       ex.getMessage should include("Connection refused")
       serverBinding.terminate(hardDeadline = 2.seconds)
+    }
+  }
+
+  "Graceful termination of a server with a connection source" should {
+
+    for (secure <- Seq(false, true)) {
+      val scheme = if (secure) "HTTPS" else "HTTP"
+
+      s"close idle connections at once and others after the pending response ($scheme)" in
+      new ConnectionSourceSetup(secure) {
+        val idle = openConnection()
+        idle.exchange()
+        val busy = openConnection()
+        busy.sendRequest()
+
+        // the message is logged when a connection starts to terminate
+        val termination =
+          EventFilter.debug(start = "[terminator] Initializing termination", occurrences = 2).intercept {
+            binding.terminate(1.minute)
+          }
+        binding.whenTerminationSignalIssued.isCompleted shouldBe true
+        idle.expectTerminated()
+        termination.isCompleted shouldBe false
+
+        busy.serverOut.sendNext(HttpResponse(entity = "late"))
+        busy.clientIn.requestNext().header[Connection] shouldBe Some(Connection("close"))
+        termination.futureValue shouldBe Http.HttpServerTerminated
+        binding.whenTerminated.futureValue shouldBe Http.HttpServerTerminated
+      }
+    }
+
+    "close a connection with a pending request at the deadline" in new ConnectionSourceSetup {
+      val busy = openConnection()
+      busy.sendRequest()
+
+      val termination = binding.terminate(500.millis.dilated)
+      busy.expectTerminated()
+      termination.futureValue shouldBe Http.HttpServerTerminated
+    }
+
+    "terminate a connection that is materialized after the termination started" in new ConnectionSourceSetup {
+      val (client1, connection1) = acceptConnection()
+      val (client2, connection2) = acceptConnection()
+
+      binding.terminate(1.second.dilated).futureValue shouldBe Http.HttpServerTerminated
+      new OpenConnection(client1, connection1).expectTerminated()
+
+      val deadline = binding.whenTerminationSignalIssued.futureValue
+      eventually(deadline.isOverdue() shouldBe true)
+      new OpenConnection(client2, connection2).expectTerminated()
+    }
+
+    "not wait for connections that could not be materialized" in new ConnectionSourceSetup {
+      val open = openConnection()
+      intercept[IllegalStateException](open.connection.handleWithSyncHandler(_ => HttpResponse()))
+      open.exchange()
+
+      val failingHandler = Flow[HttpRequest].map(_ => HttpResponse())
+        .mapMaterializedValue[Any](_ => throw new RuntimeException("no handler") with NoStackTrace)
+      // the handler fails before the connection is materialized, or after it
+      intercept[RuntimeException](acceptConnection()._2.handleWith(failingHandler)).getMessage shouldBe "no handler"
+      intercept[RuntimeException](
+        failingHandler.join(acceptConnection()._2.flow).run()).getMessage shouldBe "no handler"
+
+      val termination = binding.terminate(1.minute)
+      open.expectTerminated()
+      termination.futureValue shouldBe Http.HttpServerTerminated
+    }
+
+    "only affect the connections of the same binding" in new ConnectionSourceSetup {
+      val first = openConnection()
+      first.exchange()
+      val otherServer = new ConnectionSourceSetup(sharedSource = Some(source))
+      val second = otherServer.openConnection()
+      second.exchange()
+
+      binding.terminate(1.minute).futureValue shouldBe Http.HttpServerTerminated
+      first.expectTerminated()
+      second.exchange()
+      otherServer.openConnection().exchange()
+
+      otherServer.binding.terminate(1.minute).futureValue shouldBe Http.HttpServerTerminated
+      second.expectTerminated()
     }
   }
 
@@ -676,6 +760,67 @@ class GracefulTerminationSpec
 
   private def ensureConnectionIsClosed(r: Future[HttpResponse]): StreamTcpException =
     the[StreamTcpException] thrownBy Await.result(r, 1.second)
+
+  /** A server that hands out its connections, which are handled by probes. */
+  private class ConnectionSourceSetup(
+      secure: Boolean = false,
+      sharedSource: Option[Source[Http.IncomingConnection, Future[Http.ServerBinding]]] = None) {
+    val source = sharedSource.getOrElse {
+      val builder = Http().newServerAt("127.0.0.1", 0)
+      (if (secure) builder.enableHttps(ExampleHttpContexts.exampleServerContext) else builder).connectionSource()
+    }
+    private val (bound, connections) = source.toMat(TestSink[Http.IncomingConnection]())(Keep.both).run()
+    val binding = bound.futureValue
+
+    type Client = (TestPublisher.Probe[HttpRequest], TestSubscriber.Probe[HttpResponse])
+
+    def acceptConnection(): (Client, Http.IncomingConnection) = {
+      val builder = Http().connectionTo("pekko.example.org")
+        .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+        .withClientConnectionSettings(ClientConnectionSettings(system)
+          .withTransport(ExampleHttpContexts.proxyTransport(binding.localAddress)))
+      val client = TestSource[HttpRequest]()
+        .via(if (secure) builder.https() else builder.http())
+        .toMat(TestSink[HttpResponse]())(Keep.both)
+        .run()
+      client -> connections.requestNext(5.seconds.dilated)
+    }
+
+    def openConnection(): OpenConnection = {
+      val (client, connection) = acceptConnection()
+      new OpenConnection(client, connection)
+    }
+
+    class OpenConnection(client: Client, val connection: Http.IncomingConnection) {
+      val (clientOut, clientIn) = client
+      val (serverIn, serverOut) = connection.handleWith(
+        Flow.fromSinkAndSourceMat(TestSink[HttpRequest](), TestSource[HttpResponse]())(Keep.both))
+
+      def sendRequest(): Unit = {
+        clientOut.sendNext(HttpRequest())
+        serverIn.request(1)
+        serverIn.expectNext(5.seconds.dilated)
+      }
+
+      def exchange(): Unit = {
+        sendRequest()
+        serverOut.sendNext(HttpResponse())
+        clientIn.requestNext().status shouldBe StatusCodes.OK
+      }
+
+      def expectTerminated(): Unit = {
+        serverIn.ensureSubscription()
+        serverIn.expectError() shouldBe a[ServerTerminationDeadlineReached]
+        clientIn.request(1)
+        clientIn.expectEvent(5.seconds.dilated) match {
+          case OnNext(response: HttpResponse) => // the termination response can still get through
+            response.status shouldBe StatusCodes.ServiceUnavailable
+            clientIn.expectEvent(5.seconds.dilated) should matchPattern { case OnError(_) | OnComplete => }
+          case event => event should matchPattern { case OnError(_) | OnComplete => }
+        }
+      }
+    }
+  }
 
   /** A terminator stage between probes, with a request in the hands of the user handler. */
   class PendingResponseSetup {
