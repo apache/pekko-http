@@ -59,7 +59,7 @@ private[parser] trait CacheControlHeader { this: HeaderParser =>
 
   // Keep custom names intact and only treat ASCII case variants of a complete known token as modeled.
   private def directiveName(name: String): Rule0 = rule {
-    (str(name) | ignoreCase(name) ~ test(matchedIsAscii(name.length))) ~ !tchar
+    (str(name) | ignoreAsciiCase(name)) ~ !tchar
   }
 
   def `field-names` = rule { `quoted-tokens` | token ~> (List(_)) }

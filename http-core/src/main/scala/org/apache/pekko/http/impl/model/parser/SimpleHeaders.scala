@@ -33,7 +33,7 @@ private[parser] trait SimpleHeaders {
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-14.3
   def `accept-ranges` = rule {
-    (("none" | ignoreCase("none")) ~ !CharacterClasses.tchar ~ push(Nil)
+    (("none" | ignoreAsciiCase("none")) ~ !CharacterClasses.tchar ~ push(Nil)
     | listStart ~ oneOrMore(`range-unit`).separatedBy(listSep) ~ listEnd) ~ EOI ~>
     (`Accept-Ranges`(_))
   }
@@ -158,7 +158,7 @@ private[parser] trait SimpleHeaders {
 
   // https://www.rfc-editor.org/rfc/rfc9110.html#section-10.1.1
   def `expect` = rule {
-    ignoreCase("100-continue") ~ OWS ~ EOI ~ push(Expect.`100-continue`)
+    ignoreAsciiCase("100-continue") ~ OWS ~ EOI ~ push(Expect.`100-continue`)
   }
 
   // https://www.rfc-editor.org/rfc/rfc9111.html#section-5.3
@@ -241,8 +241,8 @@ private[parser] trait SimpleHeaders {
     def directives =
       rule(
         // A longer directive name that only starts with `includeSubDomains` is an unrecognized directive.
-        ignoreCase("includesubdomains") ~ !CharacterClasses.tchar ~ push(IncludeSubDomains)
-        | ignoreCase("max-age=") ~ `delta-seconds` ~> (MaxAge(_)))
+        ignoreAsciiCase("includesubdomains") ~ !CharacterClasses.tchar ~ push(IncludeSubDomains)
+        | ignoreAsciiCase("max-age=") ~ `delta-seconds` ~> (MaxAge(_)))
     def ignoredDirective = rule {
       token ~ optional(ws("=") ~ word) ~> ((k: String, v: Option[String]) => IgnoredDirective(k + v.getOrElse("")))
     }
@@ -257,10 +257,10 @@ private[parser] trait SimpleHeaders {
   // RFC 9110 sections 10.1.4 and 12.4.2: TE can attach a weight to a transfer coding.
   def te = {
     def weightedCompressionCoding = rule {
-      (ignoreCase("gzip") ~ push("gzip")
-      | ignoreCase("deflate") ~ push("deflate")
-      | ignoreCase("compress") ~ push("compress")) ~
-      OWS ~ ws(';') ~ ignoreCase("q=") ~
+      (ignoreAsciiCase("gzip") ~ push("gzip")
+      | ignoreAsciiCase("deflate") ~ push("deflate")
+      | ignoreAsciiCase("compress") ~ push("compress")) ~
+      OWS ~ ws(';') ~ ignoreAsciiCase("q=") ~
       capture('0' ~ optional('.' ~ optional((1 to 3).times(Digit)))
         | '1' ~ optional('.' ~ optional((1 to 3).times('0')))) ~ OWS ~>
       ((name: String, weight: String) => TransferEncodings.Extension(name, Map("q" -> weight)): TransferEncoding)
@@ -307,7 +307,8 @@ private[parser] trait SimpleHeaders {
     def addr =
       rule {
         // The spelling of the `unknown` placeholder is not standardized, so match it case-insensitively.
-        (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) | ignoreCase("unknown") ~ push(RemoteAddress.Unknown)
+        (`ip-v4-address` | `ip-v6-address`) ~> (RemoteAddress(_)) |
+        ignoreAsciiCase("unknown") ~ push(RemoteAddress.Unknown)
       }
     rule { listStart ~ oneOrMore(addr).separatedBy(listSep) ~ listEnd ~ EOI ~> (`X-Forwarded-For`(_)) }
   }
