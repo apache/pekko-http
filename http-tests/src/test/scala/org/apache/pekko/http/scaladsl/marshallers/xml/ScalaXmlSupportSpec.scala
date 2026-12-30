@@ -92,6 +92,12 @@ class ScalaXmlSupportSpec extends AnyFreeSpec with Matchers with ScalatestRouteT
         }
       }
     }
+    "detect the encoding from the document if the content type has no charset and the range is limited to one" in {
+      val range = ContentTypeRange(`text/xml`, HttpCharsets.getForKey("iso-8859-2").get)
+      val xml = """<?xml version="1.0" encoding="ISO-8859-2"?><name>Łódź</name>"""
+      val entity = HttpEntity(`text/xml`.withMissingCharset, ByteString(xml, "ISO-8859-2"))
+      nodeSeqUnmarshaller(range)(entity).map(_.text) should evaluateTo("Łódź")
+    }
     "prefer an explicit charset over the encoding declared in the document" in {
       val xml = """<?xml version="1.0" encoding="ISO-8859-1"?><int>Hällö</int>"""
       Unmarshal(HttpEntity(ContentTypes.`text/xml(UTF-8)`, xml)).to[NodeSeq].map(_.text) should evaluateTo("Hällö")

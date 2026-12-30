@@ -1018,6 +1018,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `X-Token: abc` instead of `abc`. The `MissingHeaderRejection` now names the header and not its class
   ([PR2596](https://github.com/apache/pekko-http/pull/2596)).
 
+* An unmarshaller for `String` or `Array[Char]` that `forContentTypes` limits to charsets other than UTF-8 now rejects
+  an entity without a charset in its `Content-Type` (`415 Unsupported Media Type` by default), as it already did for an
+  explicit `charset=UTF-8`. Before, it decoded the entity as UTF-8, although no range included that charset. This also
+  applies to unmarshallers that are derived from these or made with `mapWithCharset`. Add a range for UTF-8 where such
+  entities have to be accepted. Unmarshallers that do not assume a charset, such as the XML one, which reads the
+  encoding from the document, accept them as before
+  ([#2281](https://github.com/apache/pekko-http/issues/2281), [PR2636](https://github.com/apache/pekko-http/pull/2636)).
+
 ### Additions
 
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with

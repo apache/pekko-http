@@ -144,6 +144,15 @@ For this type of unmarshaller transformation Apache Pekko HTTP defines these met
 
 The method signatures should make their semantics relatively clear.
 
+@@@ div { .group-scala }
+If a range given to `forContentTypes` is limited to a charset, the charset of the entity has to match as well. An entity
+whose content type has no charset parameter is decoded as UTF-8 by the unmarshallers for `String` and `Array[Char]`, by
+those made with `mapWithCharset`, and by those that `map` and the other methods above derive from them. They only accept
+such an entity if one of the ranges includes UTF-8. Other unmarshallers accept it for a range with any charset. The one
+for XML, for example, reads the encoding from the document. Use `mapWithCharset` for an unmarshaller of your own that
+needs the charset of the entity.
+@@@
+
 ## Using Unmarshallers
 
 In many places throughout Apache Pekko HTTP unmarshallers are used implicitly, e.g. when you want to access the @ref[entity](../routing-dsl/directives/marshalling-directives/entity.md)

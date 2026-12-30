@@ -19,6 +19,7 @@ import scala.jdk.OptionConverters._
 import scala.util.control.{ NoStackTrace, NonFatal }
 
 import org.apache.pekko
+import pekko.annotation.InternalApi
 import pekko.event.Logging
 import pekko.http.{ javadsl => jm }
 import pekko.http.impl.util.JavaMapping.Implicits._
@@ -33,8 +34,17 @@ trait Unmarshaller[-A, B] extends jm.unmarshalling.Unmarshaller[A, B] {
 
   def apply(value: A)(implicit ec: ExecutionContext, materializer: Materializer): Future[B]
 
+  /**
+   * INTERNAL API
+   *
+   * Whether an entity whose content type has no charset is decoded as UTF-8. It is `false` for an unmarshaller that
+   * does not assume a charset, for example because it uses the bytes as they are or detects the encoding itself.
+   */
+  @InternalApi
+  private[http] def assumesUtf8IfCharsetIsMissing: Boolean = false
+
   def transform[C](f: ExecutionContext => Materializer => Future[B] => Future[C]): Unmarshaller[A, C] =
-    Unmarshaller.withMaterializer { implicit ec => implicit mat => a => f(ec)(mat)(this(a)) }
+    Unmarshaller.create(assumesUtf8IfCharsetIsMissing) { implicit ec => implicit mat => a => f(ec)(mat)(this(a)) }
 
   def map[C](f: B => C): Unmarshaller[A, C] =
     transform(implicit ec => _ => _.fast.map(f))
@@ -85,7 +95,7 @@ object Unmarshaller
    */
   def firstOf[A, B](unmarshallers: Unmarshaller[A, B]*): Unmarshaller[A, B] = //...
   //#unmarshaller-creation
-    Unmarshaller.withMaterializer { implicit ec => implicit mat => a =>
+    create(unmarshallers.forall(_.assumesUtf8IfCharsetIsMissing)) { implicit ec => implicit mat => a =>
       def rec(ix: Int, supported: Set[ContentTypeRange], contentType: Option[ContentType]): Future[B] =
         if (ix < unmarshallers.size) {
           unmarshallers(ix)(a).fast.recoverWith {
@@ -99,20 +109,33 @@ object Unmarshaller
 
   // format: ON
 
+  /** Like `withMaterializer`, but also sets [[Unmarshaller.assumesUtf8IfCharsetIsMissing]]. */
+  private def create[A, B](assumesUtf8: Boolean)(
+      f: ExecutionContext => Materializer => A => Future[B]): Unmarshaller[A, B] =
+    new Unmarshaller[A, B] {
+      def apply(a: A)(implicit ec: ExecutionContext, materializer: Materializer) =
+        try f(ec)(materializer)(a)
+        catch { case NonFatal(e) => FastFuture.failed(e) }
+
+      override private[http] def assumesUtf8IfCharsetIsMissing = assumesUtf8
+    }
+
   implicit def identityUnmarshaller[T]: Unmarshaller[T, T] = Unmarshaller(_ => FastFuture.successful)
 
   // we don't define these methods directly on `Unmarshaller` due to variance constraints
   implicit class EnhancedUnmarshaller[A, B](val um: Unmarshaller[A, B]) extends AnyVal {
     def mapWithInput[C](f: (A, B) => C): Unmarshaller[A, C] =
-      Unmarshaller.withMaterializer(implicit ec => implicit mat => a => um(a).fast.map(f(a, _)))
+      create(um.assumesUtf8IfCharsetIsMissing)(implicit ec => implicit mat => a => um(a).fast.map(f(a, _)))
 
     def flatMapWithInput[C](f: (A, B) => Future[C]): Unmarshaller[A, C] =
-      Unmarshaller.withMaterializer(implicit ec => implicit mat => a => um(a).fast.flatMap(f(a, _)))
+      create(um.assumesUtf8IfCharsetIsMissing)(implicit ec => implicit mat => a => um(a).fast.flatMap(f(a, _)))
   }
 
   implicit class EnhancedFromEntityUnmarshaller[A](val underlying: FromEntityUnmarshaller[A]) extends AnyVal {
     def mapWithCharset[B](f: (A, HttpCharset) => B): FromEntityUnmarshaller[B] =
-      underlying.mapWithInput { (entity, data) => f(data, Unmarshaller.bestUnmarshallingCharsetFor(entity)) }
+      create(assumesUtf8 = true) { implicit ec => implicit mat => entity =>
+        underlying(entity).fast.map(f(_, Unmarshaller.bestUnmarshallingCharsetFor(entity)))
+      }
 
     /**
      * Modifies the underlying `Unmarshaller` to only accept Content-Types matching one of the given ranges.
@@ -121,17 +144,31 @@ object Unmarshaller
      * If a violation of this rule is detected at runtime, i.e. if an entity is encountered whose Content-Type
      * is matched by one of the given ranges but rejected by the underlying unmarshaller
      * an IllegalStateException will be thrown!
+     *
+     * If the underlying unmarshaller decodes an entity without a charset in its Content-Type as UTF-8, as the ones for
+     * `String` and `Array[Char]` do, such an entity is only accepted if one of the ranges includes UTF-8.
      */
     def forContentTypes(ranges: ContentTypeRange*): FromEntityUnmarshaller[A] =
-      Unmarshaller.withMaterializer { implicit ec => implicit mat => entity =>
-        if (entity.contentType == ContentTypes.NoContentType || ranges.exists(_.matches(entity.contentType))) {
+      create(underlying.assumesUtf8IfCharsetIsMissing) { implicit ec => implicit mat => entity =>
+        if (entity.contentType == ContentTypes.NoContentType || accepts(ranges, entity.contentType)) {
           underlying(entity).fast.recover[A](barkAtUnsupportedContentTypeException(ranges, entity.contentType))
         } else FastFuture.failed(UnsupportedContentTypeException(Some(entity.contentType), ranges: _*))
       }
 
+    // `ContentTypeRange.matches` ignores the charset of the range if the content type has none
+    private def accepts(ranges: Seq[ContentTypeRange], contentType: ContentType): Boolean = {
+      val decodedAsUtf8 = underlying.assumesUtf8IfCharsetIsMissing && contentType.charsetOption.isEmpty
+      ranges.exists { range =>
+        range.matches(contentType) && (!decodedAsUtf8 || range.charsetRange.matches(HttpCharsets.`UTF-8`))
+      }
+    }
+
     private def barkAtUnsupportedContentTypeException(
         ranges: Seq[ContentTypeRange],
         newContentType: ContentType): PartialFunction[Throwable, Nothing] = {
+      // not an illegal use, the underlying unmarshaller only rejects the entity because its charset is missing
+      case UnsupportedContentTypeException(supported) if supported.exists(_.matches(newContentType)) =>
+        throw UnsupportedContentTypeException(supported, Some(newContentType))
       case UnsupportedContentTypeException(supported) => throw new IllegalStateException(
           s"Illegal use of `unmarshaller.forContentTypes($ranges)`: Content-Type [$newContentType] is not supported by underlying marshaller!")
     }

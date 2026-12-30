@@ -146,6 +146,9 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   first one, and rejects the request if any of them is malformed ([PR2455](https://github.com/apache/pekko-http/pull/2455)).
 * XML entities without a charset in their `Content-Type` are decoded according to their byte order mark or XML
   declaration instead of always as UTF-8 ([PR2452](https://github.com/apache/pekko-http/pull/2452)).
+* An unmarshaller that decodes an entity without a charset in its `Content-Type` as UTF-8, such as the one for `String`,
+  rejects such an entity with `415` if `forContentTypes` limits it to other charsets; add a range for UTF-8 to accept it
+  ([PR2636](https://github.com/apache/pekko-http/pull/2636)).
 * The handler of an HTTP/2 server binding runs on the dispatcher of the materializer that the binding was made with,
   as an HTTP/1.1 handler does, and no longer on the default dispatcher. This matters if the binding uses a
   materializer with its own dispatcher or if `pekko.stream.materializer.dispatcher` is set
