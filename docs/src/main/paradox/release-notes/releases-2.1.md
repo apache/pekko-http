@@ -1267,6 +1267,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   connection before. See the
   @ref[HTTP/2 client documentation](../client-side/http2.md#peer-initiated-connection-retirement)
   ([PR2566](https://github.com/apache/pekko-http/pull/2566)).
+* Client: cancel the request entity when the application cancels the entity of a response that arrives while the request
+  is still being sent. Only the stream was reset before. The source of the request was left open, and as soon as it had
+  more data, the whole connection failed ([PR2644](https://github.com/apache/pekko-http/pull/2644)).
 
 #### WebSocket
 
