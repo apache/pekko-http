@@ -587,14 +587,32 @@ object Uri {
     }
     def head: Head
     def tail: Path
-    def length: Int
-    def charCount: Int // count of decoded (!) chars, i.e. the ones contained directly in this high-level model
+    def length: Int = {
+      @tailrec def rec(path: Path, result: Int): Int = if (path.isEmpty) result else rec(path.tail, result + 1)
+      rec(this, 0)
+    }
+    // count of decoded (!) chars, i.e. the ones contained directly in this high-level model
+    def charCount: Int = {
+      @tailrec def rec(path: Path, result: Int): Int = path match {
+        case Path.Empty               => result
+        case Path.Slash(tail)         => rec(tail, result + 1)
+        case Path.Segment(head, tail) => rec(tail, result + head.length)
+      }
+      rec(this, 0)
+    }
     def ::(c: Char): Path = { require(c == '/'); Path.Slash(this) }
     def ::(segment: String): Path
     def +(pathString: String): Path = this ++ Path(pathString)
-    def ++(suffix: Path): Path
+    def ++(suffix: Path): Path = if (suffix.isEmpty) this else reverse.reverseAndPrependTo(suffix)
     def reverse: Path = reverseAndPrependTo(Path.Empty)
-    def reverseAndPrependTo(prefix: Path): Path
+    def reverseAndPrependTo(prefix: Path): Path = {
+      @tailrec def rec(path: Path, result: Path): Path = path match {
+        case Path.Empty               => result
+        case Path.Slash(tail)         => rec(tail, Path.Slash(result))
+        case Path.Segment(head, tail) => rec(tail, head :: result)
+      }
+      rec(this, prefix)
+    }
     def /(segment: String): Path = this ++ Path.Slash(segment :: Path.Empty)
 
     /**
@@ -610,8 +628,54 @@ object Uri {
     def ?/(segment: String): Path =
       if (this.endsWithSlash) this ++ (segment :: Path.Empty) else this / segment
 
-    def startsWith(that: Path): Boolean
-    def dropChars(count: Int): Path
+    def startsWith(that: Path): Boolean = {
+      @tailrec def rec(path: Path, prefix: Path): Boolean = prefix match {
+        case Path.Empty                           => true
+        case Path.Slash(prefixTail)               => path.startsWithSlash && rec(path.tail, prefixTail)
+        case Path.Segment(prefixHead, prefixTail) => path match {
+            case Path.Segment(`prefixHead`, tail) => rec(tail, prefixTail)
+            case Path.Segment(head, _)            => prefixTail.isEmpty && head.startsWith(prefixHead)
+            case _                                => false
+          }
+      }
+      rec(this, that)
+    }
+    def dropChars(count: Int): Path = {
+      @tailrec def rec(path: Path, count: Int): Path =
+        if (count < 1) path
+        else path match {
+          case Path.Empty               => path
+          case Path.Slash(tail)         => rec(tail, count - 1)
+          case Path.Segment(head, tail) =>
+            if (count >= head.length) rec(tail, count - head.length)
+            else head.substring(count) :: tail
+        }
+      rec(this, count)
+    }
+    // defined here, so that the case classes below do not get the generated versions
+    override def equals(other: Any): Boolean = {
+      @tailrec def rec(a: Path, b: Path): Boolean = (a eq b) ||
+        (a match {
+          case Path.Empty               => false // there is only one empty path
+          case Path.Slash(tail)         => b.startsWithSlash && rec(tail, b.tail)
+          case Path.Segment(head, tail) => b match {
+              case Path.Segment(`head`, otherTail) => rec(tail, otherTail)
+              case _                               => false
+            }
+        })
+      other match {
+        case that: Path => rec(this, that)
+        case _          => false
+      }
+    }
+    override def hashCode: Int = {
+      @tailrec def rec(path: Path, result: Int): Int = path match {
+        case Path.Empty               => result
+        case Path.Slash(tail)         => rec(tail, 31 * result + '/')
+        case Path.Segment(head, tail) => rec(tail, 31 * result + head.hashCode)
+      }
+      rec(this, 1)
+    }
     override def toString = UriRendering.PathRenderer.render(new StringRendering, this).get
   }
   object Path {
@@ -642,26 +706,19 @@ object Uri {
       def startsWithSlash = false
       def head: Head = throw new NoSuchElementException("head of empty path")
       def tail: Path = throw new UnsupportedOperationException("tail of empty path")
-      def length = 0
-      def charCount = 0
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment, this)
-      def ++(suffix: Path) = suffix
-      def reverseAndPrependTo(prefix: Path) = prefix
-      def startsWith(that: Path): Boolean = that.isEmpty
-      def dropChars(count: Int) = this
+      override def ++(suffix: Path): Path = suffix
+      override def dropChars(count: Int): Empty.type = this
     }
     final case class Slash(tail: Path) extends SlashOrEmpty {
       type Head = Char
       def head = '/'
       def startsWithSlash = true
       def isEmpty = false
-      def length: Int = tail.length + 1
-      def charCount: Int = tail.charCount + 1
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment, this)
-      def ++(suffix: Path) = Slash(tail ++ suffix)
-      def reverseAndPrependTo(prefix: Path) = tail.reverseAndPrependTo(Slash(prefix))
-      def startsWith(that: Path): Boolean = that.isEmpty || that.startsWithSlash && tail.startsWith(that.tail)
-      def dropChars(count: Int): Path = if (count < 1) this else tail.dropChars(count - 1)
+      // not `tail ++ suffix`, which would call this method again for every slash that follows
+      override def ++(suffix: Path): Slash =
+        if (suffix.isEmpty) this else Slash(tail.reverse.reverseAndPrependTo(suffix))
     }
     final case class Segment(head: String, tail: SlashOrEmpty) extends Path {
       if (head.isEmpty) throw new IllegalArgumentException("Path segment must not be empty")
@@ -669,20 +726,7 @@ object Uri {
       def isEmpty = false
       def startsWithSlash = false
       def startsWithSegment = true
-      def length: Int = tail.length + 1
-      def charCount: Int = head.length + tail.charCount
       def ::(segment: String) = if (segment.isEmpty) this else Segment(segment + head, tail)
-      def ++(suffix: Path) = head :: (tail ++ suffix)
-      def reverseAndPrependTo(prefix: Path): Path = tail.reverseAndPrependTo(head :: prefix)
-      def startsWith(that: Path): Boolean = that match {
-        case Segment(`head`, t) => tail.startsWith(t)
-        case Segment(h, Empty)  => head.startsWith(h)
-        case x                  => x.isEmpty
-      }
-      def dropChars(count: Int): Path =
-        if (count < 1) this
-        else if (count >= head.length) tail.dropChars(count - head.length)
-        else head.substring(count) :: tail
     }
     object ~ {
       def unapply(cons: Segment): Option[(String, Path)] = Some((cons.head, cons.tail))
@@ -845,13 +889,9 @@ object Uri {
           def mergePaths(base: Uri, path: Path): Path =
             if (!base.authority.isEmpty && base.path.isEmpty) Path.Slash(path)
             else {
-              import Path._
-              def replaceLastSegment(p: Path, replacement: Path): Path = p match {
-                case Path.Empty | Segment(_, Path.Empty) => replacement
-                case Segment(string, tail)               => string :: replaceLastSegment(tail, replacement)
-                case Slash(tail)                         => Slash(replaceLastSegment(tail, replacement))
-              }
-              replaceLastSegment(base.path, path)
+              // replace the last segment of the base path, if it does not end with a slash
+              val reversed = base.path.reverse
+              (if (reversed.startsWithSegment) reversed.tail else reversed).reverseAndPrependTo(path)
             }
           val p = if (path.startsWithSlash) path else mergePaths(base, path)
           createUnsafe(base.scheme, base.authority, collapseDotSegments(p), query, fragment)

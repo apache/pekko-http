@@ -16,12 +16,15 @@ package org.apache.pekko.http.scaladsl.model
 import java.nio.charset.Charset
 import java.net.InetAddress
 import org.apache.pekko
+import pekko.http.impl.model.JavaUri
 import pekko.http.impl.util.StringRendering
 import org.scalatest.matchers.{ MatchResult, Matcher }
 import org.parboiled2.UTF8
 import Uri._
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpec
+
+import scala.jdk.CollectionConverters._
 
 class UriSpec extends AnyWordSpec with Matchers {
 
@@ -1213,6 +1216,70 @@ class UriSpec extends AnyWordSpec with Matchers {
       val slashes = "/a/" * 2000
       val uri = Uri(s"http://foo.bar/$slashes")
       uri.toString // was reported to throw StackOverflowException in Spray's URI
+    }
+
+    "support all path operations for a path with many segments" in {
+      val count = 100000
+      val string = "/ab" * count
+      val path = Path(string)
+
+      path.length shouldEqual 2 * count
+      path.charCount shouldEqual 3 * count
+      (path == Path(string)) shouldEqual true
+      (path == Path(string + "/")) shouldEqual false
+      path.hashCode shouldEqual Path(string).hashCode
+      path.startsWith(Path(string)) shouldEqual true
+      path.startsWith(Path(string + "/")) shouldEqual false
+      path.dropChars(3 * count - 1).toString shouldEqual "b"
+      (path.reverse.toString == "ab/" * count) shouldEqual true
+      ((path ++ Path("/c")).toString == string + "/c") shouldEqual true
+      ((path / "c").toString == string + "/c") shouldEqual true
+
+      val uri = Uri("http://host" + string)
+      uri.hashCode shouldEqual Uri("http://host" + string).hashCode
+      (Uri("http://host/." + string) == uri) shouldEqual true
+      (Uri("c").resolvedAgainst(uri).path.toString == string.dropRight(2) + "c") shouldEqual true
+      JavaUri(uri).pathSegments().asScala.size shouldEqual count
+    }
+
+    "support all path operations for a path with many slashes in a row" in {
+      val count = 100000
+      val string = "/" * count
+      val path = Path(string)
+
+      path.length shouldEqual count
+      path.charCount shouldEqual count
+      (path == Path(string)) shouldEqual true
+      path.hashCode shouldEqual Path(string).hashCode
+      path.startsWith(Path(string)) shouldEqual true
+      path.dropChars(count - 1).toString shouldEqual "/"
+      (path.reverse == path) shouldEqual true
+      ((path ++ Path("a/b")).toString == string + "a/b") shouldEqual true
+      ((path ++ path).toString == string + string) shouldEqual true
+      ((path / "c").toString == string + "/c") shouldEqual true
+      ((path ?/ "c").toString == string + "c") shouldEqual true
+      (Uri("c").resolvedAgainst(Uri("http://host" + string)).path.toString == string + "c") shouldEqual true
+    }
+
+    "keep the results of the path operations for short paths" in {
+      val paths = for {
+        a <- Seq("", "/", "//", "a", "ab", "a/", "/a", "/ab", "a/b", "/a/b", "/a/b/", "a//b")
+      } yield Path(a)
+
+      for (a <- paths; b <- paths) {
+        val (as, bs) = (a.toString, b.toString)
+        (a ++ b).toString shouldEqual as + bs
+        (a ++ b) shouldEqual Path(as + bs)
+        (a == b) shouldEqual (as == bs)
+        if (a == b) a.hashCode shouldEqual b.hashCode
+        a.startsWith(b) shouldEqual as.startsWith(bs)
+      }
+      for (a <- paths; n <- -1 to 6) a.dropChars(n).toString shouldEqual a.toString.drop(n)
+      for (a <- paths) {
+        a.charCount shouldEqual a.toString.length
+        a.reverse.reverse shouldEqual a
+      }
+      ((Path("/a"): Any) should not).equal("/a")
     }
 
     "survive parsing a URI with thousands of query string values" in {
