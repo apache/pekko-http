@@ -30,6 +30,8 @@ import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.impl.util._
 import pekko.util.ByteString
 import pekko.stream.scaladsl._
+import pekko.stream.testkit.TestPublisher
+import pekko.stream.testkit.scaladsl.TestSink
 import pekko.http.impl.engine.parsing.HttpMessageParser
 import pekko.http.impl.engine.rendering.ResponseRenderingContext.CloseRequested
 import pekko.http.impl.engine.server.UpgradeToOtherProtocolResponseHeader
@@ -39,6 +41,7 @@ import pekko.testkit._
 import org.scalatest.freespec.AnyFreeSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.util.control.NoStackTrace
 import scala.util.{ Success, Try }
 
 class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll {
@@ -1791,10 +1794,27 @@ class ResponseRendererSpec extends AnyFreeSpec with Matchers with BeforeAndAfter
     }
   }
 
+  "The response renderer should cancel a streamed entity with the failure that cancels its output" in new TestSetup() {
+    val cause = new RuntimeException("Connection reset by peer") with NoStackTrace
+    val data = TestPublisher.probe[ByteString]()
+    val entity = HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(data))
+    val out = Source.single(ResponseRenderingContext(HttpResponse(entity = entity)))
+      .concat(Source.maybe) // further responses can follow on this connection
+      .via(rendererFactory.renderer)
+      .runWith(TestSink[ResponseRenderingOutput]())
+    out.requestNext()
+    out.request(1)
+    data.sendNext(ByteString("abc"))
+    out.expectNext()
+
+    out.cancel(cause)
+    (data.expectCancellationWithCause[RuntimeException]() should be).theSameInstanceAs(cause)
+  }
+
   override def afterAll() = TestKit.shutdownActorSystem(system)
 
   class TestSetup(val serverHeader: Option[Server] = Some(Server("pekko-http/1.0.0"))) {
-    private val rendererFactory = new HttpResponseRendererFactory(serverHeader, responseHeaderSizeHint = 64, NoLogging,
+    val rendererFactory = new HttpResponseRendererFactory(serverHeader, responseHeaderSizeHint = 64, NoLogging,
       new DateHeaderRendering {
         override def renderHeaderPair(): (String, String) = ???
         override def renderHeaderBytes(): Array[Byte] =

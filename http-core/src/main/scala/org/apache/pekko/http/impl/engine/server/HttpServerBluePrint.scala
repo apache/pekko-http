@@ -838,7 +838,12 @@ private[http] object HttpServerBluePrint {
       setHandler(toNet,
         new OutHandler {
           override def onPull(): Unit = pull(fromHttp)
-          override def onDownstreamFinish(cause: Throwable): Unit = completeStage()
+          override def onDownstreamFinish(cause: Throwable): Unit = {
+            // like `completeStage()`, but tells the renderer why the response cannot be sent
+            cancel(fromHttp, cause)
+            cancel(fromNet)
+            complete(toHttp)
+          }
         })
 
       setHandler(fromNet,
@@ -891,8 +896,8 @@ private[http] object HttpServerBluePrint {
             new OutHandler {
               override def onPull(): Unit = sinkIn.pull()
               override def onDownstreamFinish(cause: Throwable): Unit = {
+                sinkIn.cancel(cause)
                 completeStage()
-                sinkIn.cancel()
               }
             })
           newFlow.runWith(Source.empty, sinkIn.sink)(subFusingMaterializer)
@@ -909,8 +914,8 @@ private[http] object HttpServerBluePrint {
             new OutHandler {
               override def onPull(): Unit = sinkIn.pull()
               override def onDownstreamFinish(cause: Throwable): Unit = {
+                sinkIn.cancel(cause)
                 completeStage()
-                sinkIn.cancel()
                 sourceOut.complete()
               }
             })

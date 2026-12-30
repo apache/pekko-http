@@ -26,7 +26,9 @@ import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 class Http2Exception(msg: String) extends RuntimeException(msg)
 
 /**
- * Exception that will be reported on the request entity stream when the peer closed the stream.
+ * Exception that is reported on an entity stream when the peer closed the stream. An entity that is being received
+ * fails with it. An entity that is still being sent is cancelled with it, unless the code is `NO_ERROR` or `CANCEL`.
+ * These only tell that the rest is not needed, so that is a regular cancellation.
  */
 @ApiMayChange
 class PeerClosedStreamException(val streamId: Int, val errorCode: String, val numericErrorCode: Int)
@@ -74,7 +76,8 @@ class GoAwayUncertainStreamException(val streamId: Int)
 
 /**
  * Exception reported for a stream that was reset locally before its final response headers were received,
- * for example because a peer `WINDOW_UPDATE` overflowed the stream window.
+ * for example because a peer `WINDOW_UPDATE` overflowed the stream window. An entity that is still being sent on the
+ * stream is cancelled with it as well.
  *
  * On a server, a request entity fails with it if the stream is reset in that way.
  */

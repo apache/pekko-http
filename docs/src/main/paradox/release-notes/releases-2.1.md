@@ -1213,6 +1213,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `pekko.http.client.stream-cancellation-delay = 0`. Before, `base-connection-backoff` was ignored then, for example
   when the server refused the connection, and all retries were used up at once
   ([PR2642](https://github.com/apache/pekko-http/pull/2642)).
+* When a failure ends the sending of an entity early, the stream of that entity is now cancelled with this failure: the
+  failure of the connection, for example a reset or the `idle-timeout`, or for HTTP/2 also a `PeerClosedStreamException`
+  when the peer resets the stream with a code other than `NO_ERROR` or `CANCEL`. Before, the response entity of an
+  HTTP/1.1 server and, in most cases, an entity sent over HTTP/2 were cancelled as if the rest was not needed any more,
+  so the application could not tell the difference. A materialized value of that stream, such as the `Future[IOResult]`
+  of `FileIO.fromPath`, now fails too in this case
+  ([PR2643](https://github.com/apache/pekko-http/pull/2643)).
 
 #### HTTP/2
 

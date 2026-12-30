@@ -29,7 +29,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers._
 import pekko.stream.scaladsl.{ Flow, Sink, Source }
 import pekko.stream.stage._
-import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet }
+import pekko.stream.{ Attributes, FlowShape, Inlet, Outlet, SubscriptionWithCancelException }
 import pekko.util.{ ByteString, OptionVal }
 
 /**
@@ -90,7 +90,8 @@ private[http] class HttpResponseRendererFactory(
           else completeStage()
 
         override def onUpstreamFailure(ex: Throwable): Unit = {
-          stopTransfer()
+          // the application can tell from the cause that the connection failed before the entity was sent
+          stopTransfer(ex)
           failStage(ex)
         }
 
@@ -105,10 +106,10 @@ private[http] class HttpResponseRendererFactory(
         private val waitForDemandHandler = new OutHandler {
           def onPull(): Unit = if (!hasBeenPulled(in)) tryPull(in)
         }
-        def stopTransfer(): Unit = {
+        def stopTransfer(cause: Throwable): Unit = {
           setHandler(out, waitForDemandHandler)
           if (isAvailable(out) && !hasBeenPulled(in)) tryPull(in)
-          transferSink.foreach(_.cancel())
+          transferSink.foreach(_.cancel(cause))
           transferSink = None
         }
 
@@ -121,7 +122,7 @@ private[http] class HttpResponseRendererFactory(
             override def onPush(): Unit = push(out, ResponseRenderingOutput.HttpData(sinkIn.grab()))
             override def onUpstreamFinish(): Unit =
               if (close) completeAfterLastResponse()
-              else stopTransfer()
+              else stopTransfer(SubscriptionWithCancelException.NoMoreElementsNeeded)
           })
 
           var headersSent = false
@@ -135,8 +136,9 @@ private[http] class HttpResponseRendererFactory(
                 if (!headersSent) sendHeaders()
                 else sinkIn.pull()
               override def onDownstreamFinish(cause: Throwable): Unit = {
+                // completing the stage first would cancel the entity without the cause
+                stopTransfer(cause)
                 completeStage()
-                stopTransfer()
               }
             })
 
