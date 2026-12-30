@@ -75,6 +75,8 @@ class GoAwayUncertainStreamException(val streamId: Int)
 /**
  * Exception reported for a stream that was reset locally before its final response headers were received,
  * for example because a peer `WINDOW_UPDATE` overflowed the stream window.
+ *
+ * On a server, a request entity fails with it if the stream is reset in that way.
  */
 @ApiMayChange
 class LocallyResetStreamException(val streamId: Int, val errorCode: String, val numericErrorCode: Int)

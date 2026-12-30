@@ -467,6 +467,10 @@ private[http] object Http2Blueprint {
   private[http2] def frameTypeAliasToFrameTypeName(frameType: String): Option[String] =
     FrameTypeAliases.get(toRootLowerCase(frameType))
 
+  /** Whether RST_STREAM frames are among the throttled frame types. */
+  private[http2] def throttlesResets(frameTypeAliases: Set[String]): Boolean =
+    getFrameTypesForThrottle(frameTypeAliases).contains("RstStreamFrame")
+
   /**
    * Runs hpack encoding and decoding. Incoming frames that are processed are HEADERS and CONTINUATION.
    * Outgoing frame is ParsedHeadersFrame.

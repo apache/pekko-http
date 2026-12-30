@@ -66,6 +66,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   def dispatchClientRetirementFailure(streamId: Int, correlationAttributes: Map[AttributeKey[?], ?],
       excluded: Boolean): Boolean = false
   def isClientResultAware: Boolean = false
+
+  /**
+   * Called on a server for every stream it resets for a stream error of the client (RFC 9113, section 5.4.2). Not
+   * reported are streams that the server refuses, streams that it resets on behalf of the application, and streams
+   * that it resets after it has answered a malformed request with an error response. Such a request never reaches the
+   * application, and its stream counts towards the concurrent streams until the response has been sent.
+   *
+   * This runs while a frame of the client is being handled, so an implementation can fail the connection from here.
+   */
+  def onClientStreamError(): Unit = ()
   def shouldSendContinue: ParsedHeadersFrame => Boolean
 
   def wrapTrailingHeaders(headers: ParsedHeadersFrame): Option[HttpEntity.ChunkStreamPart]
@@ -598,10 +608,19 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   /** Called to cleanup any state when the connection is torn down */
   def shutdownStreamHandling(): Unit = updateAllStates({ id => id.shutdown(); Closed }, "shutdownStreamHandling")
 
-  private def closeOnLocalReset(state: Sending, streamId: Int, code: ErrorCode): StreamState = {
-    // Queue the reset and the result before closing the last stream can complete the outlets or admit a sibling.
+  /** Resets a stream for a stream error of the peer. */
+  private def resetForPeerError(streamId: Int, code: ErrorCode): Unit = {
     multiplexer.pushControlFrame(RstStreamFrame(streamId, code))
-    state.cancelSending()
+    if (isServer) onClientStreamError()
+  }
+
+  private def closeOnLocalReset(state: StreamState, streamId: Int, code: ErrorCode): StreamState = {
+    // Queue the reset and the result before closing the last stream can complete the outlets or admit a sibling.
+    resetForPeerError(streamId, code)
+    state match {
+      case sending: Sending => sending.cancelSending()
+      case _                => // no response yet
+    }
     if (isClientResultAware) state match {
       // Of the states that can still send, only this one owns a request result. Informational headers leave that intact.
       case waiting: OpenSendingData =>
@@ -609,8 +628,8 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case _ => // Final headers already created the result, or no outstanding result.
     }
     state match {
-      case receiving: ReceivingDataWithBuffer if !isServer => receiving.settleAfterLocalReset(streamId, code)
-      case _                                               => Closed
+      case receiving: ReceivingDataWithBuffer => receiving.settleAfterLocalReset(streamId, code)
+      case _                                  => Closed
     }
   }
 
@@ -797,7 +816,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
             Closed
           } else if (endStream && contentLength > 0) {
             // the request ends without the content its `content-length` announces, so it is malformed
-            multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+            resetForPeerError(streamId, ErrorCode.PROTOCOL_ERROR)
             Closed
           } else if (endStream) {
             dispatchSubstream(frame, Left(ByteString.empty), correlationAttributes)
@@ -907,7 +926,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       } else if (isMalformedTrailer(parsedHeadersFrame)) {
         // RFC 9113 section 8.1.1: a malformed trailer section is a stream error of type PROTOCOL_ERROR.
         totalBufferedData -= collectedData.length
-        multiplexer.pushControlFrame(RstStreamFrame(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR))
+        resetForPeerError(parsedHeadersFrame.streamId, ErrorCode.PROTOCOL_ERROR)
         if (collectedData.nonEmpty) reconcileConnectionReceiveCredit()
         Closed
       } else {
@@ -945,26 +964,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
   case class OpenReceivingDataFirst(buffer: IncomingStreamBuffer, extraInitialWindow: Int = 0)
       extends ReceivingDataWithBuffer(HalfClosedRemoteWaitingForOutgoingStream(extraInitialWindow)) {
     override def handleOutgoingCreated(
-        outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState = {
-      if (outStream.increaseWindow(extraInitialWindow)) Open(buffer, outStream)
-      else {
-        outStream.cancelStream()
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
-        Closed
-      }
-    }
+        outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
+      // cannot overflow, the sum was checked for every WINDOW_UPDATE and for every change of the initial window
+      Open(buffer, outStream).increaseWindow(extraInitialWindow)
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
       buffer.responseEnded(correlationAttributes.contains(RequestErrorFlow.MalformedRequestKey))
     override def handleOutgoingEnded(): StreamState = Closed
 
     override def incrementWindow(delta: Int): StreamState =
-      if (overflowsExtraInitialWindow(extraInitialWindow, delta)) {
-        // shuts down the buffer, which fails the request entity and drops what is buffered of it
-        val bufferedBeforeReset = totalBufferedData
-        val nextState = rejectStreamWindow(buffer.streamId)
-        if (totalBufferedData < bufferedBeforeReset) reconcileConnectionReceiveCredit()
-        nextState
-      } else copy(extraInitialWindow = extraInitialWindow + delta)
+      if (overflowsExtraInitialWindow(extraInitialWindow, delta))
+        closeOnLocalReset(this, buffer.streamId, ErrorCode.FLOW_CONTROL_ERROR)
+      else copy(extraInitialWindow = extraInitialWindow + delta)
   }
   trait Sending extends StreamState { self: Product =>
     protected def outStream: OutStream
@@ -1237,7 +1247,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     private def rejectIncoming(streamId: Int, cause: Throwable, resetStream: Boolean): StreamState = {
       failIncoming(cause)
       shutdown()
-      if (resetStream) multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.PROTOCOL_ERROR))
+      if (resetStream) resetForPeerError(streamId, ErrorCode.PROTOCOL_ERROR)
       multiplexer.dequeueOutStream(streamId)
       Closed
     }
@@ -1255,7 +1265,7 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
 
     protected final def rejectStreamWindow(streamId: Int): StreamState = {
       shutdown()
-      multiplexer.pushControlFrame(RstStreamFrame(streamId, ErrorCode.FLOW_CONTROL_ERROR))
+      resetForPeerError(streamId, ErrorCode.FLOW_CONTROL_ERROR)
       multiplexer.dequeueOutStream(streamId)
       Closed
     }
@@ -1287,14 +1297,17 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
     }
 
     /**
-     * Settles the response buffer after a local reset instead of orphaning it: a completed unread response
-     * stays readable in the draining state, anything else is failed so a later pull cannot hit the closed
-     * state machine.
+     * Settles the buffer after a local reset instead of orphaning it: a completed unread response stays readable in
+     * the draining state, anything else is failed so a later pull cannot hit the closed state machine. That includes
+     * every request entity of a server.
      */
     final def settleAfterLocalReset(streamId: Int, code: ErrorCode): StreamState =
-      if (hasCompletedResponseToDrain) DrainingCompletedClientResponse(buffer)
+      if (!isServer && hasCompletedResponseToDrain) DrainingCompletedClientResponse(buffer)
       else {
+        val bufferedBeforeReset = totalBufferedData
         buffer.fail(new LocallyResetStreamException(streamId, code))
+        // The other streams of the connection need the credit of the data that is dropped here.
+        if (totalBufferedData < bufferedBeforeReset && !isClientReadClosed) reconcileConnectionReceiveCredit()
         Closed
       }
 
@@ -1394,21 +1407,16 @@ private[http2] trait Http2StreamHandling extends GraphStageLogic with LogHelper 
       case r: RstStreamFrame    => Closed
       case w: WindowUpdateFrame =>
         if (overflowsExtraInitialWindow(extraInitialWindow, w.windowSizeIncrement)) {
-          multiplexer.pushControlFrame(RstStreamFrame(w.streamId, ErrorCode.FLOW_CONTROL_ERROR))
+          resetForPeerError(w.streamId, ErrorCode.FLOW_CONTROL_ERROR)
           Closed
         } else copy(extraInitialWindow = extraInitialWindow + w.windowSizeIncrement)
       case _ => receivedUnexpectedFrame(event)
     }
 
     override def handleOutgoingCreated(
-        outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState = {
-      if (outStream.increaseWindow(extraInitialWindow)) HalfClosedRemoteSendingData(outStream)
-      else {
-        outStream.cancelStream()
-        multiplexer.pushControlFrame(RstStreamFrame(outStream.streamId, ErrorCode.FLOW_CONTROL_ERROR))
-        Closed
-      }
-    }
+        outStream: OutStream, correlationAttributes: Map[AttributeKey[?], ?]): StreamState =
+      // cannot overflow, the sum was checked for every WINDOW_UPDATE and for every change of the initial window
+      HalfClosedRemoteSendingData(outStream).increaseWindow(extraInitialWindow)
     override def handleOutgoingCreatedAndFinished(correlationAttributes: Map[AttributeKey[?], ?]): StreamState = Closed
   }
 

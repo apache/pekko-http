@@ -21,13 +21,13 @@ import pekko.http.impl.engine.http2.FrameEvent.{ HeadersFrame, RstStreamFrame }
 import pekko.http.impl.engine.http2.Http2Protocol.ErrorCode
 import pekko.http.impl.engine.http2.Http2Protocol.FrameType
 import pekko.http.impl.engine.http2.framing.FrameRenderer
-import pekko.http.scaladsl.model.{ HttpProtocols, HttpRequest, HttpResponse }
+import pekko.http.scaladsl.model.{ ContentTypes, HttpEntity, HttpMethods, HttpProtocols, HttpRequest, HttpResponse }
 import pekko.stream.impl.io.ByteStringParser.ByteReader
-import pekko.stream.scaladsl.Flow
+import pekko.stream.scaladsl.{ Flow, Source }
 import pekko.util.ByteString
 
 object Http2ServerEnableFrameTypeThrottleSpec {
-  private val request = HttpRequest(protocol = HttpProtocols.`HTTP/2.0`, uri = "/foo")
+  val request = HttpRequest(protocol = HttpProtocols.`HTTP/2.0`, uri = "/foo")
 
   /**
    * `count` new streams, each opened with a HEADERS frame and immediately reset by the client (CVE-2023-44487).
@@ -39,6 +39,20 @@ object Http2ServerEnableFrameTypeThrottleSpec {
         HeadersFrame(streamId, endStream = true, endHeaders = true, encodeRequestHeaders(request), None)) ++
       FrameRenderer.render(RstStreamFrame(streamId, ErrorCode.CANCEL))
     }.reduce(_ ++ _)
+
+  /**
+   * `count` requests that end with their HEADERS frame although their `content-length` announces 3 bytes, which is a
+   * stream error (RFC 9113, section 8.1.1).
+   */
+  def malformedRequests(count: Int, encodeRequestHeaders: HttpRequest => ByteString): ByteString =
+    (1 until count * 2 by 2).map { streamId =>
+      FrameRenderer.render(
+        HeadersFrame(streamId, endStream = true, endHeaders = true, encodeRequestHeaders(upload), None))
+    }.reduce(_ ++ _)
+
+  /** A request that announces an entity of 3 bytes */
+  lazy val upload = HttpRequest(HttpMethods.POST, protocol = HttpProtocols.`HTTP/2.0`, uri = "/foo",
+    entity = HttpEntity(ContentTypes.`application/octet-stream`, 3, Source.single(ByteString("abc"))))
 
   /** A handler that never responds, so that the server sends no frames of its own for the reset streams */
   def neverRespond: Flow[HttpRequest, HttpResponse, NotUsed] =
@@ -76,6 +90,15 @@ class Http2ServerEnableFrameTypeThrottleSpec extends Http2SpecWithMaterializer("
         reader.readIntBE() // last stream id
         ErrorCode.byId(reader.readIntBE()) should ===(ErrorCode.ENHANCE_YOUR_CALM)
         reader.takeAll().utf8String should include("rate of 100 per 1 second (burst 100)")
+      })
+
+    "close the connection with ENHANCE_YOUR_CALM if the client causes too many stream errors".inAssertAllStagesStopped(
+      new TestSetup {
+        override def handlerFlow = neverRespond
+
+        // more than the default burst of 100
+        network.sendBytes(malformedRequests(200, network.encodeRequestHeaders))
+        network.expectGOAWAYSkippingOtherFrames() should ===(ErrorCode.ENHANCE_YOUR_CALM)
       })
   }
 }

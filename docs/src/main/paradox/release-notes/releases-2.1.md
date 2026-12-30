@@ -408,6 +408,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   large increments could wrap to a negative window, so that the response data was never sent and no error was reported
   ([#2234](https://github.com/apache/pekko-http/issues/2234), [PR2475](https://github.com/apache/pekko-http/pull/2475)).
 
+* `pekko.http.server.http2.frame-type-throttle` with the frame type `reset`, which is the default, now also limits how
+  many streams the server resets itself because of a stream error of the client, for example a `content-length` that does
+  not match the request body. Requests that the server answers with an error response, such as `400 Bad Request`, are not
+  counted. The streams that are counted have a budget of their own, with the same cost, burst and interval. When it is
+  exceeded, the connection is closed with `GOAWAY(ENHANCE_YOUR_CALM)`. Before, only the `RST_STREAM` frames of the client
+  were counted ([PR2630](https://github.com/apache/pekko-http/pull/2630)).
+
 * The HTTP/2 client now fails the entity of a response whose trailer section has a pseudo-header field, a
   `Keep-Alive`, `Proxy-Connection`, `Upgrade` or `TE: trailers` field or a field with an invalid name or value, and
   resets the stream with `PROTOCOL_ERROR` if it is still open. Before, a pseudo-header field was delivered as a
@@ -1288,6 +1295,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: cancel the request entity when the application cancels the entity of a response that arrives while the request
   is still being sent. Only the stream was reset before. The source of the request was left open, and as soon as it had
   more data, the whole connection failed ([PR2644](https://github.com/apache/pekko-http/pull/2644)).
+* Server: fail the request entity with a `LocallyResetStreamException` when the stream is reset because a
+  `WINDOW_UPDATE` frame took its flow-control window above 2^31-1. Before, the entity was left open if the response had
+  already been started, and reading it further failed the whole connection with `INTERNAL_ERROR`. Server and client: also
+  give back the connection-level window that the unread data of such a stream takes up
+  ([PR2630](https://github.com/apache/pekko-http/pull/2630)).
 
 #### WebSocket
 

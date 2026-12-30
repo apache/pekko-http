@@ -30,6 +30,7 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, Host, RawHeader }
+import pekko.http.scaladsl.model.http2.LocallyResetStreamException
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
 import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy, StreamSubscriptionTimeoutTerminationMode }
 import pekko.stream.impl.SubscriptionTimeoutException
@@ -2426,14 +2427,12 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             entityDataIn.cancel()
             network.expectNoBytes(100.millis)
           })
-        "not send a second RST_STREAM if entity stream is canceled after the stream was already reset"
+        "fail only the entity stream if a WINDOW_UPDATE overflow resets the stream while the response is being sent"
           .inAssertAllStagesStopped(new WaitingForRequestData {
-            val data1 = ByteString("abcdef")
-            network.sendDATA(TheStreamId, endStream = false, data1)
-            entityDataIn.expectBytes(data1)
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+            entityDataIn.expectUtf8EncodedString("abcdef")
             expectInitialWindowUpdates()
 
-            // the response has started and is not complete yet
             val entityDataOut = TestPublisher.probe[ByteString]()
             user.emitResponse(TheStreamId,
               HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
@@ -2441,15 +2440,69 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
               ":status" -> "200")
 
-            // An increment that takes the window of the stream above 2^31-1 is a stream error (RFC 9113, section 6.9.1).
-            // Sent as a raw frame, since the test side's window tracking would reject it.
             network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
             entityDataOut.expectCancellation()
 
-            // Cancelling the entity afterwards must not push another RST_STREAM on the already-closed stream.
-            entityDataIn.cancel()
-            network.expectNoBytes(100.millis)
+            // the application still reads the request
+            entityDataIn.request(1)
+            val failure = entityDataIn.expectError().asInstanceOf[LocallyResetStreamException]
+            failure.streamId shouldBe TheStreamId
+            failure.numericErrorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR.id
+
+            // the connection carries on
+            val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
+            network.sendRequest(3, nextRequest)
+            user.expectRequest() shouldBe nextRequest
+            user.emitResponse(3, HttpResponse(StatusCodes.NoContent))
+            network.expectDecodedResponseHEADERSPairs(streamId = 3, endStream = true) should contain(":status" -> "204")
+          })
+        "fail the entity stream if that happens after the request has been received completely but not been read"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("ghi"))
+            val requestEntity = user.expectRequest().entity
+            // the stream-level window is only raised once data has been read
+            network.expectWindowUpdate()
+
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            user.emitResponse(TheStreamId,
+              HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+                Source.fromPublisher(entityDataOut))))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            entityDataOut.expectCancellation()
+
+            // the application only starts reading the request now
+            ByteStringSinkProbe(requestEntity.dataBytes).expectError() shouldBe a[LocallyResetStreamException]
+          })
+        "give back the connection-level credit of unread request data if that happens"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            // The data sent below takes up more than half of this buffer, so the server only grants connection-level
+            // credit again once that data has stopped counting as buffered.
+            override def settings: ServerSettings =
+              super.settings.mapHttp2Settings(_.withIncomingConnectionLevelBufferSize(100000))
+
+            // the entity is not read, so the data stays buffered
+            (1 to 4).foreach(_ => network.sendDATA(TheStreamId, endStream = false, ByteString("0" * 15000)))
+            user.expectRequest()
+
+            val entityDataOut = TestPublisher.probe[ByteString]()
+            user.emitResponse(TheStreamId,
+              HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+                Source.fromPublisher(entityDataOut))))
+            network.expectDecodedResponseHEADERSPairs(streamId = TheStreamId, endStream = false) should contain(
+              ":status" -> "200")
+
+            network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue))
+            network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+            entityDataOut.expectCancellation()
+
+            network.expectWindowUpdate()
+            network.remainingWindowForIncomingDataOnConnection shouldEqual 100000
           })
         "send out WINDOW_UPDATE frames when request data is read so that the stream doesn't stall".inAssertAllStagesStopped(
           new WaitingForRequestData {
@@ -2524,7 +2577,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             // FLOW_CONTROL_ERROR. The sum of the two increments does not fit into an Int.
             network.sendFrame(WindowUpdateFrame(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize))
             network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
-            if (minCollectStrictEntityBytes == 0) entityDataIn.expectError()
+            if (minCollectStrictEntityBytes == 0) entityDataIn.expectError() shouldBe a[LocallyResetStreamException]
 
             // the reset closed the stream, the connection carries on
             val nextRequest = HttpRequest(uri = "https://example.com/next", protocol = HttpProtocols.`HTTP/2.0`)
