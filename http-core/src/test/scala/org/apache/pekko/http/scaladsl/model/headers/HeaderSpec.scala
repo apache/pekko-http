@@ -306,6 +306,23 @@ class HeaderSpec extends AnyFreeSpec with Matchers {
       parsed.mediaRanges.map(_.qValue) shouldEqual Seq(0.5f, 1f, 0f)
       parsed.mediaRanges.map(_.params) shouldEqual Seq(Map("level" -> "1"), Map.empty, Map.empty)
     }
+    "take the weight of a single media type range from a q parameter given to withParams" in {
+      val range = MediaRange(MediaTypes.`application/json`).withParams(Map("q" -> "0.5"))
+      range.qValue shouldEqual 0.5f
+      range.params shouldEqual Map.empty
+      range.matches(MediaTypes.`application/json`) shouldEqual true
+      range shouldEqual MediaRange(MediaTypes.`application/json`, 0.5f)
+      Accept(range).value shouldEqual "application/json;q=0.5"
+
+      val withOtherParam = MediaRange(MediaTypes.`text/plain`).withParams(Map("format" -> "flowed", "q" -> "0.25"))
+      withOtherParam.qValue shouldEqual 0.25f
+      withOtherParam.params shouldEqual Map("format" -> "flowed")
+    }
+    "keep the weight of a single media type range if withParams is given no q parameter" in {
+      val range = MediaRange(MediaTypes.`text/plain`, 0.5f).withParams(Map("format" -> "flowed"))
+      range.qValue shouldEqual 0.5f
+      range.params shouldEqual Map("format" -> "flowed")
+    }
     "render the same value as the equivalent header without empty slots" in {
       val Right(parsed) = Accept.parseFromValueString("text/plain;;q=0.5;, application/json;")
       val Right(canonical) = Accept.parseFromValueString("text/plain;q=0.5, application/json")
