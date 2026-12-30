@@ -248,6 +248,22 @@ Java
  * `conscrypt-openjdk-uber` contains native code for several platforms. See the Conscrypt documentation for the
    artifacts of single platforms and for the JVM options that native code needs on recent JDKs.
 
+<a id="tls-key-log"></a>
+## Decrypting recorded traffic for debugging
+
+The TLS implementation of the JDK cannot write the key log file that a tool like Wireshark needs to decrypt recorded
+traffic, and Apache Pekko HTTP has no access to the secrets. An external Java agent can write the file without a change
+to your application. See the
+[Wireshark documentation](https://wiki.wireshark.org/TLS#using-the-pre-master-secret) for such agents and for how to use
+the file.
+
+@@@ warning
+
+Anyone who can read the key log file can decrypt the recorded traffic. Use it only for debugging, and delete it
+afterwards.
+
+@@@
+
 ## Further reading
 
 The topic of properly configuring HTTPS for your web server is an always changing one,

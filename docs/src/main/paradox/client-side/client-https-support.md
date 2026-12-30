@@ -55,6 +55,11 @@ Whether client connections can use a hybrid ML-KEM key exchange depends on the T
 runtime. Where it does not support one, another JSSE provider can be used for the client-side
 @apidoc[HttpsConnectionContext]. See @ref[ML-KEM key exchange](../server-side/server-https-support.md#ml-kem).
 
+## Decrypting recorded traffic for debugging
+
+To look at the encrypted traffic of a client with a tool like Wireshark, see
+@ref[Decrypting recorded traffic for debugging](../server-side/server-https-support.md#tls-key-log).
+
 ## Detailed configuration and workarounds
 
 @@@ warning
