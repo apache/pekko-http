@@ -83,6 +83,24 @@ class MarshallingDirectivesSpec extends RoutingSpec with Inside {
           contentType = Some(ContentType(`text/xml`, `UTF-16`)))
       }
     }
+    "return an UnsupportedRequestContentTypeRejection for a missing charset if UTF-8 is not supported" in {
+      val range = ContentTypeRange(`text/plain`, iso88592)
+      implicit val latin2Unmarshaller: FromEntityUnmarshaller[String] =
+        Unmarshaller.stringUnmarshaller.forContentTypes(range)
+      Seq[ContentType](`text/plain`.withCharset(`UTF-8`), `text/plain`.withMissingCharset).foreach { contentType =>
+        val request = Put("/", HttpEntity(contentType, "yeah".getBytes))
+        val route = entity(as[String]) { echoComplete }
+
+        request ~> route ~> check {
+          rejection shouldEqual UnsupportedRequestContentTypeRejection(
+            supported = Set(range),
+            contentType = Some(contentType))
+        }
+        request ~> Route.seal(route) ~> check {
+          status shouldEqual StatusCodes.UnsupportedMediaType
+        }
+      }
+    }
     "cancel UnsupportedRequestContentTypeRejections if a subsequent `entity` directive succeeds" in {
       Put("/", HttpEntity(ContentTypes.`text/plain(UTF-8)`, "yeah")) ~> {
         entity(as[NodeSeq]) { _ => completeOk } ~

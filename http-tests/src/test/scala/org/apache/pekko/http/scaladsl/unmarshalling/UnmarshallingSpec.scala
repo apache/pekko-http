@@ -18,6 +18,7 @@ import java.util.UUID
 
 import scala.concurrent.Await
 import scala.concurrent.ExecutionContext
+import scala.concurrent.Future
 import scala.concurrent.duration._
 
 import org.apache.pekko
@@ -27,6 +28,7 @@ import pekko.http.scaladsl.model.MediaType.WithFixedCharset
 import pekko.http.scaladsl.testkit.ScalatestUtils
 import pekko.http.scaladsl.unmarshalling.Unmarshaller.EitherUnmarshallingException
 import pekko.testkit._
+import pekko.util.ByteString
 
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.freespec.AnyFreeSpec
@@ -121,6 +123,86 @@ class UnmarshallingSpec extends AnyFreeSpec with Matchers with BeforeAndAfterAll
       val um = Unmarshaller.stringUnmarshaller.forContentTypes(MediaTypes.`text/plain`)
       Await.result(um(HttpEntity(MediaTypes.`text/plain`.withMissingCharset, "Hêllö".getBytes(StandardCharsets.UTF_8))),
         1.second.dilated) should ===("Hêllö")
+    }
+
+    "if the charset is missing" - {
+      val withoutCharset = MediaTypes.`text/plain`.withMissingCharset
+      val latin1Only = ContentTypeRange(MediaTypes.`text/plain`, HttpCharsets.`ISO-8859-1`)
+      val utf8Only = ContentTypeRange(MediaTypes.`text/plain`, HttpCharsets.`UTF-8`)
+      val latin1Bytes = ByteString("Hêllö", StandardCharsets.ISO_8859_1)
+      val utf8Bytes = ByteString("Hêllö", StandardCharsets.UTF_8)
+      val bytesUm = Unmarshaller.byteStringUnmarshaller
+      val stringUm = Unmarshaller.stringUnmarshaller
+
+      def failWithUnsupported(ranges: ContentTypeRange*) =
+        haveFailedWith(Unmarshaller.UnsupportedContentTypeException(Some(withoutCharset), ranges: _*))
+
+      // all of them decode an entity without a charset as UTF-8
+      Seq[(String, FromEntityUnmarshaller[String])](
+        "stringUnmarshaller" -> stringUm,
+        "charArrayUnmarshaller" -> Unmarshaller.charArrayUnmarshaller.map(new String(_)),
+        "mapWithCharset" -> bytesUm.mapWithCharset((bytes, charset) => bytes.decodeString(charset.nioCharset)),
+        "map" -> stringUm.map(identity),
+        "flatMap" -> stringUm.flatMap(_ => _ => Future.successful),
+        "andThen" -> stringUm.andThen(Unmarshaller.strict(identity)),
+        "withDefaultValue" -> stringUm.withDefaultValue(""),
+        "mapWithInput" -> stringUm.mapWithInput((_, string) => string),
+        "flatMapWithInput" -> stringUm.flatMapWithInput((_, string) => Future.successful(string)),
+        "forContentTypes" -> stringUm.forContentTypes(MediaTypes.`text/plain`),
+        "firstOf" -> Unmarshaller.firstOf(stringUm.forContentTypes(MediaTypes.`text/html`), stringUm)
+      ).foreach { case (name, um) =>
+        s"should only match a range that includes UTF-8 if the unmarshaller is made with `$name`" in {
+          val latin1Um = um.forContentTypes(latin1Only)
+          latin1Um(HttpEntity(withoutCharset, latin1Bytes)) should failWithUnsupported(latin1Only)
+          latin1Um(HttpEntity(MediaTypes.`text/plain`.withCharset(HttpCharsets.`ISO-8859-1`),
+            latin1Bytes)) should evaluateTo("Hêllö")
+
+          Seq[Seq[ContentTypeRange]](Seq(utf8Only), Seq(latin1Only, utf8Only), Seq(MediaRanges.`text/*`)).foreach {
+            ranges =>
+              um.forContentTypes(ranges: _*)(HttpEntity(withoutCharset, utf8Bytes)) should evaluateTo("Hêllö")
+          }
+        }
+      }
+
+      "should match a range for any charset if the unmarshaller does not assume UTF-8" in {
+        val entity = HttpEntity(withoutCharset, latin1Bytes)
+        bytesUm.forContentTypes(latin1Only)(entity) should evaluateTo(latin1Bytes)
+        Unmarshaller.byteArrayUnmarshaller.map(ByteString(_)).forContentTypes(latin1Only)(entity) should evaluateTo(
+          latin1Bytes)
+      }
+
+      "should also reject a binary content type if the unmarshaller would decode the entity as UTF-8" in {
+        val anyLatin1 = ContentTypeRange(MediaRanges.`*/*`, HttpCharsets.`ISO-8859-1`)
+        val entity = HttpEntity(ContentTypes.`application/octet-stream`, latin1Bytes)
+        stringUm.forContentTypes(anyLatin1)(entity) should haveFailedWith(
+          Unmarshaller.UnsupportedContentTypeException(Some(ContentTypes.`application/octet-stream`), anyLatin1))
+        stringUm.forContentTypes(MediaTypes.`application/octet-stream`)(entity.copy(data = utf8Bytes)) should
+        evaluateTo(
+          "Hêllö")
+        bytesUm.forContentTypes(anyLatin1)(entity) should evaluateTo(latin1Bytes)
+      }
+
+      "should not report an illegal use if the range of an outer `forContentTypes` includes UTF-8" in {
+        val um = stringUm.forContentTypes(latin1Only).forContentTypes(MediaTypes.`text/plain`)
+        um(HttpEntity(withoutCharset, latin1Bytes)) should failWithUnsupported(latin1Only)
+      }
+
+      "should still report an illegal use if the underlying unmarshaller does not support the media type" in {
+        val um = bytesUm.forContentTypes(MediaTypes.`text/html`).forContentTypes(latin1Only)
+        Await.result(um(HttpEntity(withoutCharset, latin1Bytes)).failed,
+          1.second.dilated) shouldBe an[IllegalStateException]
+      }
+
+      "should not report an illegal use if all of several unmarshallers reject the entity" in {
+        val latin1Html = ContentTypeRange(MediaTypes.`text/html`, HttpCharsets.`ISO-8859-1`)
+        val um = Unmarshaller.firstOf(
+          stringUm.map(ByteString(_)).forContentTypes(latin1Only),
+          bytesUm.forContentTypes(latin1Html)
+        ).forContentTypes(latin1Only, latin1Html)
+
+        um(HttpEntity(withoutCharset, latin1Bytes)) should failWithUnsupported(latin1Only, latin1Html)
+        um(HttpEntity(MediaTypes.`text/html`.withMissingCharset, latin1Bytes)) should evaluateTo(latin1Bytes)
+      }
     }
 
     "should handle custom media types case insensitively when matching" in {

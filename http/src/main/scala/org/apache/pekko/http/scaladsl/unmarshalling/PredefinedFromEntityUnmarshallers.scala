@@ -31,10 +31,10 @@ trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
     byteStringUnmarshaller.map(_.toArray[Byte])
 
   implicit def charArrayUnmarshaller: FromEntityUnmarshaller[Array[Char]] =
-    byteStringUnmarshaller.mapWithInput { (entity, bytes) =>
-      if (entity.isKnownEmpty) Array.emptyCharArray
+    byteStringUnmarshaller.mapWithCharset { (bytes, charset) =>
+      if (bytes.isEmpty) Array.emptyCharArray
       else {
-        val charBuffer = Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset.decode(bytes.asByteBuffer)
+        val charBuffer = charset.nioCharset.decode(bytes.asByteBuffer)
         val array = new Array[Char](charBuffer.length())
         charBuffer.get(array)
         array
@@ -42,9 +42,8 @@ trait PredefinedFromEntityUnmarshallers extends MultipartUnmarshallers {
     }
 
   implicit def stringUnmarshaller: FromEntityUnmarshaller[String] =
-    byteStringUnmarshaller.mapWithInput { (entity, bytes) =>
-      if (entity.isKnownEmpty) ""
-      else bytes.decodeString(Unmarshaller.bestUnmarshallingCharsetFor(entity).nioCharset)
+    byteStringUnmarshaller.mapWithCharset { (bytes, charset) =>
+      if (bytes.isEmpty) "" else bytes.decodeString(charset.nioCharset)
     }
 
   implicit def defaultUrlEncodedFormDataUnmarshaller: FromEntityUnmarshaller[FormData] =
