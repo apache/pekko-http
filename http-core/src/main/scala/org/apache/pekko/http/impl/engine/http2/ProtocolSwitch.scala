@@ -15,12 +15,14 @@ package org.apache.pekko.http.impl.engine.http2
 
 import javax.net.ssl.SSLException
 
-import scala.concurrent.{ Future, Promise }
+import scala.concurrent.{ ExecutionContext, Future, Promise }
+import scala.concurrent.duration.FiniteDuration
 
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.impl.engine.http2.Http2.HttpImplementation
-import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminator }
+import pekko.http.impl.engine.server.{ HttpAttributes, ServerTerminationDeadlineReached, ServerTerminator }
+import pekko.http.scaladsl.Http.{ HttpConnectionTerminated, HttpTerminated }
 import pekko.stream.ActorAttributes.Dispatcher
 import pekko.stream.TLSProtocol.{ SessionBytes, SessionTruncated, SslTlsInbound, SslTlsOutbound }
 import pekko.stream._
@@ -33,9 +35,9 @@ private[http] object ProtocolSwitch {
   def apply(
       chosenProtocolAccessor: SessionBytes => String,
       http1Stack: HttpImplementation,
-      http2Stack: HttpImplementation): Flow[SslTlsInbound, SslTlsOutbound, Future[ServerTerminator]] =
+      http2Stack: HttpImplementation): Flow[SslTlsInbound, SslTlsOutbound, ServerTerminator] =
     Flow.fromGraph(
-      new GraphStageWithMaterializedValue[FlowShape[SslTlsInbound, SslTlsOutbound], Future[ServerTerminator]] {
+      new GraphStageWithMaterializedValue[FlowShape[SslTlsInbound, SslTlsOutbound], ServerTerminator] {
 
         // --- outer ports ---
         val netIn = Inlet[SslTlsInbound]("AlpnSwitch.netIn")
@@ -46,10 +48,25 @@ private[http] object ProtocolSwitch {
           FlowShape(netIn, netOut)
 
         override def createLogicAndMaterializedValue(
-            inheritedAttributes: Attributes): (GraphStageLogic, Future[ServerTerminator]) = {
-          val terminatorPromise = Promise[ServerTerminator]()
+            inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
+          object Logic extends GraphStageLogic(shape) with ServerTerminator {
+            // the terminator of the chosen server implementation, or `None` if the connection has ended before
+            private val installedTerminator = Promise[Option[ServerTerminator]]()
 
-          object Logic extends GraphStageLogic(shape) {
+            // Without any bytes from the client there is no server implementation yet that could be terminated.
+            private val terminateCallback = getAsyncCallback[Unit] { _ =>
+              if (!installedTerminator.isCompleted) failStage(new ServerTerminationDeadlineReached)
+            }
+
+            override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[HttpTerminated] = {
+              terminateCallback.invoke(())
+              installedTerminator.future.flatMap {
+                case Some(terminator) => terminator.terminate(deadline)
+                case None             => Future.successful(HttpConnectionTerminated)
+              }
+            }
+
+            override def postStop(): Unit = installedTerminator.trySuccess(None)
 
             // --- inner ports, bound to actual server in install call ---
             val serverDataIn = new SubSinkInlet[SslTlsOutbound]("ServerImpl.netIn")
@@ -94,7 +111,7 @@ private[http] object ProtocolSwitch {
                   .addAttributes(attrs) // propagate attributes to "real" server (such as HttpAttributes)
                   .join(networkSide)
                   .run()(interpreter.subFusingMaterializer)
-              terminatorPromise.success(serverTerminator)
+              installedTerminator.success(Some(serverTerminator))
             }
 
             // helpers to connect inlets and outlets also binding completion signals of given ports
@@ -160,12 +177,12 @@ private[http] object ProtocolSwitch {
             }
           }
 
-          (Logic, terminatorPromise.future)
+          (Logic, Logic)
         }
       })
 
   def byPreface(http1Stack: HttpImplementation, http2Stack: HttpImplementation)
-      : Flow[SslTlsInbound, SslTlsOutbound, Future[ServerTerminator]] = {
+      : Flow[SslTlsInbound, SslTlsOutbound, ServerTerminator] = {
     def chooseProtocol(sessionBytes: SessionBytes): String =
       if (sessionBytes.bytes.startsWith(Http2Protocol.ClientConnectionPreface)) "h2" else "http/1.1"
     ProtocolSwitch(chooseProtocol, http1Stack, http2Stack)

@@ -52,7 +52,7 @@ object ExampleHttpContexts {
     ConnectionContext.httpsServer(context)
   }
 
-  val exampleClientContext = {
+  val exampleClientSSLContext: SSLContext = {
     val certStore = KeyStore.getInstance(KeyStore.getDefaultType)
     certStore.load(null, null)
     // only do this if you want to accept a custom root CA. Understand what you are doing!
@@ -63,8 +63,10 @@ object ExampleHttpContexts {
 
     val context = SSLContext.getInstance("TLSv1.2")
     context.init(null, certManagerFactory.getTrustManagers, new SecureRandom)
-    ConnectionContext.httpsClient(context)
+    context
   }
+
+  val exampleClientContext = ConnectionContext.httpsClient(exampleClientSSLContext)
 
   def resourceStream(resourceName: String): InputStream = {
     val is = getClass.getClassLoader.getResourceAsStream(resourceName)
