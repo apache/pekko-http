@@ -86,7 +86,7 @@ private[http] class RequestContextImpl(
     FastFuture.failed(error)
 
   override def withRequest(request: HttpRequest): RequestContext =
-    if (request != this.request) copy(request = request) else this
+    if (request ne this.request) copy(request = request) else this
 
   override def withExecutionContext(executionContext: ExecutionContextExecutor): RequestContext =
     if (executionContext != this.executionContext) copy(executionContext = executionContext) else this

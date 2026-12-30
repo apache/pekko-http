@@ -1329,6 +1329,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
   `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
   ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
+* `HttpEntity.withContentType` now always applies the given content type. Before, it ignored a multipart boundary that only
+  differed in case, for example, so that the entity could not be parsed. Media types with such boundaries are no longer
+  equal, because boundaries are case-sensitive
+  ([#2648](https://github.com/apache/pekko-http/issues/2648), [PR2652](https://github.com/apache/pekko-http/pull/2652)).
 
 #### Routing and coding
 

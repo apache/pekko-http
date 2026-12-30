@@ -35,6 +35,20 @@ class BasicDirectivesSpec extends RoutingSpec {
     }
   }
 
+  "The `mapRequestContext` directive" should {
+    "apply a request whose content type only differs in case" in {
+      val lower = MediaTypes.`multipart/related`.withParams(Map("boundary" -> "abc", "start" -> "<a@b>"))
+      val upper = lower.withParams(lower.params.updated("start", "<A@b>"))
+      Post("/abc", HttpEntity(ContentType(lower), ByteString.empty)) ~> {
+        mapRequestContext(ctx => ctx.withRequest(ctx.request.mapEntity(_.withContentType(ContentType(upper))))) {
+          extractRequest { request =>
+            complete(request.entity.contentType.mediaType.params("start"))
+          }
+        }
+      } ~> check { responseAs[String] shouldEqual "<A@b>" }
+    }
+  }
+
   "The `extract` directive" should {
     "extract from the RequestContext" in {
       Get("/abc") ~> {

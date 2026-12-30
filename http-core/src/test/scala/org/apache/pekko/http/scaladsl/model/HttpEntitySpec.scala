@@ -244,6 +244,34 @@ class HttpEntitySpec extends PekkoSpecWithMaterializer {
         entity.toString shouldNot include("Source")
       }
     }
+    "support withContentType" should {
+      val mixed = MediaTypes.`multipart/mixed`.withBoundary("abc")
+      val related = MediaTypes.`multipart/related`.withParams(Map("boundary" -> "abc", "start" -> "<a@b>"))
+      val pdf = MediaTypes.`application/pdf`
+      for (create <- Seq[ContentType => HttpEntity](
+          Strict(_, abc),
+          Default(_, 3, source(abc)),
+          CloseDelimited(_, source(abc)),
+          IndefiniteLength(_, source(abc)),
+          Chunked(_, source(Chunk(abc))))) {
+        val name = create(tpe).getClass.getSimpleName
+        def change(from: MediaType.Binary, to: MediaType.Binary): MediaType =
+          create(ContentType(from)).withContentType(ContentType(to)).contentType.mediaType
+
+        s"replace parameters that only differ in case: $name" in {
+          change(mixed, mixed.withBoundary("ABC")).params("boundary") shouldEqual "ABC"
+          change(related, related.withParams(related.params.updated("start", "<A@b>"))).params(
+            "start") shouldEqual "<A@b>"
+        }
+        s"replace the compressibility: $name" in {
+          change(pdf, pdf.withComp(MediaType.Gzipped)).comp shouldEqual MediaType.Gzipped
+        }
+        s"return the same entity for the same content type: $name" in {
+          val entity = create(tpe)
+          assert(entity.withContentType(tpe) eq entity)
+        }
+      }
+    }
     "support withoutSizeLimit" should {
       "Strict" in {
         HttpEntity.Empty.withoutSizeLimit

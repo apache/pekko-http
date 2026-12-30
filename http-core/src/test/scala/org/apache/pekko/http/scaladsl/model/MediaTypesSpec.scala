@@ -99,4 +99,37 @@ class MediaTypesSpec extends AnyWordSpec with Matchers {
         MediaTypes.forExtension(extension) shouldEqual `audio/aac`
     }
   }
+
+  "The equality of media types" should {
+    val lower = `multipart/mixed`.withBoundary("abc")
+    val upper = `multipart/mixed`.withBoundary("ABC")
+
+    "respect the case of a multipart boundary" in {
+      lower shouldNot equal(upper)
+      upper shouldNot equal(lower)
+      ContentType(lower) shouldNot equal(ContentType(upper))
+      MediaRange(lower) shouldNot equal(MediaRange(upper))
+      val parsed = MediaType.parse("multipart/mixed; Boundary=abc")
+      parsed shouldNot equal(MediaType.parse("multipart/mixed; Boundary=ABC"))
+    }
+
+    "ignore the case of everything else" in {
+      val same = Seq(
+        lower,
+        `multipart/mixed`.withBoundary("abc"),
+        MediaType.customMultipart("MIXED", Map("boundary" -> "abc")),
+        MediaType.customMultipart("mixed", Map("Boundary" -> "abc")))
+      for (a <- same; b <- same) {
+        a shouldEqual b
+        a.hashCode shouldEqual b.hashCode
+      }
+      val delSp = `multipart/mixed`.withParams(Map("boundary" -> "abc", "delsp" -> "yes"))
+      delSp shouldEqual `multipart/mixed`.withParams(Map("boundary" -> "abc", "delsp" -> "YES"))
+      MediaType.customMultipart("Mixed", Map.empty) shouldEqual `multipart/mixed`
+
+      // only a multipart type has a parameter that is known to be case-sensitive
+      val text = `text/plain`.withParams(Map("boundary" -> "abc"))
+      text shouldEqual `text/plain`.withParams(Map("boundary" -> "ABC"))
+    }
+  }
 }
