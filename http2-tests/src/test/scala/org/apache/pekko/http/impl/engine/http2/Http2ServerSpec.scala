@@ -1078,7 +1078,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
 
       "acknowledge change to SETTINGS_HEADER_TABLE_SIZE in next HEADER frame".inAssertAllStagesStopped(
         new TestSetup with RequestResponseProbes {
-          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 8192)
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 2048)
           network.expectSettingsAck()
 
           val headerBlock = HPackSpecExamples.C41FirstRequestWithHuffman
@@ -1103,14 +1103,14 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           // | 0 | 0 | 1 |   Max size (5+)   |
           // +---+---------------------------+
           //
-          // 8192 is 10000000000000 = 14 bits, i.e. needs more than 4 bits
-          // 8192 - 16 = 8176 = 111111 1110000
+          // 2048 is 100000000000 = 12 bits, i.e. needs more than 5 bits
+          // 2048 - 31 = 2017 = 1111 1100001
           // 001 11111 = 63
-          // 1 1110000 = 225
-          // 0 0111111 = 63
+          // 1 1100001 = 225
+          // 0 0001111 = 15
 
-          val dynamicTableUpdateTo8192 = ByteString(63, 225, 63)
-          headerPayload shouldBe dynamicTableUpdateTo8192 ++ HPackSpecExamples.C61FirstResponseWithHuffman
+          val dynamicTableUpdateTo2048 = ByteString(63, 225, 15)
+          headerPayload shouldBe dynamicTableUpdateTo2048 ++ HPackSpecExamples.C61FirstResponseWithHuffman
         })
     }
 
