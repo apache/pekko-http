@@ -78,6 +78,12 @@ If the request stream completes while a response is pending, the server continue
   which could trap the server in a situation where it could not terminate if it were to wait for a response to "finish".
     - existing streaming responses must complete before the deadline as well.
       When the deadline is reached the connection will be terminated regardless of status of the streaming responses.
+- an open WebSocket connection is treated like a streaming response: it stays open until it is closed by either side.
+  When the deadline is reached it is terminated without a WebSocket Close frame. To close it earlier and in an orderly
+  way, the application can complete the outgoing message stream of the server once `whenTerminationSignalIssued` is
+  completed, see also @ref[Closing after the last outgoing message](websocket-support.md#closing-after-the-last-outgoing-message).
+  This also applies to a WebSocket handshake that is accepted within the timeout: its response normally has no `Connection: close`
+  header, and the connection stays open until the deadline.
 - if user code does not reply with a response within the deadline the server tries to send a special @java[`org.apache.pekko.http.javadsl.settings.ServerSettings.getTerminationDeadlineExceededResponse`]@scala[`org.apache.pekko.http.scaladsl.settings.ServerSettings.terminationDeadlineExceededResponse`] 
 HTTP response (e.g. `503 Service Unavailable`). It closes the connection right after that, so the response can get lost.
 

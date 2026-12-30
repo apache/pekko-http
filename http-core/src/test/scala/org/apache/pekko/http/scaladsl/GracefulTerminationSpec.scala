@@ -33,6 +33,7 @@ import pekko.http.impl.util._
 import pekko.http.scaladsl.model.HttpEntity._
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ `Content-Encoding`, Connection, HttpEncodings }
+import pekko.http.scaladsl.model.ws.{ Message, TextMessage }
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.{ ConnectionPoolSettings, ServerSettings }
 import pekko.stream.scaladsl._
@@ -608,10 +609,7 @@ class GracefulTerminationSpec
           .run()
         requestReceived.future.futureValue
 
-        // the port is closed before the connections are told to terminate
-        val termination =
-          EventFilter.debug(start = "[terminator] Initializing termination", occurrences = 1)
-            .intercept(binding.terminate(1500.millis.dilated))
+        val termination = terminateAndAwaitConnection(binding, 1500.millis.dilated)
         reply.success(HttpResponse(entity =
           HttpEntity(ContentTypes.`application/octet-stream`, Source.tick(Duration.Zero, 50.millis, ByteString("a")))))
         responseStarted.future.futureValue
@@ -647,6 +645,45 @@ class GracefulTerminationSpec
         response.header[Connection] shouldBe Some(Connection("close"))
         responses.cancel()
         termination.futureValue shouldBe Http.HttpConnectionTerminated
+      }
+    }
+
+    for (http2Enabled <- Seq(false, true)) {
+      val server = if (http2Enabled) "a server with HTTP/2 enabled" else "an HTTP/1.1 server"
+
+      s"close a WebSocket connection of $server at the deadline" in new WebSocketSetup(http2Enabled) {
+        val termination = binding.terminate(hardDeadline = 2.seconds.dilated)
+        termination.isCompleted shouldBe false
+        exchangeMessage("during the termination")
+
+        expectClosedAtDeadline()
+        termination.futureValue shouldBe Http.HttpServerTerminated
+      }
+
+      s"complete the termination of $server when the last WebSocket is closed" in
+      new WebSocketSetup(http2Enabled, cancellationDelay = 1.minute) { // the termination must not wait for it
+        val termination = binding.terminate(hardDeadline = 1.minute)
+        // enough to unbind the port, so that the termination waits for nothing but the connection
+        Thread.sleep(500)
+        exchangeMessage("during the termination")
+        termination.isCompleted shouldBe false
+
+        serverOut.sendComplete()
+        clientIn.expectComplete()
+        clientOut.sendComplete()
+        termination.futureValue shouldBe Http.HttpServerTerminated
+      }
+
+      s"close a WebSocket connection of $server at the deadline that is accepted during the termination" in
+      new WebSocketSetup(http2Enabled, acceptAtOnce = false) {
+        val response = handshake.future.futureValue
+        val termination = terminateAndAwaitConnection(binding, 2.seconds.dilated)
+        reply.success(response)
+        exchangeMessage("during the termination")
+        termination.isCompleted shouldBe false
+
+        expectClosedAtDeadline()
+        termination.futureValue shouldBe Http.HttpServerTerminated
       }
     }
 
@@ -743,6 +780,70 @@ class GracefulTerminationSpec
           http2Terminated.success(Http.HttpConnectionTerminated)
           termination.futureValue shouldBe Http.HttpConnectionTerminated
         }
+      }
+    }
+
+    for {
+      (protocol, upgradeHeaders) <- Seq(
+        "WebSocket" ->
+        ("Connection: Upgrade\r\nUpgrade: websocket\r\n" +
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"),
+        "h2c" -> "Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABk\r\n")
+      acceptedBefore <- if (protocol == "h2c") Seq(true) else Seq(true, false) // h2c is accepted at once
+      closedBefore <- Seq(true, false)
+    } {
+      def when(before: Boolean) = if (before) "before" else "during"
+
+      class PipelinedUpgradeSetup(cancellationDelay: FiniteDuration)
+          extends RawConnectionSetup(cancellationDelay, tls = false, http2Enabled = protocol == "h2c") {
+        val entityIn = startStreamedResponse()
+        sendRaw(s"GET /upgrade HTTP/1.1\r\nHost: localhost\r\n$upgradeHeaders\r\n")
+        val acceptUpgrade: () => Unit =
+          if (protocol == "h2c") () => Thread.sleep(200)
+          else {
+            val (request, reply) = takeRequest()
+            () => reply.success(request.attribute(AttributeKeys.webSocketUpgrade).get.handleMessages(Flow[Message]))
+          }
+        def closeClientSide(): Unit = {
+          socket.shutdownOutput()
+          Thread.sleep(200)
+        }
+        if (acceptedBefore) acceptUpgrade()
+        if (closedBefore) closeClientSide()
+
+        def terminateDuringResponse(deadline: FiniteDuration): Future[Http.HttpTerminated] = {
+          val termination = terminate(deadline)
+          if (!acceptedBefore) acceptUpgrade()
+          if (!closedBefore) closeClientSide()
+          entityIn.sendNext(ByteString("b"))
+          readUntil("1\r\nb")
+          termination.isCompleted shouldBe false
+          termination
+        }
+      }
+
+      val upgrade = s"an upgrade to $protocol, accepted ${when(acceptedBefore)} the termination, waits behind"
+      val halfClose = s"the client closes its side ${when(closedBefore)} it"
+
+      s"close a connection at the deadline when $upgrade an endless response and $halfClose" in
+      new PipelinedUpgradeSetup(100.millis) {
+        val deadline = 1500.millis.dilated.fromNow
+        val termination = terminateDuringResponse(deadline.timeLeft)
+        entityIn.expectCancellation()
+        deadline.isOverdue() shouldBe true
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      // A 101 response that the server gives after the client has closed its side is the last one, there is no switch. As
+      // for other such responses, the end of the connection is then only seen after the cancellation delay.
+      val cancellationDelay = if (closedBefore && !acceptedBefore) 100.millis else 1.minute
+
+      s"complete the termination without delay when $upgrade a streamed response and $halfClose" in
+      new PipelinedUpgradeSetup(cancellationDelay) {
+        val termination = terminateDuringResponse(1.minute)
+        entityIn.sendComplete()
+        readAll() should include("HTTP/1.1 101 Switching Protocols\r\n")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
       }
     }
 
@@ -1063,6 +1164,61 @@ class GracefulTerminationSpec
       .viaMat(GracefulTerminatorStage(system, ServerSettings(system)).reversed.joinMat(userSide)(Keep.both))(Keep.both)
       .toMat(TestSink[HttpResponse]())(Keep.both)
       .run()
+  }
+
+  /**
+   * Starts the termination and waits until it has reached the only connection of the server, so that a response from
+   * then on is one during the termination. The log message comes from the stage that handles the termination.
+   */
+  private def terminateAndAwaitConnection(
+      binding: Http.ServerBinding, hardDeadline: FiniteDuration): Future[Http.HttpTerminated] =
+    EventFilter.debug(start = "[terminator] Initializing termination", occurrences = 1)
+      .intercept(binding.terminate(hardDeadline))
+
+  /** A server with a WebSocket connection, and probes for the messages on both of its sides. */
+  private class WebSocketSetup(http2Enabled: Boolean, acceptAtOnce: Boolean = true,
+      cancellationDelay: FiniteDuration = 100.millis) {
+    val serverIn = TestSubscriber.probe[Message]()
+    val serverOut = TestPublisher.probe[Message]()
+    val clientIn = TestSubscriber.probe[Message]()
+    val clientOut = TestPublisher.probe[Message]()
+
+    /** The response that accepts the handshake, and what the server replies with. */
+    val handshake = Promise[HttpResponse]()
+    val reply = Promise[HttpResponse]()
+
+    val binding = Http().newServerAt("127.0.0.1", 0)
+      .withSettings(ServerSettings(system)
+        .withEnableHttp2(http2Enabled)
+        .withStreamCancellationDelay(cancellationDelay))
+      .bind { request =>
+        handshake.success(request.attribute(AttributeKeys.webSocketUpgrade).get.handleMessages(
+          Flow.fromSinkAndSource(Sink.fromSubscriber(serverIn), Source.fromPublisher(serverOut))))
+        reply.future
+      }
+      .futureValue
+
+    Http().singleWebSocketRequest(s"ws://127.0.0.1:${binding.localAddress.getPort}/",
+      Flow.fromSinkAndSource(Sink.fromSubscriber(clientIn), Source.fromPublisher(clientOut)))
+    if (acceptAtOnce) {
+      reply.completeWith(handshake.future)
+      exchangeMessage("before the termination")
+    }
+
+    def expectClosedAtDeadline(): Unit = {
+      // the default timeout of the probe may be shorter than the deadline
+      serverIn.expectEvent(10.seconds.dilated) should matchPattern {
+        case OnError(_: ServerTerminationDeadlineReached) =>
+      }
+      clientIn.expectEvent() should matchPattern { case OnError(_) | TestSubscriber.OnComplete => }
+    }
+
+    def exchangeMessage(text: String): Unit = {
+      clientOut.sendNext(TextMessage(text))
+      serverIn.requestNext(TextMessage(text))
+      serverOut.sendNext(TextMessage(text))
+      clientIn.requestNext(TextMessage(text))
+    }
   }
 
   private def ensureConnectionIsClosed(r: Future[HttpResponse]): StreamTcpException =

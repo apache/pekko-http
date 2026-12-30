@@ -549,6 +549,13 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `IllegalArgumentException` when the keep-alive frame is due. Before, the over-long Ping or Pong frame was sent
   ([PR2546](https://github.com/apache/pekko-http/pull/2546)).
 
+* `ServerBinding.terminate()` now also terminates connections that were switched to WebSocket: they are closed when the
+  deadline is reached, and the termination completes only once all of them are closed. Before, it completed at once while
+  they stayed open. The termination of a server with open WebSocket connections therefore takes up to the deadline now,
+  unless the application closes them when `ServerBinding.whenTerminationSignalIssued` completes. A WebSocket handshake that
+  is accepted during the termination now also opens the connection until the deadline. See @ref[Graceful termination](../server-side/graceful-termination.md)
+  ([PR2631](https://github.com/apache/pekko-http/pull/2631)).
+
 #### Header and model changes
 
 * A two-digit year in an RFC 850 date is now interpreted relative to the current year, as required by
