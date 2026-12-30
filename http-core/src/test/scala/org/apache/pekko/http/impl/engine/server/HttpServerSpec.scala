@@ -2159,6 +2159,60 @@ class HttpServerSpec extends PekkoSpec(
       shutdownBlueprint()
     })
 
+    "reuse an HTTP/1.0 connection after a streamed request without an explicit close that got a keep-alive response" in
+    assertAllStagesStopped(new TestSetup {
+      val protocol = HttpProtocols.`HTTP/1.0`
+
+      // the entity comes after the request header, so it is streamed
+      send("""POST /first HTTP/1.0
+             |Host: example.com
+             |Content-Length: 3
+             |
+             |""")
+      send("abc")
+
+      val first = expectRequest()
+      first.uri.path.toString shouldBe "/first"
+      first.header[Connection] shouldBe None
+      first.entity shouldBe a[HttpEntity.Default]
+      first.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).awaitResult(3.seconds.dilated)
+        .utf8String shouldEqual "abc"
+
+      responses.sendNext(HttpResponse(headers = Connection("keep-alive") :: Nil, entity = "done", protocol = protocol))
+      expectResponseWithWipedDate(
+        """HTTP/1.0 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: Keep-Alive
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 4
+          |
+          |done""")
+
+      send("""GET /second HTTP/1.0
+             |Host: example.com
+             |Connection: keep-alive
+             |
+             |""")
+
+      val second = expectRequest()
+      second.method shouldBe GET
+      second.uri.path.toString shouldBe "/second"
+
+      responses.sendNext(HttpResponse(entity = "again", protocol = protocol))
+      expectResponseWithWipedDate(
+        """HTTP/1.0 200 OK
+          |Server: pekko-http/test
+          |Date: XXXX
+          |Connection: Keep-Alive
+          |Content-Type: text/plain; charset=UTF-8
+          |Content-Length: 5
+          |
+          |again""")
+
+      shutdownBlueprint()
+    })
+
     "add `Connection: close` to early responses" in assertAllStagesStopped(new TestSetup {
       send("""POST / HTTP/1.1
              |Host: example.com
