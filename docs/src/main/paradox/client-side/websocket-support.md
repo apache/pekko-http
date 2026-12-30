@@ -76,6 +76,13 @@ Use @scala[`WebSocketRequest.extraHeaders`]@java[`WebSocketRequest.addHeader`] t
 `Authorization` or `Origin`. Pekko HTTP generates `Sec-WebSocket-Key` and `Sec-WebSocket-Version` for the opening
 handshake; caller-supplied headers with either of these names are not sent, regardless of name casing.
 
+Pekko HTTP also checks the `Sec-WebSocket-Accept` header of the upgrade response against the generated key, and offers
+compression in a `Sec-WebSocket-Extensions` header if client compression is enabled. The types of these four headers are
+internal; there is no public type for them in the Scala or the Java DSL. To offer an extension manually (see the note on
+compression at the top of this page), use a @apidoc[RawHeader]. To read one of the headers from the upgrade response,
+look it up by name, for example with
+@scala[`upgradeResponse.response.header("Sec-WebSocket-Extensions")`]@java[`upgradeResponse.response().getHeader("Sec-WebSocket-Extensions")`].
+
 Use @scala[`WebSocketRequest.subprotocol`]@java[`WebSocketRequest.requestSubprotocol`] to require the server to
 select one of the explicitly requested subprotocols. Additional `Sec-WebSocket-Protocol` fields that can be
 rendered in requests are still sent, but a choice offered only in those fields does not satisfy the requirement.

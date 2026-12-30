@@ -123,6 +123,20 @@ These values are presented in client preference order, whether the client uses o
 `Sec-WebSocket-Protocol` request header lines ([RFC 6455 section 11.3.4](https://www.rfc-editor.org/rfc/rfc6455.html#section-11.3.4)).
 Match the offered subprotocol names case-sensitively ([RFC 7936 section 2](https://www.rfc-editor.org/rfc/rfc7936.html#section-2)).
 
+The header types for `Sec-WebSocket-Key`, `Sec-WebSocket-Version`, `Sec-WebSocket-Accept` and
+`Sec-WebSocket-Extensions` are internal; there is no public type for them in the Scala or the Java DSL. Pekko HTTP
+checks the key and the version of a request before it adds the @apidoc[WebSocketUpgrade] attribute, and it adds
+`Sec-WebSocket-Accept` and, if compression is negotiated, `Sec-WebSocket-Extensions` to the upgrade response. Do not
+add these headers in an application. A `Sec-WebSocket-Accept` header that it adds to the upgrade response is replaced
+with the generated one. A `Sec-WebSocket-Extensions` header that it adds is sent, but does not enable an extension, and
+a client that did not offer that extension fails the connection
+([RFC 6455 section 4.1](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.1)).
+
+To read one of these headers from a request, look it up by name with
+@scala[`request.header("Sec-WebSocket-Key")`]@java[`request.getHeader("Sec-WebSocket-Key")`] or, in a route, with the
+@ref[headerValueByName](../routing-dsl/directives/header-directives/headerValueByName.md) directive. If a client sends
+the header more than once, this returns the first one.
+
 ### Handling Messages
 
 A message handler is expected to be implemented as a @scala[@apidoc[Flow[Message, Message, Any]]]@java[@apidoc[Flow[Message, Message, ?]]]. For typical request-response
