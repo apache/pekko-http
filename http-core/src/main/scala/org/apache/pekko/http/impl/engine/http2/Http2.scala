@@ -53,7 +53,7 @@ import pekko.stream.Attributes
 import pekko.stream.TLSClosing
 import pekko.stream.TLSProtocol.{ SslTlsInbound, SslTlsOutbound }
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, TLS, TLSPlacebo, Tcp }
-import pekko.stream.{ IgnoreComplete, Materializer }
+import pekko.stream.Materializer
 import pekko.util.ByteString
 
 /**
@@ -323,7 +323,9 @@ private[http] final class Http2Ext(implicit val system: ActorSystem)
       Http2AlpnSupport.enableForServer(engine, setChosenProtocol)
     }
     // TODO find an alternative way to do this
-    val tls = TLS(() => createEngine(), _ => Success(()), IgnoreComplete)
+    // `eagerClose`, as for a server without HTTP/2: the client has to see the end of the connection when the server has
+    // sent its last response, even though the server goes on reading for the linger timeout.
+    val tls = TLS(() => createEngine(), _ => Success(()), TLSClosing.eagerClose)
 
     ProtocolSwitch(_ => getChosenProtocol(), http1, http2).join(
       tls)
