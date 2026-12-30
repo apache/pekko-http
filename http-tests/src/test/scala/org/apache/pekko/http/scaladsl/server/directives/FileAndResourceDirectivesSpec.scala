@@ -99,6 +99,21 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
     }
   }
 
+  "ContentTypeResolver.Default for precompressed files" should {
+    "match the .gz suffix ignoring case" in {
+      val expected = ContentTypeResolver.Default("bundle.js.gz")
+      expected.mediaType shouldEqual `text/javascript`
+      expected.mediaType.comp shouldEqual MediaType.Gzipped
+      for (filename <- Seq("bundle.js.GZ", "bundle.js.Gz", "bundle.js.gZ", "BUNDLE.JS.GZ")) {
+        val contentType = ContentTypeResolver.Default(filename)
+        contentType shouldEqual expected
+        contentType.mediaType.comp shouldEqual MediaType.Gzipped
+      }
+      for (filename <- Seq("bundle.gz", "bundle.GZ"))
+        ContentTypeResolver.Default(filename) shouldEqual ContentType(`application/octet-stream`)
+    }
+  }
+
   "ContentTypeResolver.withExtensions" should {
     val custom = MediaType.applicationBinary("x-custom", MediaType.NotCompressible)
     val customText = MediaType.text("x-custom")
@@ -432,16 +447,18 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       } finally file.delete
     }
 
-    "support files with registered MediaType and .gz suffix" in {
-      val file = Files.createTempFile("pekkoHttpTest", ".js.gz").toFile
-      try {
-        writeAllText("456", file)
-        Get() ~> getFromFile(file) ~> check {
-          mediaType shouldEqual `text/javascript`
-          header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(HttpEncodings.gzip))
-          responseAs[String] shouldEqual "456"
-        }
-      } finally file.delete
+    for (suffix <- Seq("gz", "GZ")) {
+      s"support files with registered MediaType and .$suffix suffix" in {
+        val file = Files.createTempFile("pekkoHttpTest", s".js.$suffix").toFile
+        try {
+          writeAllText("456", file)
+          Get() ~> getFromFile(file) ~> check {
+            mediaType shouldEqual `text/javascript`
+            header[`Content-Encoding`] shouldEqual Some(`Content-Encoding`(HttpEncodings.gzip))
+            responseAs[String] shouldEqual "456"
+          }
+        } finally file.delete
+      }
     }
   }
 
