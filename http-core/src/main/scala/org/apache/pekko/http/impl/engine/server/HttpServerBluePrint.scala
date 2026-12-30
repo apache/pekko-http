@@ -471,7 +471,7 @@ private[http] object HttpServerBluePrint {
 
     override private[pekko] def createLogicAndMaterializedValue(inheritedAttributes: Attributes,
         outerMaterializer: Materializer) =
-      new GraphStageLogic(shape) {
+      new GraphStageLogic(shape) with StreamUtils.ScheduleSupport {
         val parsingErrorHandler: ParsingErrorHandler =
           settings.parsingErrorHandlerInstance(outerMaterializer.system)
         val pullHttpResponseIn = () => tryPull(httpResponseIn)
@@ -481,6 +481,10 @@ private[http] object HttpServerBluePrint {
         var messageEndPending = false
         // set once a response was received after which the connection is closed
         var lastResponseReceived = false
+        // set once no other response can follow, see `completeWhenResponsesSent`
+        var completing = false
+        // set once the terminator has told that no other response follows, see `terminate`
+        var terminationDeadlineTimer: Cancellable = null
 
         setHandler(requestParsingIn,
           new InHandler {
@@ -512,12 +516,12 @@ private[http] object HttpServerBluePrint {
                   finishWithIllegalRequestError(status, info, context)
                 case x: EntityStreamError if messageEndPending && openRequests.isEmpty =>
                   // client terminated the connection after receiving an early response to 100-continue
-                  completeStage()
+                  completeWhenResponsesSent()
                 case x =>
                   push(requestPrepOut, x)
               }
             override def onUpstreamFinish() =
-              if (openRequests.isEmpty) completeStage()
+              if (openRequests.isEmpty) completeWhenResponsesSent()
               else complete(requestPrepOut)
           })
 
@@ -527,7 +531,7 @@ private[http] object HttpServerBluePrint {
               if (oneHundredContinueResponsePending) pullSuppressed = true
               else if (!hasBeenPulled(requestParsingIn)) pull(requestParsingIn)
             override def onDownstreamFinish(cause: Throwable): Unit =
-              if (openRequests.isEmpty) completeStage()
+              if (openRequests.isEmpty) completeWhenResponsesSent()
               else failStage(
                 new IllegalStateException("User handler flow was cancelled with ongoing request") with NoStackTrace)
           })
@@ -626,6 +630,7 @@ private[http] object HttpServerBluePrint {
                   finishWithIllegalRequestError(StatusCodes.BadRequest, errorInfo)
 
                 case ex: ServerTerminationDeadlineReached => failStage(ex)
+                case ex: NoMoreResponses                  => terminate(ex.deadline)
 
                 case NonFatal(e) =>
                   log.error(e, "Internal server error, sending 500 response")
@@ -635,12 +640,64 @@ private[http] object HttpServerBluePrint {
 
         setHandler(responseCtxOut,
           new OutHandler {
-            override def onPull() = {
-              pull(httpResponseIn)
-              // after the initial pull here we only ever pull after having emitted in `onPush` of `httpResponseIn`
-              setHandler(responseCtxOut, GraphStageLogic.EagerTerminateOutput)
-            }
+            private var initialPull = true
+            override def onPull() =
+              if (completing) completeStage()
+              else if (initialPull) {
+                // after the initial pull here we only ever pull after having emitted in `onPush` of `httpResponseIn`
+                initialPull = false
+                pull(httpResponseIn)
+              }
           })
+
+        /**
+         * Completes the stage when every response was sent, which is when there is demand for another one. Until then the
+         * response side stays open, as the user side can still fail it when the termination deadline is reached.
+         */
+        def completeWhenResponsesSent(): Unit =
+          if (isAvailable(responseCtxOut) || isClosed(responseCtxOut)) completeStage()
+          else {
+            completing = true
+            pullSuppressed = false
+            // No signal comes from the user side any more, and the response side ends after the responses that are left.
+            if (isClosed(httpResponseIn) && (terminationDeadlineTimer eq null)) cancel(requestParsingIn)
+            setHandler(requestParsingIn,
+              new InHandler {
+                override def onPush(): Unit = () // not processed any more, as after the last response
+                override def onUpstreamFinish(): Unit = ()
+              })
+            // The end of the request side tells the terminator that the responses were sent. Only the entity of a request
+            // that is still being received has to be ended before.
+            if ((terminationDeadlineTimer eq null) || messageEndPending) complete(requestPrepOut)
+            setHandler(httpResponseIn,
+              new InHandler {
+                override def onPush(): Unit = () // there is no request that this could be the response to
+                override def onUpstreamFinish(): Unit = completeStage()
+                override def onUpstreamFailure(ex: Throwable): Unit = ex match {
+                  case ex: ServerTerminationDeadlineReached => failStage(ex)
+                  case ex: NoMoreResponses                  => terminate(ex.deadline)
+                  case _                                    => completeStage()
+                }
+              })
+          }
+
+        /**
+         * Closes an idle connection at once, or else when the responses in progress were sent, at the latest at the deadline.
+         * New requests are not processed any more, but the entity of the last one is still received. The response in progress
+         * can depend on it.
+         */
+        def terminate(deadline: Deadline): Unit =
+          if (isAvailable(responseCtxOut)) completeStage()
+          else {
+            completing = true
+            lastResponseReceived = true
+            openRequests = immutable.Queue.empty // the ones that are left were dropped by the terminator
+            terminationDeadlineTimer = scheduleOnce(deadline.timeLeft.max(Duration.Zero)) {
+              failStage(new ServerTerminationDeadlineReached)
+            }
+          }
+
+        override def postStop(): Unit = if (terminationDeadlineTimer ne null) terminationDeadlineTimer.cancel()
 
         def finishWithIllegalRequestError(status: StatusCode, info: ErrorInfo,
             context: IllegalRequestContext = IllegalRequestContext.empty): Unit = {

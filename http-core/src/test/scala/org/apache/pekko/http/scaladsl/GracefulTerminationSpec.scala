@@ -13,14 +13,19 @@
 
 package org.apache.pekko.http.scaladsl
 
+import java.io.ByteArrayOutputStream
+import java.net.{ Socket, SocketException }
+import java.util.concurrent.{ ArrayBlockingQueue, ConcurrentLinkedQueue, LinkedBlockingQueue, TimeUnit }
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.{ ArrayBlockingQueue, TimeUnit }
+import javax.net.SocketFactory
+import javax.net.ssl.SSLException
 import org.apache.pekko
 import pekko.Done
 import pekko.actor.ActorSystem
 import pekko.http.impl.engine.server.{
   GracefulTerminatorStage,
   Http2UpgradeResponseHeader,
+  NoMoreResponses,
   ServerTerminationDeadlineReached,
   ServerTerminator
 }
@@ -38,12 +43,14 @@ import pekko.stream.{ Server => _, _ }
 import pekko.testkit._
 import pekko.util.ByteString
 import org.scalactic.Tolerance
+import org.scalatest.BeforeAndAfterEach
 import org.scalatest.concurrent.Eventually
 
+import scala.annotation.tailrec
 import scala.concurrent.duration._
 import scala.concurrent.{ Await, ExecutionContext, Future, Promise }
-import scala.util.control.NoStackTrace
 import scala.util.{ Failure, Success, Try }
+import scala.util.control.NoStackTrace
 
 class GracefulTerminationSpec
     extends PekkoSpecWithMaterializer("""
@@ -52,7 +59,7 @@ class GracefulTerminationSpec
     pekko.http.server.log-unencrypted-network-bytes = 200
     pekko.http.client.log-unencrypted-network-bytes = 200
                                                    """)
-    with Tolerance with Eventually {
+    with Tolerance with Eventually with BeforeAndAfterEach {
   implicit lazy val dispatcher: ExecutionContext = system.dispatcher
 
   implicit override val patience: PatienceConfig = PatienceConfig(5.seconds.dilated(system), 200.millis)
@@ -381,7 +388,8 @@ class GracefulTerminationSpec
         val response = netOut.expectNext()
         response.status should ===(StatusCodes.OK)
         response.header[Connection] shouldBe Some(Connection("close"))
-        netOut.expectComplete()
+        netOut.expectError() shouldBe a[NoMoreResponses]
+        netIn.sendComplete()
         termination.futureValue shouldBe Http.HttpConnectionTerminated
       }
     }
@@ -434,7 +442,7 @@ class GracefulTerminationSpec
         val response = netOut.expectNext()
         response.status should ===(StatusCodes.Accepted)
         response.header[Connection] shouldBe Some(Connection("close"))
-        netOut.expectComplete()
+        netOut.cancel()
         termination.futureValue shouldBe Http.HttpConnectionTerminated
       }
     }
@@ -524,67 +532,57 @@ class GracefulTerminationSpec
       }
     }
 
-    "complete the termination at once after a strict response that is sent during termination" in {
+    "complete the termination when the network side has sent the last response" in {
       new PendingResponseSetup {
         val termination = terminate(1.minute)
         userOut.sendNext(HttpResponse(entity = "ok"))
 
         netOut.expectNext().header[Connection] shouldBe Some(Connection("close"))
-        netOut.expectComplete()
+        expectNoMoreResponses().timeLeft should be > 30.seconds
+        netIn.expectNoMessage(100.millis)
+        termination.isCompleted shouldBe false
+
+        netIn.sendComplete()
         Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
       }
     }
 
-    "complete the termination when a streamed response that is sent during termination has ended" in {
+    "not touch the entity of a streamed response that is sent during termination" in {
       new PendingResponseSetup {
         val termination = terminate(1.minute)
         val (entityIn, entityOut) = startStreamedResponse()
+        expectNoMoreResponses()
         entityIn.sendNext(ByteString("a"))
         entityOut.requestNext() shouldBe ByteString("a")
-        netOut.expectNoMessage(100.millis)
-        termination.isCompleted shouldBe false
-
         entityIn.sendComplete()
         entityOut.expectComplete()
-        netOut.expectComplete()
-        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
-      }
-    }
 
-    "fail a streamed response that is sent during termination at the deadline" in {
-      new PendingResponseSetup {
-        val termination = terminate(1.second.dilated)
-        val (_, entityOut) = startStreamedResponse()
-
-        netOut.expectError() shouldBe a[ServerTerminationDeadlineReached]
-        entityOut.cancel()
-        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
-      }
-    }
-
-    "fail a streamed response at the deadline when only its entity is still in use" in {
-      new PendingResponseSetup {
-        val termination = terminate(1.second.dilated)
-        val (entityIn, entityOut) = startStreamedResponse()
-        entityIn.sendNext(ByteString("a"))
-        entityOut.requestNext() shouldBe ByteString("a")
         netIn.sendComplete()
-        userOut.sendComplete()
-        netOut.cancel()
-        entityOut.expectNoMessage(100.millis)
-        termination.isCompleted shouldBe false
-
-        entityOut.expectError() shouldBe a[ServerTerminationDeadlineReached]
         Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
       }
     }
 
-    "complete the termination when the network side drops a streamed response" in {
+    "complete the termination at the deadline when the last response is still being sent" in {
+      new PendingResponseSetup {
+        val deadline = 1.second.dilated.fromNow
+        val termination = terminate(deadline.timeLeft)
+        userOut.sendNext(HttpResponse(entity = "ok"))
+        netOut.expectNext()
+        expectNoMoreResponses().timeLeft should be <= 1.second.dilated
+
+        netIn.expectCancellation()
+        Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
+        deadline.isOverdue() shouldBe true
+      }
+    }
+
+    "complete the termination when the connection fails while the last response is being sent" in {
       new PendingResponseSetup {
         val termination = terminate(1.minute)
         userOut.sendNext(HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`, Source.maybe)))
         netOut.expectNext()
-        netOut.cancel()
+        expectNoMoreResponses()
+        netIn.sendError(new RuntimeException("connection failed") with NoStackTrace)
         Await.result(termination, 3.seconds.dilated) shouldBe Http.HttpConnectionTerminated
       }
     }
@@ -610,9 +608,10 @@ class GracefulTerminationSpec
           .run()
         requestReceived.future.futureValue
 
-        val termination = binding.terminate(1500.millis.dilated)
         // the port is closed before the connections are told to terminate
-        Thread.sleep(200)
+        val termination =
+          EventFilter.debug(start = "[terminator] Initializing termination", occurrences = 1)
+            .intercept(binding.terminate(1500.millis.dilated))
         reply.success(HttpResponse(entity =
           HttpEntity(ContentTypes.`application/octet-stream`, Source.tick(Duration.Zero, 50.millis, ByteString("a")))))
         responseStarted.future.futureValue
@@ -646,7 +645,7 @@ class GracefulTerminationSpec
         val response = responses.expectNext()
         response.status should ===(StatusCodes.OK)
         response.header[Connection] shouldBe Some(Connection("close"))
-        responses.expectComplete()
+        responses.cancel()
         termination.futureValue shouldBe Http.HttpConnectionTerminated
       }
     }
@@ -747,6 +746,314 @@ class GracefulTerminationSpec
       }
     }
 
+    for {
+      cancellationDelay <- Seq(100.millis, Duration.Zero)
+      (tls, http2Enabled) <- Seq((false, false), (false, true), (true, false), (true, true))
+    } {
+      val connection =
+        s"${if (tls) "a TLS" else "a plain"} connection (stream-cancellation-delay = $cancellationDelay, " +
+        s"enable-http2 = $http2Enabled)"
+
+      s"complete a streamed response in progress on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        val entityIn = startStreamedResponse()
+        val termination = terminate(1.minute)
+        termination.isCompleted shouldBe false
+
+        entityIn.sendNext(ByteString("b"))
+        entityIn.sendNext(ByteString("c"))
+        entityIn.sendComplete()
+        readAll() should endWith("\r\n1\r\nb\r\n1\r\nc\r\n0\r\n\r\n")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      s"close $connection with an endless response in progress at the deadline" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        val entityIn = startStreamedResponse()
+        val deadline = 1.second.dilated.fromNow
+        val termination = terminate(deadline.timeLeft)
+        entityIn.sendNext(ByteString("b"))
+        termination.isCompleted shouldBe false
+
+        entityIn.expectCancellation()
+        deadline.isOverdue() shouldBe true
+        (readAll(aborted = true) should not).include("0\r\n\r\n")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      s"complete a strict response to a slow reader on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        val size = 8 * 1024 * 1024
+        send("/strict")
+        takeRequest()._2.success(HttpResponse(entity = ByteString(new Array[Byte](size))))
+        readUntil("\r\n\r\n")
+
+        val termination = terminate(1.minute)
+        readAll().length shouldBe size
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      if (!tls) s"close $connection at the deadline when the client stops reading a strict response" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        val size = 32 * 1024 * 1024
+        send("/strict")
+        takeRequest()._2.success(HttpResponse(entity = ByteString(new Array[Byte](size))))
+        readUntil("\r\n\r\n")
+
+        val deadline = 1.second.dilated.fromNow
+        val termination = terminate(deadline.timeLeft)
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+        deadline.isOverdue() shouldBe true
+        Thread.sleep(200)
+        readAll(aborted = true).length should be < size
+      }
+
+      s"complete pipelined responses in progress on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        send("/first", "/second")
+        val entityIn = startStreamedResponse(alreadySent = true)
+        takeRequest()._2.success(HttpResponse(entity = "second"))
+
+        val termination = terminate(1.minute)
+        entityIn.sendComplete()
+        val received = readAll()
+        received should include("\r\n0\r\n\r\nHTTP/1.1 200 OK\r\n")
+        received should endWith("\r\n\r\nsecond")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      s"send the replies to all pipelined requests that are pending on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        send("/first", "/second")
+        val (_, first) = takeRequest()
+        val (_, second) = takeRequest()
+
+        val termination = terminate(1.minute)
+        first.success(HttpResponse(entity = "first"))
+        send("/dropped")
+        second.success(HttpResponse(entity = "second"))
+        val received = readAll()
+        received should include("first")
+        received should endWith("second")
+        "Connection: close".r.findAllIn(received) should have size 1
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      s"close $connection at the deadline with an endless response behind a reply that is sent during termination" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        send("/first", "/second")
+        val entityIn = startStreamedResponse(alreadySent = true)
+        val (_, second) = takeRequest()
+
+        val deadline = 1.second.dilated.fromNow
+        val termination = terminate(deadline.timeLeft)
+        second.success(HttpResponse(entity = "second"))
+        entityIn.expectCancellation()
+        deadline.isOverdue() shouldBe true
+        (readAll(aborted = true) should not).include("0\r\n\r\n")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      if (!tls && !http2Enabled) for (before <- Seq(true, false)) {
+        val when = if (before) "before" else "during the termination"
+        s"close $connection at the deadline when the client has closed its side $when" in
+        new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+          val entityIn = startStreamedResponse()
+          def closeClientSide(): Unit = {
+            socket.shutdownOutput()
+            Thread.sleep(200)
+          }
+          if (before) closeClientSide()
+
+          val deadline = 1500.millis.dilated.fromNow
+          val termination = terminate(deadline.timeLeft)
+          if (!before) closeClientSide()
+          entityIn.sendNext(ByteString("b"))
+          readUntil("1\r\nb")
+          termination.isCompleted shouldBe false
+          entityIn.expectCancellation()
+          deadline.isOverdue() shouldBe true
+          Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+        }
+      }
+
+      s"complete a response that depends on a request which is still being received on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        sendRaw("POST /echo HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n1\r\na\r\n")
+        val (request, reply) = takeRequest()
+        reply.success(HttpResponse(entity =
+          HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, request.entity.dataBytes)))
+        readUntil("\r\n\r\n1\r\na")
+
+        val termination = terminate(1.minute)
+        sendRaw("1\r\nb\r\n")
+        readUntil("1\r\nb")
+        sendRaw("1\r\nc\r\n0\r\n\r\n")
+        readAll() should endWith("1\r\nc\r\n0\r\n\r\n")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+
+      s"send the pending reply when an upload that is too large is dropped on $connection" in
+      new RawConnectionSetup(cancellationDelay, tls, http2Enabled) {
+        send("/first")
+        val (_, reply) = takeRequest()
+
+        val termination = terminate(1.minute)
+        sendRaw(s"POST /dropped HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${Long.MaxValue}\r\n\r\nabc")
+        Thread.sleep(200)
+        reply.success(HttpResponse(entity = "first"))
+        readUntil("\r\n\r\nfirst")
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      }
+    }
+
+    // The cancellation delay applies to every stage, so a long one shows that closing does not depend on it.
+    for ((tls, http2Enabled) <- Seq((false, false), (false, true), (true, false), (true, true)))
+      s"close idle connections at once, before their clients can lose a request (${if (tls) "TLS" else "plain"}, " +
+      s"stream-cancellation-delay = 1 minute, enable-http2 = $http2Enabled)" in
+      new RawConnectionSetup(1.minute, tls, http2Enabled) {
+        val sockets = socket +: Vector.fill(9)(connect())
+        sockets.zipWithIndex.foreach { case (socket, i) =>
+          sendRaw("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n", socket)
+          val streamed = i % 2 == 0
+          val entity: ResponseEntity =
+            if (streamed)
+              HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.single(ByteString("ok")))
+            else HttpEntity("ok")
+          takeRequest()._2.success(HttpResponse(entity = entity))
+          readUntil(if (streamed) "\r\nok\r\n0\r\n\r\n" else "\r\n\r\nok", socket)
+        }
+
+        Await.result(binding.terminate(1.minute), 3.seconds.dilated) shouldBe Http.HttpServerTerminated
+        sockets.foreach { socket =>
+          socket.setSoTimeout(3.seconds.dilated.toMillis.toInt)
+          readAll(from = socket) shouldBe ""
+        }
+        requests.isEmpty shouldBe true
+      }
+
+    for {
+      (tls, http2Enabled) <- Seq((false, false), (false, true), (true, false), (true, true))
+      streamed <- Seq(false, true)
+    }
+      s"complete the termination once the last ${if (streamed) "streamed" else "strict"} response is sent " +
+      s"(${if (tls) "TLS" else "plain"}, stream-cancellation-delay = 1 minute, enable-http2 = $http2Enabled)" in
+      new RawConnectionSetup(1.minute, tls, http2Enabled) {
+        send("/pending")
+        val (_, reply) = takeRequest()
+        val termination = terminate(1.minute)
+        val entity: ResponseEntity =
+          if (streamed)
+            HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.single(ByteString("ok")))
+          else HttpEntity("ok")
+        reply.success(HttpResponse(entity = entity))
+
+        Await.result(termination, 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+        readAll() should endWith(if (streamed) "\r\nok\r\n0\r\n\r\n" else "\r\n\r\nok")
+      }
+
+    "close a TLS connection at once before the handshake" in
+    new RawConnectionSetup(100.millis, tls = true, http2Enabled = false) {
+      val plainSocket = connect(plain = true)
+      Thread.sleep(200.millis.dilated.toMillis) // both connections have to be accepted before
+
+      Await.result(terminate(1.minute), 5.seconds.dilated) shouldBe Http.HttpServerTerminated
+      Try(plainSocket.getInputStream.read()) match {
+        case Success(read) => read shouldBe -1
+        case Failure(ex)   => ex.getMessage should include("reset")
+      }
+    }
+
+  }
+
+  private val openSockets = new ConcurrentLinkedQueue[Socket]
+
+  override protected def afterEach(): Unit = {
+    Iterator.continually(openSockets.poll()).takeWhile(_ ne null).foreach(socket => Try(socket.close()))
+    super.afterEach()
+  }
+
+  /** A server with a blocking client on the socket level. */
+  private class RawConnectionSetup(cancellationDelay: FiniteDuration, tls: Boolean, http2Enabled: Boolean) {
+    val requests = new LinkedBlockingQueue[(HttpRequest, Promise[HttpResponse])]
+    private val builder = Http().newServerAt("127.0.0.1", 0)
+      .withSettings(ServerSettings(system)
+        .withStreamCancellationDelay(cancellationDelay)
+        .withPipeliningLimit(4)
+        .withEnableHttp2(http2Enabled))
+    val binding = (if (tls) builder.enableHttps(ExampleHttpContexts.exampleServerContext) else builder)
+      .bind { request =>
+        val reply = Promise[HttpResponse]()
+        requests.add(request -> reply)
+        reply.future
+      }
+      .futureValue
+
+    def takeRequest(): (HttpRequest, Promise[HttpResponse]) = {
+      val next = requests.poll(10.seconds.dilated.toMillis, TimeUnit.MILLISECONDS)
+      if (next eq null) fail("No request was received")
+      next
+    }
+
+    private var connections = Vector.empty[Socket]
+    def connect(plain: Boolean = !tls): Socket = {
+      val factory =
+        if (plain) SocketFactory.getDefault else ExampleHttpContexts.exampleClientSSLContext.getSocketFactory
+      val result = factory.createSocket("127.0.0.1", binding.localAddress.getPort)
+      openSockets.add(result)
+      result.setSoTimeout(10.seconds.dilated.toMillis.toInt)
+      connections :+= result
+      result
+    }
+    val socket: Socket = connect()
+
+    def sendRaw(data: String, to: Socket = socket): Unit =
+      to.getOutputStream.write(data.getBytes("ASCII"))
+
+    def send(paths: String*): Unit =
+      sendRaw(paths.map(path => s"GET $path HTTP/1.1\r\nHost: localhost\r\n\r\n").mkString)
+
+    /** Starts a chunked response and reads it up to its first chunk, `a`. */
+    def startStreamedResponse(alreadySent: Boolean = false): TestPublisher.Probe[ByteString] = {
+      if (!alreadySent) send("/streamed")
+      val (entityIn, entity) = TestSource[ByteString]().preMaterialize()
+      takeRequest()._2.success(HttpResponse(entity =
+        HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, entity)))
+      entityIn.sendNext(ByteString("a"))
+      readUntil("\r\n\r\n1\r\na")
+      entityIn
+    }
+
+    def terminate(deadline: FiniteDuration): Future[Http.HttpTerminated] = {
+      // the port is closed before the connections are told to terminate
+      EventFilter.debug(start = "[terminator] Initializing termination", occurrences = connections.size)
+        .intercept(binding.terminate(deadline))
+    }
+
+    def readUntil(end: String, from: Socket = socket): Unit = {
+      val received = new StringBuilder
+      while (!received.endsWith(end)) {
+        val next = from.getInputStream.read()
+        if (next < 0) fail(s"The connection was closed after [$received]")
+        received.append(next.toChar)
+      }
+    }
+
+    /** Reads until the connection is closed, which has to happen in an orderly way unless `aborted`. */
+    def readAll(aborted: Boolean = false, from: Socket = socket): String = {
+      val received = new ByteArrayOutputStream
+      val buffer = new Array[Byte](64 * 1024)
+      @tailrec def readNext(): Unit = {
+        val count = from.getInputStream.read(buffer)
+        if (count >= 0) {
+          received.write(buffer, 0, count)
+          readNext()
+        }
+      }
+      try readNext()
+      catch { case _: SocketException | _: SSLException if aborted => }
+      received.toString("ISO-8859-1")
+    }
   }
 
   /** Runs a `GracefulTerminatorStage` between test probes for the network and for the user handler. */
@@ -839,6 +1146,12 @@ class GracefulTerminationSpec
     // parasitic, so the termination signal is enqueued before the signals that follow
     def terminate(deadline: FiniteDuration): Future[Http.HttpTerminated] =
       terminator.terminate(deadline)(ExecutionContext.parasitic)
+
+    /** Expects that the network side is told that no other response follows, and returns the deadline. */
+    def expectNoMoreResponses(): Deadline = netOut.expectError() match {
+      case ex: NoMoreResponses => ex.deadline
+      case ex                  => fail("unexpected failure", ex)
+    }
 
     /** Sends a streamed response and starts its entity on the network side. */
     def startStreamedResponse(): (TestPublisher.Probe[ByteString], TestSubscriber.Probe[ByteString]) = {

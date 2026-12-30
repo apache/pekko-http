@@ -16,6 +16,7 @@ package org.apache.pekko.http.impl.util
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
+import pekko.http.impl.engine.server.NoMoreResponses
 import pekko.stream._
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler }
@@ -110,6 +111,11 @@ private[http] object One2OneBidiFlow {
           override def onUpstreamFinish(): Unit = {
             if (insideWrappedFlow > 0) failStage(outputTruncationException(insideWrappedFlow))
             else completeStage()
+          }
+          override def onUpstreamFailure(ex: Throwable): Unit = ex match {
+            // the request side stays open until the responses in progress were sent
+            case _: NoMoreResponses => fail(out, ex)
+            case _                  => failStage(ex)
           }
         })
 

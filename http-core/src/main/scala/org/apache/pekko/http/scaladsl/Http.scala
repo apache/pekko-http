@@ -874,7 +874,8 @@ object Http extends ExtensionId[HttpExt] with ExtensionIdProvider {
      * This can be used to signal parts of the application that the http server is shutting down and they should clean up as well.
      * Note also that for more advanced shut down scenarios you may want to use the Coordinated Shutdown capabilities of Akka.
      *
-     * 2) if a connection has no "in-flight" request, it is terminated immediately
+     * 2) if a connection has no "in-flight" request, it is terminated immediately, or once the responses that are still being
+     *    sent have ended
      *
      * 3) Handle in-flight request:
      * - if a request is "in-flight" (being handled by user code), it is given `hardDeadline` time to complete,
@@ -884,13 +885,13 @@ object Http extends ExtensionId[HttpExt] with ExtensionIdProvider {
      *       which could trap the server in a situation where it could not terminate if it were to wait for a response to "finish")
      *     - existing streaming responses must complete before the deadline as well.
      *       When the deadline is reached the connection will be terminated regardless of status of the streaming responses.
-     *   - if user code does not reply with a response within the deadline we produce a special [[pekko.http.javadsl.settings.ServerSettings.getTerminationDeadlineExceededResponse]]
-     *     HTTP response (e.g. 503 Service Unavailable)
+     *   - if user code does not reply with a response within the deadline the server tries to send a special [[pekko.http.javadsl.settings.ServerSettings.getTerminationDeadlineExceededResponse]]
+     *     HTTP response (e.g. 503 Service Unavailable). It closes the connection right after that, so the response can get lost.
      *
      * 4) Keep draining incoming requests on existing connection:
-     * - The existing connection will remain alive for until the `hardDeadline` is exceeded,
-     *   yet no new requests will be delivered to the user handler. All such drained responses will be replied to with an
-     *   termination response (as explained in phase 3).
+     * - No new requests will be delivered to the user handler. Requests that arrive on an existing connection are dropped:
+     *   the connection is closed after the responses to the requests that were received before, at the latest when the
+     *   `hardDeadline` is exceeded.
      *
      * 5) Close still existing connections
      * - Connections are terminated forcefully once the `hardDeadline` is exceeded.
