@@ -498,6 +498,9 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       parseAndCache(s"Sec-WebSocket-Extensions: permessage-deflate${newLine}x")(
         s"SEC-WEBSOCKET-EXTENSIONS: permessage-deflate${newLine}x") shouldEqual `Sec-WebSocket-Extensions`(
         Seq(WebSocketExtension("permessage-deflate")))
+      parseAndCache(s"Sec-WebSocket-Accept: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=${newLine}x")(
+        s"SEC-WEBSOCKET-ACCEPT: ujmZX4KXZqjwy6vi1aQFH5p4Ygk=${newLine}x") shouldEqual `Sec-WebSocket-Accept`(
+        "ujmZX4KXZqjwy6vi1aQFH5p4Ygk=")
 
       // don't parse other headers
       parseAndCache(s"User-Agent: hmpf${newLine}x")(s"USER-AGENT: hmpf${newLine}x") shouldEqual RawHeader("User-Agent",
