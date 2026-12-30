@@ -227,6 +227,7 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
     parse("Transfer-Encoding", "GZIP, cHUNKED") shouldEqual
     `Transfer-Encoding`(TransferEncodings.gzip, TransferEncodings.chunked)
     parse("Transfer-Encoding", "gz\u0130p, chunked") shouldBe a[RawHeader]
+    parse("Transfer-Encoding", "chun\u212Aed") shouldBe a[RawHeader]
 
     parse("Content-Disposition", "INLINE") shouldEqual `Content-Disposition`(ContentDispositionTypes.inline)
     parse("Content-Disposition", "\u0130nline") shouldBe a[RawHeader]

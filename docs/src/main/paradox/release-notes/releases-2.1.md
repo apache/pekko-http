@@ -1385,9 +1385,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   differed in case, for example, so that the entity could not be parsed. Media types with such boundaries are no longer
   equal, because boundaries are case-sensitive
   ([#2648](https://github.com/apache/pekko-http/issues/2648), [PR2652](https://github.com/apache/pekko-http/pull/2652)).
-* Match the names in header values, such as the authentication schemes `Basic` and `Bearer`, the attributes of a cookie
-  and the disposition types, only with ASCII letters, in any case. Two other characters whose lower case is an ASCII
-  letter were taken for that letter
+* Match the names in header values, such as the authentication scheme `Basic`, the attributes of a cookie and the
+  disposition types, only with ASCII letters, in any case. Two other characters whose lower case is an ASCII letter were
+  taken for that letter
   ([PR2658](https://github.com/apache/pekko-http/pull/2658)).
 
 #### Routing and coding
