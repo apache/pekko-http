@@ -369,7 +369,7 @@ object HttpEntity {
       HttpEntity.Chunked.fromData(contentType, Source.single(data).via(transformer))
 
     override def withContentType(contentType: ContentType): HttpEntity.Strict =
-      if (contentType == this.contentType) this else copy(contentType = contentType)
+      if (contentType eq this.contentType) this else copy(contentType = contentType)
 
     override def withSizeLimit(maxBytes: Long): UniversalEntity =
       if (data.length <= maxBytes || isKnownEmpty) this
@@ -409,7 +409,7 @@ object HttpEntity {
       HttpEntity.Chunked.fromData(contentType, data.via(transformer))
 
     def withContentType(contentType: ContentType): HttpEntity.Default =
-      if (contentType == this.contentType) this else copy(contentType = contentType)
+      if (contentType eq this.contentType) this else copy(contentType = contentType)
 
     override def withSizeLimit(maxBytes: Long): HttpEntity.Default = {
       if (data ne Source.empty)
@@ -467,7 +467,7 @@ object HttpEntity {
 
     override def isCloseDelimited: Boolean = true
     override def withContentType(contentType: ContentType): HttpEntity.CloseDelimited =
-      if (contentType == this.contentType) this else copy(contentType = contentType)
+      if (contentType eq this.contentType) this else copy(contentType = contentType)
 
     override def withData(data: Source[ByteString, Any]): HttpEntity.CloseDelimited = copy(data = data)
 
@@ -488,7 +488,7 @@ object HttpEntity {
 
     override def isIndefiniteLength: Boolean = true
     override def withContentType(contentType: ContentType): HttpEntity.IndefiniteLength =
-      if (contentType == this.contentType) this else copy(contentType = contentType)
+      if (contentType eq this.contentType) this else copy(contentType = contentType)
 
     override def withData(data: Source[ByteString, Any]): HttpEntity.IndefiniteLength = copy(data = data)
 
@@ -555,7 +555,7 @@ object HttpEntity {
     }
 
     def withContentType(contentType: ContentType): HttpEntity.Chunked =
-      if (contentType == this.contentType) this else copy(contentType = contentType)
+      if (contentType eq this.contentType) this else copy(contentType = contentType)
 
     override def productPrefix = "HttpEntity.Chunked"
 

@@ -71,9 +71,17 @@ sealed abstract class MediaType(_mainType: String, _subType: String) extends jm.
 
   override def equals(that: Any): Boolean =
     that match {
-      case x: MediaType => value.equalsIgnoreCase(x.value)
-      case _            => false
+      case x: MediaType =>
+        // The boundary of a multipart media type is case-sensitive (RFC 2045, section 5.1), everything else is compared
+        // ignoring case.
+        value.equalsIgnoreCase(x.value) && (mainType != "multipart" || boundary == x.boundary)
+      case _ => false
     }
+
+  private def boundary: Option[String] =
+    params.get("boundary").orElse(params.collectFirst {
+      case (name, value) if name.equalsIgnoreCase("boundary") => value
+    })
 
   override def hashCode(): Int = toRootLowerCase(value).hashCode
 
