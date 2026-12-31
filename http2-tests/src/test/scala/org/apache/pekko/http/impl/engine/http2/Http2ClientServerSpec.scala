@@ -288,8 +288,12 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }
       }
     }
-    for ((transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)) {
-      s"preserve request contexts for out-of-order HTTP/2 results over $transport" in {
+    for {
+      (transport, secure) <- List("TLS" -> true, "prior knowledge" -> false)
+      managed <- List(false, true)
+    } {
+      val kind = if (managed) "managed " else ""
+      s"preserve request contexts for out-of-order ${kind}HTTP/2 results over $transport" in {
         val http = Http()
         val observedRequests = TestProbe()
         val server = http.newServerAt("127.0.0.1", 0)
@@ -301,24 +305,33 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
         }.futureValue
 
         try {
-          val connection =
+          val client =
             if (secure)
               http.connectionTo("pekko.example.org")
                 .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
                 .withClientConnectionSettings(
                   ClientConnectionSettings(system).withTransport(
                     ExampleHttpContexts.proxyTransport(binding.localAddress)))
-                .http2WithResult[AnyRef]()
             else
-              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort).http2WithPriorKnowledgeAndResult[
-                AnyRef]()
+              http.connectionTo("127.0.0.1").toPort(binding.localAddress.getPort)
 
           val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
           val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
-          val connected = Source.fromPublisher(requests)
-            .viaMat(connection)(Keep.right)
-            .toMat(Sink.fromSubscriber(responses))(Keep.left)
-            .run()
+          val requestSource = Source.fromPublisher(requests)
+          val responseSink = Sink.fromSubscriber(responses)
+          val connected =
+            if (managed) {
+              val flow =
+                if (secure) client.managedPersistentHttp2WithResult[AnyRef]()
+                else client.managedPersistentHttp2WithPriorKnowledgeAndResult[AnyRef]()
+              requestSource.via(flow).runWith(responseSink)
+              None
+            } else {
+              val flow =
+                if (secure) client.http2WithResult[AnyRef]()
+                else client.http2WithPriorKnowledgeAndResult[AnyRef]()
+              Some(requestSource.viaMat(flow)(Keep.right).toMat(responseSink)(Keep.left).run())
+            }
 
           def sendAndObserve(path: String, context: AnyRef): ServerRequest = {
             requests.sendNext(HttpRequest(uri = path).addAttribute(requestIdAttr, RequestId(path)) -> context)
@@ -341,7 +354,7 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
 
           try {
             responses.request(2)
-            connected.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort
+            connected.foreach(_.futureValue.remoteAddress.getPort shouldBe binding.localAddress.getPort)
             val firstContext = new Object
             val secondContext = new Object
             val first = sendAndObserve("/first", firstContext)
@@ -356,10 +369,87 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
             val firstResponse = expectResponse("/first", firstContext, StatusCodes.OK, "done")
             firstResponse.header("x-result").map(_.value) shouldBe Some("first")
 
+            if (managed) {
+              responses.request(1)
+              val thirdContext = new Object
+              val third = sendAndObserve("/third", thirdContext)
+              third.request.attribute(Http2.streamId) shouldBe Some(5)
+              third.promise.success(HttpResponse(entity = "still open"))
+              expectResponse("/third", thirdContext, StatusCodes.OK, "still open")
+            }
+
             requests.sendComplete()
             responses.request(1).expectComplete()
           } finally responses.cancel()
         } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+      }
+    }
+
+    "report a managed failure once when the connection ends in flight and reconnect for the next request" in {
+      val http = Http()
+      val observedRequests = TestProbe()
+      val firstBinding = http.newServerAt("127.0.0.1", 0).bind { request =>
+        val reply = Promise[HttpResponse]()
+        observedRequests.ref ! ServerRequest(request, reply)
+        reply.future
+      }.futureValue
+      val replacementBinding = http.newServerAt("127.0.0.1", 0)
+        .bind(_ => Future.successful(HttpResponse(entity = "again"))).futureValue
+      val targetAddress = new java.util.concurrent.atomic.AtomicReference(firstBinding.localAddress)
+      val switchingTransport = new pekko.http.scaladsl.ClientTransport {
+        override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+            implicit system: pekko.actor.ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+          // The managed flow asks the transport once and materializes the result again for each connection,
+          // so the address has to be looked up when a connection is opened.
+          Flow.fromMaterializer { (_, _) =>
+            val dest = targetAddress.get()
+            pekko.http.scaladsl.ClientTransport.TCP.connectTo(dest.getHostString, dest.getPort, settings)
+          }.mapMaterializedValue(_.flatten)
+      }
+
+      val clientSettings = ClientConnectionSettings(system)
+        .withTransport(switchingTransport)
+        .mapHttp2Settings(_.withBaseConnectionBackoff(Duration.Zero))
+      val client = http.connectionTo("127.0.0.1")
+        .toPort(firstBinding.localAddress.getPort)
+        .withClientConnectionSettings(clientSettings)
+      val requests = TestPublisher.probe[(HttpRequest, AnyRef)]()
+      val responses = TestSubscriber.probe[(Try[HttpResponse], AnyRef)]()
+      Source.fromPublisher(requests)
+        .via(client.managedPersistentHttp2WithPriorKnowledgeAndResult[AnyRef]())
+        .runWith(Sink.fromSubscriber(responses))
+
+      var firstTerminated = false
+      try {
+        responses.request(3)
+        val firstContext = new Object
+        requests.sendNext(HttpRequest(uri = "/never") -> firstContext)
+        val observed = observedRequests.expectMsgType[ServerRequest]
+        observed.request.uri.path.toString shouldBe "/never"
+
+        // Point future connection attempts to the pre-bound replacement server before terminating the first one,
+        // avoiding ephemeral port TIME_WAIT / rebind races on Linux CI runners.
+        targetAddress.set(replacementBinding.localAddress)
+        firstBinding.terminate(1.second).futureValue(timeout(3.seconds))
+        firstTerminated = true
+
+        val (firstOutcome, firstAssociated) = responses.expectNext()
+        (firstAssociated eq firstContext) shouldBe true
+        firstOutcome.isFailure shouldBe true
+
+        val secondContext = new Object
+        requests.sendNext(HttpRequest(uri = "/again") -> secondContext)
+        val (secondOutcome, secondAssociated) = responses.expectNext()
+        (secondAssociated eq secondContext) shouldBe true
+        secondOutcome.isSuccess shouldBe true
+        Unmarshal(secondOutcome.get.entity).to[String].futureValue shouldBe "again"
+
+        requests.sendComplete()
+        responses.expectComplete()
+      } finally {
+        responses.cancel()
+        if (!firstTerminated) firstBinding.terminate(1.second).futureValue(timeout(3.seconds))
+        replacementBinding.terminate(1.second).futureValue(timeout(3.seconds))
       }
     }
 

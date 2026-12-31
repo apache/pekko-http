@@ -20,9 +20,11 @@ package org.apache.pekko.http.impl.engine.http2
 import java.net.InetSocketAddress
 
 import scala.concurrent.{ ExecutionContext, Future }
+import scala.concurrent.duration.Duration
 
 import org.apache.pekko
 import pekko.http.impl.engine.http2.FrameEvent.{ Setting, SettingsFrame }
+import pekko.http.impl.engine.http2.Http2Blueprint.ClientResult
 import pekko.http.impl.engine.http2.Http2Protocol.{ ErrorCode, SettingIdentifier }
 import pekko.http.impl.engine.http2.client.PersistentConnection
 import pekko.http.impl.util.PekkoSpecWithMaterializer
@@ -31,7 +33,7 @@ import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.RawHeader
 import pekko.http.scaladsl.model.http2.PeerClosedStreamException
 import pekko.http.scaladsl.settings.ClientConnectionSettings
-import pekko.stream.scaladsl.{ Flow, Sink, Source }
+import pekko.stream.scaladsl.{ BidiFlow, Flow, Sink, Source }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.testkit.TestProbe
@@ -50,6 +52,19 @@ class Http2PersistentStreamResetSpec extends PekkoSpecWithMaterializer with Scal
     def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
   }
 
+  /** Runs `stack` over a new `Network`, which is sent to `connections`, each time a connection is opened. */
+  private def connectionFlow[Out](connections: TestProbe)(
+      stack: => BidiFlow[HttpRequest, ByteString, ByteString, Out, Any])
+      : Flow[HttpRequest, Out, Future[Http.OutgoingConnection]] = {
+    val address = new InetSocketAddress("localhost", 12345)
+    Flow.fromMaterializer { (_, _) =>
+      val network = new Network
+      connections.ref ! network
+      stack.join(Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet)))
+        .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+    }.mapMaterializedValue(_.flatten)
+  }
+
   "A managed HTTP/2 connection" should {
     for (bodyPending <- Seq(false, true)) {
       val requestState = if (bodyPending) "is still being sent" else "was fully sent"
@@ -57,19 +72,13 @@ class Http2PersistentStreamResetSpec extends PekkoSpecWithMaterializer with Scal
       StreamTestKit.assertAllStagesStopped {
         val connections = TestProbe()
         val settings = ClientConnectionSettings(system)
-        val address = new InetSocketAddress("localhost", 12345)
-        val connectionFlow = Flow.fromMaterializer { (_, _) =>
-          val network = new Network
-          connections.ref ! network
-          val transport = Flow.fromSinkAndSource(network.sink, Source.fromPublisher(network.fromNet))
-          Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry).join(transport)
-            .mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
-        }.mapMaterializedValue(_.flatten)
+        val connection =
+          connectionFlow(connections)(Http2Blueprint.clientStack(settings, system.log, NoOpTelemetry))
         val input = TestPublisher.probe[HttpRequest]()
         val output = TestSubscriber.probe[HttpResponse]()
         val refusedBody = TestPublisher.probe[ByteString]()
         Source.fromPublisher(input)
-          .via(PersistentConnection.managedConnection(connectionFlow, settings.http2Settings))
+          .via(PersistentConnection.managedConnection(connection, settings.http2Settings))
           .runWith(Sink.fromSubscriber(output))
         output.request(7)
 
@@ -123,6 +132,81 @@ class Http2PersistentStreamResetSpec extends PekkoSpecWithMaterializer with Scal
         network.fromNet.sendComplete()
         output.expectComplete()
       }
+    }
+
+    "report a reset request and a lost request once each as failures of a result-aware flow" in
+    StreamTestKit.assertAllStagesStopped {
+      val connections = TestProbe()
+      val settings =
+        ClientConnectionSettings(system).mapHttp2Settings(_.withBaseConnectionBackoff(Duration.Zero))
+      val connection = connectionFlow(connections)(
+        Http2Blueprint.clientResultStack(settings, system.log, "https", Uri.Authority(Uri.Host("example.com"))))
+      val input = TestPublisher.probe[HttpRequest]()
+      val output = TestSubscriber.probe[ClientResult]()
+      Source.fromPublisher(input)
+        .via(PersistentConnection.managedConnectionWithResult(connection, settings.http2Settings))
+        .runWith(Sink.fromSubscriber(output))
+      output.request(5)
+
+      def sendRequest(id: Int): Unit =
+        input.sendNext(HttpRequest(uri = s"/$id").addAttribute(requestId, RequestId(id)))
+      def expectConnection(): Network = {
+        val network = connections.expectMsgType[Network]
+        network.expectBytes(Http2Protocol.ClientConnectionPreface)
+        network.expectSETTINGS()
+        network
+      }
+      def acceptSettings(network: Network): Unit = {
+        network.sendFrame(SettingsFrame(Nil))
+        network.expectSettingsAck()
+      }
+      def expectFailure(id: Int): Throwable = output.expectNext() match {
+        case Left(failure) =>
+          failure.correlationAttributes.get(requestId) shouldBe Some(RequestId(id))
+          failure.cause
+        case Right(response) => fail(s"Unexpected response: $response")
+      }
+      def expectOk(network: Network, streamId: Int, id: Int): Unit = {
+        network.sendHEADERS(streamId, endStream = true, Seq(RawHeader(":status", "200")))
+        output.expectNext() match {
+          case Right(response) =>
+            response.status shouldBe StatusCodes.OK
+            response.attribute(requestId) shouldBe Some(RequestId(id))
+          case Left(failure) => fail("Unexpected failure", failure.cause)
+        }
+      }
+
+      sendRequest(1)
+      val network = expectConnection()
+      network.expectDecodedResponseHEADERSPairs(1)
+      acceptSettings(network)
+      sendRequest(2)
+      network.expectDecodedResponseHEADERSPairs(3)
+
+      // only the reset request fails, its sibling and the next request complete on the same connection
+      network.sendRST_STREAM(1, ErrorCode.REFUSED_STREAM)
+      expectFailure(1) match {
+        case ex: PeerClosedStreamException => ex.numericErrorCode shouldBe ErrorCode.REFUSED_STREAM.id
+        case other                         => fail("Unexpected failure", other)
+      }
+      expectOk(network, streamId = 3, id = 2)
+
+      // the request in flight fails with its connection and is not sent again on the replacement
+      sendRequest(3)
+      network.expectDecodedResponseHEADERSPairs(5)
+      network.fromNet.sendComplete()
+      expectFailure(3)
+
+      sendRequest(4)
+      val replacement = expectConnection()
+      replacement.expectDecodedResponseHEADERSPairs(1).toMap should contain(":path" -> "/4")
+      acceptSettings(replacement)
+      expectOk(replacement, streamId = 1, id = 4)
+      connections.expectNoMessage()
+
+      input.sendComplete()
+      replacement.fromNet.sendComplete()
+      output.expectComplete()
     }
   }
 }

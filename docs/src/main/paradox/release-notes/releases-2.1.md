@@ -1080,8 +1080,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2 client: `http2WithResult()` and `http2WithPriorKnowledgeAndResult()` on `OutgoingConnectionBuilder`
   give a direct connection a result per request, paired with a caller-defined context. A stream reset or
   upload failure before the response headers is reported as the failure of that request only. These
-  methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
-  ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
+  methods are `@ApiMayChange`. A custom HTTP telemetry implementation can only be used with them if it also
+  implements `Http2ClientResultTelemetry`, see the @ref[client documentation](../client-side/http2.md#result-telemetry)
+  ([PR1967](https://github.com/apache/pekko-http/pull/1967), [PR1969](https://github.com/apache/pekko-http/pull/1969)).
 * HTTP/2 client: after a `GOAWAY`, the flows with per-request results above fail each request that is left
   without a response on its own. `GoAwayExcludedStreamException` means that the server has not processed the
   request, `GoAwayUncertainStreamException` that it may have. See the
