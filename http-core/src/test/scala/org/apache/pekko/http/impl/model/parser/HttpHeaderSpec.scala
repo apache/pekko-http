@@ -216,6 +216,45 @@ class HttpHeaderSpec extends AnyFreeSpec with Matchers {
       }
   }
 
+  "match the names in header values in any case, but only their ASCII letters" in {
+    // U+0130 and U+212A have `i` and `k` as their lower case
+    def parse(name: String, value: String): HttpHeader =
+      HttpHeader.parse(name, value) match {
+        case HttpHeader.ParsingResult.Ok(header, _) => header
+        case other                                  => fail(s"Expected a header for `$name: $value`, got $other")
+      }
+
+    parse("Transfer-Encoding", "GZIP, cHUNKED") shouldEqual
+    `Transfer-Encoding`(TransferEncodings.gzip, TransferEncodings.chunked)
+    parse("Transfer-Encoding", "gz\u0130p, chunked") shouldBe a[RawHeader]
+    parse("Transfer-Encoding", "chun\u212Aed") shouldBe a[RawHeader]
+
+    parse("Content-Disposition", "INLINE") shouldEqual `Content-Disposition`(ContentDispositionTypes.inline)
+    parse("Content-Disposition", "\u0130nline") shouldBe a[RawHeader]
+
+    parse("Authorization", "BASIC QTpC") shouldEqual Authorization(BasicHttpCredentials("A", "B"))
+    (parse("Authorization", "Bas\u0130c QTpC") should not).equal(Authorization(BasicHttpCredentials("A", "B")))
+
+    parse("Expect", "100-CONTINUE") shouldEqual Expect.`100-continue`
+    parse("Expect", "100-cont\u0130nue") shouldBe a[RawHeader]
+
+    parse("Set-Cookie", "a=b; DOMAIN=x.org; SAMESITE=Lax") shouldEqual
+    `Set-Cookie`(HttpCookie("a", "b", domain = Some("x.org")).withSameSite(SameSite.Lax))
+    parse("Set-Cookie", "a=b; doma\u0130n=x.org") shouldBe a[RawHeader]
+    parse("Set-Cookie", "a=b; sames\u0130te=Lax") shouldBe a[RawHeader]
+  }
+
+  "report the names that would have been valid in a header value" in {
+    def summary(name: String, value: String): String =
+      HttpHeader.parse(name, value) match {
+        case HttpHeader.ParsingResult.Ok(_, List(error)) => error.summary
+        case other                                       => fail(s"Expected an error for `$name: $value`, got $other")
+      }
+
+    summary("Content-Disposition", "=") should include("expected inline, attachment, form-data or disp-ext-type")
+    summary("Date", "Thu, 01 Jan 2026 00:00:00 XXX") should include("expected gmt or utc")
+  }
+
   "parse a standard space-padded asctime day in date response headers" in {
     val instant = DateTime(2026, 1, 5, 12, 34, 56)
     val value = "Mon Jan  5 12:34:56 2026"

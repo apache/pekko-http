@@ -138,10 +138,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   // RFC 9111 §4.2: all date formats are specified to be case-sensitive, but a recipient should match the field
   // value case-insensitively. That covers the names of days and months and the time zone.
-  // `ignoreCase` alone also takes U+0130 and U+212A for `i` and `k`: only ASCII letters make up a name.
-  private def dateName(lowerCaseName: String): Rule0 = rule {
-    ignoreCase(lowerCaseName) ~ test(matchedIsAscii(lowerCaseName.length))
-  }
+  private def dateName(lowerCaseName: String): Rule0 = ignoreAsciiCase(lowerCaseName)
 
   private def `GMT-or-UTC`: Rule0 = rule { dateName("gmt") | dateName("utc") }
 
@@ -300,7 +297,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // longer scheme name that only starts with `Basic` or `Bearer` is left to `generic-credentials`.
   // Likewise a `Basic` value that does not decode to a user-pass with a colon (RFC 7617 section 2).
   def `basic-credential-def`: Rule1[HttpCredentials] = rule {
-    ignoreCase("basic") ~ RWS ~ `basic-cookie` ~> (BasicHttpCredentials.fromUserPass(_)) ~>
+    ignoreAsciiCase("basic") ~ RWS ~ `basic-cookie` ~> (BasicHttpCredentials.fromUserPass(_)) ~>
     ((credentials: Option[BasicHttpCredentials]) => test(credentials.isDefined) ~ push(credentials.get))
   }
 
@@ -308,7 +305,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   // http://tools.ietf.org/html/rfc6750#section-2.1
   def `oauth2-bearer-token` = rule {
-    ignoreCase("bearer") ~ RWS ~ `token68` ~> (OAuth2BearerToken(_))
+    ignoreAsciiCase("bearer") ~ RWS ~ `token68` ~> (OAuth2BearerToken(_))
   }
 
   def `generic-credentials` = rule {
@@ -356,7 +353,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   def `expires-av` = rule {
-    ignoreCase("expires=") ~ OWS ~ `cookie-expires-date` ~> { (c: HttpCookie, dt: DateTime) => c.withExpires(dt) }
+    ignoreAsciiCase("expires=") ~ OWS ~ `cookie-expires-date` ~> { (c: HttpCookie, dt: DateTime) => c.withExpires(dt) }
   }
 
   // Not an HTTP-date: a cookie date is read with the algorithm of RFC 6265 §5.1.1, which takes the tokens it knows in
@@ -369,7 +366,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // RFC 6265 §5.2.2: the value is an optional `-` followed by digits. Zero or less means that the cookie has already
   // expired. Any other value is not an error: the attribute is ignored and the other attributes still count.
   def `max-age-av` = rule {
-    ignoreCase("max-age=") ~ OWS ~
+    ignoreAsciiCase("max-age=") ~ OWS ~
     (`cookie-max-age` ~ &(anyOf(";") | EOI) ~> { (c: HttpCookie, seconds: Long) => c.withMaxAge(seconds) }
     | zeroOrMore(`av-octet`) ~ OWS          ~> { (c: HttpCookie) => c })
   }
@@ -381,7 +378,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   // An empty value counts as no attribute, and the last attribute counts, as for SameSite below and in browsers.
   def `domain-av` = rule {
-    ignoreCase("domain=") ~ OWS ~
+    ignoreAsciiCase("domain=") ~ OWS ~
     (`domain-value`       ~> { (c: HttpCookie, domainName: String) => c.withDomain(domainName) }
     | &(anyOf(";") | EOI) ~> { (c: HttpCookie) => c.copy(domain = None) })
   }
@@ -393,7 +390,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   def `path-av` = rule {
-    ignoreCase("path=") ~ OWS ~ `path-value` ~> { (c: HttpCookie, pathValue: String) => c.withPath(pathValue) }
+    ignoreAsciiCase("path=") ~ OWS ~ `path-value` ~> { (c: HttpCookie, pathValue: String) => c.withPath(pathValue) }
   }
 
   // http://www.rfc-editor.org/errata_search.php?rfc=6265
@@ -403,7 +400,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
 
   // RFC 6265bis §5.6.7: an unknown value counts as "Default", which is the same as no attribute.
   def `same-site-av` = rule {
-    ignoreCase("samesite=") ~ OWS ~ `same-site-value` ~> { (c: HttpCookie, sameSiteValue: String) =>
+    ignoreAsciiCase("samesite=") ~ OWS ~ `same-site-value` ~> { (c: HttpCookie, sameSiteValue: String) =>
       c.withSameSite(sameSite = SameSite(sameSiteValue.trim))
     }
   }
@@ -413,11 +410,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   def `secure-av` = rule {
-    ignoreCase("secure") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withSecure(true) }
+    ignoreAsciiCase("secure") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withSecure(true) }
   }
 
   def `httponly-av` = rule {
-    ignoreCase("httponly") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withHttpOnly(true) }
+    ignoreAsciiCase("httponly") ~ flagAttributeEnd ~> { (cookie: HttpCookie) => cookie.withHttpOnly(true) }
   }
 
   // RFC 6265 §5.2.5 and §5.2.6: the flag is set when the whole attribute name matches, whatever the value is.
@@ -427,16 +424,18 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   }
 
   def `partitioned-av` = rule {
-    ignoreCase("partitioned") ~ OWS ~ &(anyOf(";") | EOI) ~> { (cookie: HttpCookie) => cookie.withPartitioned(true) }
+    ignoreAsciiCase("partitioned") ~ OWS ~ &(anyOf(";") | EOI) ~> { (cookie: HttpCookie) =>
+      cookie.withPartitioned(true)
+    }
   }
 
   // http://www.rfc-editor.org/errata_search.php?rfc=6265
   def `extension-av` = rule {
-    !(ignoreCase("expires=")
-    | ignoreCase("max-age=")
-    | ignoreCase("domain=")
-    | ignoreCase("path=")
-    | ignoreCase("samesite=")) ~
+    !(ignoreAsciiCase("expires=")
+    | ignoreAsciiCase("max-age=")
+    | ignoreAsciiCase("domain=")
+    | ignoreAsciiCase("path=")
+    | ignoreAsciiCase("samesite=")) ~
     capture(zeroOrMore(`av-octet`)) ~ OWS ~> { (c: HttpCookie, s: String) => c.withExtension(s) }
   }
 
@@ -477,7 +476,7 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   def `byte-ranges-specifier` = rule { `bytes-unit` ~ ws('=') ~ `byte-range-set` }
 
   // Preserve the existing lowercase path; new case variants must match a whole unit name.
-  def `bytes-unit` = rule { ("bytes" | ignoreCase("bytes") ~ !tchar) ~ OWS ~ push(RangeUnits.Bytes) }
+  def `bytes-unit` = rule { ("bytes" | ignoreAsciiCase("bytes") ~ !tchar) ~ OWS ~ push(RangeUnits.Bytes) }
 
   def `complete-length` = rule { longNumberCapped }
 
@@ -527,11 +526,11 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
   // ******************************************************************************************
 
   def `transfer-coding` = rule(
-    ignoreCase("chunked") ~ knownTransferCodingEnd ~ push(TransferEncodings.chunked)
-    | ignoreCase("gzip") ~ knownTransferCodingEnd ~ push(TransferEncodings.gzip)
-    | ignoreCase("deflate") ~ knownTransferCodingEnd ~ push(TransferEncodings.deflate)
-    | ignoreCase("compress") ~ knownTransferCodingEnd ~ push(TransferEncodings.compress)
-    | ignoreCase("trailers") ~ knownTransferCodingEnd ~ push(TransferEncodings.trailers)
+    ignoreAsciiCase("chunked") ~ knownTransferCodingEnd ~ push(TransferEncodings.chunked)
+    | ignoreAsciiCase("gzip") ~ knownTransferCodingEnd ~ push(TransferEncodings.gzip)
+    | ignoreAsciiCase("deflate") ~ knownTransferCodingEnd ~ push(TransferEncodings.deflate)
+    | ignoreAsciiCase("compress") ~ knownTransferCodingEnd ~ push(TransferEncodings.compress)
+    | ignoreAsciiCase("trailers") ~ knownTransferCodingEnd ~ push(TransferEncodings.trailers)
     | `transfer-extension`)
 
   // A known name is the predefined coding only when it is the whole coding. A longer token (`gzipx`) and a known
@@ -608,6 +607,12 @@ private[parser] trait CommonRules extends StringBuilding { this: Parser =>
         DateTime(year + 1, 1, 1)
       }
     } else dt
+  }
+
+  // Matches a name in any case, but only its ASCII letters: `ignoreCase` alone also takes U+0130 and U+212A for `i` and
+  // `k`. The rule is named after what it matches, which is what an error message then shows as expected.
+  protected def ignoreAsciiCase(lowerCaseName: String): Rule0 = namedRule(lowerCaseName) {
+    ignoreCase(lowerCaseName) ~ test(matchedIsAscii(lowerCaseName.length))
   }
 
   // Whether the `length` characters before the cursor are all ASCII, e.g. after an `ignoreCase` match.

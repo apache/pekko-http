@@ -40,9 +40,9 @@ private[parser] trait ContentDispositionHeader { this: Parser with CommonRules w
   }
 
   def `disposition-type` = rule(
-    ignoreCase("inline") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.inline)
-    | ignoreCase("attachment") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.attachment)
-    | ignoreCase("form-data") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.`form-data`)
+    ignoreAsciiCase("inline") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.inline)
+    | ignoreAsciiCase("attachment") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.attachment)
+    | ignoreAsciiCase("form-data") ~ !CharacterClasses.tchar ~ OWS ~ push(ContentDispositionTypes.`form-data`)
     | `disp-ext-type` ~>
     (ContentDispositionTypes.Ext(_)))
 
@@ -52,8 +52,8 @@ private[parser] trait ContentDispositionHeader { this: Parser with CommonRules w
 
   // A complete extended filename may have SP or HTAB before the next parameter separator (RFC 6266 §4.1).
   def `filename-parm` = rule(
-    ignoreCase("filename") ~ OWS ~ ws('=') ~ push("filename") ~ word
-    | ignoreCase("filename*") ~ OWS ~ ws('=') ~ push("filename*") ~ `ext-value` ~
+    ignoreAsciiCase("filename") ~ OWS ~ ws('=') ~ push("filename") ~ word
+    | ignoreAsciiCase("filename*") ~ OWS ~ ws('=') ~ push("filename*") ~ `ext-value` ~
     optional(oneOrMore(CharacterClasses.WSP) ~ &(';')))
 
   def `disp-ext-parm` = rule(
@@ -70,8 +70,8 @@ private[parser] trait ContentDispositionHeader { this: Parser with CommonRules w
   }
 
   def charset = rule {
-    ignoreCase("utf-8") ~ push(UTF8) |
-    ignoreCase("iso-8859-1") ~ push(ISO88591)
+    ignoreAsciiCase("utf-8") ~ push(UTF8) |
+    ignoreAsciiCase("iso-8859-1") ~ push(ISO88591)
     // | `mime-charset` // reserved for future use
   }
 
