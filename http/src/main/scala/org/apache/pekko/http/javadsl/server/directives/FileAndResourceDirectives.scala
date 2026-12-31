@@ -19,11 +19,14 @@ import scala.annotation.varargs
 import scala.jdk.CollectionConverters._
 
 import org.apache.pekko
+import pekko.annotation.{ ApiMayChange, DoNotInherit }
+import pekko.http.impl.util.Util.convertIterable
 import pekko.http.javadsl.marshalling.Marshaller
 import pekko.http.javadsl.model.ContentType
 import pekko.http.javadsl.model.RequestEntity
+import pekko.http.javadsl.model.headers.{ EntityTag, HttpEncoding }
 import pekko.http.javadsl.server.{ Route, RoutingJavaMapping }
-import pekko.http.scaladsl.server.{ Directives => D }
+import pekko.http.scaladsl.server.{ directives => sdirectives, Directives => D }
 
 abstract class DirectoryListing {
   def getPath: String
@@ -35,6 +38,33 @@ trait DirectoryRenderer {
 
   /** The route passes its current `renderVanityFooter` setting when requesting the listing marshaller. */
   def directoryMarshaller(renderVanityFooter: Boolean): Marshaller[DirectoryListing, RequestEntity]
+}
+
+/**
+ * A file with the content of `getFromFileVariants` in one encoding.
+ *
+ * @since 2.1.0
+ */
+@ApiMayChange
+@DoNotInherit
+abstract class FileVariant private[http] ()
+
+/**
+ * @since 2.1.0
+ */
+@ApiMayChange
+object FileVariant {
+  import pekko.http.impl.util.JavaMapping.Implicits._
+
+  /**
+   * @param encoding the encoding of the file, `HttpEncodings.IDENTITY` for the original file
+   * @param file the file, which is served as it is
+   * @param entityTag a strong entity tag for the bytes of this file
+   * @throws IllegalArgumentException if the entity tag is weak
+   * @since 2.1.0
+   */
+  def create(encoding: HttpEncoding, file: File, entityTag: EntityTag): FileVariant =
+    sdirectives.FileVariant(encoding.asScala, file, entityTag.asScala)
 }
 
 /**
@@ -156,6 +186,26 @@ abstract class FileAndResourceDirectives extends ExecutionDirectives {
    */
   def getFromFile(file: File, contentType: ContentType): Route = RouteAdapter {
     D.getFromFile(file, contentType.asScala)
+  }
+
+  /**
+   * Completes GET requests with the content of a file or of one of its precompressed variants, depending on the
+   * `Accept-Encoding` header of the request.
+   *
+   * Exactly one variant must have the `identity` encoding. This is the original file. It is used if the client does not
+   * prefer another variant, and the request is rejected if it cannot be found or read. Other variants that cannot be
+   * found or read are left out. If the client prefers several of them equally, the first one in the list is used.
+   *
+   * Unless `pekko.http.routing.file-get-conditional` is turned off, preconditions are evaluated with the entity tag and
+   * the modification time of the selected file. The files must not change while the route uses the same entity tags.
+   *
+   * Byte ranges are not supported, and the files are not compressed on demand.
+   *
+   * @since 2.1.0
+   */
+  @ApiMayChange
+  def getFromFileVariants(variants: java.lang.Iterable[FileVariant], contentType: ContentType): Route = RouteAdapter {
+    D.getFromFileVariants(convertIterable[FileVariant, sdirectives.FileVariant](variants), contentType.asScala)
   }
 
   /**

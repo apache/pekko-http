@@ -25,6 +25,7 @@ The `unmatchedPath` (see @ref[extractUnmatchedPath](../basic-directives/extractU
 the given `pathRewriter` function, before being appended to the given directory name to build the final file name.
 
 To files from a given directory use @ref[getFromDirectory](getFromDirectory.md).
+To serve a file that also exists in precompressed variants use @ref[getFromFileVariants](getFromFileVariants.md).
 To serve browsable directory listings use @ref[getFromBrowseableDirectories](getFromBrowseableDirectories.md).
 To serve files from a classpath directory use @ref[getFromResourceDirectory](getFromResourceDirectory.md) instead.
 

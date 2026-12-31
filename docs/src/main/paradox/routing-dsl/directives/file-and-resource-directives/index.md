@@ -42,6 +42,7 @@ Java
 * [getFromBrowseableDirectory](getFromBrowseableDirectory.md)
 * [getFromDirectory](getFromDirectory.md)
 * [getFromFile](getFromFile.md)
+* [getFromFileVariants](getFromFileVariants.md)
 * [getFromResource](getFromResource.md)
 * [getFromResourceDirectory](getFromResourceDirectory.md)
 * [listDirectoryContents](listDirectoryContents.md)
