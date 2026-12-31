@@ -49,7 +49,8 @@ known length (`HttpEntity.Strict` or `HttpEntity.Default`) to get partial respon
 The `withRangeSupport()` form (without parameters) uses the `range-coalescing-threshold` and `range-count-limit`
 settings from the `pekko.http.routing` configuration.
 
-This directive is transparent to non-`GET` requests. When a listener dispatches a `HEAD` request as a
+This directive is transparent to non-`GET` requests. See @ref[withQueryRangeSupport](withQueryRangeSupport.md) for `QUERY`.
+When a listener dispatches a `HEAD` request as a
 `GET`, the route still sees the original `Range` and `If-Range` headers, but the built-in directives do
 not apply them. A `HEAD` that would otherwise get `200 OK` does not become a `206 Partial Content` response.
 

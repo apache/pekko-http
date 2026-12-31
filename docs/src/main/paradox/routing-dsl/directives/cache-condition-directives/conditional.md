@@ -51,6 +51,11 @@ ignores `Range`. If this call was not supplied the relevant validator (an entity
 time for the date form), it leaves `Range` unchanged. For example, `conditional(lastModified) { getFromFile(file) }`
 still allows the file route to evaluate a tag-form `If-Range` when `pekko.http.routing.file-get-conditional` is enabled.
 
+When a QUERY includes `Range` and `If-Range`, `conditional` ignores `Range` unless the supplied entity tag strongly
+matches the one in `If-Range`. A date-form `If-Range` does not match, because the directive cannot know whether the date
+is a strong validator. If the tag matches, the inner route sees `Range` without `If-Range`, and
+@ref[withQueryRangeSupport](../range-directives/withQueryRangeSupport.md) applies it.
+
 When `conditional` evaluates a modeled `If-Unmodified-Since` with a known `lastModified`, this
 precondition fails only if `lastModified` is later than the supplied date. For example, a `PUT`
 with a date ahead of the server clock can proceed to the remaining preconditions.

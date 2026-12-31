@@ -67,4 +67,32 @@ class RangeDirectivesExamplesSpec extends RoutingSpec with CompileOnlySpec {
     // #withRangeSupport
   }
 
+  "withQueryRangeSupport" in {
+    // #withQueryRangeSupport
+    val resultTag = EntityTag("team-blue-v2")
+    val route =
+      conditional(resultTag) {
+        withQueryRangeSupport {
+          complete("ABCDEFGH")
+        }
+      }
+
+    val query = HttpRequest(HttpMethods.QUERY, entity = "team=blue")
+    val range = Range(ByteRange.fromOffset(5))
+
+    // the client has the first bytes of the current result
+    query.withHeaders(range, `If-Range`(resultTag)) ~> route ~> check {
+      status shouldEqual StatusCodes.PartialContent
+      headers should contain(`Content-Range`(ContentRange(5, 7, 8)))
+      responseAs[String] shouldEqual "FGH"
+    }
+
+    // the client has the first bytes of an older result
+    query.withHeaders(range, `If-Range`(EntityTag("team-blue-v1"))) ~> route ~> check {
+      status shouldEqual StatusCodes.OK
+      responseAs[String] shouldEqual "ABCDEFGH"
+    }
+    // #withQueryRangeSupport
+  }
+
 }
