@@ -49,6 +49,14 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
    */
   def rejectUnsafeResourceNames: Boolean
 
+  /**
+   * Whether to send surviving multipart byte ranges in request order for strict entities.
+   * Disabled by default. Streamed entities still use ascending byte-offset order.
+   *
+   * @since 2.1.0
+   */
+  def preserveRangeRequestOrder: Boolean = false
+
   /* Java APIs */
   def getVerboseErrorMessages: Boolean = this.verboseErrorMessages
   def getFileGetConditional: Boolean = this.fileGetConditional
@@ -67,6 +75,11 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
    * @since 2.0.0
    */
   def getRejectUnsafeResourceNames: Boolean = this.rejectUnsafeResourceNames
+
+  /**
+   * @since 2.1.0
+   */
+  override def getPreserveRangeRequestOrder: Boolean = this.preserveRangeRequestOrder
 
   override def withVerboseErrorMessages(verboseErrorMessages: Boolean): RoutingSettings =
     self.copy(verboseErrorMessages = verboseErrorMessages)
@@ -92,6 +105,12 @@ abstract class RoutingSettings private[pekko] () extends pekko.http.javadsl.sett
    */
   override def withRejectUnsafeResourceNames(rejectUnsafeResourceNames: Boolean): RoutingSettings =
     self.copy(rejectUnsafeResourceNames = rejectUnsafeResourceNames)
+
+  /**
+   * @since 2.1.0
+   */
+  override def withPreserveRangeRequestOrder(preserveRangeRequestOrder: Boolean): RoutingSettings =
+    self.copy(preserveRangeRequestOrder = preserveRangeRequestOrder)
 }
 
 object RoutingSettings extends SettingsCompanion[RoutingSettings] {
