@@ -135,6 +135,12 @@ private[pekko] object OutgoingConnectionBuilderImpl {
         http2(),
         clientConnectionSettings.http2Settings)
 
+    override def managedPersistentHttp2(connections: Int): Flow[HttpRequest, HttpResponse, NotUsed] =
+      PersistentConnection.managedConnections(
+        connections,
+        http2(),
+        clientConnectionSettings.http2Settings)
+
     override def http2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, Future[OutgoingConnection]] = {
       // http/2 Prior Knowledge plaintext
       Http2(system.classicSystem).outgoingConnectionPriorKnowledge(host, port.getOrElse(80), clientConnectionSettings,
@@ -143,6 +149,12 @@ private[pekko] object OutgoingConnectionBuilderImpl {
 
     override def managedPersistentHttp2WithPriorKnowledge(): Flow[HttpRequest, HttpResponse, NotUsed] =
       PersistentConnection.managedConnection(
+        http2WithPriorKnowledge(),
+        clientConnectionSettings.http2Settings)
+
+    override def managedPersistentHttp2WithPriorKnowledge(connections: Int): Flow[HttpRequest, HttpResponse, NotUsed] =
+      PersistentConnection.managedConnections(
+        connections,
         http2WithPriorKnowledge(),
         clientConnectionSettings.http2Settings)
 
@@ -191,6 +203,10 @@ private[pekko] object OutgoingConnectionBuilderImpl {
     override def managedPersistentHttp2(): JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, NotUsed] =
       javaFlowKeepMatVal(actual.managedPersistentHttp2())
 
+    override def managedPersistentHttp2(connections: Int)
+        : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, NotUsed] =
+      javaFlowKeepMatVal(actual.managedPersistentHttp2(connections))
+
     override def http2WithPriorKnowledge()
         : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, CompletionStage[javadsl.OutgoingConnection]] =
       javaFlow(actual.http2WithPriorKnowledge())
@@ -198,6 +214,10 @@ private[pekko] object OutgoingConnectionBuilderImpl {
     override def managedPersistentHttp2WithPriorKnowledge()
         : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, NotUsed] =
       javaFlowKeepMatVal(actual.managedPersistentHttp2WithPriorKnowledge())
+
+    override def managedPersistentHttp2WithPriorKnowledge(connections: Int)
+        : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, NotUsed] =
+      javaFlowKeepMatVal(actual.managedPersistentHttp2WithPriorKnowledge(connections))
 
     override def http2()
         : JFlow[javadsl.model.HttpRequest, javadsl.model.HttpResponse, CompletionStage[javadsl.OutgoingConnection]] =

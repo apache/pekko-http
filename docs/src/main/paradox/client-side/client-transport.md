@@ -129,7 +129,9 @@ Potential use cases:
  * in a managed setting this can be used to query for `SRV` DNS records that contain both address and port for a service.
  * if DNS returns multiple addresses, the resolver can rotate among them on successive connection attempts.
    It does not choose an address for each request. For example, `managedPersistentHttp2()`
-   @ref[reuses an established HTTP/2 connection](./http2.md#create-the-client) without another lookup.
+   @ref[reuses an established HTTP/2 connection](./http2.md#create-the-client) without another lookup, and
+   `managedPersistentHttp2(connections)` does one lookup for each of
+   @ref[its connections](./http2.md#spreading-requests-over-several-managed-connections).
 
 ## Implementing Custom Transports
 
