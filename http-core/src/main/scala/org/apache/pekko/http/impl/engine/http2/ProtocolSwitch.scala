@@ -182,7 +182,7 @@ private[http] object ProtocolSwitch {
                 override def onPull(): Unit = in.pull()
 
                 override def onDownstreamFinish(cause: Throwable): Unit = {
-                  in.cancel()
+                  in.cancel(cause)
                   super.onDownstreamFinish(cause)
                 }
               }

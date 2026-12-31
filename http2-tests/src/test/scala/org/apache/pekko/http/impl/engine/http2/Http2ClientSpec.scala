@@ -59,13 +59,18 @@ import pekko.http.scaladsl.model.headers.{
   RawHeader
 }
 import pekko.http.scaladsl.model.headers.CacheDirectives._
-import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
+import pekko.http.scaladsl.model.http2.{
+  GoAwayExcludedStreamException,
+  LocallyResetStreamException,
+  PeerClosedStreamException
+}
 import pekko.http.scaladsl.server.Directives.{ complete, conditional, get }
 import pekko.http.scaladsl.server.Route
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, Http2ClientSettings, ServerSettings }
 import pekko.stream.Attributes
 import pekko.stream.Attributes.LogLevels
 import pekko.stream.OverflowStrategy
+import pekko.stream.SubscriptionWithCancelException
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.scaladsl.Flow
 import pekko.stream.scaladsl.Keep
@@ -458,7 +463,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           user.expectResponse().status shouldBe StatusCodes.NoContent
           network.sendHEADERS(1, endStream = true, Seq(RawHeader("x-trailer", "value")))
           network.expect[RstStreamFrame]() shouldBe RstStreamFrame(1, ErrorCode.PROTOCOL_ERROR)
-          upload.expectCancellation()
+          upload.expectCancellationWithCause[LocallyResetStreamException]().streamId shouldBe 1
           user.emitRequest(conditionalGet("https://www.example.com/next"))
           network.expect[HeadersFrame]().streamId shouldBe 3
           network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "200")))
@@ -474,8 +479,9 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           network.expect[HeadersFrame]().streamId shouldBe 1
           network.sendHEADERS(1, endStream = false, Seq(RawHeader(":status", "204")))
           user.expectResponse().status shouldBe StatusCodes.NoContent
-          network.sendFrame(RstStreamFrame(1, ErrorCode.CANCEL))
-          upload.expectCancellation()
+          network.sendFrame(RstStreamFrame(1, ErrorCode.INTERNAL_ERROR))
+          upload.expectCancellationWithCause[PeerClosedStreamException]().numericErrorCode shouldBe
+          ErrorCode.INTERNAL_ERROR.id
           user.emitRequest(conditionalGet("https://www.example.com/next"))
           network.expect[HeadersFrame]().streamId shouldBe 3
           network.sendHEADERS(3, endStream = true, Seq(RawHeader(":status", "200")))
@@ -1316,7 +1322,8 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
             val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
             if (!endInHeaders) network.sendDATA(1, endStream = true, ByteString.empty)
             network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
-            upload.expectCancellation()
+            upload.expectCancellationWithCause[Throwable]().getMessage should include(
+              "response content does not match its content-length")
             entityDataIn.ensureSubscription()
             entityDataIn.expectError().getMessage should include("response content does not match its content-length")
           })
@@ -1507,12 +1514,55 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         entityDataOut.sendNext(data1)
         network.expectDATA(TheStreamId, endStream = false, data1)
 
-        network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
-        entityDataOut.expectCancellation()
-        expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
+        network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
+        val cause = entityDataOut.expectCancellationWithCause[PeerClosedStreamException]()
+        cause.streamId shouldBe TheStreamId
+        cause.numericErrorCode shouldBe ErrorCode.INTERNAL_ERROR.id
+        expectResetResponse(TheStreamId, ErrorCode.INTERNAL_ERROR, StatusCodes.BadGateway)
 
         connectionShouldStillBeUsable()
       })
+      "cancel entity data source and fail the response entity when peer sends RST_STREAM during the response"
+        .inAssertAllStagesStopped(new WaitingForRequestData {
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val entityDataIn = ByteStringSinkProbe(user.expectResponse().entity.dataBytes)
+          entityDataIn.ensureSubscription()
+          network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
+          entityDataOut.expectCancellationWithCause[PeerClosedStreamException]().numericErrorCode shouldBe
+          ErrorCode.INTERNAL_ERROR.id
+          entityDataIn.expectError() shouldBe a[PeerClosedStreamException]
+
+          connectionShouldStillBeUsable()
+        })
+      "cancel entity data source regularly and fail the request when peer sends RST_STREAM with CANCEL"
+        .inAssertAllStagesStopped(new WaitingForRequestData {
+          network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+          entityDataOut.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          expectResetResponse(TheStreamId, ErrorCode.CANCEL, StatusCodes.BadGateway)
+
+          connectionShouldStillBeUsable()
+        })
+      "cancel entity data source regularly when peer asks to stop sending after a complete response"
+        .inAssertAllStagesStopped(new WaitingForRequestData {
+          network.sendHEADERS(TheStreamId, endStream = false, Seq(RawHeader(":status", "200")))
+          val response = user.expectResponse()
+          network.sendDATA(TheStreamId, endStream = true, ByteString("done"))
+          // RFC 9113, section 8.1
+          network.sendRST_STREAM(TheStreamId, ErrorCode.NO_ERROR)
+          entityDataOut.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          response.entity.dataBytes.runFold(ByteString.empty)(_ ++ _).futureValue shouldBe ByteString("done")
+        })
+      "cancel entity data source with the failure of the connection".inAssertAllStagesStopped(
+        new WaitingForRequestData {
+          val cause = new IOException("network side failure marker")
+          network.toNet.cancel(cause)
+          entityDataOut.expectCancellationWithCause[IOException]() shouldBe theSameInstanceAs(cause)
+        })
+      "cancel entity data source with the reason when a GOAWAY excludes the request".inAssertAllStagesStopped(
+        new WaitingForRequestData {
+          network.sendFrame(GoAwayFrame(0, ErrorCode.NO_ERROR))
+          entityDataOut.expectCancellationWithCause[GoAwayExcludedStreamException]().streamId shouldBe TheStreamId
+        })
       "fail only the request if the peer refuses its stream while the entity is being sent".inAssertAllStagesStopped(
         new WaitingForRequestData {
           network.sendRST_STREAM(TheStreamId, ErrorCode.REFUSED_STREAM)
@@ -1585,7 +1635,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         // response headers, unexpectedly send response data:
         network.sendDATA(TheStreamId, endStream = false, ByteString("surprise!"))
 
-        entityDataOut.expectCancellation()
+        entityDataOut.expectCancellationWithCause[Http2Compliance.Http2ConnectionErrorException]()
         val (_, errorCode) = network.expectGOAWAY(otherRequestStreamId)
         errorCode should ===(ErrorCode.PROTOCOL_ERROR)
 
@@ -1688,6 +1738,13 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
         entityDataOut.expectRequest()
         cancelResponse()
         entityDataOut.expectCancellation()
+        connectionShouldStillBeUsable()
+      })
+      "with the failure of the application".inAssertAllStagesStopped(new ResponseDuringUpload(streamed) {
+        val cause = new RuntimeException("no use for the response")
+        responseData.cancel(cause)
+        network.expectRST_STREAM(TheStreamId, ErrorCode.CANCEL)
+        entityDataOut.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
         connectionShouldStillBeUsable()
       })
       "while data is waiting for the connection window".inAssertAllStagesStopped(new ResponseDuringUpload(streamed) {

@@ -45,6 +45,7 @@ import scala.concurrent.Await
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
 import scala.util.Random
+import scala.util.control.NoStackTrace
 
 object TestParsingErrorHandler extends ParsingErrorHandler {
   override def handle(
@@ -889,6 +890,27 @@ class HttpServerSpec extends PekkoSpec(
           netOut.expectError()
       }
       shutdownBlueprint()
+    })
+
+    "cancel the response entity with the failure of the connection" in assertAllStagesStopped(new TestSetup {
+      send("""GET / HTTP/1.1
+             |Host: example.com
+             |
+             |""")
+      expectRequest()
+
+      val data = TestPublisher.probe[ByteString]()
+      responses.sendNext(HttpResponse(entity =
+        HttpEntity.Chunked.fromData(ContentTypes.`application/octet-stream`, Source.fromPublisher(data))))
+      netOut.expectUtf8EncodedString("HTTP/1.1 200 OK")
+      data.sendNext(ByteString("abc"))
+
+      val cause = new RuntimeException("Connection reset by peer") with NoStackTrace
+      netIn.sendError(cause)
+      data.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
+
+      requests.expectError(cause)
+      netOut.cancel()
     })
 
     "proceed to next request once previous request's entity has been drained" in assertAllStagesStopped(new TestSetup {

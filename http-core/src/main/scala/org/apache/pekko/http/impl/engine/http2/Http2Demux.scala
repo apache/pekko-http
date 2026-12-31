@@ -543,12 +543,14 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       override def pushGOAWAY(errorCode: ErrorCode, debug: String): Unit =
         if (errorCode == ErrorCode.NO_ERROR)
           multiplexer.pushControlFrame(GoAwayFrame(lastStreamId(), errorCode, ByteString(debug)))
-        else if (connectionError.isEmpty)
+        else if (connectionError.isEmpty) {
           // A connection error also closes the connection (RFC 9113, section 5.4.1). It is often detected in the
           // middle of the stream state machine, so only record it here and let the handler that is running close the
           // connection once it is done.
-          connectionError =
-            OptionVal.Some(new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId()))
+          val error = new Http2Compliance.Http2ConnectionErrorException(errorCode, debug, lastStreamId())
+          connectionError = OptionVal.Some(error)
+          connectionAbortedBy(error)
+        }
 
       private val streamErrorThrottle: Option[Http2Demux.StreamErrorThrottle] = stage.createStreamErrorThrottle()
       override def onClientStreamError(): Unit =
@@ -705,7 +707,9 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
                 peerLastStreamId = multiplexer.retireClientRequests(math.min(peerLastStreamId, lastStreamId))
                 // For the same reason an error with stream ID 0 does not tell that the server has processed nothing.
                 val excluded = lastStreamId > 0 || errorCode == ErrorCode.NO_ERROR
-                val rejected = retainCompletedClientEntities(peerLastStreamId, excluded)
+                val rejected = retainCompletedClientEntities(peerLastStreamId, excluded,
+                  id =>
+                    if (excluded) new GoAwayExcludedStreamException(id) else new GoAwayUncertainStreamException(id))
                 unansweredAtRetirement ||= rejected
 
               case PingFrame(true, data) =>

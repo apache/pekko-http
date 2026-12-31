@@ -30,9 +30,15 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.client.RequestBuilding.Get
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.headers.{ CacheDirectives, ETag, Host, RawHeader }
-import pekko.http.scaladsl.model.http2.LocallyResetStreamException
+import pekko.http.scaladsl.model.http2.{ LocallyResetStreamException, PeerClosedStreamException }
 import pekko.http.scaladsl.settings.{ Http2ServerSettings, ServerSettings }
-import pekko.stream.{ ActorAttributes, Attributes, OverflowStrategy, StreamSubscriptionTimeoutTerminationMode }
+import pekko.stream.{
+  ActorAttributes,
+  Attributes,
+  OverflowStrategy,
+  StreamSubscriptionTimeoutTerminationMode,
+  SubscriptionWithCancelException
+}
 import pekko.stream.impl.SubscriptionTimeoutException
 import pekko.stream.scaladsl.{ BidiFlow, Flow, Keep, Sink, Source, SourceQueueWithComplete, Tcp }
 import pekko.stream.testkit.TestPublisher
@@ -1951,6 +1957,22 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           entityDataIn.expectBytes(ByteString("x" * 1337))
           entityDataIn.expectComplete()
         })
+        "fail entity stream because of the connection error if the peer sends data after the end of the stream"
+          .inAssertAllStagesStopped(new WaitingForRequestData {
+            network.sendDATA(TheStreamId, endStream = false, ByteString("abcdef"))
+            entityDataIn.expectBytes(ByteString("abcdef"))
+            expectInitialWindowUpdates()
+            user.emitResponse(TheStreamId, HttpResponse())
+            network.expectDecodedResponseHEADERSPairs(TheStreamId)
+
+            // the application does not read this data, so the last of it is still buffered when more data arrives
+            network.sendDATA(TheStreamId, endStream = false, ByteString("ghijkl"))
+            network.sendDATA(TheStreamId, endStream = true, ByteString("mnopqr"))
+            network.sendDATA(TheStreamId, endStream = false, ByteString("stuvwx"))
+
+            network.expectGOAWAY(TheStreamId)._2 shouldBe ErrorCode.PROTOCOL_ERROR
+            entityDataIn.expectError().getCause shouldBe a[Http2Compliance.Http2ConnectionErrorException]
+          })
         "fail entity stream if the connection ends before the request is complete"
           .inAssertAllStagesStopped(new WaitingForRequestData {
             val data1 = ByteString("abcdef")
@@ -3108,9 +3130,39 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         entityDataOut.sendNext(data1)
         network.expectDATA(TheStreamId, endStream = false, data1)
 
-        network.sendRST_STREAM(TheStreamId, ErrorCode.CANCEL)
-        entityDataOut.expectCancellation()
+        network.sendRST_STREAM(TheStreamId, ErrorCode.INTERNAL_ERROR)
+        val cause = entityDataOut.expectCancellationWithCause[PeerClosedStreamException]()
+        cause.streamId shouldBe TheStreamId
+        cause.numericErrorCode shouldBe ErrorCode.INTERNAL_ERROR.id
       })
+
+      for (errorCode <- Seq(ErrorCode.NO_ERROR, ErrorCode.CANCEL))
+        s"cancel entity data source regularly when peer sends RST_STREAM with $errorCode".inAssertAllStagesStopped(
+          new WaitingForResponseDataSetup {
+            network.sendRST_STREAM(TheStreamId, errorCode)
+            entityDataOut.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+          })
+
+      "cancel entity data source regularly when peer closes the connection without a failure".inAssertAllStagesStopped(
+        new WaitingForResponseDataSetup {
+          network.fromNet.sendComplete()
+          entityDataOut.expectCancellationWithCause(SubscriptionWithCancelException.NoMoreElementsNeeded)
+        })
+
+      "cancel entity data source with the failure of the connection".inAssertAllStagesStopped(
+        new WaitingForResponseDataSetup {
+          val cause = new RuntimeException("Connection broke")
+          network.toNet.cancel(cause)
+          entityDataOut.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
+        })
+
+      "cancel entity data source with the connection error that the peer has caused".inAssertAllStagesStopped(
+        new WaitingForResponseDataSetup {
+          // the request has ended, so DATA is not allowed on its stream any more
+          network.sendDATA(TheStreamId, endStream = false, ByteString("abc"))
+          network.expectGOAWAY(TheStreamId)._2 shouldBe ErrorCode.PROTOCOL_ERROR
+          entityDataOut.expectCancellationWithCause[Http2Compliance.Http2ConnectionErrorException]()
+        })
 
       "handle RST_STREAM while data is waiting in outgoing stream buffer".inAssertAllStagesStopped(
         new WaitingForResponseDataSetup {
@@ -3302,6 +3354,8 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           network.sendWINDOW_UPDATE(TheStreamId, Int.MaxValue - Http2Protocol.InitialWindowSize)
           network.sendFrame(WindowUpdateFrame(TheStreamId, 1))
           network.expectRST_STREAM(TheStreamId, ErrorCode.FLOW_CONTROL_ERROR)
+          entityDataOut.expectCancellationWithCause[LocallyResetStreamException]()
+            .numericErrorCode shouldBe ErrorCode.FLOW_CONTROL_ERROR.id
         })
 
       "handle RST_STREAM while waiting for a window update".inAssertAllStagesStopped(new WaitingForResponseDataSetup {
@@ -3894,12 +3948,13 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
           responseEntityProbe.sendNext(ByteString("pong"))
           network.expectDATA(1, false, ByteString("pong"))
 
-          network.fromNet.sendError(new RuntimeException("Connection broke"))
+          val cause = new RuntimeException("Connection broke")
+          network.fromNet.sendError(cause)
 
           // now all stream stages should be closed
           reqProbe.expectError().getMessage shouldBe
           "The HTTP/2 connection was shut down while the request was still ongoing"
-          responseEntityProbe.expectCancellation()
+          responseEntityProbe.expectCancellationWithCause[RuntimeException]() shouldBe theSameInstanceAs(cause)
         }))
     }
 
@@ -4992,7 +5047,7 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
             val terminated = serverTerminator.terminate(10.millis)
             network.expectGOAWAY(responses.last._1)._2 shouldBe ErrorCode.NO_ERROR
             network.expectComplete()
-            producers.foreach(_.expectCancellation())
+            producers.foreach(_.expectCancellationWithCause[TimeoutException]())
             terminated.futureValue
           })
       }
