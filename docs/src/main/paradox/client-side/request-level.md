@@ -46,6 +46,38 @@ Scala
 Java
 :   @@snip [HttpClientExampleDocTest.java](/docs/src/test/java/docs/http/javadsl/HttpClientExampleDocTest.java) { #single-request-example }
 
+### Opting in to HTTP/1.1 Expect recovery
+
+Use `singleRequestWithExpectContinueRetry` to create a reusable request function for one
+retry origin (scheme, host and effective port). This does not modify `singleRequest`, other
+request functions or connection-level flows.
+
+An idempotent request with a nonempty strict entity and exactly one modeled `Expect: 100-continue`
+field is eligible. The function does not add that field. If an eligible request receives a final
+`417 Expectation Failed` before its entity was released and the configured policy permits retrying,
+the function consumes that response and sends the request once more without the Expect field. A
+request can veto the retry, for example if a request signature covers the Expect field.
+
+Recovery is not used for other origins, streamed request entities, non-idempotent methods,
+or requests that supply their own Host or raw request target. It is also not used if the request
+uses another spelling of the same IPv6 address: the origin check compares the host values stored in
+the two URIs. When a retry is not selected, the original response is returned without consuming its
+entity.
+
+Every request and the retry use `singleRequest`, with its connection pool, settings and
+instrumentation. Pekko HTTP closes the connection of the rejected request, so the retry uses
+another one. The positive retry budget starts when a retry is selected. It covers disposal of the
+first response and the wait for the response to the retry. It limits neither the wait for the first
+response nor consumption of the response entity returned to the caller. If disposal or the retry
+fails, the request function fails instead of returning a partially consumed response or retrying
+again. As with `singleRequest`, the caller must consume or discard the returned entity.
+
+Scala
+:   @@snip [HttpClientExampleSpec.scala](/docs/src/test/scala/docs/http/scaladsl/HttpClientExampleSpec.scala) { #expect-continue-retry-example }
+
+Java
+:   @@snip [HttpClientExampleDocTest.java](/docs/src/test/java/docs/http/javadsl/HttpClientExampleDocTest.java) { #expect-continue-retry-example }
+
 ### Using the Future-Based API in Actors
 
 When using the @scala[`Future`]@java[`CompletionStage`] based API from inside a classic Apache Pekko @apidoc[Actor], all the usual caveats apply to how one should deal
