@@ -1082,6 +1082,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   upload failure before the response headers is reported as the failure of that request only. These
   methods are `@ApiMayChange` and do not support a custom HTTP telemetry implementation
   ([PR1967](https://github.com/apache/pekko-http/pull/1967)).
+* HTTP/2 client: `managedPersistentHttp2WithResult()` and `managedPersistentHttp2WithPriorKnowledgeAndResult()` on
+  `OutgoingConnectionBuilder` give the same results per request on a managed connection. A request that still
+  has no response when its connection ends is reported as failed and not sent again; later requests use a new
+  connection. The limitations of the direct variants above apply here too. See the
+  @ref[HTTP/2 client documentation](../client-side/http2.md#per-request-results-on-a-managed-connection)
+  ([PR1968](https://github.com/apache/pekko-http/pull/1968)).
 * HTTP/2 client: after a `GOAWAY`, the flows with per-request results above fail each request that is left
   without a response on its own. `GoAwayExcludedStreamException` means that the server has not processed the
   request, `GoAwayUncertainStreamException` that it may have. See the
