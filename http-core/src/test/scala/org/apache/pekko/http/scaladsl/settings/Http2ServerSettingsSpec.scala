@@ -138,6 +138,32 @@ class Http2ServerSettingsSpec extends PekkoSpec {
     }
   }
 
+  "The WebSocket opt-in" should {
+    "be disabled by default and when an existing config does not contain the key" in {
+      Http2ServerSettings(system).acceptWebSockets shouldBe false
+      val config = ConfigFactory.load().withoutPath("pekko.http.server.http2.accept-websockets")
+      Http2ServerSettings(config).acceptWebSockets shouldBe false
+    }
+
+    "be read from the config" in {
+      Http2ServerSettings("pekko.http.server.http2.accept-websockets = on").acceptWebSockets shouldBe true
+    }
+
+    "allow Java and Scala callers to opt in or out without changing other settings" in {
+      val original = Http2ServerSettings(system).withAcceptAsteriskOptions(true)
+      val enabled = original.withAcceptWebSockets(true)
+      enabled.acceptWebSockets shouldBe true
+      enabled should not be original
+      enabled.withAcceptWebSockets(false) shouldBe original
+      enabled.withMaxConcurrentStreams(128).withLogFrames(true).acceptWebSockets shouldBe true
+
+      val javaSettings: javadsl.settings.Http2ServerSettings = original
+      javaSettings.getAcceptWebSockets shouldBe false
+      javaSettings.withAcceptWebSockets(true).getAcceptWebSockets shouldBe true
+      javaSettings.withAcceptWebSockets(true) shouldBe enabled
+    }
+  }
+
   "Http2ServerSettings max-connection-age" should {
 
     "be disabled by default" in {

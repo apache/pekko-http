@@ -48,6 +48,21 @@ trait Http2ServerSettings {
     (self: scaladsl.settings.Http2ServerSettings).withAcceptAsteriskOptions(enabled)
 
   /**
+   * Whether the HTTP/2 server accepts WebSockets, which clients open with the extended CONNECT method (RFC 8441).
+   *
+   * @since 2.2.0
+   */
+  def getAcceptWebSockets: Boolean = acceptWebSockets
+
+  /**
+   * Configure whether the HTTP/2 server accepts WebSockets. Disabled by default.
+   *
+   * @since 2.2.0
+   */
+  def withAcceptWebSockets(enabled: Boolean): Http2ServerSettings =
+    (self: scaladsl.settings.Http2ServerSettings).withAcceptWebSockets(enabled)
+
+  /**
    * Returns the effective outbound HPACK indexing policy, including a policy derived from configured header names.
    * If neither a policy nor header names are configured, returns an empty Optional.
    *

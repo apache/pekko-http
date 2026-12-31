@@ -15,6 +15,7 @@ upgraded HTTP(S) connection. Data is exchanged in messages whereby a message can
 Apache Pekko HTTP provides a stream-based implementation of the WebSocket protocol that hides the low-level details of the
 underlying binary framing wire-protocol and provides a simple API to implement services using WebSocket.
 This guide describes the [HTTP/1.1 opening handshake](https://www.rfc-editor.org/rfc/rfc6455.html#section-4.2).
+See @ref[WebSockets over HTTP/2](#websocket-http2) for what is different with HTTP/2.
 
 ## Model
 
@@ -342,3 +343,60 @@ client replies to Ping frames.
 
 Both timeouts are `infinite` (disabled) by default. They can also be set programmatically with
 `withReceiveIdleTimeout` and `withSendIdleTimeout` on the @apidoc[WebSocketSettings].
+
+<a id="websocket-http2"></a>
+
+## WebSockets over HTTP/2
+
+Over HTTP/1.1 every WebSocket takes a connection of its own. Over HTTP/2 a WebSocket is a stream of the connection
+that the client also uses for its other requests, as described in [RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html).
+The server doesn't accept such WebSockets by default, because the request for one has the method `CONNECT` instead of
+`GET`. Adapt routes and handler functions that only accept `GET` first, see below. Otherwise, clients that open their
+WebSockets over HTTP/2 are rejected. Then enable them with this setting:
+
+```
+pekko.http.server.http2.accept-websockets = on
+```
+
+The server then announces to its HTTP/2 clients that they can open WebSockets on their connection. Clients that don't
+support this still open WebSockets over HTTP/1.1.
+
+The application receives the request with the same @apidoc[WebSocketUpgrade] attribute, so that everything on this page
+applies to these WebSockets as well. These are the differences:
+
+ * The method of the request is `CONNECT` instead of `GET`. A route or a handler function that checks the method has to
+   accept both, see below.
+ * The scheme of the request URI is `https` or `http` instead of `wss` or `ws`.
+ * The status of the response is `200 OK` instead of `101 Switching Protocols`. Neither the request nor the response has
+   the headers `Upgrade`, `Connection`, `Sec-WebSocket-Key` and `Sec-WebSocket-Accept`.
+ * A client takes any response with a `2xx` status as an open WebSocket. A handler that does not accept the WebSocket has to
+   answer the request with another status, also if it is a handler for `CONNECT` or for all methods.
+ * Every WebSocket is one of the `pekko.http.server.http2.max-concurrent-streams` of its connection as long as it is open.
+ * `pekko.http.server.idle-timeout` applies to the connection as a whole and not to a single WebSocket. Use the
+   @ref[idle timeouts](#idle-timeouts) from above for that.
+ * If the connection is terminated, or reaches its @ref[maximum age](http2.md#limiting-the-lifetime-of-connections), it
+   waits for its open WebSockets like for any other request in flight. Those that are still open at the deadline are closed
+   together with the connection.
+
+A route for both HTTP versions looks like this:
+
+Scala
+:   ```scala
+    val route =
+      path("greeter") {
+        (get | method(HttpMethods.CONNECT)) {
+          handleWebSocketMessages(greeter)
+        }
+      }
+    ```
+
+Java
+:   ```java
+    Route webSocket = handleWebSocketMessages(greeter);
+    Route route =
+        path(
+            "greeter",
+            () -> concat(get(() -> webSocket), method(HttpMethods.CONNECT, () -> webSocket)));
+    ```
+
+The Pekko HTTP client only supports WebSockets over HTTP/1.1.

@@ -171,24 +171,30 @@ object RejectionHandler {
   // On the default rejection path only, recognize an ordinary version offer from the modeled headers.
   // The normal WebSocket upgrade validation and all application route selection stay unchanged.
   private def shouldAdvertiseWebSocketVersion(request: HttpRequest): Boolean =
-    request.method == HttpMethods.GET &&
-    request.protocol == HttpProtocols.`HTTP/1.1` &&
     request.entity.isKnownEmpty &&
-    request.headers.exists {
-      case upgrade: Upgrade => upgrade.hasWebSocket
-      case _                => false
-    } &&
-    request.header[Connection].exists(_.hasUpgrade) &&
-    request.header[Host].exists(!_.isEmpty) &&
     (request.headers.filter(_.is(`Sec-WebSocket-Version`.lowercaseName)) match {
       // RFC 6455 sections 4.3 and 11.3.5: clients offer one version; servers can advertise several.
-      case Seq(version: `Sec-WebSocket-Version`)
-          if version.versions.size == 1 && !version.hasVersion(Handshake.CurrentWebSocketVersion) =>
-        request.headers.filter(_.is(`Sec-WebSocket-Key`.lowercaseName)) match {
+      case Seq(version: `Sec-WebSocket-Version`) =>
+        version.versions.size == 1 && !version.hasVersion(Handshake.CurrentWebSocketVersion)
+      case _ => false
+    }) &&
+    (request.protocol match {
+      case HttpProtocols.`HTTP/1.1` =>
+        request.method == HttpMethods.GET &&
+        request.headers.exists {
+          case upgrade: Upgrade => upgrade.hasWebSocket
+          case _                => false
+        } &&
+        request.header[Connection].exists(_.hasUpgrade) &&
+        request.header[Host].exists(!_.isEmpty) &&
+        (request.headers.filter(_.is(`Sec-WebSocket-Key`.lowercaseName)) match {
           case Seq(key: `Sec-WebSocket-Key`) => key.isValid
           case _                             => false
-        }
-      case _ => false
+        })
+      // RFC 8441 section 5: the extended CONNECT request of HTTP/2 has none of the other headers. An ordinary CONNECT
+      // request is not dispatched.
+      case HttpProtocols.`HTTP/2.0` => request.method == HttpMethods.CONNECT
+      case _                        => false
     })
 
   /**

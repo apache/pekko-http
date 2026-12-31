@@ -498,7 +498,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
       val initialLocalSettings: Seq[Setting] = Seq(
         Setting(SettingIdentifier.SETTINGS_MAX_CONCURRENT_STREAMS, http2Settings.maxConcurrentStreams),
         Setting(SettingIdentifier.SETTINGS_MAX_HEADER_LIST_SIZE, http2Settings.maxHeaderListSize)) ++
-        Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)).filter(_ => !isServer) // only on client
+        Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)).filter(_ => !isServer) ++ // only on client
+        Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_CONNECT_PROTOCOL, 1)).filter(_ => acceptExtendedConnect)
 
       // whether this is a client that has not received the first SETTINGS of the server yet
       private var awaitingServerSettings = !isServer
