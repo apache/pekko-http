@@ -14,6 +14,7 @@
 package org.apache.pekko.http.scaladsl.server
 
 import org.apache.pekko
+import pekko.http.impl.util.CharUtils.equalsAsciiCaseInsensitive
 import pekko.http.scaladsl.model
 import pekko.http.scaladsl.model._
 import pekko.http.scaladsl.model.HttpCharsets.`UTF-8`
@@ -165,6 +166,47 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
       case x => mtn.qValueFor(x.mediaType)
     }
 
+  private final class CharsetMediaRange(val range: MediaRange, val charsets: List[String], val quality: Float)
+
+  private def isCharsetParameter(name: String): Boolean =
+    equalsAsciiCaseInsensitive(name, "charset")
+
+  private def charsetName(name: String): String =
+    HttpCharsets.getForKeyCaseInsensitive(name).fold(name)(_.value)
+
+  private lazy val charsetMediaRanges: Option[List[CharsetMediaRange]] = {
+    val ranges = mtn.acceptedMediaRanges
+    if (ranges.exists { range =>
+        val params = range.params
+        params.nonEmpty && params.keysIterator.exists(isCharsetParameter)
+      })
+      Some(ranges.map { range =>
+        val params = range.params
+        val charsets = params.iterator.collect { case (name, value) if isCharsetParameter(name) => charsetName(value) }
+          .toList
+        // Keep the original precedence. For a wildcard, test the non-charset parameters with the existing matcher.
+        val mediaRange =
+          if (charsets.isEmpty || range.isInstanceOf[MediaRange.One]) range
+          else range.withParams(params.filterNot { case (name, _) => isCharsetParameter(name) })
+        new CharsetMediaRange(mediaRange, charsets, range.qValue)
+      })
+    else None
+  }
+
+  private def matchingCharsetRange(
+      mediaType: MediaType,
+      declaredCharset: HttpCharset,
+      ranges: List[CharsetMediaRange]): Option[CharsetMediaRange] = {
+    // Accept values are normalized via charsetName, so normalize the declared name the same way.
+    def matchesCharset(name: String): Boolean =
+      equalsAsciiCaseInsensitive(name, declaredCharset.value) ||
+      equalsAsciiCaseInsensitive(name, charsetName(declaredCharset.value)) ||
+      declaredCharset.aliases.exists(alias => equalsAsciiCaseInsensitive(name, charsetName(alias)))
+    ranges.find { entry =>
+      MediaRange.Negotiation.matches(entry.range, mediaType) && entry.charsets.forall(matchesCharset)
+    }
+  }
+
   /**
    * Picks the best of the given content alternatives given the preferences
    * the client indicated in the request's `Accept` and `Accept-Charset` headers.
@@ -177,16 +219,47 @@ final class ContentNegotiator(requestHeaders: Seq[HttpHeader]) {
    */
   def pickContentType(alternatives: List[Alternative]): Option[ContentType] = {
     lazy val openCharset = csn.pickBest
-    alternatives
-      .map(alt => alt -> qValueFor(alt))
-      .sortBy(-_._2)
-      .iterator
-      .takeWhile(_._2 > 0f)
-      .flatMap {
-        case (Alternative.ContentType(ct), _) => Some(ct)
-        case (Alternative.MediaType(mt), _)   => openCharset.map(mt.withCharset)
-      }
-      .nextOption()
+    charsetMediaRanges match {
+      case None =>
+        alternatives
+          .map(alt => alt -> qValueFor(alt))
+          .sortBy(-_._2)
+          .iterator
+          .collect { case (alt, q) if q > 0f => alt }
+          .flatMap {
+            case Alternative.ContentType(ct) => Some(ct)
+            case Alternative.MediaType(mt)   => openCharset.map(mt.withCharset)
+          }
+          .nextOption()
+      case Some(ranges) =>
+        // Rank by Accept charset-parameter quality first, while preserving compatibility with qValueFor
+        // so an otherwise-acceptable fixed-charset alternative is not turned into a 406 unless an
+        // applicable Accept range explicitly excludes it with q=0.
+        alternatives
+          .flatMap { alt =>
+            val baseQuality = qValueFor(alt)
+            alt match {
+              case Alternative.ContentType(ct: ContentType.WithCharset) =>
+                matchingCharsetRange(ct.mediaType, ct.charset, ranges) match {
+                  case Some(matched) if matched.quality == 0f => None
+                  case matchedOpt                             =>
+                    val mediaQuality = matchedOpt.fold(0f)(_.quality)
+                    val charsetQuality = math.min(mediaQuality, csn.qValueFor(ct.charset))
+                    if (charsetQuality > 0f || baseQuality > 0f) Some((alt, charsetQuality, baseQuality))
+                    else None
+                }
+              case _ =>
+                if (baseQuality > 0f) Some((alt, baseQuality, baseQuality)) else None
+            }
+          }
+          .sortBy { case (_, charsetQuality, baseQuality) => (-charsetQuality, -baseQuality) }
+          .iterator
+          .flatMap {
+            case (Alternative.ContentType(ct), _, _) => Some(ct)
+            case (Alternative.MediaType(mt), _, _)   => openCharset.map(mt.withCharset)
+          }
+          .nextOption()
+    }
   }
 }
 

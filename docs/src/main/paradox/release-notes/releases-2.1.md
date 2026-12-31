@@ -907,6 +907,14 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder, custom decoders
   and unmodeled headers are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 
+* Server marshalling now prefers fixed alternatives constructed with `mediaType.withCharset(...)` whose charset
+  matches an `Accept` media-range `charset` parameter, per [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
+  Existing single-alternative routes whose media type is accepted by `ContentNegotiator.qValueFor` still return
+  `200 OK` rather than `406 Not Acceptable` if no media range matches the charset of the alternative. If the most
+  specific range that matches it has `q=0`, as in `text/csv;charset=UTF-8, */*;q=0` for a route that only has
+  `ISO-8859-1`, the response is now `406 Not Acceptable`.
+  `ContentNegotiator.qValueFor`, how open marshallers choose a charset, and the defaults for the separate
+  `Accept-Charset` header are unchanged ([PR2013](https://github.com/apache/pekko-http/pull/2013)).
 * With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
   for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
   listener is unchanged ([RFC 9110 §14.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-14.2))
