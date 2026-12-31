@@ -235,6 +235,8 @@ Peers that send the following now get an error where 2.0.1 accepted the message:
   and a method other than `OPTIONS`. Requests get a `400`. For the empty name, set
   `pekko.http.parsing.illegal-response-header-name-processing-mode` to `warn` or `ignore` to accept the line
   ([PR2477](https://github.com/apache/pekko-http/pull/2477), [PR2479](https://github.com/apache/pekko-http/pull/2479)).
+* HTTP/1 requests whose request target is only an authority, such as `GET 127.0.0.1:80`, and whose method is not
+  `CONNECT`. They get a `400` ([PR2657](https://github.com/apache/pekko-http/pull/2657)).
 * Requests with a port above 65535 in an absolute-form request target or in an HTTP/2 `:authority`, which get a
   `400` ([PR2502](https://github.com/apache/pekko-http/pull/2502)).
 

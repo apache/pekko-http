@@ -1392,6 +1392,22 @@ abstract class RequestParserSpec(mode: String, newLine: String) extends AnyFreeS
         rejectRawRequestLine("PURGE * HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
       }
 
+      // https://www.rfc-editor.org/rfc/rfc9112.html#section-3.2.3
+      "an authority-form request target and a method other than CONNECT" in new Test {
+        for {
+          method <- Seq("GET", "HEAD", "POST", "OPTIONS", "QUERY")
+          target <- Seq("example.com", "example.com:80", "127.0.0.1:80", "[::1]:80", "user@example.com:80")
+        } rejectRawRequestLine(s"$method $target HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+        illegalRequestContextOf("GET [::1]:80 HTTP/1.1\r\nHost: x\r\n\r\n") should be(
+          (Some(GET), Some("[::1]:80"), None))
+      }
+
+      "an authority-form request target and a custom method" in new Test {
+        override protected def parserSettings: ParserSettings =
+          super.parserSettings.withCustomMethods(HttpMethod.custom("PURGE"))
+        rejectRawRequestLine("PURGE [::1]:80 HTTP/1.1\r\nHost: x\r\n\r\n", BadRequest, "Illegal request-target")
+      }
+
       "more than one empty line before the request line" in new Test {
         rejectRawRequestLine("\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n", NotImplemented, "Unsupported HTTP method")
       }
