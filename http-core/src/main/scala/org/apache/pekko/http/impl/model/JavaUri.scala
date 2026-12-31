@@ -17,6 +17,8 @@ import java.nio.charset.Charset
 import java.util.Optional
 import java.{ lang => jl }
 
+import scala.annotation.tailrec
+
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import pekko.http.scaladsl.model.Uri.ParsingMode
@@ -47,13 +49,13 @@ private[http] case class JavaUri(uri: sm.Uri) extends jm.Uri {
 
   def pathSegments(): jl.Iterable[String] = {
     import sm.Uri.Path._
-    def gatherSegments(path: sm.Uri.Path): List[String] = path match {
-      case Empty               => Nil
-      case Segment(head, tail) => head :: gatherSegments(tail)
-      case Slash(tail)         => gatherSegments(tail)
+    @tailrec def gatherSegments(path: sm.Uri.Path, result: List[String]): List[String] = path match {
+      case Empty               => result.reverse
+      case Segment(head, tail) => gatherSegments(tail, head :: result)
+      case Slash(tail)         => gatherSegments(tail, result)
     }
     import collection.JavaConverters._
-    gatherSegments(uri.path).asJava
+    gatherSegments(uri.path, Nil).asJava
   }
 
   def rawQueryString: Optional[String] = uri.rawQueryString.asJava
