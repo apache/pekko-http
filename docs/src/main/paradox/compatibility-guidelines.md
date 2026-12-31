@@ -35,6 +35,7 @@ Scala
     org.apache.pekko.http.scaladsl.marshalling.sse.EventStreamMarshalling
     org.apache.pekko.http.scaladsl.unmarshalling.sse.EventStreamParser
     org.apache.pekko.http.scaladsl.unmarshalling.sse.EventStreamUnmarshalling
+    org.apache.pekko.http.scaladsl.server.directives.CacheConditionDirectives#conditionalWithRepresentationLength
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#managedPersistentHttp2
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#managedPersistentHttp2WithPriorKnowledge
     ```
@@ -44,6 +45,7 @@ Java
     org.apache.pekko.http.javadsl.common.PartialApplication#bindParameter
     org.apache.pekko.http.javadsl.server.Directives#anyOf (all overloads)
     org.apache.pekko.http.javadsl.server.Directives#allOf (all overloads)
+    org.apache.pekko.http.javadsl.server.directives.CacheConditionDirectives#conditionalWithRepresentationLength
     org.apache.pekko.http.javadsl.server.directives.FileUploadDirectives#storeUploadedFile
     org.apache.pekko.http.javadsl.server.directives.FileUploadDirectives#storeUploadedFiles
     org.apache.pekko.http.javadsl.server.directives.FileUploadDirectives#fileUploadAll
