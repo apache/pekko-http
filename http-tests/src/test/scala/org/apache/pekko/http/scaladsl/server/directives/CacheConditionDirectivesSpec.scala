@@ -1228,6 +1228,19 @@ class CacheConditionDirectivesSpec extends RoutingSpec {
       }
     }
 
+    "leave Range to the inner route if the validator that If-Range needs is not given" in {
+      for {
+        (ifRange, condition) <- List(
+          `If-Range`(tag) -> conditional(timestamp),
+          `If-Range`(timestamp) -> conditional(tag))
+      } Get() ~> ifRange ~> Range(ByteRange(0, 10)) ~> {
+        (condition & optionalHeaderValueByType(Range)) { echoComplete }
+      } ~> check {
+        status shouldEqual OK
+        responseAs[String] should startWith("Some")
+      }
+    }
+
     "ignore Range when only the opaque tag matches If-Range over HTTP/1.1" in {
       val partial = withRangeSupport { complete("ABCDEFGHIJ") }
       val strongRoute = conditional(EntityTag("resume-v1")) { partial }
