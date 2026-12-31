@@ -136,28 +136,34 @@ private[http] object BodyPartRenderer {
     r.get
   }
 
+  // Disposition parameter names are case-insensitive (RFC 6266, section 4.1). The exact name wins.
+  private[http] def filenameKey(params: Map[String, String]): Option[String] =
+    if (params.contains("filename")) Some("filename")
+    else params.keysIterator.find(CharUtils.equalsAsciiCaseInsensitive(_, "filename"))
+
   private def partHeaders(part: Multipart.BodyPart, encoding: FilenameEncoding): Seq[HttpHeader] =
     if (encoding == ExtendedFilename || !part.isInstanceOf[Multipart.FormData.BodyPart]) part.headers
     else part.headers.map {
       case header: `Content-Disposition`
-          if header.dispositionType == ContentDispositionTypes.`form-data` && header.params.contains("filename") =>
-        val params = header.params - "filename*"
-        val renderedParams = params.get("filename").fold(params) { filename =>
+          if header.dispositionType == ContentDispositionTypes.`form-data` && filenameKey(header.params).isDefined =>
+        val key = filenameKey(header.params).get
+        val params = header.params.filterNot { case (k, _) => CharUtils.equalsAsciiCaseInsensitive(k, "filename*") }
+        val renderedParams = params.get(key).fold(params) { filename =>
           val r = new StringRendering
           if (encoding == AsciiFilename)
             r.putReplaced(filename, keep = Rendering.contentDispositionFilenameSafeChars, placeholder = '?')
           else
             UriRendering.encode(r, filename, java.nio.charset.StandardCharsets.UTF_8,
               keep = Rendering.contentDispositionFilenameSafeChars, replaceSpaces = false)
-          params.updated("filename", r.get)
+          params.updated(key, r.get)
         }
         // Render the header here rather than with the shared `Content-Disposition` renderer, which would add a
         // filename* parameter for the percent signs that the percent-encoded filename contains. `filename` comes
         // first, the other parameters follow as the shared renderer writes them.
-        renderedParams.get("filename").fold[HttpHeader](header.copy(params = renderedParams)) { filename =>
+        renderedParams.get(key).fold[HttpHeader](header.copy(params = renderedParams)) { filename =>
           val r = new StringRendering
-          r ~~ header.dispositionType ~~ "; filename=\"" ~~ filename ~~ '"'
-          (renderedParams - "filename").foreach {
+          r ~~ header.dispositionType ~~ "; " ~~ key ~~ "=\"" ~~ filename ~~ '"'
+          (renderedParams - key).foreach {
             case (k, v) if k.endsWith("*") =>
               r ~~ "; " ~~ k ~~ '=' ~~ "UTF-8''"
               UriRendering.encode(r, v, java.nio.charset.StandardCharsets.UTF_8,

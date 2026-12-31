@@ -555,7 +555,8 @@ object Multipart {
       /**
        * The value of the `filename` Content-Disposition parameter, if available.
        */
-      def filename: Option[String] = additionalDispositionParams.get("filename")
+      def filename: Option[String] =
+        BodyPartRenderer.filenameKey(additionalDispositionParams).flatMap(additionalDispositionParams.get)
 
       /**
        * The value of the `filename` Content-Disposition parameter, if available, percent-decoded as UTF-8.

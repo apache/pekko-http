@@ -164,6 +164,16 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    "match a case-variant filename disposition key when encoding the filename" in {
+      import Multipart.FormData.FilenameEncoding.Ascii
+      val source = "€ rates.txt"
+      val part = Multipart.FormData.BodyPart.Strict("upload", HttpEntity("body"), Map("FileName" -> source))
+      part.filename shouldEqual Some(source)
+      val expected = ByteString("--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
+        "Content-Disposition: form-data; FileName=\"? rates.txt\"; name=\"upload\"\r\n\r\nbody\r\n--boundary--")
+      Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual expected
+    }
+
     "apply explicit filename precedence only when a normal filename is present" in {
       import Multipart.FormData.FilenameEncoding.{
         Ascii => AsciiFilename,
