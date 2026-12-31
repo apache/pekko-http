@@ -1011,6 +1011,53 @@ class ResponseParserCRLFSpec extends ResponseParserSpec("CRLF", "\r\n") {
       response.createEntity shouldBe StrictEntityCreator(expectedEntity)
       parser.onPull() shouldBe MessageEnd
     }
+
+    // the reads up to one that holds `dataSize` bytes of entity data and at least `otherSize` other bytes
+    def readsWithEntityData(dataSize: Int, otherSize: Int): Seq[(String, Seq[ByteString])] = {
+      val data = "d" * dataSize
+      val other = "o" * otherSize
+      def chunk(data: String) = s"${data.length.toHexString}\r\n$data\r\n"
+      Seq(
+        "a chunk" -> Seq(
+          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+          chunk(data) + chunk(other)),
+        "the start of a fixed-length body" -> Seq(
+          s"HTTP/1.1 200 OK\r\nX-Other: $other\r\nContent-Length: ${dataSize + 1}\r\n\r\n$data"),
+        "the end of a fixed-length body" -> Seq(
+          s"HTTP/1.1 200 OK\r\nContent-Length: ${dataSize + 1}\r\n\r\nd",
+          s"${data}HTTP/1.1 200 OK\r\nX-Other: $other\r\n\r\n"),
+        "the start of a close-delimited body" -> Seq(
+          s"HTTP/1.1 200 OK\r\nX-Other: $other\r\n\r\n$data")).map {
+        case (kind, reads) => kind -> reads.map(ByteString(_))
+      }
+    }
+
+    // the first entity data that is parsed from the last of the reads
+    def entityData(reads: Seq[ByteString]): ByteString = {
+      val settings = ParserSettings(system)
+      val parser = new HttpResponseParser(settings, HttpHeaderParser(settings, system.log))
+      parser.setContextForNextResponse(HttpResponseParser.ResponseContext(GET, None))
+      def parse(read: ByteString): Seq[ResponseOutput] =
+        Iterator.iterate(parser.parseBytes(read))(_ => parser.onPull()).takeWhile(_ != NeedMoreData).toVector
+      reads.map(parse).last.collectFirst {
+        case EntityPart(data)                       => data
+        case EntityChunk(HttpEntity.Chunk(data, _)) => data
+      }.get
+    }
+
+    for ((kind, reads) <- readsWithEntityData(dataSize = 1000, otherSize = 500))
+      s"not copy the data of $kind that makes up at least half of a read" in {
+        val data = entityData(reads)
+        data shouldBe ByteString("d" * 1000)
+        data.asByteBuffersUnsafe.map(_.array eq reads.last.toArrayUnsafe()) shouldBe Seq(true)
+      }
+
+    for ((kind, reads) <- readsWithEntityData(dataSize = 1000, otherSize = 1001))
+      s"not let the data of $kind that makes up less than half of a read keep the read alive" in {
+        val data = entityData(reads)
+        data shouldBe ByteString("d" * 1000)
+        data.asByteBuffersUnsafe.map(_.array.length) shouldBe Seq(1000)
+      }
   }
 }
 

@@ -17,7 +17,7 @@ import scala.concurrent.duration._
 import org.scalatest.matchers.Matcher
 import org.apache.pekko
 import pekko.util.ByteString
-import pekko.stream.scaladsl.Source
+import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.http.impl.util._
 import pekko.testkit._
 import Protocol.Opcode
@@ -315,6 +315,37 @@ class FramingSpec extends PekkoSpecWithMaterializer {
       (header1 ++ data1 ++ header2 ++ data2) should parseTo(
         FrameStart(FrameHeader(Opcode.Continuation, None, 5, fin = false), data1),
         FrameStart(FrameHeader(Opcode.Continuation, None, 7, fin = false), data2))
+    }
+  }
+
+  "The WebSocket parser" should {
+    def frame(size: Int, mask: Option[Int]): FrameStart =
+      FrameStart(FrameHeader(Opcode.Binary, mask, size, fin = true), ByteString("d" * size))
+
+    // renders the frames into one read, and returns the read and the data of the first frame that is parsed from it
+    def parseOneRead(frames: FrameStart*)(cut: ByteString => ByteString): (ByteString, ByteString) = {
+      val read = cut(renderToByteString(frames)).compact
+      (read, Source.single(read).via(FrameEventParser).runWith(Sink.head).awaitResult(1.second.dilated).data)
+    }
+
+    for (mask <- Seq(None, Some(0xFEDCBA09))) {
+      val kind = if (mask.isDefined) "masked" else "unmasked"
+
+      s"not copy the data of the first $kind frame of a read if it makes up at least half of the read" in {
+        val (read, data) = parseOneRead(frame(1000, mask), frame(500, mask))(identity)
+        data shouldBe ByteString("d" * 1000)
+        data.asByteBuffersUnsafe.map(_.array eq read.toArrayUnsafe()) shouldBe Seq(true)
+
+        val (cutRead, cutData) = parseOneRead(frame(1000, mask))(_.dropRight(10))
+        cutData shouldBe ByteString("d" * 990)
+        cutData.asByteBuffersUnsafe.map(_.array eq cutRead.toArrayUnsafe()) shouldBe Seq(true)
+      }
+
+      s"not let the data of the first $kind frame of a read keep the read alive if it makes up less than half" in {
+        val (_, data) = parseOneRead(frame(1000, mask), frame(1001, mask))(identity)
+        data shouldBe ByteString("d" * 1000)
+        data.asByteBuffersUnsafe.map(_.array.length) shouldBe Seq(1000)
+      }
     }
   }
 
