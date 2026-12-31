@@ -32,7 +32,7 @@ import pekko.http.scaladsl.settings.ServerSettings
 import pekko.stream._
 import pekko.stream.scaladsl.BidiFlow
 import pekko.stream.stage._
-import pekko.util.PrettyDuration
+import pekko.util.{ ByteString, PrettyDuration }
 
 /**
  * INTERNAL API: Used to start the termination process of a Pekko HTTP server.
@@ -232,18 +232,19 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
       // this promise will be completed once this stage is done;
       // e.g. we replied with "go away" to pending requests, and no new ones were incoming etc
-      // The connection itself lives on if a response has upgraded it to HTTP/2: the value is that upgrade, if any.
+      // The connection itself lives on if a response has switched it to HTTP/2 or WebSocket: the value is the terminator
+      // of the stages that take over, if any.
       val terminationOfStageDone = Promise[Option[Future[ServerTerminator]]]()
 
-      // set once the response that upgrades the connection to HTTP/2 is sent, see `Http2UpgradeResponseHeader`
-      private var http2Upgrade: Option[Future[ServerTerminator]] = None
+      // set once the response that switches the connection is sent, see `ProtocolSwitchResponseHeader.terminator`
+      private var switchedTo: Option[Future[ServerTerminator]] = None
 
-      /** Whether the response that upgrades the connection was sent, but the HTTP/2 stages have not taken over yet. */
-      private def isUpgrading: Boolean = http2Upgrade.exists(!_.isCompleted)
+      /** Whether the response that switches the connection was sent, but the next stages have not taken over yet. */
+      private def isSwitching: Boolean = switchedTo.exists(!_.isCompleted)
 
-      private def upgradeOf(response: HttpResponse): Option[Future[ServerTerminator]] =
+      private def switchOf(response: HttpResponse): Option[Future[ServerTerminator]] =
         if (response.status eq StatusCodes.SwitchingProtocols)
-          response.header[Http2UpgradeResponseHeader].map(_.terminator)
+          response.header[ProtocolSwitchResponseHeader].flatMap(_.terminator)
         else None
 
       // the number of requests that were delivered to the user-handler, and to which no response was sent yet
@@ -266,12 +267,12 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
           terminateSignal.invoke(d)
           // will be completed once termination has completed (in postStop)
           terminationOfStageDone.future.flatMap {
-            case Some(upgrade) =>
-              val http2Terminated =
-                upgrade.flatMap(_.terminate(deadline.timeLeft.max(Duration.Zero))(ExecutionContext.parasitic))(
+            case Some(nextTerminator) =>
+              val connectionTerminated =
+                nextTerminator.flatMap(_.terminate(deadline.timeLeft.max(Duration.Zero))(ExecutionContext.parasitic))(
                   ExecutionContext.parasitic)
-              // the connection was closed before the upgrade if there is no HTTP/2 stage by now
-              if (upgrade.isCompleted) http2Terminated else Future.successful(HttpConnectionTerminated)
+              // the connection was closed before the switch if no other stages have taken over by now
+              if (nextTerminator.isCompleted) connectionTerminated else Future.successful(HttpConnectionTerminated)
             case None => Future.successful(HttpConnectionTerminated)
           }(ExecutionContext.parasitic)
         }
@@ -283,7 +284,7 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
             val response = grab(fromUser)
             pendingUserHandlerResponses -= 1
             // Keep it if another response follows, to an HTTP/1.1 request that was sent together with the upgrade request.
-            if (http2Upgrade.isEmpty) http2Upgrade = upgradeOf(response)
+            if (switchedTo.isEmpty) switchedTo = switchOf(response)
             push(toNet, response)
           }
 
@@ -322,18 +323,18 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
         })
 
       /**
-       * Tells the HTTP/2 stages about the termination as soon as they are there. This stage can end considerably later,
+       * Tells the next stages about the termination as soon as they are there. This stage can end considerably later,
        * if another HTTP/1.1 request followed the upgrade request.
        */
-      private def terminateUpgraded(deadline: Deadline): Unit =
-        http2Upgrade.foreach(_.foreach(
+      private def terminateSwitched(deadline: Deadline): Unit =
+        switchedTo.foreach(_.foreach(
           _.terminate(deadline.timeLeft.max(Duration.Zero))(ExecutionContext.parasitic))(ExecutionContext.parasitic))
 
       def installTerminationHandlers(deadline: Deadline): Unit = {
-        terminateUpgraded(deadline)
+        terminateSwitched(deadline)
 
-        // An upgrade under way ends this stage once the HTTP/2 stages have taken over.
-        if (pendingUserHandlerResponses > 0 || isUpgrading) installPendingResponseHandlers(deadline)
+        // A switch under way ends this stage once the next stages have taken over.
+        if (pendingUserHandlerResponses > 0 || isSwitching) installPendingResponseHandlers(deadline)
         else if (requestReceived) {
           // Only responses that were passed on before can be left to be sent. The controller closes an idle connection at once.
           awaitConnectionEnd(() => failStage(new ServerTerminationDeadlineReached))
@@ -357,12 +358,13 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
 
               pendingUserHandlerResponses -= 1
 
-              val upgrade = if (http2Upgrade.isEmpty) upgradeOf(response) else None
-              if (upgrade.isDefined) {
-                // It upgrades the connection to HTTP/2, so it is not the last response. This stage ends when the HTTP/2
-                // stages have taken over, or at the deadline, as if the response had been sent before the termination.
-                http2Upgrade = upgrade
-                terminateUpgraded(deadline)
+              val switch = if (switchedTo.isEmpty) switchOf(response) else None
+              if (switch.isDefined) {
+                // It switches the connection to HTTP/2 or WebSocket, so it is not the last response. This stage ends when
+                // the next stages have taken over, or at the deadline, as if the response had been sent before the
+                // termination.
+                switchedTo = switch
+                terminateSwitched(deadline)
                 emit(toNet, response)
               } else if (pendingUserHandlerResponses > 0 && !overdue) emit(toNet, response) // others follow
               else {
@@ -374,6 +376,12 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
                 emit(toNet, lastResponse, () => signalNoMoreResponses(deadline))
               }
             }
+
+            override def onUpstreamFinish(): Unit =
+              // The client has closed its side while the response that switches the connection waits behind an earlier
+              // one. The deadline still applies to that one, and to the switch.
+              if (isSwitching && pendingUserHandlerResponses == 0) awaitConnectionEnd(() => completeStage())
+              else completeStage()
           })
 
         // once termination deadline hits, we stop pulling from network
@@ -391,8 +399,8 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
               val request = grab(fromNet)
               // Responses are sent in the order of the requests, so a termination response would take the place of the reply
               // to an earlier request. The request is dropped instead, so that pending replies can still be sent until the
-              // deadline. Once the response that upgrades the connection is sent, no other HTTP/1.1 response must follow
-              // either. This stage then ends when the HTTP/2 stages take over, or at the deadline.
+              // deadline. Once the response that switches the connection is sent, no other HTTP/1.1 response must follow
+              // either. This stage then ends when the next stages take over, or at the deadline.
               log.warning("Terminating server ({}), dropping incoming [{} {}]",
                 formatTimeLeft(deadline), request.method, request.uri.path)
 
@@ -431,6 +439,7 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
       /**
        * Keeps this stage, and so its deadline timer, until the last response was sent or the connection is closed. The
        * controller closes the request side then if it got the signal above. Otherwise the network side cancels `toNet`.
+       * If a response has switched the connection to another protocol, this stage ends once the next stages have taken over.
        */
       private def awaitConnectionEnd(onEnd: () => Unit): Unit = {
         setHandler(toNet,
@@ -457,10 +466,15 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
             override def onDownstreamFinish(cause: Throwable): Unit = ()
           })
         if (isClosed(toNet)) onEnd()
+        else {
+          // The next stages have taken over the connection, or will do so. The cancellation of `toNet` can come much later than the switch, see `pekko.http.server.stream-cancellation-delay`.
+          val onSwitched = getAsyncCallback[Unit](_ => completeStage())
+          switchedTo.foreach(_.foreach(_ => onSwitched.invoke(()))(ExecutionContext.parasitic))
+        }
       }
 
       override def postStop(): Unit = {
-        terminationOfStageDone.success(http2Upgrade)
+        terminationOfStageDone.success(switchedTo)
       }
 
       override protected def onTimer(timerKey: Any): Unit = timerKey match {
@@ -486,5 +500,57 @@ private[http] final class GracefulTerminatorStage(settings: ServerSettings)
     }
 
     logic -> selfTerminator
+  }
+}
+
+/**
+ * INTERNAL API
+ *
+ * Terminates a connection that was switched to WebSocket. The WebSocket stays open until it is closed or until the
+ * deadline is reached, like a streamed response. The application can close it earlier when it sees that the server is
+ * terminating.
+ */
+@InternalApi
+private[http] object WebSocketTerminatorStage
+    extends GraphStageWithMaterializedValue[BidiShape[ByteString, ByteString, ByteString, ByteString],
+      ServerTerminator] {
+  private case object DeadlineTimerKey
+
+  private val fromNet = Inlet[ByteString]("WebSocketTerminatorStage.fromNet")
+  private val toWebSocket = Outlet[ByteString]("WebSocketTerminatorStage.toWebSocket")
+  private val fromWebSocket = Inlet[ByteString]("WebSocketTerminatorStage.fromWebSocket")
+  private val toNet = Outlet[ByteString]("WebSocketTerminatorStage.toNet")
+
+  override val shape = BidiShape(fromNet, toWebSocket, fromWebSocket, toNet)
+
+  val flow: BidiFlow[ByteString, ByteString, ByteString, ByteString, ServerTerminator] = BidiFlow.fromGraph(this)
+
+  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
+    object Logic extends TimerGraphStageLogic(shape) with ServerTerminator {
+      private val terminated = Promise[HttpTerminated]()
+      private val terminateCallback = getAsyncCallback[FiniteDuration](scheduleOnce(DeadlineTimerKey, _))
+
+      override def terminate(deadline: FiniteDuration)(implicit ex: ExecutionContext): Future[HttpTerminated] = {
+        terminateCallback.invoke(deadline)
+        terminated.future
+      }
+
+      override protected def onTimer(timerKey: Any): Unit = failStage(new ServerTerminationDeadlineReached)
+      override def postStop(): Unit = terminated.success(HttpConnectionTerminated)
+
+      private def passThrough(in: Inlet[ByteString], out: Outlet[ByteString]): Unit =
+        setHandlers(in, out,
+          new InHandler with OutHandler {
+            override def onPush(): Unit = push(out, grab(in))
+            override def onPull(): Unit = pull(in)
+            // the other direction can still be open
+            override def onUpstreamFinish(): Unit = complete(out)
+            override def onUpstreamFailure(ex: Throwable): Unit = fail(out, ex)
+            override def onDownstreamFinish(cause: Throwable): Unit = cancel(in, cause)
+          })
+      passThrough(fromNet, toWebSocket)
+      passThrough(fromWebSocket, toNet)
+    }
+    (Logic, Logic)
   }
 }
