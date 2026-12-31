@@ -60,8 +60,8 @@ successfully modeled field line as a separate header object. The typed lookup
 Use @scala[`response.headers[T]`]@java[`response.getHeaders(headerClass)`] to read all matching modeled headers in response order.
 
 For `Accept-Query`, use
-@scala[the modeled `Accept-Query` type for `T` and read each header's `mediaRanges`]
-@java[`AcceptQuery.class` and read each header's `getMediaRanges()`].
+@scala[the modeled `Accept-Query` type for `T` and read each header's `mediaRanges`, or call `` `Accept-Query`.combinedMediaRanges(response) `` to combine all `Accept-Query` lines in response order with all-or-nothing validation (returning `None` if absent or if any line is invalid)]
+@java[`AcceptQuery.class` and read each header's `getMediaRanges()`, or call `AcceptQuery.combinedMediaRanges(response)` to combine all `Accept-Query` lines in response order with all-or-nothing validation (returning an empty `Optional` if absent or if any line is invalid)].
 
 A field line that cannot be parsed into its model may be kept as a `RawHeader` alongside modeled lines of
 the same name. Lookups by the modeled header type do not include those raw lines. To see both, filter by
