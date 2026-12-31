@@ -83,19 +83,30 @@ private[http] object WebSocket {
       shouldCompress: Message => Boolean): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] =
     stackWithExtension(serverSide, websocketSettings,
       perMessageDeflate.map(_.messageBidiFlow).getOrElse(BidiFlow.identity),
-      closeTimeout, log, perMessageDeflate.map(_ => shouldCompress))
+      closeTimeout, log,
+      perMessageDeflate.fold(MessageToFrameRenderer.create(serverSide))(_ =>
+        MessageToFrameRenderer.create(serverSide, shouldCompress)))
 
   def clientStack(
       settings: WebSocketSettings,
       compression: Future[Option[PerMessageDeflate.Negotiated]],
       log: LoggingAdapter): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] = {
     implicit val ec: ExecutionContext = ExecutionContext.parasitic
-    // Both directions wait for the same negotiated value. Control frames and the message renderer
-    // stay unchanged: client deflation selects data frames at this layer, before client masking.
+    val filter = settings.asInstanceOf[WebSocketSettingsImpl].compression.clientOptions.shouldCompress
+    def deflater(negotiated: PerMessageDeflate.Negotiated) =
+      if (filter.isDefined) negotiated.clientMessageDeflaterFlow else negotiated.clientDeflaterFlow
+    // Both directions wait for the same negotiated value. Client deflation selects data frames at this layer,
+    // before client masking.
     val extension = BidiFlow.fromFlows(
       Flow.futureFlow(compression.map(_.fold(Flow[FrameEventOrError])(_.clientInflaterFlow))),
-      Flow.futureFlow(compression.map(_.fold(Flow[FrameEvent])(_.clientDeflaterFlow))))
-    stackWithExtension(false, settings, extension, settings.closeTimeout, log, None)
+      Flow.futureFlow(compression.map(_.fold(Flow[FrameEvent])(deflater))))
+    val unfilteredRenderer = MessageToFrameRenderer.create(serverSide = false)
+    // Whether the filter applies is only known after the negotiation, so do not take a message before that.
+    val renderer = filter.fold[Flow[Message, FrameStart, Any]](unfilteredRenderer) { shouldCompress =>
+      Flow.futureFlow(compression.map(_.fold(unfilteredRenderer)(_ =>
+        MessageToFrameRenderer.create(serverSide = false, shouldCompress))))
+    }
+    stackWithExtension(false, settings, extension, settings.closeTimeout, log, renderer)
   }
 
   private def stackWithExtension(
@@ -104,14 +115,14 @@ private[http] object WebSocket {
       extension: BidiFlow[FrameEventOrError, FrameEventOrError, FrameEvent, FrameEvent, NotUsed],
       closeTimeout: FiniteDuration,
       log: LoggingAdapter,
-      shouldCompress: Option[Message => Boolean]): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] =
+      renderer: Flow[Message, FrameStart, Any]): BidiFlow[FrameEvent, Message, Message, FrameEvent, NotUsed] =
     masking(serverSide, websocketSettings.randomFactory).atop(
       idleTimeout(websocketSettings)).atop(
       FrameLogger.logFramesIfEnabled(websocketSettings.logFrames)).atop(
       extension).atop(
       frameHandling(serverSide, closeTimeout, log)).atop(
       periodicKeepAlive(websocketSettings)).atop(
-      messageAPI(serverSide, shouldCompress))
+      messageAPI(renderer))
 
   /** The lowest layer that implements the binary protocol */
   def framing: BidiFlow[ByteString, FrameEvent, FrameEvent, ByteString, NotUsed] =
@@ -283,9 +294,7 @@ private[http] object WebSocket {
   /**
    * The layer that provides the high-level user facing API on top of frame handling.
    */
-  private def messageAPI(
-      serverSide: Boolean,
-      shouldCompress: Option[Message => Boolean])
+  private def messageAPI(renderer: Flow[Message, FrameStart, Any])
       : BidiFlow[FrameHandler.Output, Message, Message, FrameOutHandler.Input, NotUsed] = {
     /* Collects user-level API messages from MessageDataParts */
     val collectMessage: Flow[MessageDataPart, Message, NotUsed] =
@@ -319,19 +328,13 @@ private[http] object WebSocket {
         .concatSubstreams
         .named("ws-prepare-messages")
 
-    def renderMessages: Flow[Message, FrameStart, NotUsed] =
-      shouldCompress
-        .map(MessageToFrameRenderer.create(serverSide, _))
-        .getOrElse(MessageToFrameRenderer.create(serverSide))
-        .named("ws-render-messages")
-
     BidiFlow.fromGraph(GraphDSL.create() { implicit b =>
       import GraphDSL.Implicits._
 
       val split = b.add(BypassRouter)
       val merge = b.add(BypassMerge)
       val messagePreparation = b.add(prepareMessages)
-      val messageRendering = b.add(renderMessages.via(LiftCompletions))
+      val messageRendering = b.add(renderer.named("ws-render-messages").via(LiftCompletions))
 
       // user handler
       split.out1              ~> messagePreparation

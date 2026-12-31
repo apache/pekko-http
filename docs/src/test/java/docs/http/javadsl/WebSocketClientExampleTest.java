@@ -22,6 +22,7 @@ import org.apache.pekko.Done;
 import org.apache.pekko.NotUsed;
 import org.apache.pekko.actor.ActorSystem;
 import org.apache.pekko.http.javadsl.ClientTransport;
+import org.apache.pekko.http.javadsl.ConnectionContext;
 import org.apache.pekko.http.javadsl.Http;
 import org.apache.pekko.http.javadsl.model.StatusCodes;
 import org.apache.pekko.http.javadsl.model.headers.Authorization;
@@ -31,6 +32,7 @@ import org.apache.pekko.http.javadsl.model.ws.TextMessage;
 import org.apache.pekko.http.javadsl.model.ws.WebSocketRequest;
 import org.apache.pekko.http.javadsl.model.ws.WebSocketUpgradeResponse;
 import org.apache.pekko.http.javadsl.settings.ClientConnectionSettings;
+import org.apache.pekko.http.javadsl.settings.WebSocketSettings;
 import org.apache.pekko.japi.Pair;
 import org.apache.pekko.stream.Materializer;
 import org.apache.pekko.stream.javadsl.Flow;
@@ -238,6 +240,33 @@ public class WebSocketClientExampleTest {
         flow,
         materializer);
     // #authorized-single-WebSocket-request
+  }
+
+  // compile time only test
+  public void testSelectiveCompression() {
+    ActorSystem system = null;
+    Materializer materializer = null;
+    Http http = null;
+
+    Flow<Message, Message, NotUsed> flow = null;
+
+    // #selective-compression
+    ClientConnectionSettings connection = ClientConnectionSettings.create(system);
+    WebSocketSettings websocket =
+        connection
+            .getWebsocketSettings()
+            .withClientCompressionEnabled(true)
+            .withClientCompressionPredicate(message -> message.isText());
+
+    http.singleWebSocketRequest(
+        WebSocketRequest.create("ws://example.com:8080/some/path"),
+        flow,
+        ConnectionContext.noEncryption(),
+        Optional.empty(),
+        connection.withWebsocketSettings(websocket),
+        system.log(),
+        materializer);
+    // #selective-compression
   }
 
   // compile time only test

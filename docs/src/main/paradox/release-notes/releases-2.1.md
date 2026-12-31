@@ -1063,6 +1063,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   response. The default is `infinite` ([PR1549](https://github.com/apache/pekko-http/pull/1549)).
 * WebSocket client: opt in to `permessage-deflate` compression with
   `pekko.http.client.websocket.compression.enabled` ([PR1551](https://github.com/apache/pekko-http/pull/1551)).
+  `WebSocketSettings.withClientCompressionFilter` (`withClientCompressionPredicate` in Java) selects the outgoing
+  messages to compress. By default all of them are compressed ([PR2562](https://github.com/apache/pekko-http/pull/2562)).
 * Route-local HTTP coders can be built from a pair of flows, so that a third-party content coding can be used
   with the coding directives ([PR1554](https://github.com/apache/pekko-http/pull/1554)).
 * HTTP/2: `hpack-no-index-headers` (server and client) names outbound header fields that should not be added

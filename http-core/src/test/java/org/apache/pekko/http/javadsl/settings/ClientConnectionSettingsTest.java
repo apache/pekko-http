@@ -30,9 +30,13 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.apache.pekko.actor.ActorSystem;
+import org.apache.pekko.http.javadsl.model.ws.BinaryMessage;
+import org.apache.pekko.http.javadsl.model.ws.Message;
+import org.apache.pekko.http.javadsl.model.ws.TextMessage;
 import org.apache.pekko.io.Inet;
 import org.apache.pekko.io.TcpSO;
 import org.apache.pekko.testkit.javadsl.TestKit;
+import org.apache.pekko.util.ByteString;
 import org.junit.jupiter.api.Test;
 
 public class ClientConnectionSettingsTest {
@@ -129,6 +133,23 @@ public class ClientConnectionSettingsTest {
     assertEquals(4096L, enabled.getClientCompressionMaxAllocation());
     assertEquals(3, enabled.getClientCompressionLevel());
     assertTrue(enabled.withClientCompressionSettings(8192L, 4).getClientCompressionEnabled());
+  }
+
+  @Test
+  public void testConfigureClientCompressionPredicate() {
+    ClientConnectionSettings original = ClientConnectionSettings.create("");
+    ClientConnectionSettings updated =
+        original.withWebsocketSettings(
+            original
+                .getWebsocketSettings()
+                .withClientCompressionPredicate(message -> message.isText()));
+
+    Message text = TextMessage.create("text");
+    Message binary = BinaryMessage.create(ByteString.fromString("binary"));
+    assertTrue(updated.getWebsocketSettings().getClientCompressionPredicate().test(text));
+    assertFalse(updated.getWebsocketSettings().getClientCompressionPredicate().test(binary));
+    assertTrue(original.getWebsocketSettings().getClientCompressionPredicate().test(binary));
+    assertFalse(updated.getWebsocketSettings().getClientCompressionEnabled());
   }
 
   @Test

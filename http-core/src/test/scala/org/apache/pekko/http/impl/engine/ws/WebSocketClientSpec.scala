@@ -18,6 +18,7 @@ import java.net.{ InetSocketAddress, ServerSocket }
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.security.MessageDigest
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.{ Deflater, Inflater }
 import java.util.{ Base64, Optional, Random }
 
@@ -32,6 +33,7 @@ import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRen
 import pekko.http.impl.settings.WebSocketCompressionSettingsImpl
 import pekko.http.impl.util._
 import pekko.http.javadsl.model.ws.{ Message => JavaMessage, WebSocketRequest => JavaWebSocketRequest }
+import pekko.http.javadsl.settings.{ ClientConnectionSettings => JavaClientConnectionSettings }
 import pekko.http.javadsl.{ Http => JavaHttp }
 import pekko.http.scaladsl.ClientTransport
 import pekko.http.scaladsl.Http
@@ -1047,13 +1049,26 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
           ByteString.fromArray(payload.zipWithIndex.map { case (b, i) => (b ^ key(i % 4)).toByte }.toArray)
         }
 
-        def expectCompressedClientText(text: String, inflater: Inflater): Unit = {
+        def withFilter(settings: ClientConnectionSettings)(
+            shouldCompress: Message => Boolean): ClientConnectionSettings =
+          settings.withWebsocketSettings(settings.websocketSettings.withClientCompressionFilter(shouldCompress))
+
+        /** Returns the first header byte and the unmasked payload. */
+        def expectClientFrame(): (Int, ByteString) = {
           val header = expectBytes(2)
-          header(0) shouldBe 0xC1.toByte // FIN, RSV1, text
-          inflater.setInput((readMaskedPayload(header(1)) ++ ByteString(0, 0, -1, -1)).toArray)
+          (header(0) & 0xFF, readMaskedPayload(header(1)))
+        }
+
+        def inflate(inflater: Inflater, payload: ByteString): ByteString = {
+          inflater.setInput((payload ++ ByteString(0, 0, -1, -1)).toArray)
           val decoded = new Array[Byte](1024)
-          val count = inflater.inflate(decoded)
-          ByteString.fromArray(decoded, 0, count).utf8String shouldBe text
+          ByteString.fromArray(decoded, 0, inflater.inflate(decoded))
+        }
+
+        def expectCompressedClientText(text: String, inflater: Inflater): Unit = {
+          val (firstByte, payload) = expectClientFrame()
+          firstByte shouldBe 0xC1 // FIN, RSV1, text
+          inflate(inflater, payload).utf8String shouldBe text
         }
 
         def cleanup(): Unit = {
@@ -1179,6 +1194,159 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               tail.trySuccess(ByteString.empty)
               inflater.end()
               cleanup()
+            }
+          }
+        }
+      }
+
+      for ((dsl, contextTakeover, selectBinary) <-
+          Seq[(String, Boolean, ClientConnectionSettings => ClientConnectionSettings)](
+            ("Scala filter", true,
+              settings =>
+                settings.withWebsocketSettings(settings.websocketSettings.withClientCompressionFilter(!_.isText))),
+            ("Java predicate", false,
+              { settings =>
+                val java: JavaClientConnectionSettings = settings
+                java.withWebsocketSettings(java.getWebsocketSettings.withClientCompressionPredicate(!_.isText))
+                  .asInstanceOf[ClientConnectionSettings]
+              })))
+        s"compress only the messages selected by the $dsl ${if (contextTakeover) "with" else "without"} context takeover" in {
+          Utils.assertAllStagesStopped {
+            new CompressionSetup {
+              override def settings: ClientConnectionSettings = selectBinary(super.settings)
+
+              val content = "content that is sent as text and as binary data " * 4
+              val inflater = new Inflater(true)
+              def expectCompressed(text: String): Int = {
+                val (firstByte, payload) = expectClientFrame()
+                firstByte shouldBe 0xC2 // FIN, RSV1, binary
+                // A reset inflater fails on a reference to an earlier message.
+                if (!contextTakeover) inflater.reset()
+                inflate(inflater, payload).utf8String shouldBe text
+                payload.size
+              }
+
+              try {
+                expectOffer("permessage-deflate")
+                sendWireData(withSelectedExtension(
+                  if (contextTakeover) "permessage-deflate" else "permessage-deflate; client_no_context_takeover"))
+                messagesOut.sendNext(BinaryMessage(ByteString("first")))
+                expectCompressed("first")
+
+                messagesOut.sendNext(TextMessage(content))
+                expectClientFrame() shouldBe ((0x81, ByteString(content))) // FIN, text, no RSV1
+
+                // The inflater has not seen the text message, so it could not resolve a reference to its content.
+                messagesOut.sendNext(BinaryMessage(ByteString(content)))
+                val first = expectCompressed(content)
+                messagesOut.sendNext(BinaryMessage(ByteString(content)))
+                val second = expectCompressed(content)
+                if (contextTakeover) second should be < first else second shouldBe first
+              } finally {
+                inflater.end()
+                cleanup()
+              }
+            }
+          }
+        }
+
+      "evaluate the compression filter once for all fragments of a streamed message" in {
+        Utils.assertAllStagesStopped {
+          val evaluated = new AtomicInteger
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings = withFilter(super.settings) { message =>
+              evaluated.incrementAndGet()
+              message.isText
+            }
+
+            val rest = Promise[String]()
+            val inflater = new Inflater(true)
+            try {
+              expectOffer("permessage-deflate")
+              sendWireData(withSelectedExtension("permessage-deflate"))
+
+              messagesOut.sendNext(
+                TextMessage(Source.single("first, ").concat(Source.future(rest.future)).concat(Source.single("third"))))
+              // The first fragment is sent while the rest of the message is not available yet.
+              val (firstByte, firstPayload) = expectClientFrame()
+              firstByte shouldBe 0x41 // RSV1, text, not FIN
+              rest.success("second, ")
+              val (headers, payloads) = Seq.fill(3)(expectClientFrame()).unzip
+              headers shouldBe Seq(0x00, 0x00, 0x80) // continuation frames without RSV1, the last one with FIN
+              inflate(inflater, payloads.fold(firstPayload)(_ ++ _)).utf8String shouldBe "first, second, third"
+              evaluated.get shouldBe 1
+
+              messagesOut.sendNext(BinaryMessage(Source(List(ByteString("first, "), ByteString("second")))))
+              expectClientFrame() shouldBe ((0x02, ByteString("first, "))) // binary, no RSV1, not FIN
+              expectClientFrame() shouldBe ((0x00, ByteString("second")))
+              expectClientFrame() shouldBe ((0x80, ByteString.empty))
+              evaluated.get shouldBe 2
+
+              messagesOut.sendNext(TextMessage("next"))
+              val (nextByte, nextPayload) = expectClientFrame()
+              nextByte shouldBe 0xC1 // FIN, RSV1, text
+              inflate(inflater, nextPayload).utf8String shouldBe "next"
+              evaluated.get shouldBe 3
+            } finally {
+              rest.trySuccess("")
+              inflater.end()
+              cleanup()
+            }
+          }
+        }
+      }
+
+      for ((outcome, enabled) <- Seq("the peer declines its offer" -> true, "it is not enabled" -> false))
+        s"not evaluate the compression filter when $outcome" in {
+          Utils.assertAllStagesStopped {
+            val evaluated = new AtomicInteger
+            new CompressionSetup {
+              override def settings: ClientConnectionSettings = {
+                val filtered = withFilter(super.settings) { _ =>
+                  evaluated.incrementAndGet()
+                  true
+                }
+                filtered.withWebsocketSettings(filtered.websocketSettings.withClientCompressionEnabled(enabled))
+              }
+              // The message is available before the opening handshake has finished.
+              override def clientImplementation: Flow[Message, Message, NotUsed] =
+                Flow.fromSinkAndSourceCoupled(Sink.ignore,
+                  Source.single(TextMessage("plain client message")).concat(Source.maybe[Message]))
+
+              try {
+                if (enabled) expectOffer("permessage-deflate") else expectWireData(UpgradeRequestBytes)
+                sendWireData(UpgradeResponseBytes)
+                expectClientFrame() shouldBe ((0x81, ByteString("plain client message"))) // FIN, text, no RSV1
+                evaluated.get shouldBe 0
+              } finally {
+                netOut.cancel()
+                netIn.sendComplete()
+              }
+            }
+          }
+        }
+
+      "close the connection when the compression filter throws" in {
+        Utils.assertAllStagesStopped {
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings =
+              withFilter(super.settings)(_ => throw new RuntimeException("Oops, the filter failed!"))
+
+            try {
+              expectOffer("permessage-deflate")
+              sendWireData(withSelectedExtension("permessage-deflate"))
+              EventFilter[RuntimeException](message = "Oops, the filter failed!", occurrences = 1).intercept {
+                messagesOut.sendNext(TextMessage("not sent"))
+                val (firstByte, payload) = expectClientFrame()
+                firstByte shouldBe 0x88 // FIN, Close
+                payload.take(2).asByteBuffer.getShort shouldBe Protocol.CloseCodes.UnexpectedCondition
+              }
+              messagesOut.expectCancellation()
+              closeNetworkInput()
+              expectNetworkClose()
+            } finally {
+              messagesIn.cancel()
+              netOut.cancel()
             }
           }
         }
@@ -1379,6 +1547,34 @@ class WebSocketClientSpec extends PekkoSpecWithMaterializer("pekko.http.client.w
               "Connection closed before WebSocket upgrade completed."
             } finally {
               messagesOut.sendComplete()
+              messagesIn.cancel()
+              netOut.cancel()
+            }
+          }
+        }
+      }
+
+      "release a deferred compression filter when the peer closes before responding" in {
+        Utils.assertAllStagesStopped {
+          val evaluated = new AtomicInteger
+          new CompressionSetup {
+            override def settings: ClientConnectionSettings = withFilter(super.settings) { _ =>
+              evaluated.incrementAndGet()
+              true
+            }
+            override def clientImplementation: Flow[Message, Message, NotUsed] =
+              Flow.fromSinkAndSource(Sink.fromSubscriber(messagesIn),
+                Source.single(TextMessage("not sent")).concat(Source.maybe[Message]))
+
+            try {
+              expectOffer("permessage-deflate")
+              messagesIn.request(1)
+              closeNetworkInput()
+              messagesIn.expectComplete()
+              response.failed.awaitResult(1.second.dilated).getMessage shouldBe
+              "Connection closed before WebSocket upgrade completed."
+              evaluated.get shouldBe 0
+            } finally {
               messagesIn.cancel()
               netOut.cancel()
             }
