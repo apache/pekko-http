@@ -202,6 +202,33 @@ abstract class HttpHeaderParserSpec(mode: String, newLine: String) extends Pekko
       `Content-Type`(mediaType.toContentType)
     }
 
+    "keep a tab in a quoted Content-Type parameter" in new TestSetup() {
+      def label(contentType: String): Option[String] =
+        parseAndCache(s"Content-Type: $contentType${newLine}x")() match {
+          case `Content-Type`(contentType) => contentType.mediaType.params.get("label")
+          case other                       => fail(s"Expected a modeled Content-Type: $other")
+        }
+
+      label("application/x-notes; label=\"a\tb\"") shouldEqual Some("a\tb")
+      label("application/x-notes; label=\"a b\"") shouldEqual Some("a b")
+      // the quoted-pair form
+      label("application/x-notes; label=\"a\\\tb\"") shouldEqual Some("a\tb")
+      // tabs around the parameters are optional whitespace
+      label("\tapplication/x-notes;\tcharset=\"utf-8\"\t;\tlabel=\"a\tb\"\t ") shouldEqual Some("a\tb")
+      label("application/x-notes;\tlabel=ab") shouldEqual Some("ab")
+
+      // the same result as for a header that did not come from the network
+      val value = "application/x-notes; label=\"a\tb\""
+      HttpHeader.parse("Content-Type", value) shouldEqual
+      HttpHeader.ParsingResult.Ok(parseLine(s"Content-Type: $value${newLine}x")._2, Nil)
+    }
+
+    "still replace the tabs of a Content-Type with a line fold and of an invalid one" in new TestSetup() {
+      parseAndCache(s"Content-Type: application/x-notes;$newLine\tlabel=\"a\tb\"${newLine}x")().value shouldEqual
+      "application/x-notes; label=\"a b\""
+      parseAndCache(s"Content-Type: abc:\"1\t2\"${newLine}x")() shouldEqual RawHeader("content-type", "abc:\"1 2\"")
+    }
+
     "parse the normalized Date from a UTC leap second" in new TestSetup() {
       val line = s"Date: Sat, 31 Dec 2016 23:59:60 GMT$newLine"
       val (next, header) = parseLine(line + "x")

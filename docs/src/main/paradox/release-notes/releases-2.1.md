@@ -641,6 +641,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 
 * `ContentRange.Other.isOther()` now returns `true` ([PR1883](https://github.com/apache/pekko-http/pull/1883)).
 
+* A tab in a quoted parameter value of a `Content-Type` header is now kept when an HTTP/1 message or a multipart body
+  part is parsed, as `HttpHeader.parse` already did. Before, it was replaced with a space
+  ([PR2009](https://github.com/apache/pekko-http/pull/2009)).
+
 * A received `Content-Encoding` field with no codings is retained as a `RawHeader` without a parse warning.
   The typed `Content-Encoding` header still requires at least one coding ([PR1884](https://github.com/apache/pekko-http/pull/1884)).
 
