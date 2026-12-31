@@ -32,6 +32,7 @@ import pekko.http.scaladsl.model.{ DateTime, HttpEntity, HttpHeader }
 import pekko.http.scaladsl.model.headers.{ RawHeader, `Last-Modified` }
 import pekko.http.scaladsl.settings.Http2CommonSettings.HpackPolicyOptions
 import pekko.http.scaladsl.settings.{ Http2ClientSettings, Http2CommonSettings, ParserSettings, ServerSettings }
+import pekko.http.shaded.com.twitter.hpack.Decoder
 import pekko.stream.Attributes
 import pekko.stream.scaladsl.{ Sink, Source }
 import pekko.stream.testkit.scaladsl.TestSink
@@ -163,9 +164,9 @@ class HeaderCompressionSpec extends PekkoSpec {
 
     "match configured names case-insensitively without rewriting the source name" in {
       val names = Set("x-synthetic-trace")
-      Http2CommonSettings.matchesNoIndexHeader(names, "x-synthetic-trace") shouldBe true
-      Http2CommonSettings.matchesNoIndexHeader(names, "X-Synthetic-Trace") shouldBe true
-      Http2CommonSettings.matchesNoIndexHeader(names, "X-Other-Trace") shouldBe false
+      Http2CommonSettings.matchesHeaderName(names, "x-synthetic-trace") shouldBe true
+      Http2CommonSettings.matchesHeaderName(names, "X-Synthetic-Trace") shouldBe true
+      Http2CommonSettings.matchesHeaderName(names, "X-Other-Trace") shouldBe false
     }
 
     "use the opt-in policy only for configured names and keep decoder synchronization" in {
@@ -193,6 +194,45 @@ class HeaderCompressionSpec extends PekkoSpec {
 
       val defaultBlocks = compress(values: _*)
       (defaultBlocks.head.asInstanceOf[HeadersFrame].headerBlockFragment.head & 0xC0) shouldBe 0x40
+    }
+
+    "send configured names as never-indexed literals, whatever the tables and the insertion policy say" in {
+      val policyCalls = new AtomicInteger()
+      val settings = Http2ClientSettings(
+        """pekko.http.client.http2.hpack-never-indexed-headers = [":Path", "X-Synthetic-Key"]""")
+        .withHpackIndexingPolicy { (name, _) =>
+          policyCalls.incrementAndGet()
+          name == "x-skipped"
+        }
+      // ":path: /" is an entry of the static table. Every field is sent twice.
+      val fields = Seq(":path" -> "/", "x-synthetic-key" -> "k1", "x-skipped" -> "s1", "x-label" -> "stable")
+        .flatMap(field => Seq(field, field))
+      val events = fields.zipWithIndex.map { case (field, index) => headers(1 + 2 * index, Seq(field)) }
+
+      def fragments(frames: Seq[FrameEvent]): Seq[ByteString] =
+        frames.map(_.asInstanceOf[HeadersFrame].headerBlockFragment)
+      def firstOctets(blocks: Seq[ByteString]): Seq[Int] = blocks.map(_.head & 0xFF)
+
+      val blocks = fragments(Await.result(
+        Source(events.toList).via(HeaderCompression.withPolicy(settings.hpackPolicyOptions,
+          neverIndexedHeaders = settings.hpackNeverIndexedHeaders)).runWith(Sink.seq),
+        3.seconds.dilated))
+      // 0001xxxx is the never-indexed literal of RFC 7541 section 6.2.3. The name can be an index: 4 is ":path".
+      firstOctets(blocks) shouldBe Seq(0x14, 0x14, 0x10, 0x10, 0x00, 0x00, 0x40, 0xBE)
+      policyCalls.get() shouldBe 3 // twice for x-skipped and once for x-label
+
+      val decoder = new Decoder(8192, 4096)
+      val decoded = Seq.newBuilder[((String, String), Boolean)]
+      blocks.foreach { block =>
+        decoder.decode(block.asInputStream,
+          (name: String, value: String, parsed: AnyRef, neverIndexed: Boolean) => {
+            decoded += (name -> value) -> neverIndexed
+            parsed
+          })
+      }
+      decoded.result() shouldBe fields.map(field => field -> settings.hpackNeverIndexedHeaders(field._1))
+
+      firstOctets(fragments(compress(events: _*))) shouldBe Seq(0x84, 0x84, 0x40, 0xBE, 0x40, 0xBE, 0x40, 0xBE)
     }
 
     "emit only the smallest and final table sizes while preserving every settings acknowledgement" in {

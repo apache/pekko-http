@@ -21,6 +21,7 @@ import pekko.http.impl.engine.http2.Http2Protocol.SettingIdentifier
 import pekko.http.impl.engine.http2._
 import pekko.http.impl.util.ByteStringOutputStream
 import pekko.http.javadsl.settings.HpackIndexingPolicy
+import pekko.http.scaladsl.settings.Http2CommonSettings
 import pekko.http.scaladsl.settings.Http2CommonSettings.HpackPolicyOptions
 import pekko.stream.stage.{ GraphStage, GraphStageLogic, InHandler, OutHandler, StageLogging }
 import pekko.stream.{ Attributes, FlowShape, Graph, Inlet, Outlet }
@@ -38,22 +39,22 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
 
   private final case class Policy(options: HpackPolicyOptions) extends Attributes.Attribute
 
-  private final case class InitialRemoteSettings(settings: Seq[Setting]) extends Attributes.Attribute
+  private final case class NeverIndexedHeaders(names: Set[String]) extends Attributes.Attribute
 
-  def withPolicy(options: Option[HpackPolicyOptions]): Graph[FlowShape[FrameEvent, FrameEvent], NotUsed] =
-    withPolicy(options, Nil)
+  private final case class InitialRemoteSettings(settings: Seq[Setting]) extends Attributes.Attribute
 
   /**
    * @param initialRemoteSettings settings of the peer that are in effect from the start of the connection: those of
    *                              the `HTTP2-Settings` field of an h2c upgrade request. They are not acknowledged with
    *                              a SETTINGS frame, which is what otherwise carries the settings to this stage.
+   * @param neverIndexedHeaders   lower-case names of the fields to encode as never-indexed literals
    */
-  def withPolicy(options: Option[HpackPolicyOptions], initialRemoteSettings: Seq[Setting])
-      : Graph[FlowShape[FrameEvent, FrameEvent], NotUsed] = {
-    val policy = options.fold(Attributes.none)(o => Attributes(Policy(o)))
-    val attributes =
-      if (initialRemoteSettings.isEmpty) policy else policy.and(InitialRemoteSettings(initialRemoteSettings))
-    if (attributes.attributeList.isEmpty) this else addAttributes(attributes)
+  def withPolicy(options: Option[HpackPolicyOptions], initialRemoteSettings: Seq[Setting] = Nil,
+      neverIndexedHeaders: Set[String] = Set.empty): Graph[FlowShape[FrameEvent, FrameEvent], NotUsed] = {
+    val attributes = options.map(Policy(_)).toList ++
+      Option.when(initialRemoteSettings.nonEmpty)(InitialRemoteSettings(initialRemoteSettings)) ++
+      Option.when(neverIndexedHeaders.nonEmpty)(NeverIndexedHeaders(neverIndexedHeaders))
+    if (attributes.isEmpty) this else addAttributes(Attributes(attributes))
   }
 
   /** RFC 9113 8.2.1: NUL, CR and LF are never valid in an HTTP/2 field name or value. */
@@ -80,6 +81,8 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
       private val currentMaxFrameSize = Http2Protocol.InitialMaxFrameSize
 
       private val policy: HpackIndexingPolicy = inheritedAttributes.get[Policy].map(_.options.policy).orNull
+      // null if nothing is configured, so that the default costs one null check per field
+      private val neverIndexedHeaders: Set[String] = inheritedAttributes.get[NeverIndexedHeaders].map(_.names).orNull
 
       val encoder = new pekko.http.shaded.com.twitter.hpack.Encoder(Http2Protocol.InitialMaxHeaderTableSize)
       val os = new ByteStringOutputStream(128)
@@ -116,8 +119,11 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
                   // debug, not warning: the value can be attacker-influenced (reflected into a header), so a warning
                   // here would be a log-flooding vector; the HTTP/1.1 renderer drops such headers silently too
                   log.debug("Dropping HTTP/2 header [{}] because its name or value contains a CR, LF or NUL", key)
-                else
-                  encoder.encodeHeader(os, key, value, false, policy)
+                else {
+                  val neverIndexed = (neverIndexedHeaders ne null) &&
+                    Http2CommonSettings.matchesHeaderName(neverIndexedHeaders, key)
+                  encoder.encodeHeader(os, key, value, neverIndexed, policy)
+                }
               case (key, value) =>
                 throw new IllegalStateException(
                   s"Didn't expect key-value-pair [$key] -> [$value](${value.getClass}) here.")

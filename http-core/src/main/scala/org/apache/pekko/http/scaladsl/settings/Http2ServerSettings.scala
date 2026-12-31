@@ -62,7 +62,7 @@ private[http] object Http2CommonSettings {
       names: Set[String] = Set.empty,
       private val explicit: Option[HpackIndexingPolicy] = None) {
 
-    val policy: HpackIndexingPolicy = explicit.getOrElse((name, _) => matchesNoIndexHeader(names, name))
+    val policy: HpackIndexingPolicy = explicit.getOrElse((name, _) => matchesHeaderName(names, name))
 
     override def toString: String = "HpackPolicyOptions(<configured>)"
   }
@@ -73,19 +73,25 @@ private[http] object Http2CommonSettings {
   private val standardPseudoHeaders = Set(":method", ":scheme", ":authority", ":path", ":status")
 
   // Match case insensitively without ever changing the encoded field name.
-  def matchesNoIndexHeader(names: Set[String], name: String): Boolean =
+  def matchesHeaderName(names: Set[String], name: String): Boolean =
     names.contains(name) || (name.forall(_ <= '\u007f') && names.contains(name.toRootLowerCase))
 
   def readHpackPolicyOptions(config: Config): Option[HpackPolicyOptions] = {
-    val namesPath = "hpack-no-index-headers"
-    val rawNames = if (config.hasPath(namesPath)) config.getStringList(namesPath).asScala.toList else Nil
+    val names = readHeaderNames(config, "hpack-no-index-headers")
+    Option.when(names.nonEmpty)(HpackPolicyOptions(names))
+  }
+
+  def readHeaderNames(config: Config, path: String): Set[String] =
+    if (config.hasPath(path)) headerNames(path, config.getStringList(path).asScala.toSet) else Set.empty
+
+  /** Checks names for the setting at the given path and converts them to lower case. */
+  def headerNames(path: String, names: Set[String]): Set[String] = {
     require(
-      rawNames.forall(name =>
+      names.forall(name =>
         standardPseudoHeaders.contains(name.toRootLowerCase) ||
         (name.nonEmpty && name.forall(c => CharacterClasses.tchar(c)))),
-      s"$namesPath must contain valid HTTP field names or standard HTTP/2 pseudo-header names")
-    val names = rawNames.iterator.map(_.toRootLowerCase).toSet
-    Option.when(names.nonEmpty)(HpackPolicyOptions(names))
+      s"$path must contain valid HTTP field names or standard HTTP/2 pseudo-header names")
+    names.map(_.toRootLowerCase)
   }
 
   def validate(settings: Http2CommonSettings): Unit = {
@@ -258,6 +264,22 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
   override def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ServerSettings =
     copy(outboundHpackPolicy = Some(Http2CommonSettings.explicitHpackPolicy(policy)))
 
+  /**
+   * The names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, in lower case. None by default.
+   *
+   * @since 2.1.0
+   */
+  def hpackNeverIndexedHeaders: Set[String] = Set.empty
+
+  /**
+   * Sets the names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, replacing the names
+   * that were set before. Names match case-insensitively. This takes precedence over the HPACK indexing policy.
+   *
+   * @since 2.1.0
+   */
+  def withHpackNeverIndexedHeaders(names: Set[String]): Http2ServerSettings =
+    copy(hpackNeverIndexedHeaders = Http2CommonSettings.headerNames("hpack-never-indexed-headers", names))
+
   @InternalApi
   private[http] def withInternalSettings(newValue: Http2InternalServerSettings): Http2ServerSettings =
     copy(internalSettings = Some(newValue))
@@ -289,7 +311,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalServerSettings],
       asteriskOptionsEnabled: Boolean,
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      override val hpackNeverIndexedHeaders: Set[String])
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -316,7 +339,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     Http2CommonSettings.validate(this)
 
     // Some public Scala withers infer this implementation as their result. Keep the published constructor
-    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    // and copy descriptors; a copy compiled before these settings must preserve them on the receiver.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -342,7 +365,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None, Set.empty)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -371,7 +394,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
         asteriskOptionsEnabled = this.asteriskOptionsEnabled,
-        outboundHpackPolicy = this.outboundHpackPolicy)
+        outboundHpackPolicy = this.outboundHpackPolicy,
+        hpackNeverIndexedHeaders = this.hpackNeverIndexedHeaders)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -395,14 +419,15 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
         asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+          this.outboundHpackPolicy,
+        hpackNeverIndexedHeaders: Set[String] = this.hpackNeverIndexedHeaders): Http2ServerSettingsImpl =
       new Http2ServerSettingsImpl(
         maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
-        outboundHpackPolicy)
+        outboundHpackPolicy, hpackNeverIndexedHeaders)
   }
 
   private[http] object Http2ServerSettingsImpl
@@ -456,7 +481,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      hpackNeverIndexedHeaders = Http2CommonSettings.readHeaderNames(c, "hpack-never-indexed-headers")
     )
   }
 }
@@ -667,6 +693,22 @@ trait Http2ClientSettings extends javadsl.settings.Http2ClientSettings with Http
   override def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ClientSettings =
     copy(outboundHpackPolicy = Some(Http2CommonSettings.explicitHpackPolicy(policy)))
 
+  /**
+   * The names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, in lower case. None by default.
+   *
+   * @since 2.1.0
+   */
+  def hpackNeverIndexedHeaders: Set[String] = Set.empty
+
+  /**
+   * Sets the names of outbound HTTP/2 fields that are sent as HPACK never-indexed literals, replacing the names
+   * that were set before. Names match case-insensitively. This takes precedence over the HPACK indexing policy.
+   *
+   * @since 2.1.0
+   */
+  def withHpackNeverIndexedHeaders(names: Set[String]): Http2ClientSettings =
+    copy(hpackNeverIndexedHeaders = Http2CommonSettings.headerNames("hpack-never-indexed-headers", names))
+
   @InternalApi
   private[http] def withInternalSettings(newValue: Http2InternalClientSettings): Http2ClientSettings =
     copy(internalSettings = Some(newValue))
@@ -701,7 +743,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       internalSettings: Option[Http2InternalClientSettings],
       outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
       override val exposeZeroLengthResponseTrailers: Boolean,
-      sendAsteriskOptionsEnabled: Boolean)
+      sendAsteriskOptionsEnabled: Boolean,
+      override val hpackNeverIndexedHeaders: Set[String])
       extends Http2ClientSettings with javadsl.settings.Http2ClientSettings {
     require(maxConcurrentStreams >= 0, "max-concurrent-streams must be >= 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -754,7 +797,7 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         logFrames, pingInterval, pingTimeout, maxPersistentAttempts, persistentConnectionMaxAge,
         persistentConnectionMaxAgeJitter, completionTimeout, baseConnectionBackoff, maxConnectionBackoff,
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
-        internalSettings, None, false, false)
+        internalSettings, None, false, false, Set.empty)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -785,7 +828,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         frameTypeThrottleFrameTypes, frameTypeThrottleCost, frameTypeThrottleBurst, frameTypeThrottleInterval,
         internalSettings, outboundHpackPolicy = this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled)
+        sendAsteriskOptionsEnabled = this.sendAsteriskOptionsEnabled,
+        hpackNeverIndexedHeaders = this.hpackNeverIndexedHeaders)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -812,14 +856,15 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
           this.outboundHpackPolicy,
         exposeZeroLengthResponseTrailers: Boolean = this.exposeZeroLengthResponseTrailers,
-        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled): Http2ClientSettingsImpl =
+        sendAsteriskOptionsEnabled: Boolean = this.sendAsteriskOptionsEnabled,
+        hpackNeverIndexedHeaders: Set[String] = this.hpackNeverIndexedHeaders): Http2ClientSettingsImpl =
       new Http2ClientSettingsImpl(maxConcurrentStreams, maxHeaderListSize, maxFrameSize,
         requestEntityChunkSize, incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxPersistentAttempts,
         persistentConnectionMaxAge, persistentConnectionMaxAgeJitter, completionTimeout,
         baseConnectionBackoff, maxConnectionBackoff, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, outboundHpackPolicy,
-        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled)
+        exposeZeroLengthResponseTrailers, sendAsteriskOptionsEnabled, hpackNeverIndexedHeaders)
   }
 
   private[http] object Http2ClientSettingsImpl
@@ -881,7 +926,8 @@ object Http2ClientSettings extends SettingsCompanion[Http2ClientSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None, // no possibility to configure internal settings with config
       outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
-      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options")
+      sendAsteriskOptionsEnabled = c.hasPath("send-asterisk-options") && c.getBoolean("send-asterisk-options"),
+      hpackNeverIndexedHeaders = Http2CommonSettings.readHeaderNames(c, "hpack-never-indexed-headers")
     )
   }
 }

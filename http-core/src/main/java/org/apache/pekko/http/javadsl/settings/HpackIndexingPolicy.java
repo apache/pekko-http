@@ -22,7 +22,8 @@ package org.apache.pekko.http.javadsl.settings;
  *
  * <p>This is a performance policy, not a confidentiality control. Exact indexed matches and
  * never-indexed representations take precedence. Implementations must be non-blocking; an instance
- * supplied to settings can be shared across concurrent connections and must be thread-safe.
+ * supplied to settings can be shared across concurrent connections and must be thread-safe. An
+ * exception thrown by the policy closes the HTTP/2 connection that is encoding the field.
  *
  * @since 2.1.0
  */

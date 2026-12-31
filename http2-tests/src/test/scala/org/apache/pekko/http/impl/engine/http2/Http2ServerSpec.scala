@@ -562,6 +562,58 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
               }
             })
 
+      for (programmatic <- List(false, true))
+        s"send never-indexed response headers and trailers for names set ${if (programmatic) "in code" else "in config"}"
+          .inAssertAllStagesStopped(
+            new TestSetup with RequestResponseProbes {
+              override def settings: ServerSettings =
+                super.settings.withHttp2Settings(
+                  if (programmatic)
+                    super.settings.http2Settings.withHpackNeverIndexedHeaders(Set("X-Synthetic-Key"))
+                  else Http2ServerSettings(
+                    """pekko.http.server.http2.hpack-never-indexed-headers = ["X-Synthetic-Key"]"""))
+
+              val selected = "x-synthetic-key"
+              val normal = "x-label"
+              val response = HttpResponse(headers = List(
+                RawHeader("X-Synthetic-Key", "key-value"),
+                RawHeader(normal, "stable-label")))
+                .addAttribute(AttributeKeys.trailer, Trailer(RawHeader("X-Synthetic-Key", "key-value")))
+              val fields = new Http2FrameProbe.IndexedHeaderProbe(Set(selected, normal))
+
+              for (streamId <- List(1, 3)) {
+                network.sendRequest(streamId, HttpRequest(uri = "https://www.example.com/"))
+                user.expectRequest()
+                user.emitResponse(streamId, response)
+                fields.read(network.expectHeaderBlock(streamId, endStream = false)) shouldBe Map(
+                  selected -> ("key-value" -> false),
+                  normal -> ("stable-label" -> (streamId == 3)))
+                fields.neverIndexed shouldBe Set(selected)
+                fields.read(network.expectHeaderBlock(streamId, endStream = true)) shouldBe Map(
+                  selected -> ("key-value" -> false))
+                fields.neverIndexed shouldBe Set(selected)
+              }
+            })
+
+      "close the connection with INTERNAL_ERROR if the HPACK insertion policy throws".inAssertAllStagesStopped(
+        new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings =
+            super.settings.withHttp2Settings(super.settings.http2Settings.withHpackIndexingPolicy((name, _) =>
+              if (name == "x-label") throw new IllegalStateException("policy failed") else false))
+
+          network.sendRequest(1, HttpRequest(uri = "https://www.example.com/"))
+          user.expectRequest()
+          network.sendRequest(3, HttpRequest(uri = "https://www.example.com/"))
+          user.expectRequest()
+          EventFilter[IllegalStateException](pattern = "Error in stage .*policy failed", occurrences = 1).intercept {
+            EventFilter.error(start = "HTTP2 connection failed with error [policy failed]", occurrences = 1).intercept {
+              user.emitResponse(1, HttpResponse(headers = List(RawHeader("x-label", "value"))))
+              network.expectGOAWAY()._2 shouldBe ErrorCode.INTERNAL_ERROR
+              network.expectComplete()
+            }
+          }
+        })
+
       "GET request in one HEADERS frame".inAssertAllStagesStopped(new SimpleRequestResponseRoundtripSetup {
         requestResponseRoundtrip(
           streamId = 1,
