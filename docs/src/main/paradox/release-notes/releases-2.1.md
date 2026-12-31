@@ -1414,6 +1414,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   disposition types, only with ASCII letters, in any case. Two other characters whose lower case is an ASCII letter were
   taken for that letter
   ([PR2658](https://github.com/apache/pekko-http/pull/2658)).
+* `Uri`: a `..` segment now also removes the segment before it if that one is empty, as specified by RFC 3986, so that
+  `/a//../b` is normalized to `/a/b`. The `..` was dropped without any effect, which gave `/a//b`
+  ([PR2660](https://github.com/apache/pekko-http/pull/2660)).
 
 #### Routing and coding
 
