@@ -63,7 +63,8 @@ private[pekko] final case class ParserSettingsImpl(
     customMethods: String => Option[HttpMethod],
     customStatusCodes: Int => Option[StatusCode],
     customMediaTypes: MediaTypes.FindCustom,
-    override val strictLineParsing: Boolean)
+    override val strictLineParsing: Boolean,
+    override val maxHttp1FieldSectionSize: Long)
     extends pekko.http.scaladsl.settings.ParserSettings {
 
   // `strictLineParsing` was added in 2.1.0, as the last parameter. The constructor, `copy` and (in the companion)
@@ -105,7 +106,7 @@ private[pekko] final case class ParserSettingsImpl(
       illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
       conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
       includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
-      ParserSettingsImpl.DefaultStrictLineParsing)
+      ParserSettingsImpl.DefaultStrictLineParsing, Long.MaxValue)
 
   def copy(
       maxUriLength: Int,
@@ -144,7 +145,7 @@ private[pekko] final case class ParserSettingsImpl(
       illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
       conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
       includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
-      strictLineParsing)
+      strictLineParsing, maxHttp1FieldSectionSize)
 
   def copy(
       maxUriLength: Int = this.maxUriLength,
@@ -178,7 +179,8 @@ private[pekko] final case class ParserSettingsImpl(
       customMethods: String => Option[HttpMethod] = this.customMethods,
       customStatusCodes: Int => Option[StatusCode] = this.customStatusCodes,
       customMediaTypes: MediaTypes.FindCustom = this.customMediaTypes,
-      strictLineParsing: Boolean = this.strictLineParsing): ParserSettingsImpl =
+      strictLineParsing: Boolean = this.strictLineParsing,
+      maxHttp1FieldSectionSize: Long = this.maxHttp1FieldSectionSize): ParserSettingsImpl =
     new ParserSettingsImpl(
       maxUriLength, maxMethodLength, maxResponseReasonLength, maxHeaderNameLength, maxHeaderValueLength,
       maxHeaderCount, maxContentLengthSetting, maxToStrictBytes, maxChunkExtLength, maxChunkSize,
@@ -187,7 +189,7 @@ private[pekko] final case class ParserSettingsImpl(
       illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
       conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
       includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
-      strictLineParsing)
+      strictLineParsing, maxHttp1FieldSectionSize)
 
   require(maxUriLength > 0, "max-uri-length must be > 0")
   require(maxMethodLength > 0, "max-method-length must be > 0")
@@ -195,6 +197,7 @@ private[pekko] final case class ParserSettingsImpl(
   require(maxHeaderNameLength > 0, "max-header-name-length must be > 0")
   require(maxHeaderValueLength > 0, "max-header-value-length must be > 0")
   require(maxHeaderCount > 0, "max-header-count must be > 0")
+  require(maxHttp1FieldSectionSize > 0, "max-http1-field-section-size must be > 0")
   require(maxContentLengthSetting.forall(_ >= 0), "if set max-content-length must be >= 0")
   require(maxChunkExtLength > 0, "max-chunk-ext-length must be > 0")
   require(maxChunkSize > 0, "max-chunk-size must be > 0")
@@ -259,7 +262,7 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       illegalResponseHeaderNameProcessingMode, illegalResponseHeaderValueProcessingMode,
       conflictingContentTypeHeaderProcessingMode, headerValueCacheLimits, includeTlsSessionInfoHeader,
       includeSslSessionAttribute, modeledHeaderParsing, customMethods, customStatusCodes, customMediaTypes,
-      DefaultStrictLineParsing)
+      DefaultStrictLineParsing, Long.MaxValue)
 
   private val noCustomMethods: String => Option[HttpMethod] = ConstantFun.scalaAnyToNone
   private val noCustomStatusCodes: Int => Option[StatusCode] = ConstantFun.scalaAnyToNone
@@ -270,8 +273,12 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
     fromSubConfig(root, root.getConfig("pekko.http.server.parsing"))
 
   def fromSubConfig(root: Config, inner: Config): ParserSettingsImpl = {
-    val c = inner.withFallback(root.getConfig(prefix))
+    val shared = root.getConfig(prefix)
+    val c = inner.withFallback(shared)
     val cacheConfig = c.getConfig("header-cache")
+    val fieldSectionSizeKey = "max-http1-field-section-size"
+    // A null override must not discard a finite shared limit.
+    val fieldSectionConfig = if (c.hasPath(fieldSectionSizeKey)) c else shared
 
     new ParserSettingsImpl(
       c.getIntBytes("max-uri-length"),
@@ -302,7 +309,10 @@ object ParserSettingsImpl extends SettingsCompanionImpl[ParserSettingsImpl]("pek
       noCustomMethods,
       noCustomStatusCodes,
       noCustomMediaTypes,
-      c.getBoolean("strict-line-parsing"))
+      c.getBoolean("strict-line-parsing"),
+      if (fieldSectionConfig.hasPath(fieldSectionSizeKey))
+        fieldSectionConfig.getPossiblyInfiniteBytes(fieldSectionSizeKey)
+      else Long.MaxValue)
   }
 
 }
