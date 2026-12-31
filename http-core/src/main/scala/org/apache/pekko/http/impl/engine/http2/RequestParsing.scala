@@ -183,8 +183,14 @@ private[http2] object RequestParsing {
               if (asterisk) streamAttributes.updated(AttributeKeys.asteriskRequestTarget, "*") else streamAttributes
             val attributes =
               if (rewriteHead) withAsterisk.updated(ParserOutput.TranslatedHeadRequest, ()) else withAsterisk
+            val requestAttributes =
+              if (subStream.correlationAttributes.isEmpty) attributes
+              else subStream.correlationAttributes.get(EarlyHintsSender.key) match {
+                case Some(sender: EarlyHintsSender) => attributes.updated(EarlyHintsSender.key, sender)
+                case _                              => attributes
+              }
 
-            OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), attributes, entity,
+            OkRequest(new HttpRequest(effectiveMethod, uri, headers.result(), requestAttributes, entity,
               HttpProtocols.`HTTP/2.0`))
           case _ => throw new IllegalStateException("Expected a parsed HTTP/2 method")
         }
