@@ -52,6 +52,38 @@ private[http2] object IncomingFlowController {
     DiscardedDataReceipt(remainingWindow, increment)
   }
 
+  def apply(settings: Http2CommonSettings): IncomingFlowController =
+    if (settings.incomingFlowControlIsolatedStreams == 0)
+      default(settings)
+    else
+      isolated(settings.incomingConnectionLevelBufferSize, Http2CommonSettings.isolatedReceiveStreamBudget(settings))
+
+  /** Refill a share of free connection space, without turning retained bytes into new peer credit. */
+  def isolated(connectionBudget: Int, streamBudget: Int): IncomingFlowController =
+    new IncomingFlowController {
+      def onConnectionDataReceived(outstandingConnectionLevelWindow: Int, totalBufferedData: Int): Int =
+        refillFreeSpace(connectionBudget, outstandingConnectionLevelWindow, totalBufferedData)
+
+      def onStreamDataDispatched(outstandingConnectionLevelWindow: Int, totalBufferedData: Int,
+          outstandingStreamLevelWindow: Int, streamBufferedData: Int): WindowIncrements =
+        WindowIncrements(
+          onConnectionDataReceived(outstandingConnectionLevelWindow, totalBufferedData),
+          refillFreeSpace(streamBudget, outstandingStreamLevelWindow, streamBufferedData))
+
+      private def refillFreeSpace(budget: Int, outstanding: Int, buffered: Int): Int = {
+        val free = budget.toLong - buffered
+        // Batch refills so a slow consumer or discarded DATA near buffer capacity does not emit tiny
+        // WINDOW_UPDATE frames. When <= N streams are paused, free >= 65535 and free - outstanding >= 32768
+        // whenever outstanding <= free / 2, so this floor never blocks progress on an active stream.
+        val minIncrement = math.min(budget / 2, Http2Protocol.InitialWindowSize / 2).toLong
+        if (outstanding >= 0 && buffered >= 0 && outstanding <= free / 2) {
+          val increment = free - outstanding
+          if (increment > 0 && increment >= minIncrement) increment.toInt
+          else 0
+        } else 0
+      }
+    }
+
   def default(settings: Http2CommonSettings): IncomingFlowController =
     default(settings.incomingConnectionLevelBufferSize, settings.incomingStreamLevelBufferSize)
 
