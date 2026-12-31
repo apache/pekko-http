@@ -155,6 +155,34 @@ public interface HttpMessage {
      */
     Self removeHeader(String headerName);
 
+    /**
+     * Returns a copy of this message without the fields that only concern the connection on which
+     * it was received. An application that relays a received message has to call this before it
+     * adds fields of its own. Otherwise, the {@code Connection} header of the peer could also name
+     * one of the added fields.
+     *
+     * <p>This removes:
+     *
+     * <ul>
+     *   <li>{@code Connection} and all fields that it names. The named fields are also removed from
+     *       the trailer of a chunked entity
+     *   <li>{@code Keep-Alive}, {@code Proxy-Connection}, {@code TE}, {@code Transfer-Encoding} and
+     *       {@code Upgrade}
+     * </ul>
+     *
+     * <p>The entity stays the same otherwise, a chunked entity stays chunked. Other fields, like
+     * {@code Proxy-Authorization}, are only removed if {@code Connection} names them.
+     *
+     * <p>Headers that are never rendered, like {@code Timeout-Access}, are kept as well, because
+     * the peer cannot have sent them.
+     *
+     * <p>See <a href="https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1">RFC 9110, Section
+     * 7.6.1</a>.
+     *
+     * @since 2.2.0
+     */
+    Self withoutHopByHopHeaders();
+
     /** Returns a copy of this message with the attribute with this key (if any) removed. */
     Self removeAttribute(AttributeKey<?> key);
 

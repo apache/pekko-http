@@ -99,6 +99,23 @@ class ModelSpec extends PekkoSpec {
       Map.empty[String, String]))))) should be(None)
   }
 
+  "relay a request" in {
+    // #relay-request
+    import org.apache.pekko.http.scaladsl.model.headers._
+
+    def relayed(received: HttpRequest): HttpRequest =
+      received
+        // first remove what the client addressed to this server only ...
+        .withoutHopByHopHeaders()
+        // ... and then add the fields for the next server
+        .removeHeader("Authorization")
+        .addHeader(Authorization(BasicHttpCredentials("relay", "secret")))
+    // #relay-request
+
+    val received = HttpRequest(headers = List(Connection("Authorization", "X-Foo"), RawHeader("X-Foo", "bar")))
+    relayed(received).headers should be(List(Authorization(BasicHttpCredentials("relay", "secret"))))
+  }
+
   "deal with attributes" in {
     // #attributes
     case class User(name: String)

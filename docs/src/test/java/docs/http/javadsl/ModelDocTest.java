@@ -99,6 +99,28 @@ public class ModelDocTest {
 
   // #headers
 
+  // #relay-request
+  private HttpRequest relayed(HttpRequest received) {
+    return received
+        // first remove what the client addressed to this server only ...
+        .withoutHopByHopHeaders()
+        // ... and then add the fields for the next server
+        .removeHeader("Authorization")
+        .addHeader(Authorization.basic("relay", "secret"));
+  }
+
+  // #relay-request
+
+  @Test
+  public void testRelayRequest() {
+    HttpRequest received =
+        HttpRequest.create()
+            .addHeader(RawHeader.create("Connection", "Authorization, X-Foo"))
+            .addHeader(RawHeader.create("X-Foo", "bar"));
+    assertEquals(
+        java.util.List.of(Authorization.basic("relay", "secret")), relayed(received).getHeaders());
+  }
+
   static
   // #attributes
   class User {

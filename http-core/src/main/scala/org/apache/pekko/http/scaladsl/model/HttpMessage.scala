@@ -198,6 +198,50 @@ sealed trait HttpMessage extends jm.HttpMessage {
     withHeaders(headers.filterNot(_.is(lowerHeaderName)))
   }
 
+  /**
+   * Returns a copy of this message without the fields that only concern the connection on which it was received. An
+   * application that relays a received message has to call this before it adds fields of its own. Otherwise, the
+   * `Connection` header of the peer could also name one of the added fields.
+   *
+   * This removes:
+   *
+   *  - `Connection` and all fields that it names. The named fields are also removed from the trailer of a chunked entity
+   *  - `Keep-Alive`, `Proxy-Connection`, `TE`, `Transfer-Encoding` and `Upgrade`
+   *
+   * The entity stays the same otherwise, a chunked entity stays chunked. Other fields, like `Proxy-Authorization`, are
+   * only removed if `Connection` names them.
+   *
+   * Headers that are never rendered, like `Timeout-Access`, are kept as well, because the peer cannot have sent them.
+   *
+   * See [[https://www.rfc-editor.org/rfc/rfc9110.html#section-7.6.1 RFC 9110, Section 7.6.1]].
+   *
+   * @since 2.2.0
+   */
+  def withoutHopByHopHeaders(): Self = {
+    val named = headers.iterator
+      .filter(_.is(Connection.lowercaseName))
+      .flatMap(_.value.split(','))
+      .map(_.trim.toRootLowerCase)
+      .filterNot(HttpMessage.OptionsWithoutNamedField)
+      .toSet
+
+    def isNamed(header: HttpHeader): Boolean =
+      named(header.lowercaseName) && (header.renderInRequests || header.renderInResponses)
+
+    val remaining = headers.filterNot(h => HttpMessage.HopByHopHeaderNames(h.lowercaseName) || isNamed(h))
+    entity match {
+      // mapping the chunks of a known empty entity would lose that property
+      case chunked: HttpEntity.Chunked if named.nonEmpty && !chunked.isKnownEmpty =>
+        withHeadersAndEntity(remaining,
+          chunked.copy(chunks = chunked.chunks.map {
+            case last: HttpEntity.LastChunk if last.trailer.exists(isNamed) =>
+              last.copy(trailer = last.trailer.filterNot(isNamed))
+            case part => part
+          }))
+      case _ => withHeaders(remaining)
+    }
+  }
+
   def removeAttribute(key: jm.AttributeKey[?]): Self = {
     val ev = implicitly[JavaMapping[jm.AttributeKey[?], AttributeKey[?]]]
     mapAttributes(_ - ev.toScala(key))
@@ -278,6 +322,16 @@ sealed trait HttpMessage extends jm.HttpMessage {
 }
 
 object HttpMessage {
+  // the fields that RFC 9110, Section 7.6.1 tells an intermediary to remove even if `Connection` does not name them
+  private val HopByHopHeaderNames: Set[String] =
+    Set(Connection.lowercaseName, "keep-alive", "proxy-connection", "te", `Transfer-Encoding`.lowercaseName,
+      Upgrade.lowercaseName)
+
+  // The options of `Connection` that need no further look: `close` is not a field, and the fields above are always removed
+  // from the headers and never rendered in a trailer. Leaving them out keeps a chunked entity as it is for the common
+  // `Connection: close` and `Connection: keep-alive`.
+  private val OptionsWithoutNamedField: Set[String] = HopByHopHeaderNames ++ Set("", "close")
+
   private[http] def connectionCloseExpected(protocol: HttpProtocol, connectionHeader: Option[Connection]): Boolean =
     protocol match {
       case HttpProtocols.`HTTP/1.1` => connectionHeader.isDefined && connectionHeader.get.hasClose
