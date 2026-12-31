@@ -35,7 +35,7 @@ import pekko.http.impl.engine.http2.RequestParsing.parseHeaderPair
 import pekko.http.impl.engine.http2.hpack.Http2HeaderParsing.ContentLength
 import pekko.http.impl.engine.parsing.HttpHeaderParser
 import pekko.http.impl.engine.server.ServerTerminator
-import pekko.http.scaladsl.Http
+import pekko.http.scaladsl.{ Http, Http2ClientConnectionRetirement }
 import pekko.http.scaladsl.model.HttpEntity.ChunkStreamPart
 import pekko.http.scaladsl.model.HttpEntity.LastChunk
 import pekko.http.scaladsl.model.headers.Expect
@@ -68,6 +68,14 @@ import pekko.stream.stage.{
 import pekko.util.ByteString
 import pekko.util.NanoTimeTokenBucket
 import pekko.util.OptionVal
+
+/** INTERNAL API: controls and observes one physical connection. */
+@InternalApi
+private[http2] trait Http2ConnectionControl extends ServerTerminator {
+
+  /** Completes when a client connection stops opening streams. */
+  def retirement: Future[Http2ClientConnectionRetirement]
+}
 
 /**
  * INTERNAL API
@@ -318,7 +326,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
     isServer: Boolean,
     failureOutput: Option[Http2ClientStreamFailure <:< Out] = None,
     upgradedFromHead: Boolean = false)
-    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out], ServerTerminator] {
+    extends GraphStageWithMaterializedValue[BidiShape[Http2SubStream, FrameEvent, FrameEvent, Out],
+      Http2ConnectionControl] {
   stage =>
   val frameIn = Inlet[FrameEvent]("Demux.frameIn")
   val frameOut = Outlet[FrameEvent]("Demux.frameOut")
@@ -343,9 +352,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
   def createContinuePredicate(attributes: Attributes): ParsedHeadersFrame => Boolean = _ => false
 
-  override def createLogicAndMaterializedValue(inheritedAttributes: Attributes): (GraphStageLogic, ServerTerminator) = {
+  override def createLogicAndMaterializedValue(
+      inheritedAttributes: Attributes): (GraphStageLogic, Http2ConnectionControl) = {
     object Logic extends TimerGraphStageLogic(shape) with Http2MultiplexerSupport with Http2StreamHandling
-        with GenericOutletSupport with StageLogging with LogHelper with ServerTerminator {
+        with GenericOutletSupport with StageLogging with LogHelper with Http2ConnectionControl {
       logic =>
 
       import Http2Demux.{ CompletionTimeout, MaxConnectionAge, ReadCompletionTimeout, RequestEntitySubscriptionTimeout }
@@ -393,6 +403,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       private val terminationPromise = Promise[Http.HttpTerminated]()
       private var terminating: Boolean = false
+      private val retirementPromise = Promise[Http2ClientConnectionRetirement]()
+      override def retirement: Future[Http2ClientConnectionRetirement] = retirementPromise.future
       // Set by a GOAWAY of the server and by the last local stream ID. Closes admission, not the transport.
       private var clientRetiring = false
       // Not derived from `peerLastStreamId`: a first GOAWAY usually names the maximum stream ID.
@@ -616,7 +628,10 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
 
       private def admitOutgoingSubstream(sub: Http2SubStream): Unit = {
         // No stream can follow the one with the last ID. Retire before opening it, which can already end it.
-        if (sub.streamId == lastClientStreamId) retireClient()
+        if (sub.streamId == lastClientStreamId) {
+          retirementPromise.trySuccess(Http2ClientConnectionRetirement.StreamIdsExhausted)
+          retireClient()
+        }
         handleOutgoingCreated(sub)
         tryPullSubStreams()
       }
@@ -703,6 +718,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
               case GoAwayFrame(lastStreamId, errorCode, _) if !isServer =>
                 debug(s"Got $frame")
                 goAwayReceived = true
+                retirementPromise.trySuccess(Http2ClientConnectionRetirement.GoAwayReceived)
                 retireClient()
                 peerLastStreamId = multiplexer.retireClientRequests(math.min(peerLastStreamId, lastStreamId))
                 // For the same reason an error with stream ID 0 does not tell that the server has processed nothing.
@@ -876,6 +892,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         // The response stream and transport may end before a delivered entity has been consumed.
         setKeepGoing(true)
         cancelTimer(ConfigurablePing.Tick)
+        retirementPromise.trySuccess(Http2ClientConnectionRetirement.NotRetired)
         notifyRequestAdmissionRetired()
         // On bare peer EOF for a direct connection, cancel request admission immediately as before.
         // Managed connections use the non-cancelling retirement signal, and retiring direct connections
@@ -979,6 +996,8 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
             complete(frameOut)
             cancelInput(substreamIn)
 
+            // The stage itself can outlive the connection until the user has fetched the last responses.
+            retirementPromise.trySuccess(Http2ClientConnectionRetirement.NotRetired)
             // Using complete here (instead of a simpler `completeStage`) will make sure the buffer can be
             // drained by the user before completely shutting down the stage finally.
             // This is only relevant on the client side where `activeStreamCount` can already be 0 because
@@ -1145,6 +1164,7 @@ private[http2] abstract class Http2Demux[Out >: Http2SubStream <: Http2IncomingS
         try discardPendingSubstream()
         finally {
           shutdownStreamHandling()
+          retirementPromise.trySuccess(Http2ClientConnectionRetirement.NotRetired)
           terminationPromise.success(Http.HttpConnectionTerminated)
         }
       }
