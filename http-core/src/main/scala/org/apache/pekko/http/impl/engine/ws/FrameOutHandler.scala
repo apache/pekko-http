@@ -17,7 +17,7 @@ import java.nio.CharBuffer
 import java.nio.charset.{ CharacterCodingException, StandardCharsets }
 
 import scala.annotation.tailrec
-import scala.concurrent.duration.FiniteDuration
+import scala.concurrent.duration.{ Duration, FiniteDuration }
 
 import org.apache.pekko
 import pekko.NotUsed
@@ -36,8 +36,16 @@ import pekko.util.ByteString
  * INTERNAL API
  */
 @InternalApi
-private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDuration, log: LoggingAdapter)
+private[http] class FrameOutHandler(
+    serverSide: Boolean,
+    _closeTimeout: FiniteDuration,
+    peerCloseHandlerTimeout: Duration,
+    log: LoggingAdapter)
     extends GraphStage[FlowShape[FrameOutHandler.Input, FrameStart]] {
+
+  def this(serverSide: Boolean, closeTimeout: FiniteDuration, log: LoggingAdapter) =
+    this(serverSide, closeTimeout, Duration.Inf, log)
+
   val in = Inlet[FrameOutHandler.Input]("FrameOutHandler.in")
   val out = Outlet[FrameStart]("FrameOutHandler.out")
 
@@ -50,8 +58,18 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
     private def startCloseTimer(): Unit =
       if (!isTimerActive(closeTimer)) scheduleOnce(closeTimer, _closeTimeout)
 
+    private val peerCloseHandlerTimer = "peer-close-handler-timeout"
+
     override protected def onTimer(timerKey: Any): Unit =
-      if (timerKey == closeTimer) getHandler(in) match {
+      if (timerKey == peerCloseHandlerTimer) getHandler(in) match {
+        case waiting: WaitingForUserHandlerClosed =>
+          log.debug(
+            "WebSocket handler did not complete within {} after the peer sent a CLOSE frame, closing now.",
+            peerCloseHandlerTimeout)
+          waiting.stopWaiting()
+        case _ =>
+      }
+      else if (timerKey == closeTimer) getHandler(in) match {
         case _: WaitingForPeerCloseFrame =>
           log.debug("Peer did not acknowledge CLOSE frame after {}, closing underlying connection now.", _closeTimeout)
           completeStage()
@@ -72,7 +90,7 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
           case start: FrameStart                                                     => push(out, start)
           case DirectAnswer(frame)                                                   => push(out, frame)
           case PeerClosed(code, reason) if !code.exists(Protocol.CloseCodes.isError) =>
-            // let user complete it, FIXME: maybe make configurable? immediately, or timeout
+            // let user complete it, bounded by `peer-close-handler-timeout` if that is configured
             setHandler(in,
               new WaitingForUserHandlerClosed(FrameEvent.closeFrame(code.getOrElse(Protocol.CloseCodes.Regular),
                 reason)))
@@ -112,6 +130,40 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
      * peer has closed, we want to wait for user handler to close as well
      */
     private class WaitingForUserHandlerClosed(closeFrame: FrameStart) extends InHandler {
+      peerCloseHandlerTimeout match {
+        case timeout: FiniteDuration => scheduleOnce(peerCloseHandlerTimer, timeout)
+        case _                       =>
+      }
+
+      /** The user handler did not complete in time: answer the peer's Close without waiting for it any longer. */
+      def stopWaiting(): Unit =
+        if (serverSide) {
+          setHandler(in, DropUserHandlerOutput)
+          if (isAvailable(out)) {
+            push(out, closeFrame)
+            completeStage()
+          } else
+            setHandler(out,
+              new OutHandler {
+                override def onPull(): Unit = {
+                  push(out, closeFrame)
+                  completeStage()
+                }
+              })
+        } else {
+          // What the user handler still sends is dropped while waiting for the server to close the transport.
+          setHandler(in, new WaitingForTransportClose)
+          if (isAvailable(out)) push(out, closeFrame)
+          else
+            setHandler(out,
+              new OutHandler {
+                override def onPull(): Unit = {
+                  push(out, closeFrame)
+                  setHandler(out, PullInput)
+                }
+              })
+        }
+
       def onPush() =
         grab(in) match {
           case UserHandlerCompleted   => sendOutLastFrame()
@@ -122,7 +174,8 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
           case _                 => pull(in) // ignore
         }
 
-      private def sendOutLastFrame(): Unit =
+      private def sendOutLastFrame(): Unit = {
+        cancelTimer(peerCloseHandlerTimer)
         if (serverSide) {
           push(out, closeFrame)
           completeStage()
@@ -130,9 +183,18 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
           setHandler(in, new WaitingForTransportClose)
           push(out, closeFrame)
         }
+      }
 
       override def onUpstreamFinish(): Unit =
         fail(out, new IllegalStateException("Mustn't complete before user has completed"))
+    }
+
+    /**
+     * The wait for the user handler timed out on the server: the stage completes as soon as the Close frame is out.
+     */
+    private object DropUserHandlerOutput extends InHandler {
+      override def onPush(): Unit = grab(in)
+      override def onUpstreamFinish(): Unit = ()
     }
 
     /**
@@ -212,11 +274,13 @@ private[http] class FrameOutHandler(serverSide: Boolean, _closeTimeout: FiniteDu
 
     // init handlers
 
+    private object PullInput extends OutHandler {
+      // The input is still pulled when a Close frame was pushed from the peer-close-handler-timeout timer.
+      override def onPull(): Unit = if (!hasBeenPulled(in)) pull(in)
+    }
+
     setHandler(in, Idle)
-    setHandler(out,
-      new OutHandler {
-        override def onPull(): Unit = pull(in)
-      })
+    setHandler(out, PullInput)
 
   }
 }
@@ -264,5 +328,13 @@ private[http] object FrameOutHandler {
   }
 
   def create(serverSide: Boolean, closeTimeout: FiniteDuration, log: LoggingAdapter): Flow[Input, FrameStart, NotUsed] =
-    Flow[Input].via(new FrameOutHandler(serverSide, closeTimeout, log)).named("frameOutHandler")
+    create(serverSide, closeTimeout, Duration.Inf, log)
+
+  def create(
+      serverSide: Boolean,
+      closeTimeout: FiniteDuration,
+      peerCloseHandlerTimeout: Duration,
+      log: LoggingAdapter): Flow[Input, FrameStart, NotUsed] =
+    Flow[Input].via(new FrameOutHandler(serverSide, closeTimeout, peerCloseHandlerTimeout, log))
+      .named("frameOutHandler")
 }
