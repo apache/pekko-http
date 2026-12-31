@@ -87,11 +87,14 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       initial.internalSettings shouldBe Some(marker)
       initial.acceptAsteriskOptions shouldBe false
       initial.hpackPolicyOptions shouldBe empty
+      initial.earlyHintsEnabled shouldBe false
 
       val policy: org.apache.pekko.http.javadsl.settings.HpackIndexingPolicy = (_, _) => true
       val configured = initial.withAcceptAsteriskOptions(true)
-        .withHpackIndexingPolicy(policy).asInstanceOf[Http2ServerSettingsImpl]
-      // A method value of the released arity cannot use the new copy with a default policy argument.
+        .withHpackIndexingPolicy(policy)
+        .withEarlyHintsEnabled(true)
+        .asInstanceOf[Http2ServerSettingsImpl]
+      // A method value of the released arity cannot use the new copy with defaulted arguments.
       val releasedCopy: Function19[Int, Int, Int, Int, Int, Int, Int, Int, Boolean, FiniteDuration,
         FiniteDuration, Duration, Duration, Double, Set[String], Int, Int, FiniteDuration,
         Option[Http2InternalServerSettings], Http2ServerSettingsImpl] =
@@ -110,6 +113,7 @@ class Http2CommonSettingsSpec extends PekkoSpec {
       copied.internalSettings shouldBe Some(marker)
       copied.acceptAsteriskOptions shouldBe true
       copied.hpackPolicyOptions.get.policy shouldBe theSameInstanceAs(policy)
+      copied.earlyHintsEnabled shouldBe true
     }
 
     "preserve the released client constructor and positional copy" in {

@@ -64,6 +64,22 @@ trait Http2ServerSettings {
   def withHpackIndexingPolicy(policy: HpackIndexingPolicy): Http2ServerSettings =
     (self: scaladsl.settings.Http2ServerSettings).withHpackIndexingPolicy(policy)
 
+  /**
+   * Whether this HTTP/2 server binding allows applications to send 103 Early Hints.
+   *
+   * @since 2.1.0
+   */
+  def getEarlyHintsEnabled: Boolean = earlyHintsEnabled
+
+  /**
+   * Enables or disables application-generated 103 Early Hints for this HTTP/2 server binding.
+   * Disabled by default. This setting does not enable automatic hints.
+   *
+   * @since 2.1.0
+   */
+  def withEarlyHintsEnabled(enabled: Boolean): Http2ServerSettings =
+    (self: scaladsl.settings.Http2ServerSettings).withEarlyHintsEnabled(enabled)
+
   def getRequestEntityChunkSize: Int = requestEntityChunkSize
   def withRequestEntityChunkSize(newRequestEntityChunkSize: Int): Http2ServerSettings
 
