@@ -30,6 +30,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSession;
+import org.apache.pekko.http.javadsl.model.headers.AcceptPatch;
 import org.apache.pekko.http.javadsl.model.headers.ContentLanguage;
 import org.apache.pekko.http.javadsl.model.headers.ContentRange;
 import org.apache.pekko.http.javadsl.model.headers.Language;
@@ -38,6 +39,27 @@ import org.apache.pekko.http.javadsl.model.headers.RawHeader;
 import org.junit.jupiter.api.Test;
 
 public class HttpMessageTest {
+  @Test
+  public void testAcceptPatchOffersTypedAndByNameAccess() {
+    final AcceptPatch parsed =
+        (AcceptPatch)
+            HttpHeader.parse(
+                "Accept-Patch", "application/json-patch+json, application/merge-patch+json");
+    final AcceptPatch created =
+        AcceptPatch.create(
+            MediaTypes.APPLICATION_JSON_PATCH_JSON, MediaTypes.APPLICATION_MERGE_PATCH_JSON);
+    assertEquals(created, parsed);
+    assertIterableEquals(
+        List.of(MediaTypes.APPLICATION_JSON_PATCH_JSON, MediaTypes.APPLICATION_MERGE_PATCH_JSON),
+        parsed.getMediaTypes());
+    assertEquals("application/json-patch+json, application/merge-patch+json", created.value());
+
+    final HttpResponse response = HttpResponse.create().addHeader(created);
+    assertEquals(created, response.getHeader("accept-patch").get());
+    assertEquals(created, response.getHeader(AcceptPatch.class).get());
+    assertFalse(HttpResponse.create().getHeader(AcceptPatch.class).isPresent());
+  }
+
   @Test
   public void testContentLanguageOffersTypedAndByNameAccess() {
     final ContentLanguage first =
