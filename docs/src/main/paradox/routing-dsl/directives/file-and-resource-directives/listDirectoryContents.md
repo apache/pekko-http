@@ -32,6 +32,8 @@ The rendering can be overridden by providing a custom @scala[@apidoc[Marshaller[
 The default rendering shows file names as they are and percent-encodes them in the links, so that a name with
 characters such as `#`, `?`, `%` or a space leads to the listed file. A custom rendering has to do the same:
 `DirectoryListing.path` and the file names are not ready to be used in a link as they are.
+If the request path starts with `//`, so does `DirectoryListing.path`. Links then have to start with `/.//`, because a
+link that starts with `//` names another host.
 
 Note that it's not required to wrap this directive with `get` as this directive will only respond to `GET` requests.
 

@@ -180,8 +180,10 @@ trait FileAndResourceDirectives {
     get {
       extractRequestContext { ctx =>
         extractMatchedPath { matched =>
-          val prefixPath = matched.toString
           val remainingPath = ctx.unmatchedPath
+          // `pathString` always starts with a slash, which can be the last one of the matched path
+          val prefixPath =
+            if (remainingPath.startsWithSlash) matched.toString else matched.toString.stripSuffix("/")
           val pathString = withTrailingSlash(safeJoinPaths("/", remainingPath, ctx.log, '/'))
 
           val dirs = directories.flatMap { dir =>
@@ -570,6 +572,11 @@ object DirectoryListing {
     UriRendering.encode(r, path.substring(from), UTF8, pathChars).get
   }
 
+  // A link that starts with `//` names another host. The `/.` in front keeps it a path on the same host, and is removed
+  // when the link is resolved.
+  private def encodeLinkPath(path: String): String =
+    if (path.startsWith("//")) "/." + encodePath(path) else encodePath(path)
+
   def directoryMarshaller(renderVanityFooter: Boolean): ToEntityMarshaller[DirectoryListing] =
     Marshaller.StringMarshaller.wrap(MediaTypes.`text/html`) { listing =>
       val DirectoryListing(path, isRoot, files) = listing
@@ -584,11 +591,12 @@ object DirectoryListing {
       val sb = new java.lang.StringBuilder
       val escapedPath = escapeHtml(path)
       // Links are percent-encoded and then escaped for the attribute. The text is only escaped.
-      val linkPath = escapeHtml(encodePath(path))
+      val linkPath = escapeHtml(encodeLinkPath(path))
       sb.append(html(0)).append(escapedPath).append(html(1)).append(escapedPath).append(html(2))
       if (!isRoot) {
         val secondToLastSlash = path.lastIndexOf('/', path.lastIndexOf('/', path.length - 1) - 1)
-        sb.append("<a href=\"%s/\">../</a>\n".format(escapeHtml(encodePath(path.substring(0, secondToLastSlash)))))
+        sb.append("<a href=\"%s\">../</a>\n".format(
+          escapeHtml(encodeLinkPath(path.substring(0, secondToLastSlash) + '/'))))
       }
       def lastModified(file: File) = DateTime(file.lastModified).toIsoLikeDateTimeString
       // `suffix` is the "/" of a directory, which is not part of its name

@@ -1116,6 +1116,35 @@ class FileAndResourceDirectivesSpec extends RoutingSpec with Inspectors with Ins
       }
     }
 
+    "render links to the same host" in {
+      def links = "href=\"([^\"]*)\"".r.findAllMatchIn(responseAs[String]).map(_.group(1)).toList
+      def listing = withSettings(settings)(listDirectoryContents(base + "/someDir"))
+
+      // the matched path ends with a slash
+      val rootLinks = List("/sub/", "/fileA.txt", "/fileB.xml")
+      Get("/")           ~> pathSingleSlash(listing)             ~> check { links shouldEqual rootLinks }
+      Get("/files/")     ~> path("files" ~ Slash)(listing)       ~> check { links shouldEqual rootLinks.map("/files" + _) }
+      Get("/files/sub/") ~> pathPrefix("files" ~ Slash)(listing) ~> check {
+        links shouldEqual List("/files/", "/files/sub/file.html")
+      }
+      Get("/") ~> pathSingleSlash(withSettings(settings)(getFromBrowseableDirectory(base + "/someDir"))) ~> check {
+        links shouldEqual rootLinks
+      }
+
+      // the request path starts with two slashes
+      Get("http://example.com//sub/") ~> listing ~> check {
+        links shouldEqual List("/.//", "/.//sub/file.html")
+        links.map(Uri(_).resolvedAgainst("http://example.com//sub/").toString) shouldEqual
+        List("http://example.com//", "http://example.com//sub/file.html")
+      }
+      Get("http://example.com///sub/") ~> listing ~> check {
+        links shouldEqual List("/.///", "/.///sub/file.html")
+      }
+      Get("http://example.com//sub/") ~> rawPathPrefix(Slash)(listing) ~> check {
+        links shouldEqual List("/.//", "/.//sub/file.html")
+      }
+    }
+
     "percent-encode file names and paths in directory listing links" in {
       // Supply the names without opening a path: `?` is not allowed in file names on every filesystem.
       def entry(name: String, directory: Boolean = false) =

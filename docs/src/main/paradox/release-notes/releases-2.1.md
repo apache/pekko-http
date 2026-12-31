@@ -1498,6 +1498,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `500 Internal Server Error`. If nothing reads the entity, the server now sends the response, for instance
   `415 Unsupported Media Type`, before the entity has arrived, and may close the connection after it
   ([PR2622](https://github.com/apache/pekko-http/pull/2622)).
+* The default directory listing (`listDirectoryContents`, `getFromBrowseableDirectory`): do not render links that start
+  with `//`, which name another host. The path of the listing no longer gets a second slash if the matched path ends with
+  a slash, as with `pathSingleSlash`. If the request path itself starts with `//`, the links start with `/.//`. A custom
+  `DirectoryRenderer` has to do the same with a path that starts with `//` ([PR2661](https://github.com/apache/pekko-http/pull/2661)).
 
 #### Build
 
