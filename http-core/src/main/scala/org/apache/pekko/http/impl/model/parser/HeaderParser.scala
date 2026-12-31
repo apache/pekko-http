@@ -280,6 +280,7 @@ private[http] object HeaderParser {
     "last-modified",
     "link",
     "location",
+    "max-forwards",
     "origin",
     "proxy-authenticate",
     "proxy-authorization",

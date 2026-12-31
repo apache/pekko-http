@@ -44,6 +44,8 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   `RawHeader` has to match the new type or look the header up by name. With modeled header parsing disabled
   the header is still a `RawHeader` and nothing has to change
   ([PR1743](https://github.com/apache/pekko-http/pull/1743)).
+* A `Max-Forwards` header with a decimal count is now parsed into the Scala `Max-Forwards` or Java `MaxForwards` model
+  in the same way ([PR2539](https://github.com/apache/pekko-http/pull/2539)).
 * A `Link` header with an extension attribute such as `as=style` is now parsed into the `Link` model instead
   of a `RawHeader`. Scala code that matches exhaustively on the `LinkParam` variants also has to handle
   `LinkParams.Extension` ([PR1728](https://github.com/apache/pekko-http/pull/1728)).
