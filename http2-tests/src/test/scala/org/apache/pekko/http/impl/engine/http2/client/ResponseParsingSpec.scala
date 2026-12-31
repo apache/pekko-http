@@ -176,6 +176,14 @@ class ResponseParsingSpec extends PekkoSpecWithMaterializer {
       }
     }
 
+    "reject a repeated or invalid content-length on a 304 response" in {
+      malformedResponseMessage(Seq(":status" -> "304", "content-length" -> "7", "content-length" -> "7")) should ===(
+        "Malformed response: HTTP message must not contain more than one content-length header")
+      for (invalid <- Seq("-1", "abc"))
+        malformedResponseMessage(Seq(":status" -> "304", "content-length" -> invalid)) should ===(
+          "Malformed response: content-length must be a non-negative number of at most 9223372036854775807")
+    }
+
     // RFC 9113 8.2.1: a field name must not contain control, SP, uppercase or non-ASCII characters and a value must not start or end with
     // whitespace. HeaderDecompression rejects either, and the failure has to name what was wrong rather than surface as
     // the ':status' missing from the headers it dropped.

@@ -67,3 +67,25 @@ A field line that cannot be parsed into its model may be kept as a `RawHeader` a
 the same name. Lookups by the modeled header type do not include those raw lines. To see both, filter by
 field name in @scala[`response.headers`]@java[`response.getHeaders()`].
 This also works for `Accept-Query` when modeled header parsing is disabled.
+
+### Representation length of a HEAD response
+
+A HEAD response has no body, but the peer can advertise the length of the corresponding GET response.
+On both HTTP/1.1 and HTTP/2, read the peer's declared value on a final HEAD response with
+@scala[`response.attribute(AttributeKeys.representationContentLength)`]@java[`response.getAttribute(AttributeKeys.representationContentLength)`]
+using the corresponding DSL's `AttributeKeys`. The result is empty if the field was absent, and present
+with value zero if the peer explicitly sent zero. Informational, 204, and 205 responses cannot advertise
+a length. The client does not issue a GET to verify the declaration. An adapter can therefore expose
+this metadata without reading the entity or manufacturing a zero for an absent field.
+
+This does not change how either protocol exposes the entity. For example, the HTTP/1.1 client can report
+a positive entity length with an empty byte stream, while an HTTP/2 response ending with its initial
+headers has a known-empty entity. See [RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6).
+
+### Representation length of a 304 response
+
+A `304 Not Modified` response to a conditional request, such as a GET or HEAD with `If-None-Match` or
+`If-Modified-Since`, has no body either, but can advertise the length of the corresponding `200 OK`. On both
+HTTP/1.1 and HTTP/2, and for every request method, read it with the attribute described above. The entity of a
+304 response is empty on both protocols, so the attribute is the only place where this value is available. See
+[RFC 9110 §15.4.5](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5).

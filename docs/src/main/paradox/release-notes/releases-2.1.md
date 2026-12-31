@@ -40,6 +40,16 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 
 #### HTTP/1.1 and HTTP/2 changes
 
+* An eligible final HEAD response with a `Content-Length` field now carries the experimental
+  `AttributeKeys.representationContentLength` response attribute on HTTP/1.1 and HTTP/2. This distinguishes an
+  absent field from an explicitly advertised zero without changing entity or header behavior. Response equality
+  and hash codes include attributes, so responses with this metadata may now compare or hash differently.
+  See @ref[Representation length of a HEAD response](../client-side/request-and-response.md#representation-length-of-a-head-response)
+  ([PR1706](https://github.com/apache/pekko-http/pull/1706)).
+  A `304 Not Modified` response with a `Content-Length` field carries the attribute as well, whatever the request
+  method. See @ref[Representation length of a 304 response](../client-side/request-and-response.md#representation-length-of-a-304-response)
+  ([PR1814](https://github.com/apache/pekko-http/pull/1814)).
+
 * Pekko HTTP now renders modeled `Accept-Encoding` headers in initial HTTP/1.1 and HTTP/2 responses when
   supplied by an application, including when a handler copies the header from the request. The renderer
   does not add this header on its own ([PR1796](https://github.com/apache/pekko-http/pull/1796)).
