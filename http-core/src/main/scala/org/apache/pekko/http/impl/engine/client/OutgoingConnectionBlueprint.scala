@@ -15,20 +15,20 @@ package org.apache.pekko.http.impl.engine.client
 
 import scala.annotation.tailrec
 import scala.collection.mutable.ListBuffer
-import scala.concurrent.Promise
-import scala.concurrent.duration.Duration
+import scala.concurrent.{ Future, Promise }
+import scala.concurrent.duration._
 
 import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
 import pekko.http.impl.engine.parsing._
-import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestRenderingContext }
+import pekko.http.impl.engine.rendering.{ HttpRequestRendererFactory, RequestEntityProgress, RequestRenderingContext }
 import pekko.http.impl.util.LogByteStringTools._
 import pekko.http.impl.util._
 import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.model.headers
-import pekko.http.scaladsl.model.{ HttpRequest, HttpResponse, IllegalResponseException, ResponseEntity }
+import pekko.http.scaladsl.model.{ HttpEntity, HttpRequest, HttpResponse, IllegalResponseException, ResponseEntity }
 import pekko.http.scaladsl.settings.{ ClientConnectionSettings, ParserSettings }
 import pekko.stream.Attributes.CancellationStrategy
 import pekko.stream.Attributes.CancellationStrategy.{ AfterDelay, PropagateFailure }
@@ -37,7 +37,7 @@ import pekko.stream._
 import pekko.stream.scaladsl._
 import pekko.stream.stage.GraphStage
 import pekko.stream.stage.GraphStageLogic
-import pekko.stream.stage.{ InHandler, OutHandler }
+import pekko.stream.stage.{ InHandler, OutHandler, TimerGraphStageLogic }
 import pekko.util.ByteString
 import pekko.util.ConstantFun
 
@@ -72,6 +72,9 @@ private[http] object OutgoingConnectionBlueprint {
       log: LoggingAdapter): Http.ClientLayer = {
     import settings._
 
+    val drainCancelledEntities =
+      cancelledResponseEntityDrainTimeout > Duration.Zero && cancelledResponseEntityDrainMaxBytes > 0
+
     val core = BidiFlow.fromGraph(GraphDSL.create() { implicit b =>
       import GraphDSL.Implicits._
 
@@ -79,7 +82,12 @@ private[http] object OutgoingConnectionBlueprint {
         Flow[HttpRequest].map { request =>
           val sendEntityTrigger =
             request.headers.collectFirst { case headers.Expect.`100-continue` => Promise[NotUsed]().future }
-          RequestRenderingContext(request, hostHeader, sendEntityTrigger)
+          val entityProgress =
+            if (drainCancelledEntities) {
+              val closesConnection = requestClosesConnection(request)
+              if (closesConnection || !request.entity.isStrict) new RequestEntityProgress(closesConnection) else null
+            } else null
+          RequestRenderingContext(request, hostHeader, sendEntityTrigger, entityProgress)
         }
       }
 
@@ -97,10 +105,13 @@ private[http] object OutgoingConnectionBlueprint {
       val requestRendering: Flow[RequestRenderingContext, ByteString, NotUsed] = {
         val requestRendererFactory = new HttpRequestRendererFactory(userAgentHeader, requestHeaderSizeHint, log)
         Flow[RequestRenderingContext].flatMapConcat(requestRendererFactory.renderToSource).named("renderer")
+          // the request entity can contain other connections
+          .addAttributes(ResponseEntityEnd.hidden)
       }
 
       val bypass = Flow[RequestRenderingContext].map { ctx =>
-        HttpResponseParser.ResponseContext(ctx.request.method, ctx.sendEntityTrigger.map(_.asInstanceOf[Promise[Unit]]))
+        HttpResponseParser.ResponseContext(ctx.request.method,
+          ctx.sendEntityTrigger.map(_.asInstanceOf[Promise[Unit]]), ctx.entityProgress)
       }
 
       val responseParsingMerge = b.add {
@@ -112,7 +123,8 @@ private[http] object OutgoingConnectionBlueprint {
 
       val responsePrep = Flow[List[ParserOutput.ResponseOutput]]
         .mapConcat(ConstantFun.scalaIdentityFunction)
-        .via(new PrepareResponse(parserSettings))
+        .via(new PrepareResponse(parserSettings, cancelledResponseEntityDrainTimeout,
+          cancelledResponseEntityDrainMaxBytes))
 
       val terminationFanout = b.add(Broadcast[HttpResponse](2))
 
@@ -147,6 +159,16 @@ private[http] object OutgoingConnectionBlueprint {
       logTLSBidiBySetting("client-plain-text", settings.logUnencryptedNetworkBytes))
   }
 
+  /**
+   * Whether the request told the server that the connection is closed after the response. The client must not send
+   * another request on the connection then, whatever the response says (RFC 9112, section 9.6).
+   */
+  private[client] def requestClosesConnection(request: HttpRequest): Boolean =
+    request.headers.exists {
+      case c: headers.Connection => c.hasClose
+      case h                     => h.is("connection") && h.value.split(',').exists(_.trim.equalsIgnoreCase("close"))
+    }
+
   // a simple merge stage that simply forwards its first input and ignores its second input
   // (the terminationBackchannelInput), but applies a special completion handling
   private object TerminationMerge
@@ -160,8 +182,33 @@ private[http] object OutgoingConnectionBlueprint {
     val shape = new FanInShape2(requestIn, responseOut, requestContextOut)
 
     override def createLogic(effectiveAttributes: Attributes) = new GraphStageLogic(shape) {
-      passAlong(requestIn, requestContextOut, doFinish = false, doFail = true)
-      setHandler(requestContextOut, eagerTerminateOutput)
+      // of the request that was passed on last
+      private var entityProgress: RequestEntityProgress = null
+
+      // The renderer only pulls again after it has rendered the previous request completely.
+      private def previousRequestSent(): Unit =
+        if (entityProgress ne null) {
+          entityProgress.isSent = true
+          entityProgress = null
+        }
+
+      setHandler(requestIn,
+        new InHandler {
+          override def onPush(): Unit = {
+            val ctx = grab(requestIn)
+            emit(requestContextOut, ctx,
+              () => {
+                previousRequestSent()
+                entityProgress = ctx.entityProgress
+                tryPull(requestIn)
+              })
+          }
+          override def onUpstreamFinish(): Unit = () // wait for the last response
+        })
+      setHandler(requestContextOut,
+        new OutHandler {
+          override def onPull(): Unit = previousRequestSent()
+        })
 
       setHandler(responseOut,
         new InHandler {
@@ -184,9 +231,16 @@ private[http] object OutgoingConnectionBlueprint {
    *
    * For chunked responses a new substream into the response entity is opened and data is streamed there instead
    * of downstream until end of chunks has been reached.
+   *
+   * When the substream is cancelled, the rest of the entity is read and discarded if it ends within the given limits,
+   * so that the connection can be reused. Otherwise, the stage is cancelled, which closes the connection.
    */
-  private[client] final class PrepareResponse(parserSettings: ParserSettings)
+  private[client] final class PrepareResponse(
+      parserSettings: ParserSettings,
+      drainTimeout: FiniteDuration = Duration.Zero,
+      drainMaxBytes: Long = 0L)
       extends GraphStage[FlowShape[ResponseOutput, HttpResponse]] {
+    import PrepareResponse._
 
     private val responseOutputIn = Inlet[ResponseOutput]("PrepareResponse.responseOutputIn")
     private val httpResponseOut = Outlet[HttpResponse]("PrepareResponse.httpResponseOut")
@@ -194,19 +248,32 @@ private[http] object OutgoingConnectionBlueprint {
     val shape = new FlowShape(responseOutputIn, httpResponseOut)
 
     override def createLogic(effectiveAttributes: Attributes) =
-      new GraphStageLogic(shape) with InHandler with OutHandler {
+      new TimerGraphStageLogic(shape) with InHandler with OutHandler {
+        private val drainEnabled = drainTimeout > Duration.Zero && drainMaxBytes > 0
+        private val entityEnd: ResponseEntityEnd =
+          if (drainEnabled) effectiveAttributes.get[ResponseEntityEnd].orNull else null
+        private var reachedEntityEnd: Promise[Boolean] = null // of the current response, for `entityEnd`
+
         private var entitySource: SubSourceOutlet[ResponseOutput] = null
         private def entitySubstreamStarted = entitySource ne null
         private def idle = this
         private var completionDeferred = false
         private var completeOnMessageEnd = false
 
+        // about the current response, only maintained if draining is enabled
+        private var requestEntityProgress: RequestEntityProgress = null
+        private var isCloseDelimited = false
+        private var unreadLength: Long = UnknownLength // the rest of Content-Length
+
+        private var drain: Drain = null // while a cancelled entity is being drained
+
         def setIdleHandlers(): Unit =
           if (completeOnMessageEnd || completionDeferred) completeStage()
           else setHandlers(responseOutputIn, httpResponseOut, idle)
 
         def onPush(): Unit = grab(responseOutputIn) match {
-          case ResponseStart(statusCode, protocol, attributes, headers, entityCreator, closeRequested) =>
+          case start @ ResponseStart(statusCode, protocol, attributes, headers, entityCreator, closeRequested) =>
+            requestEntityProgress = start.requestEntityProgress
             val entity = createEntity(entityCreator).withSizeLimit(parserSettings.maxContentLength)
             push(httpResponseOut, new HttpResponse(statusCode, headers, attributes, entity, protocol))
             completeOnMessageEnd = closeRequested
@@ -256,11 +323,7 @@ private[http] object OutgoingConnectionBlueprint {
             case MessageEnd =>
               // already completed after a last chunk, see below
               if (!entitySource.isClosed) entitySource.complete()
-              entitySource = null
-              // there was a deferred pull from upstream
-              // while we were streaming the entity
-              if (isAvailable(httpResponseOut)) pull(responseOutputIn)
-              setIdleHandlers()
+              onEntityEnd()
 
             case chunk: EntityChunk if chunk.chunk.isLastChunk =>
               // A consumer can stop at the last chunk, as the rendering of a relayed entity does. Complete the entity
@@ -271,6 +334,7 @@ private[http] object OutgoingConnectionBlueprint {
               pull(responseOutputIn)
 
             case messagePart =>
+              if (unreadLength > 0) unreadLength -= dataLength(messagePart)
               entitySource.push(messagePart)
           }
 
@@ -285,7 +349,82 @@ private[http] object OutgoingConnectionBlueprint {
             entitySource.fail(reason)
             failStage(reason)
           }
+
+          override def onDownstreamFinish(cause: Throwable): Unit =
+            if (canDrain) {
+              drain = new Drain(cause)
+              setHandler(responseOutputIn, drain)
+              setHandler(httpResponseOut, drain)
+              scheduleOnce(DrainTimerKey, drainTimeout)
+              if (!hasBeenPulled(responseOutputIn)) pull(responseOutputIn)
+            } else {
+              completeEntityEnd(reachedEnd = false)
+              cancelStage(cause)
+            }
         }
+
+        private def onEntityEnd(): Unit = {
+          entitySource = null
+          completeEntityEnd(reachedEnd = true)
+          // there was a deferred pull from upstream
+          // while we were streaming the entity
+          if (isAvailable(httpResponseOut)) pull(responseOutputIn)
+          setIdleHandlers()
+        }
+
+        private def completeEntityEnd(reachedEnd: Boolean): Unit =
+          if (reachedEntityEnd ne null) {
+            reachedEntityEnd.trySuccess(reachedEnd)
+            reachedEntityEnd = null
+          }
+
+        private def dataLength(messagePart: ResponseOutput): Int = messagePart match {
+          case EntityPart(data)   => data.length
+          case EntityChunk(chunk) => chunk.data.length
+          case _                  => 0
+        }
+
+        // whether the connection can be reused if the end of the entity is reached, and it may be reached within the limit
+        private def canDrain: Boolean =
+          drainEnabled && !completeOnMessageEnd && !completionDeferred && !isCloseDelimited &&
+          unreadLength <= drainMaxBytes &&
+          ((requestEntityProgress eq null) || (requestEntityProgress.isSent && !requestEntityProgress.closesConnection))
+
+        // Discards the rest of an entity after the application has cancelled it. The application must not notice when
+        // that fails, so whatever the reason is, the stage is cancelled with the cause that the application gave.
+        private final class Drain(cause: Throwable) extends InHandler with OutHandler {
+          private var drainedBytes = 0L
+
+          override def onPush(): Unit = grab(responseOutputIn) match {
+            case MessageEnd =>
+              stop()
+              onEntityEnd()
+            case part @ (_: EntityPart | _: EntityChunk) =>
+              drainedBytes += dataLength(part)
+              if (drainedBytes <= drainMaxBytes) pull(responseOutputIn)
+              else giveUp()
+            case _ => giveUp()
+          }
+          override def onUpstreamFinish(): Unit = giveUp()
+          override def onUpstreamFailure(ex: Throwable): Unit = giveUp()
+
+          override def onPull(): Unit = () // will pull when we get MessageEnd
+          override def onDownstreamFinish(cause: Throwable): Unit = giveUp()
+
+          def giveUp(): Unit = {
+            stop()
+            completeEntityEnd(reachedEnd = false)
+            cancelStage(cause)
+          }
+          private def stop(): Unit = {
+            cancelTimer(DrainTimerKey)
+            drain = null
+          }
+        }
+
+        override protected def onTimer(timerKey: Any): Unit = if (drain ne null) drain.giveUp()
+
+        override def postStop(): Unit = completeEntityEnd(reachedEnd = false)
 
         private def createEntity(creator: EntityCreator[ResponseOutput, ResponseEntity]): ResponseEntity = {
           creator match {
@@ -301,10 +440,54 @@ private[http] object OutgoingConnectionBlueprint {
               entitySource = new SubSourceOutlet[ResponseOutput]("EntitySource")
               entitySource.setHandler(substreamHandler)
               setHandler(responseOutputIn, substreamHandler)
-              creator(Source.fromGraph(entitySource.source))
+              val entity = creator(Source.fromGraph(entitySource.source))
+              if (drainEnabled) {
+                isCloseDelimited = entity.isInstanceOf[HttpEntity.CloseDelimited]
+                unreadLength = entity match {
+                  case HttpEntity.Default(_, contentLength, _) => contentLength
+                  case _                                       => UnknownLength
+                }
+                if (entityEnd ne null) reachedEntityEnd = entityEnd.start()
+              }
+              entity
           }
         }
       }
+  }
+  private[client] object PrepareResponse {
+    private final val UnknownLength = -1L
+    private case object DrainTimerKey
+  }
+
+  /**
+   * Tells a connection pool whether the connection has read the entity of a response to its end, which can happen after
+   * the application has cancelled the entity. The pool passes an instance as an attribute of the connection flow.
+   *
+   * The connection must complete each response before it starts the next one, so there is no pipelining.
+   */
+  private[http] sealed class ResponseEntityEnd extends Attributes.Attribute {
+    // written by the connection, and read by the pool after it has received the response
+    @volatile private var current: Future[Boolean] = Future.successful(false)
+
+    /** The connection completes the promise when it knows whether it has read the entity of this response to its end. */
+    def start(): Promise[Boolean] = {
+      val reachedEnd = Promise[Boolean]()
+      current = reachedEnd.future
+      reachedEnd
+    }
+
+    /** Is `false` if the connection does not keep reading cancelled entities. */
+    def ofCurrentResponse: Future[Boolean] = current
+  }
+  private[http] object ResponseEntityEnd {
+
+    /**
+     * For the parts of a connection flow that run streams of the application, like the request entity and the transport.
+     * Connections in these streams would inherit the attribute, and report the end of their entities to the wrong pool.
+     */
+    val hidden: Attributes = Attributes(new ResponseEntityEnd {
+      override def start(): Promise[Boolean] = Promise()
+    })
   }
 
   /**

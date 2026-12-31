@@ -78,7 +78,11 @@ Scala
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.scaladsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
     org.apache.pekko.http.scaladsl.settings.PoolImplementation
+    org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#cancelledResponseEntityDrainMaxBytes
+    org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#cancelledResponseEntityDrainTimeout
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#transport
+    org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withCancelledResponseEntityDrainMaxBytes
+    org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withCancelledResponseEntityDrainTimeout
     org.apache.pekko.http.scaladsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.scaladsl.settings.ConnectionPoolSettings#appendHostOverride
     org.apache.pekko.http.scaladsl.settings.ConnectionPoolSettings#poolImplementation
@@ -111,7 +115,11 @@ Java
     org.apache.pekko.http.javadsl.ConnectionContext#httpsServer
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithResult
     org.apache.pekko.http.javadsl.OutgoingConnectionBuilder#http2WithPriorKnowledgeAndResult
+    org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getCancelledResponseEntityDrainMaxBytes
+    org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getCancelledResponseEntityDrainTimeout
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#getTransport
+    org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withCancelledResponseEntityDrainMaxBytes
+    org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withCancelledResponseEntityDrainTimeout
     org.apache.pekko.http.javadsl.settings.ClientConnectionSettings#withTransport
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#appendHostOverride
     org.apache.pekko.http.javadsl.settings.ConnectionPoolSettings#getPoolImplementation

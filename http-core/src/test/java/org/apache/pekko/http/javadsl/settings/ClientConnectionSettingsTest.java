@@ -20,6 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
+import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,20 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Test;
 
 public class ClientConnectionSettingsTest {
+
+  @Test
+  public void testConfigureDrainingOfCancelledResponseEntities() {
+    ClientConnectionSettings settings = ClientConnectionSettings.create("");
+    assertEquals(Duration.ofMillis(50), settings.getCancelledResponseEntityDrainTimeout());
+    assertEquals(256 * 1024L, settings.getCancelledResponseEntityDrainMaxBytes());
+
+    ClientConnectionSettings updated =
+        settings
+            .withCancelledResponseEntityDrainTimeout(Duration.ofSeconds(1))
+            .withCancelledResponseEntityDrainMaxBytes(1000L);
+    assertEquals(Duration.ofSeconds(1), updated.getCancelledResponseEntityDrainTimeout());
+    assertEquals(1000L, updated.getCancelledResponseEntityDrainMaxBytes());
+  }
 
   @Test
   public void testConfigureHpackIndexingPolicy() {

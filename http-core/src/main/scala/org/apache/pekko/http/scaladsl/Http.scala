@@ -426,7 +426,11 @@ class HttpExt @InternalStableApi /* constructor signature is hardcoded in Teleme
       log: LoggingAdapter): Flow[SslTlsOutbound, SslTlsInbound, Future[OutgoingConnection]] = {
     val tlsStage = sslTlsClientStage(connectionContext, host, port)
 
-    tlsStage.joinMat(settings.transport.connectTo(host, port, settings))(Keep.right)
+    // the transport can contain other connections
+    val transport = settings.transport.connectTo(host, port, settings).addAttributes(
+      OutgoingConnectionBlueprint.ResponseEntityEnd.hidden)
+
+    tlsStage.joinMat(transport)(Keep.right)
   }
 
   type ClientLayer = Http.ClientLayer

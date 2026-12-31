@@ -22,6 +22,7 @@ import scala.util.control.{ NoStackTrace, NonFatal }
 import org.apache.pekko
 import pekko.annotation.InternalApi
 import ParserOutput._
+import pekko.http.impl.engine.rendering.RequestEntityProgress
 import pekko.http.impl.model.parser.CharacterClasses
 import pekko.http.impl.util.HttpConstants._
 import pekko.http.impl.util.LogByteStringTools
@@ -195,6 +196,7 @@ private[http] class HttpResponseParser(protected val settings: ParserSettings,
             true
         }
       val start = ResponseStart(statusCode, protocol, attributes, headers, createEntity, close)
+      start.requestEntityProgress = contextForCurrentResponse.get.requestEntityProgress
       if (defer) pendingResetContentResponse = Some(start)
       else emit(start)
     }
@@ -309,10 +311,12 @@ private[http] object HttpResponseParser {
    * @param oneHundredContinueTrigger if the request contains an `Expect: 100-continue` header this option contains
    *                                  a promise whose completion either triggers the sending of the (suspended)
    *                                  request entity or the closing of the connection (for error completion)
+   * @param requestEntityProgress passed on with the [[ParserOutput.ResponseStart]], can be `null`
    */
   private[http] final case class ResponseContext(
       requestMethod: HttpMethod,
-      oneHundredContinueTrigger: Option[Promise[Unit]])
+      oneHundredContinueTrigger: Option[Promise[Unit]],
+      requestEntityProgress: RequestEntityProgress = null)
 
   private[http] object OneHundredContinueError
       extends RuntimeException("Received error response for request with `Expect: 100-continue` header")

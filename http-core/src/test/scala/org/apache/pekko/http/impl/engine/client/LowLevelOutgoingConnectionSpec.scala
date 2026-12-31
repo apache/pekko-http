@@ -18,6 +18,7 @@ import scala.concurrent.ExecutionContext
 import com.typesafe.config.ConfigFactory
 import scala.concurrent.duration._
 import scala.reflect.ClassTag
+import scala.util.control.NoStackTrace
 
 import org.scalatest.Inside
 import org.apache.pekko
@@ -25,7 +26,7 @@ import pekko.http.scaladsl.Http
 import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.util.ByteString
 import pekko.event.NoLogging
-import pekko.stream.ClosedShape
+import pekko.stream.{ ClosedShape, Materializer }
 import pekko.stream.TLSProtocol._
 import pekko.stream.testkit._
 import pekko.stream.testkit.scaladsl.StreamTestKit
@@ -518,7 +519,8 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       requestsSub.expectCancellation()
     })
 
-    "close the connection if response entity stream has been cancelled" in new TestSetup {
+    "close the connection if response entity stream has been cancelled" in new TestSetup(
+      config = "pekko.http.client.cancelled-response-entity-drain-timeout = 0") {
       // two requests are sent in order to make sure that connection
       // isn't immediately closed after the first one by the server
       requestsSub.sendNext(HttpRequest())
@@ -588,6 +590,246 @@ class LowLevelOutgoingConnectionSpec extends PekkoSpecWithMaterializer with Insi
       data.expectNext(ByteString("def"))
       data.expectComplete()
       responses.expectComplete()
+    }
+
+    "read the rest of a cancelled response entity and" should {
+      // Timing out is tested separately. Everything else must not depend on the time.
+      val drainConfig = """
+        pekko.http.client.cancelled-response-entity-drain-timeout = 1 hour
+        pekko.http.client.cancelled-response-entity-drain-max-bytes = 20
+        """
+      class DrainSetup(config: String = "") extends TestSetup(config = drainConfig + "\n" + config) {
+        val appFailure = new RuntimeException("The application failed to read the response") with NoStackTrace
+
+        /** Reads the given number of elements and then fails, or cancels at once if it is zero. */
+        def failAfter(response: HttpResponse, elements: Int): Unit = {
+          // when all stages have stopped, the connection has been told about the cancellation
+          val entityMaterializer = Materializer(system)
+          StreamTestKit.assertAllStagesStopped {
+            if (elements == 0) response.entity.dataBytes.runWith(Sink.cancelled)(entityMaterializer)
+            else
+              response.entity.dataBytes.zipWithIndex.runWith(Sink.foreach { case (_, ix) =>
+                if (ix == elements - 1) throw appFailure
+              })(entityMaterializer).failed.awaitResult(3.seconds.dilated) shouldBe appFailure
+          }(entityMaterializer)
+          entityMaterializer.shutdown()
+        }
+
+        def expectClosed(): Unit = {
+          netInSub.expectCancellation()
+          responses.expectError(appFailure)
+        }
+
+        def expectNextRequestAndResponse(): Unit = {
+          sendStandardRequest()
+          sendWireData(
+            """HTTP/1.1 204 No Content
+              |
+              |""")
+          expectResponse().status shouldEqual StatusCodes.NoContent
+        }
+        def sendFixedLength(contentLength: Int, data: String, headers: String = ""): Unit =
+          sendWireData(s"HTTP/1.1 200 OK\r\nContent-Length: $contentLength\r\n$headers\r\n$data")
+        def sendChunked(data: String): Unit =
+          sendWireData(ByteString(s"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$data"))
+        def sendBytes(data: String): Unit = sendWireData(ByteString(data))
+      }
+
+      "reuse the connection after an entity with Content-Length" in new DrainSetup {
+        sendStandardRequest()
+        sendFixedLength(25, "1234567890")
+        // 15 of 25 bytes are left, only what is left counts
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("12345")
+        sendBytes("1234567890")
+
+        expectNextRequestAndResponse()
+      }
+
+      "reuse the connection after an entity that was cancelled without reading it" in new DrainSetup {
+        sendStandardRequest()
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 0)
+        sendBytes("1234567890")
+
+        expectNextRequestAndResponse()
+      }
+
+      "reuse the connection after a chunked entity with a trailer" in new DrainSetup {
+        sendStandardRequest()
+        sendChunked("3\r\nabc\r\n")
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("a\r\n1234567890\r\n")
+        sendBytes("a;ext=1\r\n1234567890\r\n0\r\nX-Trail")
+        sendBytes("er: value\r\n\r\n")
+
+        expectNextRequestAndResponse()
+      }
+
+      "only then send a request that is waiting" in new DrainSetup {
+        sendStandardRequest()
+        requestsSub.sendNext(HttpRequest())
+        requestsSub.sendComplete()
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+        netOutSub.request(1)
+        sendBytes("12345")
+        netOut.expectNoMessage(100.millis)
+        sendBytes("67890")
+
+        netOut.expectNext().utf8String should startWith("GET / HTTP/1.1\r\n")
+        sendFixedLength(0, "")
+        expectResponse().status shouldEqual StatusCodes.OK
+        responses.expectComplete()
+      }
+
+      "not apply the maximum content length" in new DrainSetup("""
+        pekko.http.client.parsing.max-content-length = 5
+        pekko.http.client.cancelled-response-entity-drain-max-bytes = 100
+        """) {
+        sendStandardRequest()
+        sendChunked("3\r\nabc\r\n")
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("a\r\n1234567890\r\n0\r\n\r\n")
+
+        expectNextRequestAndResponse()
+      }
+
+      "close the connection when there are too many bytes" in new DrainSetup {
+        sendStandardRequest()
+        sendChunked("3\r\nabc\r\n")
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("14\r\n12345678901234567890\r\n")
+        sendBytes("1\r\n1\r\n")
+
+        expectClosed()
+      }
+
+      "close the connection when it takes too long" in new DrainSetup(
+        "pekko.http.client.cancelled-response-entity-drain-timeout = 1 ms") {
+        sendStandardRequest()
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+
+        expectClosed()
+      }
+
+      "close the connection when the server closes it before the end of the entity" in new DrainSetup {
+        sendStandardRequest()
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+        closeNetworkInput()
+
+        responses.expectError(appFailure)
+      }
+
+      "close the connection when it fails before the end of the entity" in new DrainSetup {
+        sendStandardRequest()
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+        netInSub.sendError(new RuntimeException("Connection reset by peer") with NoStackTrace)
+
+        responses.expectError(appFailure)
+      }
+
+      "close the connection when the rest of the entity is malformed" in new DrainSetup {
+        sendStandardRequest()
+        sendChunked("3\r\nabc\r\n")
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("not a chunk size\r\n")
+
+        expectClosed()
+      }
+
+      "close the connection at once when Content-Length shows that there are too many bytes" in new DrainSetup {
+        sendStandardRequest()
+        sendFixedLength(31, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+
+        expectClosed()
+      }
+
+      "close the connection at once when draining is switched off" in {
+        for (setting <- Seq("timeout", "max-bytes"))
+          new DrainSetup(s"pekko.http.client.cancelled-response-entity-drain-$setting = 0") {
+            sendStandardRequest()
+            sendFixedLength(20, "1234567890")
+            failAfter(expectResponse(), elements = 1)
+
+            expectClosed()
+          }
+      }
+
+      "close the connection at once when it can't be reused" in {
+        new DrainSetup {
+          sendStandardRequest()
+          sendFixedLength(20, "1234567890", headers = "Connection: close\r\n")
+          failAfter(expectResponse(), elements = 1)
+
+          expectClosed()
+        }
+        new DrainSetup {
+          requestsSub.sendNext(HttpRequest(headers = Connection("close") :: Nil))
+          netOutSub.request(1)
+          netOut.expectNext().utf8String should include("Connection: close\r\n")
+          // does not repeat the header
+          sendFixedLength(20, "1234567890")
+          failAfter(expectResponse(), elements = 1)
+
+          expectClosed()
+        }
+        new DrainSetup {
+          sendStandardRequest()
+          // delimited by the end of the connection
+          sendWireData(ByteString("HTTP/1.1 200 OK\r\n\r\nabc"))
+          failAfter(expectResponse(), elements = 1)
+
+          expectClosed()
+        }
+      }
+
+      "close the connection at once while the request entity is still being sent" in new DrainSetup {
+        val requestEntity = TestPublisher.probe[ByteString]()
+        requestsSub.sendNext(HttpRequest(HttpMethods.POST,
+          entity = HttpEntity(ContentTypes.`application/octet-stream`, 6, Source.fromPublisher(requestEntity))))
+        expectWireData(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Type: application/octet-stream
+            |Content-Length: 6
+            |
+            |""")
+        requestEntity.sendNext(ByteString("abc"))
+        expectWireData("abc")
+
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+
+        expectClosed()
+        requestEntity.expectCancellation()
+      }
+
+      "reuse the connection when the request entity has been sent" in new DrainSetup {
+        requestsSub.sendNext(HttpRequest(HttpMethods.POST,
+          entity = HttpEntity(ContentTypes.`application/octet-stream`, 3, Source.single(ByteString("abc")))))
+        expectWireData(
+          """POST / HTTP/1.1
+            |Host: example.com
+            |User-Agent: pekko-http/test
+            |Content-Type: application/octet-stream
+            |Content-Length: 3
+            |
+            |""")
+        expectWireData("abc")
+        netOutSub.request(1)
+
+        sendFixedLength(20, "1234567890")
+        failAfter(expectResponse(), elements = 1)
+        sendBytes("1234567890")
+
+        expectNextRequestAndResponse()
+      }
     }
 
     "proceed to next response once previous response's entity has been drained" in new TestSetup {

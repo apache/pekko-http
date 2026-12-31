@@ -237,9 +237,26 @@ private[http] object HttpRequestRendererFactory {
  * @param sendEntityTrigger defined when the request has a `Expect: 100-continue` header; in this case the future will
  *                          be completed successfully when the request entity is allowed to go out onto the wire;
  *                          if the future is completed with an error the connection is to be closed.
+ * @param entityProgress what the response handling needs to know about this request, `null` if there is nothing
  */
 @InternalApi
 private[http] final case class RequestRenderingContext(
     request: HttpRequest,
     hostHeader: Host,
-    sendEntityTrigger: Option[Future[NotUsed]] = None)
+    sendEntityTrigger: Option[Future[NotUsed]] = None,
+    entityProgress: RequestEntityProgress = null)
+
+/**
+ * INTERNAL API
+ *
+ * Tells the stages that handle the response what they need to know about the request: whether it closes the connection
+ * and, if its entity is streamed, whether that entity has been sent completely. `isSent` stays `false` for a request
+ * with a strict entity.
+ * Only to be used within the stages of one connection, which all run in the same actor.
+ *
+ * @param closesConnection whether the request has a `Connection: close` header, so that no other request must follow
+ */
+@InternalApi
+private[http] final class RequestEntityProgress(val closesConnection: Boolean) {
+  var isSent: Boolean = false
+}

@@ -17,6 +17,7 @@ import org.apache.pekko
 import pekko.NotUsed
 import pekko.annotation.InternalApi
 import pekko.http.IllegalRequestContext
+import pekko.http.impl.engine.rendering.RequestEntityProgress
 import pekko.http.impl.util.StreamUtils
 import pekko.http.scaladsl.model._
 import pekko.stream.scaladsl.Source
@@ -67,7 +68,10 @@ private[http] object ParserOutput {
       attributes: Map[AttributeKey[?], ?],
       headers: List[HttpHeader],
       createEntity: EntityCreator[ResponseOutput, ResponseEntity],
-      closeRequested: Boolean) extends MessageStart with ResponseOutput
+      closeRequested: Boolean) extends MessageStart with ResponseOutput {
+    // Set by the parser before emitting, `null` if there is nothing to know about the request.
+    private[http] var requestEntityProgress: RequestEntityProgress = null
+  }
 
   case object MessageEnd extends MessageOutput
 

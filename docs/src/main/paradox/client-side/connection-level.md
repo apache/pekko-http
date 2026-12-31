@@ -66,8 +66,10 @@ An application can actively trigger the closing of the connection by completing 
 underlying TCP connection will be closed when the last pending response has been received.
 
 The connection will also be closed if the response entity is cancelled (e.g. by attaching it to `Sink.cancelled()`)
-or consumed only partially (e.g. by using `take` combinator). In order to prevent this behaviour the entity should be
-explicitly drained by attaching it to `Sink.ignore()`.
+or consumed only partially (e.g. by using `take` combinator), unless the rest of the entity is short and arrives soon.
+See @ref[Cancelling the HTTP Response Entity](../implications-of-streaming-http-entity.md#cancelling-response-entity)
+for the limits and how to change them. In order to keep the connection open in any case the entity should be explicitly
+drained by attaching it to `Sink.ignore()`.
 
 A `101 Switching Protocols` response fails the request and the connection, because the server does not send HTTP
 after it. Use the @ref[client-side WebSocket support](websocket-support.md) to open a WebSocket. The client does not

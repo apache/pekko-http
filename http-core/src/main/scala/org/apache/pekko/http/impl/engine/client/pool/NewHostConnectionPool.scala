@@ -27,6 +27,7 @@ import pekko.NotUsed
 import pekko.actor.Cancellable
 import pekko.annotation.InternalApi
 import pekko.event.LoggingAdapter
+import pekko.http.impl.engine.client.OutgoingConnectionBlueprint.ResponseEntityEnd
 import pekko.http.impl.engine.client.PoolFlow.{ RequestContext, ResponseContext }
 import pekko.http.impl.engine.client.pool.SlotState._
 import pekko.http.impl.util.{ RichHttpRequest, StageLoggingWithOverride, StreamUtils }
@@ -457,7 +458,8 @@ private[client] object NewHostConnectionPool {
             _slot: Slot,
             embargoLevelAtStart: FiniteDuration,
             requestOut: SubSourceOutlet[HttpRequest],
-            responseIn: SubSinkInlet[HttpResponse]) extends InHandler with OutHandler { connection =>
+            responseIn: SubSinkInlet[HttpResponse],
+            responseEntityEnd: ResponseEntityEnd) extends InHandler with OutHandler { connection =>
           var responseEntityCompleted: Future[Unit] = Future.unit
           var ongoingResponseEntity: Option[HttpEntity] = None
           var ongoingResponseEntityKillSwitch: Option[KillSwitch] = None
@@ -557,9 +559,17 @@ private[client] object NewHostConnectionPool {
               responseEntityCompleted = Future.unit
               withSlot(_.onResponseReceived(response))
             } else {
-              // The connection may close when the application cancels the entity, so the slot must not reuse it then.
+              // When the application cancels the entity, the connection may still read the rest of it. The slot is busy
+              // until then, and must only reuse the connection if the end of the entity was reached.
+              val reachedEnd = responseEntityEnd.ofCurrentResponse
+              val terminationAfterCancel = (cause: Throwable) =>
+                reachedEnd.transform {
+                  case Success(true) => Success(())
+                  case _             => Failure(cause)
+                }(ExecutionContext.parasitic)
               val (newEntity, StreamUtils.StreamControl(entitySubscribed, entityComplete, entityKillSwitch)) =
-                StreamUtils.transformEntityStream(response.entity, StreamUtils.CaptureMaterializationAndCompletionOp)
+                StreamUtils.transformEntityStream(response.entity,
+                  new StreamUtils.CaptureMaterializationAndCompletionOp(terminationAfterCancel))
 
               responseEntityCompleted = entityComplete
               ongoingResponseEntity = Some(response.entity)
@@ -645,10 +655,11 @@ private[client] object NewHostConnectionPool {
           responseIn.pull()
 
           slot.debug("Establishing connection")
+          val responseEntityEnd = new ResponseEntityEnd
           val connection =
             try
               Source.fromGraph(requestOut.source)
-                .viaMat(connectionFlow)(Keep.right)
+                .viaMat(connectionFlow.addAttributes(Attributes(responseEntityEnd)))(Keep.right)
                 .to(responseIn.sink)
                 .run()(subFusingMaterializer)
             catch {
@@ -657,7 +668,8 @@ private[client] object NewHostConnectionPool {
               case NonFatal(ex) => Future.failed(ex)
             }
 
-          val slotCon = new SlotConnection(slot, currentEmbargoLevel, requestOut, responseIn)
+          val slotCon =
+            new SlotConnection(slot, currentEmbargoLevel, requestOut, responseIn, responseEntityEnd)
           requestOut.setHandler(slotCon)
           responseIn.setHandler(slotCon)
 

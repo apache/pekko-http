@@ -77,12 +77,14 @@ private[http] object StreamUtils {
   }
 
   /**
-   * @param failTerminationOnCancel whether the termination future is failed with the cancellation cause, instead of being
-   *                                completed, when the source is cancelled before it has completed
+   * @param terminationAfterCancel if not `null`, it is called with the cause when the source is cancelled before it has
+   *                               completed, and the termination future gets the result of the future it returns.
+   *                               Otherwise, the termination future is completed then.
    */
   def captureMaterializationTerminationAndKillSwitch[T, Mat](
       source: Source[T, Mat],
-      failTerminationOnCancel: Boolean = false): (Source[T, Mat], Future[Unit], Future[Unit], KillSwitch) = {
+      terminationAfterCancel: Throwable => Future[Unit] =
+        null): (Source[T, Mat], Future[Unit], Future[Unit], KillSwitch) = {
     val terminationPromise = Promise[Unit]()
     val materializationPromise = Promise[Unit]()
     val killResult = Promise[Unit]()
@@ -115,12 +117,17 @@ private[http] object StreamUtils {
             failStage(ex)
           }
 
+          private var cancelled = false
+
           override def onDownstreamFinish(cause: Throwable): Unit = {
-            if (failTerminationOnCancel) terminationPromise.tryFailure(cause)
+            if (terminationAfterCancel ne null) {
+              cancelled = true
+              terminationPromise.completeWith(terminationAfterCancel(cause))
+            }
             cancelStage(cause)
           }
 
-          override def postStop(): Unit = terminationPromise.trySuccess(())
+          override def postStop(): Unit = if (!cancelled) terminationPromise.trySuccess(())
 
           setHandlers(in, out, this)
 
@@ -324,22 +331,25 @@ private[http] object StreamUtils {
       whenTerminated: Future[Unit],
       killSwitch: Option[KillSwitch])
   private val successfulDone = Future.successful(())
-  sealed class CaptureMaterializationAndTerminationOp(failTerminationOnCancel: Boolean)
+  sealed class CaptureMaterializationAndTerminationOp(terminationAfterCancel: Throwable => Future[Unit])
       extends EntityStreamOp[StreamControl] {
     val strictM: StreamControl = StreamControl(successfulDone, successfulDone, None)
     def apply[T, Mat](source: Source[T, Mat]): (Source[T, Mat], StreamControl) = {
       val (newSource, completion, materialization, killSwitch) =
-        StreamUtils.captureMaterializationTerminationAndKillSwitch(source, failTerminationOnCancel)
+        StreamUtils.captureMaterializationTerminationAndKillSwitch(source, terminationAfterCancel)
 
       (newSource, StreamControl(materialization, completion, Some(killSwitch)))
     }
   }
   object CaptureMaterializationAndTerminationOp
-      extends CaptureMaterializationAndTerminationOp(failTerminationOnCancel = false)
+      extends CaptureMaterializationAndTerminationOp(terminationAfterCancel = null)
 
-  /** Like [[CaptureMaterializationAndTerminationOp]], but `whenTerminated` fails if the entity stream is cancelled. */
-  object CaptureMaterializationAndCompletionOp
-      extends CaptureMaterializationAndTerminationOp(failTerminationOnCancel = true)
+  /**
+   * Like [[CaptureMaterializationAndTerminationOp]], but if the entity stream is cancelled, `whenTerminated` gets the
+   * result of `terminationAfterCancel`, which is called with the cause.
+   */
+  final class CaptureMaterializationAndCompletionOp(terminationAfterCancel: Throwable => Future[Unit])
+      extends CaptureMaterializationAndTerminationOp(terminationAfterCancel)
   object CaptureTerminationOp extends EntityStreamOp[Future[Unit]] {
     val strictM: Future[Unit] = successfulDone
     def apply[T, Mat](source: Source[T, Mat]): (Source[T, Mat], Future[Unit]) = StreamUtils.captureTermination(source)
