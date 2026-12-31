@@ -82,6 +82,48 @@ Java
 
 The Apache Pekko HTTP client doesn't support HTTP/1 to HTTP/2 negotiation over plaintext using the `Upgrade` mechanism.
 
+## Observing 103 Early Hints
+
+The HTTP/2 client normally emits only the final response. To also observe [103 Early Hints](https://www.rfc-editor.org/rfc/rfc8297.html#section-2),
+materialize a bounded `EarlyHintsObserver` source and attach the observer to the request as a local attribute:
+
+Pass a connection builder for a TLS origin that supports HTTP/2. Use `Sink.ignore` in Scala or
+`Sink.ignore()` in Java if you only need to drain the final entity. The first result returns the status after the
+entity sink finishes. The second tracks completion of the hint sink independently. If the response stream fails,
+the application closes the observer so that queued hints can drain.
+
+Scala
+:   @@snip[Http2Spec.scala](/docs/src/test/scala/docs/http/scaladsl/Http2Spec.scala) { #http2EarlyHintsObserver }
+
+Java
+:   @@snip[Http2Test.java](/docs/src/test/java/docs/http/javadsl/Http2Test.java) { #http2EarlyHintsObserver }
+
+Each notification exposes the regular fields retained by the HTTP/2 parser in received order. Repeated `Link`
+fields remain separate. Notifications do not include the `:status` pseudo-header, local TLS metadata, or
+`Content-Length`. Servers must not send `Content-Length` in informational responses
+([RFC 9110 §8.6](https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6)).
+The client offers a separate notification for each 103, even if successive responses contain the same fields.
+Use one observer per request to keep the notifications associated with that request.
+
+Hints are offered as soon as they arrive, also while the application has not yet pulled other responses of the
+connection. Delivery is best effort: a full or closed observer drops new hints, so a server cannot make the client
+buffer more than the size of the observer. That size counts notifications; `max-header-list-size` limits each of them.
+The observer and the normal response stream run independently, and there is no guarantee about when one delivers a
+hint or response relative to the other. The application must still consume the normal response stream.
+
+The client completes the observer when no further hint can arrive:
+
+- When the final response headers arrive, without waiting for the application to consume the entity.
+- When the stream of the request ends without a final response. The server or the client can have reset it, the server
+  can have refused it in a graceful `GOAWAY`, the request entity can have failed, the connection can have been lost, or
+  the application can have cancelled the response stream.
+- When a managed connection answers the request with a generated `502 Bad Gateway` or `503 Service Unavailable`.
+
+This applies to requests that have reached the connection. If the stream of requests ends earlier, for example because a
+direct connection could not be established, complete or cancel the observer in the application, as the example does.
+Completion lets queued hints drain, and calling `complete()` again is safe; cancelling discards queued hints. Neither
+action ends the request. The client does not fetch the links or merge hints into the final response.
+
 ## Limiting managed persistent connection lifetime
 
 Managed persistent HTTP/2 clients can periodically retire long-lived connections so that later requests establish
