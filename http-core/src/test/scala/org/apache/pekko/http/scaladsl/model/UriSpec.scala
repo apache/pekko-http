@@ -703,6 +703,24 @@ class UriSpec extends AnyWordSpec with Matchers {
       uri.toString shouldEqual "/a+b?q=c+d%2Be"
     }
 
+    "remove an empty path segment for a double-dot segment" in {
+      // https://www.rfc-editor.org/rfc/rfc3986.html#section-5.2.4
+      normalize("http://host/a//../b") shouldEqual "http://host/a/b"
+      normalize("http://host/a//..") shouldEqual "http://host/a/"
+      normalize("http://host/a//../") shouldEqual "http://host/a/"
+      normalize("http://host/a//../../b") shouldEqual "http://host/b"
+      normalize("http://host/a///../b") shouldEqual "http://host/a//b"
+      normalize("http://host/a///../../b") shouldEqual "http://host/a/b"
+      normalize("http://host/a//b/../c") shouldEqual "http://host/a//c"
+      normalize("http://host/a//b/../../c") shouldEqual "http://host/a/c"
+      normalize("http://host/a//./../b") shouldEqual "http://host/a/b"
+      normalize("http://host//../b") shouldEqual "http://host/b"
+      normalize("http://host//../../b") shouldEqual "http://host/b"
+
+      Uri("..//../x").resolvedAgainst("http://host/a/b/c") shouldEqual Uri("http://host/a/x")
+      Uri("/a//../b").toEffectiveRequestUri(Host("host"), 0, "http") shouldEqual Uri("http://host/a/b")
+    }
+
     "properly complete a normalization cycle" in {
 
       // https://www.rfc-editor.org/rfc/rfc3986.html#section-6.2.2

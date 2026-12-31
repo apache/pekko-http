@@ -1025,10 +1025,11 @@ object Uri {
         case Slash(Segment(".", tail))        => process(if (tail.isEmpty) Path./ else tail, output)
         case Slash(Segment("..", tail))       => process(
             input = if (tail.isEmpty) Path./ else tail,
-            output =
-              if (output.startsWithSegment)
-                if (output.tail.startsWithSlash) output.tail.tail else tail
-              else output)
+            output = {
+              // remove the last segment, which is empty after a double slash, and the slash in front of it
+              val withoutSegment = if (output.startsWithSegment) output.tail else output
+              if (withoutSegment.startsWithSlash) withoutSegment.tail else withoutSegment
+            })
         case Segment("." | "..", tail) => process(tail, output)
         case Slash(tail)               => process(tail, Slash(output))
         case Segment(string, tail)     => process(tail, string :: output)
