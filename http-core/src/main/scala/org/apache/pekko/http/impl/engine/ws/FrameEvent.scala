@@ -79,6 +79,8 @@ private[http] object FrameEvent {
   val emptyLastContinuationFrame: FrameStart =
     empty(Protocol.Opcode.Continuation, fin = true)
 
+  val emptyCloseFrame: FrameStart = empty(Opcode.Close, fin = true)
+
   def closeFrame(closeCode: Int, reason: String = "", mask: Option[Int] = None): FrameStart = {
     require(closeCode >= 1000, s"Invalid close code: $closeCode")
     closeFrameWithEncodedReason(closeCode, ByteString(reason, "UTF8"), mask)

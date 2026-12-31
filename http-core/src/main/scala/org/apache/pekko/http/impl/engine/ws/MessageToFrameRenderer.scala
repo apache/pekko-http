@@ -41,25 +41,43 @@ private[http] object MessageToFrameRenderer {
 
   private def create(
       serverSide: Boolean,
-      shouldCompress: Option[Message => Boolean]): Flow[Message, FrameStart, NotUsed] = {
-    def strictFrames(opcode: Opcode, data: ByteString, compress: Boolean): Source[FrameStart, ?] =
-      // FIXME: fragment?
+      shouldCompress: Option[Message => Boolean]): Flow[Message, FrameStart, NotUsed] =
+    Flow[Message].flatMapConcat(message => render(message, shouldCompress))
+
+  def createWithCommands(
+      serverSide: Boolean,
+      shouldCompress: Option[Message => Boolean]): Flow[WebSocketCommand, FrameOutHandler.Input, NotUsed] =
+    // Keep a Close on the same rendering lane so it follows preceding streamed messages.
+    Flow[WebSocketCommand]
+      .takeWhile(!_.isInstanceOf[WebSocketCommand.SendClose], inclusive = true)
+      .flatMapConcat {
+        case command: WebSocketCommand.SendMessage => render(command.message, shouldCompress)
+        case command: WebSocketCommand.SendClose   =>
+          val frame = command.code match {
+            case Some(code) => FrameOutHandler.completionFrame(code, command.reason, serverSide)
+            case None       => FrameEvent.emptyCloseFrame
+          }
+          Source.single(FrameOutHandler.ApplicationClose(frame))
+      }
+
+  private def render(
+      message: Message,
+      shouldCompress: Option[Message => Boolean]): Source[FrameStart, ?] = {
+    def strictFrames(opcode: Opcode, data: ByteString, compress: Boolean): Source[FrameStart, NotUsed] =
       Source.single(FrameEvent.fullFrame(opcode, None, data, fin = true, rsv1 = compress))
 
     def streamedFrames[M](opcode: Opcode, data: Source[ByteString, M], compress: Boolean): Source[FrameStart, M] =
       data.via(new StreamedFrames(opcode, compress))
 
-    Flow[Message]
-      .flatMapConcat { message =>
-        val compress = shouldCompress.exists(_(message))
-        message match {
-          case BinaryMessage.Strict(data) => strictFrames(Opcode.Binary, data, compress)
-          case bm: BinaryMessage          => streamedFrames(Opcode.Binary, bm.dataStream, compress)
-          case TextMessage.Strict(text)   => strictFrames(Opcode.Text, ByteString(text, StandardCharsets.UTF_8), compress)
-          case tm: TextMessage            => streamedFrames(Opcode.Text, tm.textStream.via(Utf8Encoder), compress)
-        }
-      }
+    val compress = shouldCompress.exists(_(message))
+    message match {
+      case BinaryMessage.Strict(data) => strictFrames(Opcode.Binary, data, compress)
+      case bm: BinaryMessage          => streamedFrames(Opcode.Binary, bm.dataStream, compress)
+      case TextMessage.Strict(text)   => strictFrames(Opcode.Text, ByteString(text, StandardCharsets.UTF_8), compress)
+      case tm: TextMessage            => streamedFrames(Opcode.Text, tm.textStream.via(Utf8Encoder), compress)
+    }
   }
+
   // statefulMap can emit its completion value on failure. Only finish a frame on successful upstream completion.
   private final class StreamedFrames(opcode: Opcode, compress: Boolean)
       extends GraphStage[FlowShape[ByteString, FrameStart]] {

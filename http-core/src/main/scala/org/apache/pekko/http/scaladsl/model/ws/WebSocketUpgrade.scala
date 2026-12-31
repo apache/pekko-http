@@ -16,9 +16,11 @@ package org.apache.pekko.http.scaladsl.model.ws
 import java.lang.Iterable
 import java.util.function.{ Predicate => JPredicate }
 
+import scala.concurrent.Future
+
 import org.apache.pekko
 import pekko.NotUsed
-import pekko.http.impl.engine.ws.FrameOutHandler
+import pekko.http.impl.engine.ws.{ FrameOutHandler, Handshake }
 import pekko.http.impl.util.JavaMapping
 import pekko.http.javadsl.{ model => jm }
 import pekko.http.scaladsl.model.HttpResponse
@@ -331,6 +333,38 @@ trait WebSocketUpgrade extends jm.ws.WebSocketUpgrade {
 }
 
 object WebSocketUpgrade {
+  private val CompressEveryMessage: Message => Boolean = _ => true
+
+  /**
+   * Accepts a native WebSocket upgrade with an ordered stream of data and Close commands.
+   *
+   * The handler factory is invoked once when the accepted connection is materialized, not when
+   * creating the response. Its future observes the first valid peer Close without waiting for the
+   * application outbound stream to finish. Keep consuming incoming messages so the connection can
+   * progress. A Close without a status is distinct from termination without observing a Close (`None`).
+   * A handler setup failure may fail this future. Do not wait for it synchronously in the factory.
+   *
+   * The selected subprotocol must be offered by the peer. When compression is enabled and negotiated,
+   * the compression filter applies to outbound data messages only, as with `handleMessages`.
+   *
+   * @throws IllegalArgumentException if the upgrade is not a native Pekko HTTP upgrade, or if the
+   *         selected subprotocol was not offered by the peer.
+   * @since 2.1.0
+   */
+  def handleCommands(
+      upgrade: WebSocketUpgrade,
+      createHandler: Future[Option[WebSocketPeerClose]] => scaladsl.Flow[Message, WebSocketCommand, Any],
+      subprotocol: Option[String] = None,
+      compressionEnabled: Boolean = true,
+      shouldCompress: Message => Boolean = CompressEveryMessage): HttpResponse = {
+    require(createHandler ne null, "The WebSocket handler factory must not be null")
+    require(shouldCompress ne null, "The WebSocket compression filter must not be null")
+    upgrade match {
+      case native: Handshake.Server.CommandUpgrade =>
+        native.handleCommands(createHandler, subprotocol, compressionEnabled, shouldCompress)
+      case _ => throw new IllegalArgumentException("WebSocket commands require a native Pekko HTTP upgrade")
+    }
+  }
 
   /**
    * Sets the Close status and reason sent by a server WebSocket message handler when its outgoing stream
