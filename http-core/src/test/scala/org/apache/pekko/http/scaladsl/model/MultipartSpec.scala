@@ -73,9 +73,10 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
         "caf\u00e9" -> "contains illegal character '\u00e9'",
         "a\r\n--a--\r\n" -> "contains illegal character '\r'",
         "a\nX-Injected: yes" -> "contains illegal character '\n'")
+      val rendersItself = Multipart.ByteRanges.fromEntity((_, _) => HttpEntity.Empty)
       for {
         (boundary, message) <- illegalBoundaries
-        createEntity <- entities(boundary)
+        createEntity <- entities(boundary) :+ (() => rendersItself.toEntity(boundary))
       } (the[IllegalArgumentException] thrownBy createEntity() should have).message(
         s"requirement failed: 'boundary' parameter of multipart Content-Type $message")
     }

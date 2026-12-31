@@ -13,6 +13,10 @@
 
 package org.apache.pekko.http.javadsl.settings;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
 import com.typesafe.config.Config;
 import com.typesafe.config.ConfigFactory;
 import org.apache.pekko.actor.ActorSystem;
@@ -20,6 +24,20 @@ import org.apache.pekko.testkit.javadsl.TestKit;
 import org.junit.jupiter.api.Test;
 
 public class RoutingSettingsTest {
+
+  @Test
+  public void testPreserveRangeRequestOrder() {
+    String key = "pekko.http.routing.preserve-range-request-order";
+    Config legacyConfig = ConfigFactory.load().withoutPath(key);
+    RoutingSettings defaults = RoutingSettings.create(legacyConfig);
+    RoutingSettings enabled = defaults.withPreserveRangeRequestOrder(true);
+
+    assertFalse(defaults.getPreserveRangeRequestOrder());
+    assertTrue(enabled.getPreserveRangeRequestOrder());
+    assertTrue(enabled.withRangeCountLimit(8).getPreserveRangeRequestOrder());
+    assertEquals(defaults, enabled.withPreserveRangeRequestOrder(false));
+    assertTrue(RoutingSettings.create(key + " = on").getPreserveRangeRequestOrder());
+  }
 
   @Test
   public void testCreateWithActorSystem() {
