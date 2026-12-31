@@ -36,6 +36,15 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   The built-in unit's Java `name()` and Scala `name` now return `bytes` rather than `Bytes`.
   HTTP header rendering is unchanged ([PR1765](https://github.com/apache/pekko-http/pull/1765)).
 
+* New opt-in API to run request handlers with the materializer and the execution context of their server binding:
+  `newContextualServerAt` on `Http` returns a `ContextualServerBuilder`, whose `bindWithHandlerFactory` creates the
+  handler from a `ServerBindingContext`. For routes, use `Route.handlerFactory` with it, or convert a route without a
+  server builder with `Route.toFunctionOn`. The Java API has `Http.newContextualServerAt`, `Route.handlerFactory` and
+  `Route.functionOn`, and takes an `Executor` instead of an `ExecutionContext`. These methods are `@ApiMayChange`;
+  `newServerAt` and the existing `Route` conversions are unchanged. See
+  @ref[Binding a route with its runtime context](../routing-dsl/routes.md#binding-a-route-with-its-runtime-context)
+  ([PR1998](https://github.com/apache/pekko-http/pull/1998)).
+
 ### Behavior Changes
 
 #### HTTP/1.1 and HTTP/2 changes

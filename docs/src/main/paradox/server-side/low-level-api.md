@@ -41,6 +41,49 @@ Apart from regarding a socket bound on the server-side as a @apidoc[Source[Incom
 message: The entities of HTTP requests and responses are generally modeled as a @apidoc[Source[ByteString, \_]]. See also
 the @ref[HTTP Model](../common/http-model.md) for more information on how HTTP messages are represented in Apache Pekko HTTP.
 
+## Contextual handler binding
+
+Applications that build their own asynchronous request handler can use `newContextualServerAt` in either DSL,
+then call `ContextualServerBuilder.bindWithHandlerFactory`. The factory is called once during binding with the
+actor system, the builder's effective materializer and the selected execution context. This is an integration point
+for framework adapters that use the core server without Pekko HTTP's routing DSL. The existing `newServerAt`
+and `ServerBuilder` API do not require this capability.
+
+The form without an explicit executor uses the configured materializer's execution context in the factory's context and
+invokes the resulting handler as `bind` usually does. The explicit form submits the handler invocation
+once to the selected executor, without moving transport I/O or bypassing the existing HTTP/2 request
+dispatch. Transport and its dispatchers must still make progress. Handler errors and executor rejection follow
+the binding's normal handler-failure behavior. The server does not shut down caller-owned executors or
+materializers. An existing handler or flow, or dispatchers already selected by the application, are not
+rewritten. For routing DSL examples, see @ref[Binding a route with its runtime context](../routing-dsl/routes.md#binding-a-route-with-its-runtime-context).
+
+### Run synchronous handlers on a dedicated executor (including JDK 21+ virtual threads)
+
+For a blocking call such as a JDBC lookup, create a dedicated `ExecutorService`—for example,
+`Executors.newVirtualThreadPerTaskExecutor()` on JDK 21 or later—and use the explicit-executor
+`bindWithHandlerFactory` overload. Pekko HTTP submits one task per handler invocation, so ordinary
+synchronous calls stay on that task's worker thread (or fresh virtual thread on JDK 21+). Call the
+business method directly and return an already-completed @scala[`Future`]@java[`CompletionStage`].
+Wrapping the call in @scala[`Future { ... }`]@java[`CompletableFuture.supplyAsync(...)`] would schedule
+it again.
+
+Scala
+:   @@snip [ContextualServerExample.scala](/docs/src/test/scala/docs/http/scaladsl/ContextualServerExample.scala) { #direct-style }
+
+Java
+:   @@snip [ContextualServerExample.java](/docs/src/test/java/docs/http/javadsl/ContextualServerExample.java) { #direct-style }
+
+Invoke `run(...)` with an `ExecutorService` (such as `Executors.newVirtualThreadPerTaskExecutor()` on
+JDK 21+) and try `curl http://127.0.0.1:8080/hello`. It returns `Hello from /hello`. Press Enter to start
+@ref[graceful termination](graceful-termination.md). Keep the executor open until the binding has
+terminated, not just until the asynchronous bind call returns.
+
+This applies to synchronous handler code, not transport I/O, streamed entities or callbacks scheduled
+elsewhere. For example, a framework such as Play that dispatches its actions separately must choose
+their executor itself. Limit access to scarce resources such as database connections independently:
+a virtual-thread executor does not impose a concurrency limit. Do not rely on an HTTP timeout or
+client disconnect to interrupt a blocking call; use the downstream operation's own timeout.
+
 ## Starting and Stopping
 
 On the most basic level an Apache Pekko HTTP server is bound by invoking the `bind` method of the @scala[@scaladoc[org.apache.pekko.http.scaladsl.Http](org.apache.pekko.http.scaladsl.Http$)]@java[@javadoc[org.apache.pekko.http.javadsl.Http](org.apache.pekko.http.javadsl.Http)]
