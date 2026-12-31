@@ -955,7 +955,7 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
 
       "acknowledge change to SETTINGS_HEADER_TABLE_SIZE in next HEADER frame".inAssertAllStagesStopped(
         new TestSetup with NetProbes {
-          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 8192)
+          network.sendSETTING(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, 2048)
           network.expectSettingsAck()
 
           user.emitRequest(Get("/"))
@@ -968,14 +968,14 @@ class Http2ClientSpec extends PekkoSpecWithMaterializer("""
           // | 0 | 0 | 1 |   Max size (5+)   |
           // +---+---------------------------+
           //
-          // 8192 is 10000000000000 = 14 bits, i.e. needs more than 4 bits
-          // 8192 - 16 = 8176 = 111111 1110000
+          // 2048 is 100000000000 = 12 bits, i.e. needs more than 5 bits
+          // 2048 - 31 = 2017 = 1111 1100001
           // 001 11111 = 63
-          // 1 1110000 = 225
-          // 0 0111111 = 63
+          // 1 1100001 = 225
+          // 0 0001111 = 15
 
-          val dynamicTableUpdateTo8192 = ByteString(63, 225, 63)
-          headerPayload.take(3) shouldBe dynamicTableUpdateTo8192
+          val dynamicTableUpdateTo2048 = ByteString(63, 225, 15)
+          headerPayload.take(3) shouldBe dynamicTableUpdateTo2048
         })
     }
 

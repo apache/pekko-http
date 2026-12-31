@@ -486,6 +486,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   ([#638](https://github.com/apache/pekko-http/issues/638))
   ([PR2604](https://github.com/apache/pekko-http/pull/2604)).
 
+* The HPACK encoder now uses a dynamic table of at most 4096 octets, the default size, also when the peer announces a
+  larger `SETTINGS_HEADER_TABLE_SIZE`. The setting is only an upper limit, and the encoder may use a smaller table
+  ([RFC 7541 §4.2](https://www.rfc-editor.org/rfc/rfc7541.html#section-4.2)). Before, the encoder used the size that
+  the peer announced, whatever it was. A smaller limit of the peer is applied as before
+  ([PR2656](https://github.com/apache/pekko-http/pull/2656)).
+
 #### WebSocket changes
 
 * WebSocket routing now matches subprotocol names exactly, including their case. A request offering `Chat`

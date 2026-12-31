@@ -224,6 +224,27 @@ class HeaderCompressionSpec extends PekkoSpec {
       blocks shouldEqual Seq("82", "3fe10782", "3fe11782")
     }
 
+    "not use a larger table than the default, however large the limit of the peer is" in {
+      // SETTINGS values are unsigned: -1 is 2^32 - 1
+      for (size <- Seq(4097, 8192, 65536, Int.MaxValue, Int.MinValue, -1)) {
+        val result =
+          compress(headers(), setting(size), headers(3), setting(1024), headers(5), setting(size), headers(7))
+        val blocks = result.collect { case frame: HeadersFrame => hex(frame) }
+        withClue(s"$size: ") { blocks shouldEqual Seq("82", "82", "3fe10782", "3fe11f82") }
+      }
+    }
+
+    "evict entries at the default table size if the limit of the peer is larger" in {
+      // Each entry takes 1000 octets for the value, 2 for the name and 32 of overhead: three of them fit into 4096.
+      def field(n: Int) = Seq(s"x$n" -> "v" * 1000)
+      val fill = (1 to 4).map(n => headers(2 * n - 1, field(n)))
+      val result = compress((setting(65536) +: fill) :+ headers(9, field(2)) :+ headers(11, field(1)): _*)
+      val sizes = result.collect { case frame: HeadersFrame => frame.headerBlockFragment.size }
+      // the second entry is still in the table, the first one has been evicted
+      sizes(4) shouldEqual 1
+      sizes(5) shouldEqual sizes.head
+    }
+
     "evict at the smallest size before regrowing the table" in {
       val values = Seq("k" -> "x")
       val result = compress(headers(1, values), setting(0), setting(1024), setting(4096),
@@ -274,6 +295,8 @@ class HeaderCompressionSpec extends PekkoSpec {
       // other settings and the default size need no update
       compressWith(Seq(Setting(SettingIdentifier.SETTINGS_ENABLE_PUSH, 0)), headers()) shouldEqual Seq("82")
       compressWith(Seq(tableSize(4096)), headers()) shouldEqual Seq("82")
+      // a larger limit does not make the table larger
+      compressWith(Seq(tableSize(65536)), headers()) shouldEqual Seq("82")
       // a later acknowledged SETTINGS frame still applies
       compressWith(Seq(tableSize(0)), headers(), setting(1024), headers(3)) shouldEqual Seq("2082", "3fe10782")
     }

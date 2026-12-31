@@ -159,8 +159,11 @@ private[http2] object HeaderCompression extends GraphStage[FlowShape[FrameEvent,
         s.foreach {
           case Setting(SettingIdentifier.SETTINGS_HEADER_TABLE_SIZE, size) =>
             log.debug("Received SETTINGS_HEADER_TABLE_SIZE({}) in header compression", size)
-            // The unsigned peer limit may exceed Int.MaxValue; the encoder may choose a smaller size.
-            val tableSize = if (size >= 0) size else Int.MaxValue
+            // The setting is only an upper limit (RFC 7541 section 4.2), an unsigned number that can exceed Int.MaxValue.
+            // Use at most the default size.
+            val tableSize =
+              if (size >= 0) math.min(size, Http2Protocol.InitialMaxHeaderTableSize)
+              else Http2Protocol.InitialMaxHeaderTableSize
             smallestPendingTableSize = math.min(smallestPendingTableSize, tableSize)
             pendingTableSize = tableSize
           case _ => // ignore, not applicable to this stage
