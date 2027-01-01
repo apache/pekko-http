@@ -5,8 +5,8 @@
 | | |
 | --- | --- |
 | **Project** | Apache Pekko HTTP |
-| **Written against** | commit `a03daf0`, `main` |
-| **Date** | 2026-12-25 |
+| **Written against** | commit `2591faf`, `main` |
+| **Date** | 2026-12-26 |
 | **Authors** | ASF Security team, at the request of the Pekko PMC |
 | **Version binding** | Versioned alongside the project. A report against version *N* is triaged against the model as it stood at *N*, not at `main`. |
 | **Reporting** | Findings that violate a §8 property should be reported per [`SECURITY.md`](SECURITY.md). Findings under §3 or §9 will be closed citing this document. |
@@ -216,7 +216,7 @@ Pekko HTTP therefore takes the following position *(maintainer)*:
 | # | Property & conditions | Violation symptom | Severity | Provenance |
 | --- | --- | --- | --- | --- |
 | P1 | **Inbound messages are bounded** by the §5a limits: reaching a limit stops the parse, every header a message carries counts towards the count limits, and buffered bytes are released from the accounting when the buffer is discarded | OOM or unbounded buffering from input *within* documented limits; a limit reached without the parse stopping | **Critical** | *(documented — `reference.conf`, `HttpMessageParser.scala`, `Http2FrameParsing.scala`, `Http2StreamHandling.scala`)* |
-| P2 | **Response splitting is blocked**: illegal response header names and values are `error` by default, and the renderers drop any header whose rendered bytes contain CR, LF or NUL — on the HTTP/1.1 header block, chunked-response trailers and the HTTP/2 HPACK path alike — and any chunk extension containing CR, LF or NUL; a status reason containing one is refused at construction | CR, LF or NUL in an application-supplied header, trailer, chunk extension or status reason reaching the wire | **Critical** | *(documented — `reference.conf`, `Rendering.isIllegalHeaderChar`, `RenderSupport.renderChunk`, `StatusCode.scala`)* |
+| P2 | **Response splitting is blocked**: illegal response header names and values are `error` by default, and the renderers drop any header whose rendered bytes contain CR, LF or NUL — on the HTTP/1.1 header block, chunked-response trailers and the HTTP/2 HPACK path alike — and any chunk extension that is not a `chunk-ext` of RFC 9112 §7.1.1, which CR, LF and NUL never are ([#2542](https://github.com/apache/pekko-http/pull/2542)); a status reason containing one is refused at construction | CR, LF or NUL in an application-supplied header, trailer, chunk extension or status reason reaching the wire | **Critical** | *(documented — `reference.conf`, `Rendering.isIllegalHeaderChar`, `RenderSupport.ChunkTransformer`, `StatusCode.scala`)* |
 | P3 | **Parse errors do not leak detail to the client** — `verbose-error-messages = off` | Internal parse state or stack detail in a 400 response under defaults | High | *(documented — `reference.conf`)* |
 | P4 | **Strict URI, RFC6265 cookie, and CRLF line parsing by default**, rather than lenient normalization that invites smuggling | Two components disagreeing on a URI, cookie, or HTTP/1 line boundary under defaults | High | *(documented — `reference.conf`)* |
 | P5 | **Connection and request lifetimes are bounded** — `idle-timeout 60s` closes a connection with no traffic in *either* direction for that long; `request-timeout 20s` bounds handling once a request's entity has been fully received (a body still arriving is not covered; §9); `max-connections 1024`; `pipelining-limit 1`. `idle-timeout` is an inactivity timeout, not a receive deadline (§9) | A connection with no traffic outliving `idle-timeout`; a fully received request outliving `request-timeout` with no response; resources held past either bound after the connection is gone | High | *(documented — `reference.conf`, `timeouts.md`)* |
