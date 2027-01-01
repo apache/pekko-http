@@ -651,8 +651,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A `Content-Disposition` header is now rendered with the parameter names `filename` and `filename*` in lower case,
   also in a multipart part. Before, a name in another case, such as `FILENAME` in a map that the application created, was
   rendered without the encoding for non-ASCII characters, which corrupted such a filename. If the map has several
-  spellings of one of the names, only one is now rendered: the lower-case one, or else the first one
-  ([PR2050](https://github.com/apache/pekko-http/pull/2050)).
+  spellings of one of the names, only one is now rendered: the lower-case one, or else the first one. The `filename`
+  method of a form data part (`getFilename` in Java) finds the name in any case as well
+  ([PR2050](https://github.com/apache/pekko-http/pull/2050), [PR2662](https://github.com/apache/pekko-http/pull/2662)).
 
 * Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
@@ -913,11 +914,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md)
   ([PR2007](https://github.com/apache/pekko-http/pull/2007)).
 
-* A non-empty request with more than one modeled content coding is now rejected before a built-in decoder
+* A non-empty request with more than one content coding is now rejected before a built-in decoder
   is applied by `decodeRequest` or `decodeRequestWith`, whether the codings appear in one `Content-Encoding`
   field or in several. The default rejection handler returns `415 Unsupported Media Type`. Previously one
-  coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder, custom decoders
-  and unmodeled headers are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
+  coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder and custom
+  decoders are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 
 * With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
   for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
@@ -1443,6 +1444,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
   `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
   ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
+* `MediaRange.withParams`: take the weight of a range for a single media type from a `q` parameter, as documented and as
+  for the wildcard ranges. It was added to the media type as an ordinary parameter, so the weight did not change and the
+  range no longer matched its own media type ([#2649](https://github.com/apache/pekko-http/issues/2649),
+  [PR2651](https://github.com/apache/pekko-http/pull/2651)).
 * `HttpEntity.withContentType` now always applies the given content type. Before, it ignored a multipart boundary that only
   differed in case, for example, so that the entity could not be parsed. Media types with such boundaries are no longer
   equal, because boundaries are case-sensitive
@@ -1538,6 +1543,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `500 Internal Server Error`. If nothing reads the entity, the server now sends the response, for instance
   `415 Unsupported Media Type`, before the entity has arrived, and may close the connection after it
   ([PR2622](https://github.com/apache/pekko-http/pull/2622)).
+* `ContentTypeResolver`: recognize the `.gz` suffix of a precompressed file in any case. A file such as `bundle.js.GZ`
+  was served as `application/x-compressed` without a `Content-Encoding` header
+  ([#2650](https://github.com/apache/pekko-http/issues/2650), [PR2653](https://github.com/apache/pekko-http/pull/2653)).
 * The default directory listing (`listDirectoryContents`, `getFromBrowseableDirectory`): do not render links that start
   with `//`, which name another host. The path of the listing no longer gets a second slash if the matched path ends with
   a slash, as with `pathSingleSlash`. If the request path itself starts with `//`, the links start with `/.//`. A custom

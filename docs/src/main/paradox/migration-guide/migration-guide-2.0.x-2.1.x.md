@@ -82,6 +82,9 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * `Uri.IPv4Host(address)` throws an `IllegalArgumentException` for an address with an octet above 255, such as
   `192.0.2.256`. Before, the octet was wrapped to a byte, which gave the host `192.0.2.0`. Parsed URIs and `Host`
   headers are not affected ([PR2572](https://github.com/apache/pekko-http/pull/2572)).
+* `Uri.withPort`, `Uri.withAuthority` and `Uri.Authority` throw an `IllegalUriException` for a port that is not between
+  0 and 65535. This includes the `-1` that `Uri.effectivePort` returns for a scheme without a known default port, so
+  check for it before passing that value on ([PR2623](https://github.com/apache/pekko-http/pull/2623)).
 
 ## Behavior changes
 
@@ -98,7 +101,7 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * The default rejection handler answers an unsupported request content coding with
   `415 Unsupported Media Type` instead of `400 Bad Request`. Update clients and tests that expect `400`
   ([PR1798](https://github.com/apache/pekko-http/pull/1798)).
-* `decodeRequest` and `decodeRequestWith` reject a non-empty request with more than one modeled content
+* `decodeRequest` and `decodeRequestWith` reject a non-empty request with more than one content
   coding before a built-in decoder is applied; the default rejection handler answers `415` ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 * Explicitly decoding a request or a response with a built-in coder removes only the matching outermost
   content coding, and leaves the message unchanged when the coder does not match ([PR1713](https://github.com/apache/pekko-http/pull/1713), [PR2221](https://github.com/apache/pekko-http/pull/2221)).
