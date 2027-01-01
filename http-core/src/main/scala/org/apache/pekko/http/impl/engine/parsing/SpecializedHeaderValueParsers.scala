@@ -20,7 +20,7 @@ import pekko.annotation.InternalApi
 import pekko.http.impl.model.parser.CharacterClasses._
 import pekko.http.impl.util.HttpConstants._
 import pekko.http.scaladsl.model.headers.`Content-Length`
-import pekko.http.scaladsl.model.{ ErrorInfo, HttpHeader, StatusCodes }
+import pekko.http.scaladsl.model.{ ErrorInfo, StatusCodes }
 import pekko.util.ByteString
 
 /**
@@ -37,7 +37,7 @@ private[parsing] object SpecializedHeaderValueParsers {
     // section 5). Whitespace within the digits must not be skipped: a value like `1 2` would then be read as `12`
     // here while another implementation in the request path rejects it or reads it as `1`.
     def apply(hhp: HttpHeaderParser, input: ByteString, valueStart: Int, onIllegalHeader: ErrorInfo => Unit)
-        : (HttpHeader, Int) = {
+        : Int = {
       // The same bound that `scanHeaderValue` applies to every other header value. Without it, leading zeros or
       // whitespace that are never followed by a line end would be buffered and rescanned without limit.
       val limit = valueStart + hhp.settings.maxHeaderValueLength + 2
@@ -48,7 +48,7 @@ private[parsing] object SpecializedHeaderValueParsers {
 
       @tailrec def skipWhitespace(ix: Int): Int = if (WSP(charAt(ix))) skipWhitespace(ix + 1) else ix
 
-      @tailrec def digits(ix: Int, result: Long, seenDigit: Boolean): (HttpHeader, Int) = {
+      @tailrec def digits(ix: Int, result: Long, seenDigit: Boolean): Int = {
         val c = charAt(ix)
         if (DIGIT(c)) {
           val digit = c - '0'
@@ -59,11 +59,14 @@ private[parsing] object SpecializedHeaderValueParsers {
         else lineEnd(skipWhitespace(ix), result)
       }
 
-      def lineEnd(ix: Int, result: Long): (HttpHeader, Int) = {
+      def lineEnd(ix: Int, result: Long): Int = {
         val c = charAt(ix)
-        if (c == '\r' && byteAt(input, ix + 1) == LF_BYTE) (`Content-Length`(result), ix + 2)
-        else if (c == '\n') (`Content-Length`(result), ix + 1)
-        else fail("Illegal `Content-Length` header value")
+        val end =
+          if (c == '\r' && byteAt(input, ix + 1) == LF_BYTE) ix + 2
+          else if (c == '\n') ix + 1
+          else fail("Illegal `Content-Length` header value")
+        hhp.resultHeader = `Content-Length`(result)
+        end
       }
 
       digits(skipWhitespace(valueStart), 0, seenDigit = false)
