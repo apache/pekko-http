@@ -92,15 +92,12 @@ trait CorsDirectives {
     }
 
     // Even wildcard responses depend on Origin being present: generic requests do not receive CORS headers.
-    // Preserve existing Vary fields and avoid adding a redundant Origin when Origin or * is already listed.
+    // A malformed Vary line makes the combined value unavailable, so add Origin conservatively.
     val varyByOrigin = mapResponseHeaders { headers =>
-      val variesByOrigin = headers.exists { header =>
-        header.is("vary") && header.value.split(',').exists { field =>
-          val name = field.trim
-          name == "*" || name.equalsIgnoreCase("Origin")
-        }
+      val variesByOrigin = Vary.combined(headers).exists { vary =>
+        vary.isWildcard || vary.fieldNames.exists(_.equalsIgnoreCase("Origin"))
       }
-      if (variesByOrigin) headers else RawHeader("Vary", "Origin") +: headers
+      if (variesByOrigin) headers else Vary("Origin") +: headers
     }
 
     varyByOrigin & extractRequest.flatMap[Unit] { request =>

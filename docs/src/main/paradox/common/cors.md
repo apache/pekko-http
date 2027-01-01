@@ -78,9 +78,13 @@ final Route route = cors(settings, () -> {
 
 ## Response variation and caching
 
-The `cors` directive adds `Vary: Origin` to responses completed within it, including preflight responses and
-responses to requests without an `Origin` header. Existing `Vary` fields are preserved, and no additional
-`Origin` entry is added if any field already contains `Origin` (case-insensitively) or `*`.
+The `cors` directive adds a modeled `Vary: Origin` header to responses completed within it, including
+preflight responses and responses to requests without an `Origin` header.
+
+The directive preserves existing `Vary` lines and uses `Vary.combined` to check both modeled and raw
+fields. If all lines are valid and any line lists `Origin` (case-insensitively) or `*`, the directive
+leaves them unchanged. If any line is malformed, the directive adds `Vary: Origin` even if another
+line already lists `Origin` or `*`.
 
 This also applies when all origins are allowed and credentials are disabled. Shared caches and CDNs that
 honor `Vary` distinguish these responses by the request's `Origin`, including its absence, which can reduce
