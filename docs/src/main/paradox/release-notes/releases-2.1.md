@@ -306,7 +306,7 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   well-formed one, which has no `:scheme` and `:path`
   ([RFC 9113 §8.5](https://www.rfc-editor.org/rfc/rfc9113.html#section-8.5)), closed the connection and failed the
   other requests on it, and a malformed one with `:scheme` and `:path` was passed on to the application. `CONNECT` is
-  still not supported ([#2392](https://github.com/apache/pekko-http/issues/2392),
+  still not supported by default ([#2392](https://github.com/apache/pekko-http/issues/2392),
   [PR2620](https://github.com/apache/pekko-http/pull/2620)).
 
 * HTTP/2 client: a request with a known-empty entity only gets an automatic `content-length: 0` when its method
@@ -1055,6 +1055,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * HTTP/2 server: opt in to receiving server-wide `OPTIONS *` requests with
   `pekko.http.server.http2.accept-asterisk-options`. Such a request carries the `AttributeKeys.asteriskRequestTarget` attribute
   ([PR981](https://github.com/apache/pekko-http/pull/981)).
+* HTTP/2 server: opt in to handling `CONNECT` requests in the application with
+  `pekko.http.server.http2.accept-connect-requests`. See
+  @ref[Application-handled CONNECT streams](../server-side/http2.md#application-handled-connect-streams)
+  ([PR1589](https://github.com/apache/pekko-http/pull/1589)).
 * New media types: `application/wasm`, `image/avif`, `application/zstd`, `application/manifest+json` and
   `audio/aac` ([PR1437](https://github.com/apache/pekko-http/pull/1437), [PR1454](https://github.com/apache/pekko-http/pull/1454), [PR1523](https://github.com/apache/pekko-http/pull/1523), [PR1524](https://github.com/apache/pekko-http/pull/1524)).
 * Java route testkit: `defaultAwaitTimeout` and `awaitTimeout` use `java.time.Duration` ([PR1480](https://github.com/apache/pekko-http/pull/1480)).
