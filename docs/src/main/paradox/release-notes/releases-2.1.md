@@ -651,8 +651,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * A `Content-Disposition` header is now rendered with the parameter names `filename` and `filename*` in lower case,
   also in a multipart part. Before, a name in another case, such as `FILENAME` in a map that the application created, was
   rendered without the encoding for non-ASCII characters, which corrupted such a filename. If the map has several
-  spellings of one of the names, only one is now rendered: the lower-case one, or else the first one
-  ([PR2050](https://github.com/apache/pekko-http/pull/2050)).
+  spellings of one of the names, only one is now rendered: the lower-case one, or else the first one. The `filename`
+  method of a form data part (`getFilename` in Java) finds the name in any case as well
+  ([PR2050](https://github.com/apache/pekko-http/pull/2050), [PR2662](https://github.com/apache/pekko-http/pull/2662)).
 
 * Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
@@ -827,6 +828,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   there means no such attribute ([#2346](https://github.com/apache/pekko-http/issues/2346),
   [PR2565](https://github.com/apache/pekko-http/pull/2565)).
 
+* `Uri.IPv4Host(address)` now throws an `IllegalArgumentException` for an address with an octet that is not
+  in the range 0 to 255. Before, the octet was wrapped to a byte, so `IPv4Host("192.0.2.256")` was the host
+  `192.0.2.0`. Parsed URIs and `Host` headers are not affected, as their parser never read such an address as
+  an IPv4 host ([#2513](https://github.com/apache/pekko-http/issues/2513),
+  [PR2572](https://github.com/apache/pekko-http/pull/2572)).
+
 #### Routing and coding changes
 
 * CORS responses that depend on the request origin now carry `Vary: Origin` ([PR1429](https://github.com/apache/pekko-http/pull/1429)).
@@ -907,11 +914,11 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   See @ref[conditional](../routing-dsl/directives/cache-condition-directives/conditional.md)
   ([PR2007](https://github.com/apache/pekko-http/pull/2007)).
 
-* A non-empty request with more than one modeled content coding is now rejected before a built-in decoder
+* A non-empty request with more than one content coding is now rejected before a built-in decoder
   is applied by `decodeRequest` or `decodeRequestWith`, whether the codings appear in one `Content-Encoding`
   field or in several. The default rejection handler returns `415 Unsupported Media Type`. Previously one
-  coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder, custom decoders
-  and unmodeled headers are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
+  coding was removed and the `Content-Encoding` header was dropped. Direct calls to a decoder and custom
+  decoders are not affected ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 
 * With transparent HEAD enabled, `withRangeSupport` and `conditional` ignore range semantics
   for a wire `HEAD` without removing `Range` or `If-Range` from the request. A ranged `GET` on the same
@@ -1096,6 +1103,15 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Jackson: the features of the default mapper can be set in the config of `pekko-http-jackson` and
   `pekko-http-jackson3`, and `Jackson.mapperBuilder()` returns a builder with the setup of the module
   ([PR2560](https://github.com/apache/pekko-http/pull/2560)).
+* Java API: the `Expect`, `If-Range` and `Upgrade` headers have classes in `javadsl.model.headers` (`Expect`,
+  `IfRange`, `Upgrade` and `UpgradeProtocol`), so Java code can create them and read them by type
+  ([PR2538](https://github.com/apache/pekko-http/pull/2538)).
+* The `dcz` content coding of [RFC 9842](https://www.rfc-editor.org/rfc/rfc9842), which compresses with a
+  dictionary that both sides have: the `encodeResponseWithDictionary` directive, `Coders.Dcz` (`DictionaryCoder`
+  in Java) and typed `Available-Dictionary`, `Dictionary-ID` and `Use-As-Dictionary` headers. It needs the
+  optional `zstd-jni` dependency, 1.5.7-26 or later. See
+  @ref[Compression dictionaries](../common/encoding.md#compression-dictionaries)
+  ([PR1402](https://github.com/apache/pekko-http/pull/1402)).
 
 ### Bug Fixes
 
@@ -1182,7 +1198,8 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   entity of that request was streamed, that is when it came after the request header or was chunked. Before, the
   requests of the connection completed as soon as the response was started, and the connection was closed after the
   `linger-timeout`, which cut off a streamed response that took longer. The same applies to an HTTP/1.0 request without
-  `Connection: keep-alive`
+  `Connection: keep-alive`, and the connection can now be used for further requests after such a request when the
+  application answers it with `Connection: Keep-Alive`, as it already could when the entity came with the header
   ([PR2619](https://github.com/apache/pekko-http/pull/2619)).
 * Server: with `pekko.http.server.enable-http2 = on`, an HTTP/1.1 connection now ends in the same way as without HTTP/2.
   A client that finishes sending after its request (TCP half-close) without TLS still gets the response. Before, the
@@ -1311,6 +1328,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 * Client: deliver the responses that an HTTP/2 connection has received in full when the connection ends while its
   cancellation is held back by `stream-cancellation-delay`. Such responses were lost, and an unread response entity
   ended early without an error ([PR2468](https://github.com/apache/pekko-http/pull/2468)).
+* When a stream is reset because the entity being sent on it failed, fail the incoming entity of that stream as
+  well. On a server, and on a direct client connection, a consumer of that entity was not notified, and reading its
+  buffered data after the reset failed the whole connection with all its other streams. A client response that has
+  been received completely stays readable ([PR2467](https://github.com/apache/pekko-http/pull/2467)).
 * Server: apply the `SETTINGS_HEADER_TABLE_SIZE` that a client announces in the `HTTP2-Settings` field of an `h2c`
   upgrade request to the HPACK encoder. The first response was encoded against the default table size
   ([PR2476](https://github.com/apache/pekko-http/pull/2476)).
@@ -1409,13 +1430,32 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   seconds, such as a computed lifetime that has already ended, as `0` and not as a value like `-1` that is not
   allowed there. The model keeps the value that the application set
   ([PR2526](https://github.com/apache/pekko-http/pull/2526)).
+* `Uri`: recognize an IPv4 address that is directly followed by a query or a fragment, as in
+  `http://192.0.2.1?x=y`, as an IPv4 host. It was read as a named host, so the HTTP/1.1 server answered an
+  absolute-form request with such a target and a matching `Host` header with `400 Bad Request`
+  ([PR2571](https://github.com/apache/pekko-http/pull/2571)).
+* `Uri.IPv6Host`: create the host from the 16 bytes of an IPv4-mapped IPv6 address, such as
+  `::ffff:192.0.2.1`. It failed with a `ClassCastException`
+  ([PR2573](https://github.com/apache/pekko-http/pull/2573)).
+* `HttpEntity.Chunked.transformDataBytes`: skip an empty `ByteString` that the transformer emits. It failed
+  the entity stream with an `IllegalArgumentException`, while `Strict` and `Default` entities accepted the
+  same transformer ([#2569](https://github.com/apache/pekko-http/issues/2569),
+  [PR2581](https://github.com/apache/pekko-http/pull/2581)).
 * `HttpCookie`, `ErrorInfo` and the `HostConnectionPool` of the Scala DSL now have a hash code that is consistent with
   `equals`. Equal instances were kept twice in a set, for example, and so were equal `Set-Cookie` headers
   ([#2603](https://github.com/apache/pekko-http/issues/2603), [PR2607](https://github.com/apache/pekko-http/pull/2607)).
+* `MediaRange.withParams`: take the weight of a range for a single media type from a `q` parameter, as documented and as
+  for the wildcard ranges. It was added to the media type as an ordinary parameter, so the weight did not change and the
+  range no longer matched its own media type ([#2649](https://github.com/apache/pekko-http/issues/2649),
+  [PR2651](https://github.com/apache/pekko-http/pull/2651)).
 * `HttpEntity.withContentType` now always applies the given content type. Before, it ignored a multipart boundary that only
   differed in case, for example, so that the entity could not be parsed. Media types with such boundaries are no longer
   equal, because boundaries are case-sensitive
   ([#2648](https://github.com/apache/pekko-http/issues/2648), [PR2652](https://github.com/apache/pekko-http/pull/2652)).
+* `Uri.Path`: keep the stack depth of the path operations, such as `length`, `++`, `startsWith`, `equals` and `hashCode`,
+  independent of the number of segments and slashes in the path. They could run out of stack for a very long path. The
+  same applies to resolving a relative URI and to `pathSegments` in Java
+  ([PR2654](https://github.com/apache/pekko-http/pull/2654)).
 * Match the names in header values, such as the authentication scheme `Basic`, the attributes of a cookie and the
   disposition types, only with ASCII letters, in any case. Two other characters whose lower case is an ASCII letter were
   taken for that letter
@@ -1507,6 +1547,9 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   `500 Internal Server Error`. If nothing reads the entity, the server now sends the response, for instance
   `415 Unsupported Media Type`, before the entity has arrived, and may close the connection after it
   ([PR2622](https://github.com/apache/pekko-http/pull/2622)).
+* `ContentTypeResolver`: recognize the `.gz` suffix of a precompressed file in any case. A file such as `bundle.js.GZ`
+  was served as `application/x-compressed` without a `Content-Encoding` header
+  ([#2650](https://github.com/apache/pekko-http/issues/2650), [PR2653](https://github.com/apache/pekko-http/pull/2653)).
 * The default directory listing (`listDirectoryContents`, `getFromBrowseableDirectory`): do not render links that start
   with `//`, which name another host. The path of the listing no longer gets a second slash if the matched path ends with
   a slash, as with `pathSingleSlash`. If the request path itself starts with `//`, the links start with `/.//`. A custom
@@ -1540,6 +1583,6 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
 ### Dependency Changes
 
 * Pekko 2.1.0, which is now the minimum Pekko version ([PR2445](https://github.com/apache/pekko-http/pull/2445))
-* zstd-jni 1.6.0-3 (optional dependency, only needed for `Coders.Zstd`)
+* zstd-jni 1.6.0-3 (optional dependency, only needed for `Coders.Zstd` and `Coders.Dcz`)
 * jackson-databind 2.23.1
 * jackson-databind 3.3.1 (`pekko-http-jackson3`)

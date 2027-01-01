@@ -79,6 +79,12 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * `Uri.parseAbsolute` and `Uri.parseAndResolve` remove the default port of the scheme, as `Uri.apply` does, so
   `authority.port` is `0` for `http://example.com:80/`; use `effectivePort` to get `80`. They also reject a port
   above 65535 with an `IllegalUriException` ([PR2502](https://github.com/apache/pekko-http/pull/2502)).
+* `Uri.IPv4Host(address)` throws an `IllegalArgumentException` for an address with an octet above 255, such as
+  `192.0.2.256`. Before, the octet was wrapped to a byte, which gave the host `192.0.2.0`. Parsed URIs and `Host`
+  headers are not affected ([PR2572](https://github.com/apache/pekko-http/pull/2572)).
+* `Uri.withPort`, `Uri.withAuthority` and `Uri.Authority` throw an `IllegalUriException` for a port that is not between
+  0 and 65535. This includes the `-1` that `Uri.effectivePort` returns for a scheme without a known default port, so
+  check for it before passing that value on ([PR2623](https://github.com/apache/pekko-http/pull/2623)).
 
 ## Behavior changes
 
@@ -95,7 +101,7 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
 * The default rejection handler answers an unsupported request content coding with
   `415 Unsupported Media Type` instead of `400 Bad Request`. Update clients and tests that expect `400`
   ([PR1798](https://github.com/apache/pekko-http/pull/1798)).
-* `decodeRequest` and `decodeRequestWith` reject a non-empty request with more than one modeled content
+* `decodeRequest` and `decodeRequestWith` reject a non-empty request with more than one content
   coding before a built-in decoder is applied; the default rejection handler answers `415` ([PR2008](https://github.com/apache/pekko-http/pull/2008)).
 * Explicitly decoding a request or a response with a built-in coder removes only the matching outermost
   content coding, and leaves the message unchanged when the coder does not match ([PR1713](https://github.com/apache/pekko-http/pull/1713), [PR2221](https://github.com/apache/pekko-http/pull/2221)).
@@ -186,6 +192,11 @@ Pekko HTTP 2.1.x requires Pekko 2.1.0 or later. Upgrade Pekko together with Pekk
   and such a request could be passed on as anonymous. The default `401` text of combined authentication directives
   says in this case that the authentication is invalid, whatever their order
   ([PR2617](https://github.com/apache/pekko-http/pull/2617)).
+* The Java `headerValueByType` directive passes only the value of the received header to the
+  `ModeledCustomHeaderCompanion` of a custom header class, as the Scala directive does. Before, the companion got the
+  whole line, such as `X-Token: abc`, so a `parse` method that worked around that has to be changed. The
+  `MissingHeaderRejection` names the header and no longer its class
+  ([PR2596](https://github.com/apache/pekko-http/pull/2596)).
 
 ### Java route testkit
 
