@@ -426,6 +426,24 @@ class Http2ClientServerSpec extends PekkoSpecWithMaterializer(
           binding.terminate(1.second).futureValue(timeout(5.seconds))
       }
     }
+    "finish a request in flight after the client has announced a graceful close with GOAWAY" in new TestSetup {
+      override def clientSettings: ClientConnectionSettings =
+        super.clientSettings.mapHttp2Settings(_.withSendGoAwayOnGracefulClose(true))
+
+      try {
+        sendClientRequest(HttpRequest(uri = "/last"))
+        val serverRequest = expectServerRequest()
+        clientRequestsOut.sendComplete()
+        // The server answers the GOAWAY of the client with its own one and drains the connection.
+        clientResponsesIn.request(2).expectNoMessage(100.millis)
+
+        serverRequest.sendResponse(HttpResponse(entity = "last response"))
+        val response = clientResponsesIn.expectNext()
+        response.status shouldBe StatusCodes.OK
+        Unmarshal(response.entity).to[String].futureValue shouldBe "last response"
+        clientResponsesIn.expectComplete()
+      } finally binding.terminate(1.second).futureValue(timeout(3.seconds))
+    }
     "complete the HTTP/2 request entity only after the upload source completes" in new TestSetup {
       val body = ByteString("monthly summary")
       val trailer = headers.RawHeader("x-upload-result", "complete")

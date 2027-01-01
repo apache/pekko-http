@@ -19,6 +19,7 @@ import scala.concurrent.{ Future, Promise }
 import scala.concurrent.duration._
 
 import org.apache.pekko
+import pekko.NotUsed
 import pekko.actor.ActorSystem
 import pekko.event.Logging
 import pekko.http.impl.engine.ws.ByteStringSinkProbe
@@ -33,6 +34,7 @@ import pekko.http.scaladsl.model.{
   HttpHeader,
   HttpMethod,
   HttpMethods,
+  HttpProtocols,
   HttpRequest,
   HttpResponse,
   RequestResponseAssociation,
@@ -45,8 +47,9 @@ import pekko.http.scaladsl.settings.ClientConnectionSettings
 import pekko.http.scaladsl.settings.Http2ClientSettings
 import pekko.http.scaladsl.settings.ServerSettings
 import pekko.http.scaladsl.unmarshalling.Unmarshal
-import pekko.stream.{ KillSwitches, StreamTcpException, UniqueKillSwitch }
-import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source }
+import pekko.stream.{ KillSwitches, StreamTcpException, TLSClosing, UniqueKillSwitch }
+import pekko.stream.TLSProtocol.{ SendBytes, SessionBytes, SslTlsInbound }
+import pekko.stream.scaladsl.{ Flow, Keep, Sink, Source, TLS }
 import pekko.stream.testkit.{ TestPublisher, TestSubscriber }
 import pekko.stream.testkit.scaladsl.StreamTestKit
 import pekko.testkit.TestProbe
@@ -680,5 +683,147 @@ abstract class Http2OptionsClientSpec(
         }
       }
     }
+  }
+}
+
+class Http2PersistentGoAwaySpec extends PekkoSpecWithMaterializer with ScalaFutures {
+  private class Network extends Http2FrameHpackSupport {
+    val fromNet = TestPublisher.probe[ByteString]()
+    val frameProbeDelegate = Http2FrameProbe()
+    def sendBytes(bytes: ByteString): Unit = fromNet.sendNext(bytes)
+
+    val plaintext: Flow[ByteString, ByteString, NotUsed] =
+      Flow.fromSinkAndSource(sink, Source.fromPublisher(fromNet))
+
+    // Terminates TLS like a server that selects "h2", so that the probes see the HTTP/2 frames of the client.
+    def encrypted: Flow[ByteString, ByteString, NotUsed] = {
+      val tls = TLS(
+        () => {
+          val engine = ExampleHttpContexts.exampleServerContext.engineCreator(None)
+          engine.setUseClientMode(false)
+          Http2AlpnSupport.enableForServer(engine, _ => ())
+        },
+        TLSClosing.eagerClose)
+      Flow[ByteString].via(tls.reversed.join(
+        Flow[SslTlsInbound].collect { case SessionBytes(_, bytes) => bytes }.via(plaintext).map(SendBytes(_))))
+    }
+
+    /** Completes the connection setup and answers the first request. */
+    def answerFirstRequest(): Unit = {
+      expectBytes(Http2Protocol.ClientConnectionPreface)
+      expectSETTINGS()
+      expectDecodedResponseHEADERSPairs(1)
+      sendFrame(FrameEvent.SettingsFrame(Nil))
+      expectSettingsAck()
+      sendHEADERS(1, endStream = true, Seq(headers.RawHeader(":status", "204")))
+    }
+
+    def shutdown(): Unit = {
+      fromNet.sendComplete()
+      plainDataProbe.cancel()
+    }
+  }
+
+  for (tls <- Seq(false, true))
+    s"A managed HTTP/2 connection with send-goaway-on-graceful-close (tls = $tls)" should {
+      "not send client GOAWAY when the application cancels the response stream" in
+      StreamTestKit.assertAllStagesStopped {
+        val network = new Network
+        val input = TestPublisher.probe[HttpRequest]()
+        val output = runManagedClient(tls, input, identity, network)
+
+        try {
+          output.request(1)
+          input.sendNext(HttpRequest(uri = "/summary"))
+          network.answerFirstRequest()
+          val response = output.expectNext()
+          response.status shouldBe StatusCodes.NoContent
+          response.protocol shouldBe HttpProtocols.`HTTP/2.0`
+
+          network.plainDataProbe.request(1)
+          output.cancel()
+          input.expectCancellation()
+          network.expectComplete()
+        } finally {
+          output.cancel()
+          network.shutdown()
+        }
+      }
+
+      "not send GOAWAY when retiring a managed connection after persistent-connection-max-age" in
+      StreamTestKit.assertAllStagesStopped {
+        val firstNet = new Network
+        val secondNet = new Network
+        val input = TestPublisher.probe[HttpRequest]()
+        val output = runManagedClient(tls, input, _.withPersistentConnectionMaxAge(150.millis), firstNet, secondNet)
+
+        try {
+          output.request(2)
+          input.sendNext(HttpRequest(uri = "/first"))
+          firstNet.answerFirstRequest()
+          output.expectNext().status shouldBe StatusCodes.NoContent
+
+          // The idle connection retires on max-age with EOF only (no GOAWAY frame).
+          firstNet.plainDataProbe.request(1)
+          firstNet.expectComplete()
+
+          input.sendNext(HttpRequest(uri = "/second"))
+          secondNet.answerFirstRequest()
+          output.expectNext().status shouldBe StatusCodes.NoContent
+        } finally {
+          output.cancel()
+          firstNet.shutdown()
+          secondNet.shutdown()
+        }
+      }
+
+      "not send GOAWAY when the application completes the request stream" in StreamTestKit.assertAllStagesStopped {
+        val network = new Network
+        val input = TestPublisher.probe[HttpRequest]()
+        val output = runManagedClient(tls, input, identity, network)
+
+        try {
+          output.request(1)
+          input.sendNext(HttpRequest(uri = "/summary"))
+          network.answerFirstRequest()
+          output.expectNext().status shouldBe StatusCodes.NoContent
+
+          network.plainDataProbe.request(1)
+          input.sendComplete()
+          network.expectComplete()
+          output.expectComplete()
+        } finally {
+          output.cancel()
+          network.shutdown()
+        }
+      }
+    }
+
+  private def runManagedClient(
+      tls: Boolean,
+      input: TestPublisher.Probe[HttpRequest],
+      changeSettings: Http2ClientSettings => Http2ClientSettings,
+      networks: Network*): TestSubscriber.Probe[HttpResponse] = {
+    val address = new InetSocketAddress("127.0.0.1", 12345)
+    val remaining = networks.iterator
+    val transport = new ClientTransport {
+      override def connectTo(host: String, port: Int, settings: ClientConnectionSettings)(
+          implicit system: ActorSystem): Flow[ByteString, ByteString, Future[Http.OutgoingConnection]] =
+        Flow.fromMaterializer { (_, _) =>
+          val network = remaining.synchronized(remaining.next())
+          if (tls) network.encrypted else network.plaintext
+        }.mapMaterializedValue(_ => Future.successful(Http.OutgoingConnection(address, address)))
+    }
+    val settings = ClientConnectionSettings(system)
+      .mapHttp2Settings(http2 => changeSettings(http2.withSendGoAwayOnGracefulClose(true)))
+      .withTransport(transport)
+    val builder = Http().connectionTo("pekko.example.org")
+      .withCustomHttpsConnectionContext(ExampleHttpContexts.exampleClientContext)
+      .withClientConnectionSettings(settings)
+    val output = TestSubscriber.probe[HttpResponse]()
+    Source.fromPublisher(input)
+      .via(if (tls) builder.managedPersistentHttp2() else builder.managedPersistentHttp2WithPriorKnowledge())
+      .runWith(Sink.fromSubscriber(output))
+    output
   }
 }
