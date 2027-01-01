@@ -171,9 +171,9 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
       part.filename shouldEqual Some(source)
       val prefix = "--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Disposition: form-data; "
       val suffix = "; name=\"upload\"\r\n\r\nbody\r\n--boundary--"
-      val expected = ByteString(prefix + "FileName=\"? rates.txt\"" + suffix)
+      val expected = ByteString(prefix + "filename=\"? rates.txt\"" + suffix)
       Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual expected
-      val percentEncoded = ByteString(prefix + "FileName=\"%E2%82%AC rates.txt\"" + suffix)
+      val percentEncoded = ByteString(prefix + "filename=\"%E2%82%AC rates.txt\"" + suffix)
       Multipart.FormData.Strict(Seq(part)).toEntity("boundary", PercentEncoded).data shouldEqual percentEncoded
     }
 
@@ -193,9 +193,9 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
         Map("FileName" -> "€ rates.txt", "FileName*" -> "résumé.txt"))
       val prefix = "--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Disposition: form-data; "
       val suffix = "; name=\"upload\"\r\n\r\nbody\r\n--boundary--"
-      val ascii = ByteString(prefix + "FileName=\"? rates.txt\"" + suffix)
+      val ascii = ByteString(prefix + "filename=\"? rates.txt\"" + suffix)
       Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual ascii
-      val percentEncoded = ByteString(prefix + "FileName=\"%E2%82%AC rates.txt\"" + suffix)
+      val percentEncoded = ByteString(prefix + "filename=\"%E2%82%AC rates.txt\"" + suffix)
       Multipart.FormData.Strict(Seq(part)).toEntity("boundary", PercentEncoded).data shouldEqual percentEncoded
     }
 
@@ -219,6 +219,19 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
       val form = Multipart.FormData.Strict(Seq(extendedOnly))
       for (strategy <- Seq(AsciiFilename, PercentEncodedFilename))
         form.toEntity("boundary", strategy).data shouldEqual form.toEntity("boundary").data
+    }
+
+    "apply every filename strategy to a filename parameter in any case" in {
+      import Multipart.FormData.FilenameEncoding.{
+        Ascii => AsciiFilename,
+        Extended => ExtendedFilename,
+        PercentEncoded => PercentEncodedFilename
+      }
+      def form(params: Map[String, String]) = Multipart.FormData.Strict(
+        Seq(Multipart.FormData.BodyPart.Strict("upload", HttpEntity("body"), params)))
+      for (strategy <- Seq(ExtendedFilename, AsciiFilename, PercentEncodedFilename))
+        form(Map("FileName" -> "café.txt")).toEntity("boundary", strategy).data.utf8String shouldEqual
+        form(Map("filename" -> "café.txt")).toEntity("boundary", strategy).data.utf8String
     }
 
     "leave attachment filename rendering unchanged for every multipart strategy" in {

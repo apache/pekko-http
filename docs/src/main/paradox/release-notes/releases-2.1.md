@@ -648,6 +648,12 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   recommended by [RFC 9110 §12.5.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1).
   Receiving either parameter order remains supported ([PR1926](https://github.com/apache/pekko-http/pull/1926)).
 
+* A `Content-Disposition` header is now rendered with the parameter names `filename` and `filename*` in lower case,
+  also in a multipart part. Before, a name in another case, such as `FILENAME` in a map that the application created, was
+  rendered without the encoding for non-ASCII characters, which corrupted such a filename. If the map has several
+  spellings of one of the names, only one is now rendered: the lower-case one, or else the first one
+  ([PR2050](https://github.com/apache/pekko-http/pull/2050)).
+
 * Leading zeros no longer change the modeled duration in `Age`, `Cache-Control`, `Access-Control-Max-Age`,
   `Strict-Transport-Security` `max-age`, or a parsed `Set-Cookie` `Max-Age`. The existing upper bound and
   `Retry-After` handling are unchanged ([PR2011](https://github.com/apache/pekko-http/pull/2011)).
