@@ -1844,6 +1844,75 @@ class Http2ServerSpec extends Http2SpecWithMaterializer("""
         network.expectDecodedResponseHEADERSPairs(5).toMap should contain(":status" -> "200")
       })
 
+    for (malformed <- Seq("trailer section", "content-length"))
+      s"fail a streamed request without RST_STREAM if it ends with a malformed $malformed after the response has ended"
+        .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+          override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+          network.sendHEADERS(1, endStream = false, endHeaders = true,
+            network.encodeHeaderPairs(Seq(
+              ":method" -> "POST",
+              ":scheme" -> "https",
+              ":authority" -> "example.com",
+              ":path" -> "/upload",
+              "content-length" -> (if (malformed == "content-length") "11" else "10"))))
+          val upload = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+          upload.ensureSubscription()
+          user.emitResponse(1, HttpResponse(StatusCodes.NoContent))
+          network.expectDecodedResponseHEADERSPairs(1, endStream = true).toMap should contain(":status" -> "204")
+
+          network.sendDATA(1, endStream = false, ByteString("ten bytes."))
+          upload.expectBytes(ByteString("ten bytes."))
+          network.expectWindowUpdate() // of the connection
+          network.expectWindowUpdate() // of the stream
+          if (malformed == "content-length") network.sendDATA(1, endStream = true, ByteString.empty)
+          else
+            network.sendHEADERS(1, endStream = true, endHeaders = true,
+              network.encodeHeaderPairs(Seq(":path" -> "/bad-trailer")))
+          upload.expectError() shouldBe an[EntityStreamException]
+
+          // RFC 9113 section 5.1: both sides have ended the stream, so nothing but PRIORITY may be sent on it.
+          val pingData = ByteString("12345678")
+          network.sendFrame(PingFrame(ack = false, pingData))
+          network.expectFrame(FrameType.PING, Flags.ACK, 0, pingData)
+        })
+
+    "fail a streamed request and stop its response on a malformed END_STREAM trailer without closing the connection"
+      .inAssertAllStagesStopped(new TestSetup with RequestResponseProbes {
+        override def settings: ServerSettings = super.settings.mapHttp2Settings(_.withMinCollectStrictEntitySize(0))
+
+        private def requestHeaders(method: String, path: String): ByteString = network.encodeHeaderPairs(Seq(
+          ":method" -> method,
+          ":scheme" -> "https",
+          ":authority" -> "example.com",
+          ":path" -> path))
+
+        network.sendHEADERS(1, endStream = false, endHeaders = true, requestHeaders("POST", "/upload"))
+        val upload = ByteStringSinkProbe(user.expectRequest().entity.dataBytes)
+        // The response is already being sent when the trailer section arrives.
+        val responseBody = TestPublisher.probe[ByteString]()
+        user.emitResponse(1,
+          HttpResponse(entity = HttpEntity(ContentTypes.`application/octet-stream`,
+            Source.fromPublisher(responseBody))))
+        network.expectDecodedResponseHEADERSPairs(1, endStream = false).toMap should contain(":status" -> "200")
+
+        network.sendDATA(1, endStream = false, ByteString("chunk"))
+        upload.expectBytes(ByteString("chunk"))
+        network.expectWindowUpdate() // of the connection
+        network.expectWindowUpdate() // of the stream
+        // RFC 9113 sections 8.1.1 and 8.3: pseudo-headers in a trailer section are malformed.
+        network.sendHEADERS(1, endStream = true, endHeaders = true,
+          network.encodeHeaderPairs(Seq("x-upload-result" -> "complete", ":path" -> "/bad-trailer")))
+        network.expectRST_STREAM(1, ErrorCode.PROTOCOL_ERROR)
+        upload.expectError() shouldBe an[EntityStreamException]
+        responseBody.expectCancellation()
+
+        network.sendHEADERS(3, endStream = true, endHeaders = true, requestHeaders("GET", "/ok"))
+        user.expectRequest().uri shouldBe Uri("https://example.com/ok")
+        user.emitResponse(3, HttpResponse())
+        network.expectDecodedResponseHEADERSPairs(3).toMap should contain(":status" -> "200")
+      })
+
     // RFC 9113 section 8.2.2: TE is the one connection-specific field a request may contain, if its value is "trailers".
     for (minCollectStrictEntityBytes <- Seq(0, 64))
       s"accept `te: trailers` in the trailer section of a request (min-collect-strict-entity-bytes = $minCollectStrictEntityBytes)"
