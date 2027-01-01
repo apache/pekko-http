@@ -147,7 +147,10 @@ private[http] object BodyPartRenderer {
       case header: `Content-Disposition`
           if header.dispositionType == ContentDispositionTypes.`form-data` && filenameKey(header.params).isDefined =>
         val key = filenameKey(header.params).get
-        val params = header.params.filterNot { case (k, _) => CharUtils.equalsAsciiCaseInsensitive(k, "filename*") }
+        val params = header.params.filterNot { case (k, _) =>
+          CharUtils.equalsAsciiCaseInsensitive(k, "filename*") ||
+          (k != key && CharUtils.equalsAsciiCaseInsensitive(k, "filename"))
+        }
         val renderedParams = params.get(key).fold(params) { filename =>
           val r = new StringRendering
           if (encoding == AsciiFilename)

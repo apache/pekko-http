@@ -165,13 +165,38 @@ class MultipartSpec extends PekkoSpecWithMaterializer {
     }
 
     "match a case-variant filename disposition key when encoding the filename" in {
-      import Multipart.FormData.FilenameEncoding.Ascii
+      import Multipart.FormData.FilenameEncoding.{ Ascii, PercentEncoded }
       val source = "€ rates.txt"
       val part = Multipart.FormData.BodyPart.Strict("upload", HttpEntity("body"), Map("FileName" -> source))
       part.filename shouldEqual Some(source)
-      val expected = ByteString("--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
-        "Content-Disposition: form-data; FileName=\"? rates.txt\"; name=\"upload\"\r\n\r\nbody\r\n--boundary--")
+      val prefix = "--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Disposition: form-data; "
+      val suffix = "; name=\"upload\"\r\n\r\nbody\r\n--boundary--"
+      val expected = ByteString(prefix + "FileName=\"? rates.txt\"" + suffix)
       Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual expected
+      val percentEncoded = ByteString(prefix + "FileName=\"%E2%82%AC rates.txt\"" + suffix)
+      Multipart.FormData.Strict(Seq(part)).toEntity("boundary", PercentEncoded).data shouldEqual percentEncoded
+    }
+
+    "prefer the exact filename key and drop other case variants of filename" in {
+      import Multipart.FormData.FilenameEncoding.Ascii
+      val part = Multipart.FormData.BodyPart.Strict("upload", HttpEntity("body"),
+        Map("filename" -> "a.txt", "FileName" -> "€ rates.txt"))
+      part.filename shouldEqual Some("a.txt")
+      val expected = ByteString("--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\n" +
+        "Content-Disposition: form-data; filename=\"a.txt\"; name=\"upload\"\r\n\r\nbody\r\n--boundary--")
+      Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual expected
+    }
+
+    "drop a case-variant of filename* when a filename is present" in {
+      import Multipart.FormData.FilenameEncoding.{ Ascii, PercentEncoded }
+      val part = Multipart.FormData.BodyPart.Strict("upload", HttpEntity("body"),
+        Map("FileName" -> "€ rates.txt", "FileName*" -> "résumé.txt"))
+      val prefix = "--boundary\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Disposition: form-data; "
+      val suffix = "; name=\"upload\"\r\n\r\nbody\r\n--boundary--"
+      val ascii = ByteString(prefix + "FileName=\"? rates.txt\"" + suffix)
+      Multipart.FormData.Strict(Seq(part)).toEntity("boundary", Ascii).data shouldEqual ascii
+      val percentEncoded = ByteString(prefix + "FileName=\"%E2%82%AC rates.txt\"" + suffix)
+      Multipart.FormData.Strict(Seq(part)).toEntity("boundary", PercentEncoded).data shouldEqual percentEncoded
     }
 
     "apply explicit filename precedence only when a normal filename is present" in {
