@@ -1452,6 +1452,10 @@ changes that have also been backported to the 2.0.x branch since 2.0.1.
   differed in case, for example, so that the entity could not be parsed. Media types with such boundaries are no longer
   equal, because boundaries are case-sensitive
   ([#2648](https://github.com/apache/pekko-http/issues/2648), [PR2652](https://github.com/apache/pekko-http/pull/2652)).
+* `Uri.Path`: keep the stack depth of the path operations, such as `length`, `++`, `startsWith`, `equals` and `hashCode`,
+  independent of the number of segments and slashes in the path. They could run out of stack for a very long path. The
+  same applies to resolving a relative URI and to `pathSegments` in Java
+  ([PR2654](https://github.com/apache/pekko-http/pull/2654)).
 * Match the names in header values, such as the authentication scheme `Basic`, the attributes of a cookie and the
   disposition types, only with ASCII letters, in any case. Two other characters whose lower case is an ASCII letter were
   taken for that letter
