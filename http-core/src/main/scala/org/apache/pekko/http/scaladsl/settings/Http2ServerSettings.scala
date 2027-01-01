@@ -228,6 +228,23 @@ trait Http2ServerSettings extends javadsl.settings.Http2ServerSettings with Http
   def withFrameTypeThrottleInterval(interval: FiniteDuration) = copy(frameTypeThrottleInterval = interval)
 
   /**
+   * The total time allowed to send the graceful shutdown advisory PING and receive its acknowledgment.
+   * Zero disables the advisory. The setting does not extend any hard termination deadline.
+   *
+   * @since 2.1.0
+   */
+  def gracefulShutdownAdvisoryTimeout: FiniteDuration = self.advisoryTimeout
+
+  /**
+   * Configure the shutdown advisory timeout. Use zero for single-phase graceful shutdown.
+   *
+   * @since 2.1.0
+   */
+  def withGracefulShutdownAdvisoryTimeout(timeout: FiniteDuration): Http2ServerSettings =
+    if (timeout == gracefulShutdownAdvisoryTimeout) this
+    else copy(advisoryTimeout = timeout)
+
+  /**
    * Whether the HTTP/2 server exposes server-wide OPTIONS requests to the application.
    *
    * @since 2.1.0
@@ -289,7 +306,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval: FiniteDuration,
       internalSettings: Option[Http2InternalServerSettings],
       asteriskOptionsEnabled: Boolean,
-      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions])
+      outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions],
+      advisoryTimeout: FiniteDuration)
       extends Http2ServerSettings {
     require(maxConcurrentStreams > 0, "max-concurrent-streams must be > 0")
     require(maxHeaderListSize > 0, "max-header-list-size must be > 0")
@@ -313,10 +331,11 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
     require(maxConnectionAgeGrace >= Duration.Zero, "max-connection-age-grace must be >= 0 or 'infinite'")
     require(maxConnectionAgeJitter >= 0 && maxConnectionAgeJitter < 1,
       "max-connection-age-jitter must be >= 0 and < 1")
+    require(advisoryTimeout >= Duration.Zero, "graceful-shutdown-advisory-timeout must be >= 0")
     Http2CommonSettings.validate(this)
 
     // Some public Scala withers infer this implementation as their result. Keep the published constructor
-    // and copy descriptors; a copy compiled before either setting must preserve both on the receiver.
+    // and copy descriptors; a copy compiled before these settings must preserve them on the receiver.
     def this(
         maxConcurrentStreams: Int,
         maxHeaderListSize: Int,
@@ -342,7 +361,7 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
-        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None)
+        frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, false, None, Duration.Zero)
 
     def copy(
         maxConcurrentStreams: Int,
@@ -371,7 +390,8 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings,
         asteriskOptionsEnabled = this.asteriskOptionsEnabled,
-        outboundHpackPolicy = this.outboundHpackPolicy)
+        outboundHpackPolicy = this.outboundHpackPolicy,
+        advisoryTimeout = this.advisoryTimeout)
 
     def copy(
         maxConcurrentStreams: Int = this.maxConcurrentStreams,
@@ -395,14 +415,15 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
         internalSettings: Option[Http2InternalServerSettings] = this.internalSettings,
         asteriskOptionsEnabled: Boolean = this.asteriskOptionsEnabled,
         outboundHpackPolicy: Option[Http2CommonSettings.HpackPolicyOptions] =
-          this.outboundHpackPolicy): Http2ServerSettingsImpl =
+          this.outboundHpackPolicy,
+        advisoryTimeout: FiniteDuration = this.advisoryTimeout): Http2ServerSettingsImpl =
       new Http2ServerSettingsImpl(
         maxConcurrentStreams, maxHeaderListSize, maxFrameSize, requestEntityChunkSize,
         incomingConnectionLevelBufferSize, incomingStreamLevelBufferSize, minCollectStrictEntitySize,
         outgoingControlFrameBufferSize, logFrames, pingInterval, pingTimeout, maxConnectionAge,
         maxConnectionAgeGrace, maxConnectionAgeJitter, frameTypeThrottleFrameTypes, frameTypeThrottleCost,
         frameTypeThrottleBurst, frameTypeThrottleInterval, internalSettings, asteriskOptionsEnabled,
-        outboundHpackPolicy)
+        outboundHpackPolicy, advisoryTimeout)
   }
 
   private[http] object Http2ServerSettingsImpl
@@ -456,7 +477,12 @@ object Http2ServerSettings extends SettingsCompanion[Http2ServerSettings] {
       frameTypeThrottleInterval = c.getFiniteDuration("frame-type-throttle.interval"),
       internalSettings = None,
       asteriskOptionsEnabled = c.hasPath("accept-asterisk-options") && c.getBoolean("accept-asterisk-options"),
-      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c)
+      outboundHpackPolicy = Http2CommonSettings.readHpackPolicyOptions(c),
+      // The explicit Config overload also accepts fully prepared configs that predate this setting.
+      advisoryTimeout =
+        if (c.hasPathOrNull("graceful-shutdown-advisory-timeout"))
+          c.getFiniteDuration("graceful-shutdown-advisory-timeout")
+        else Duration.Zero
     )
   }
 }
