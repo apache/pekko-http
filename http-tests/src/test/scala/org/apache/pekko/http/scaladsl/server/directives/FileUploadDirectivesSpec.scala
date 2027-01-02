@@ -149,6 +149,16 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
       }
     }
 
+    for (entityType <- Seq("strict", "streamed"))
+      s"reject a $entityType multipart input if the field name is missing" in {
+        Post("/", smallFileUpload(entityType, ByteString("x"))) ~>
+        storeUploadedFiles("missing", _ => fail("no file should be stored")) { _ =>
+          complete(StatusCodes.OK)
+        } ~> check {
+          rejection shouldEqual MissingFormFieldRejection("missing")
+        }
+      }
+
     def withUpload(entityType: String, formDataUpload: Multipart.FormData) = {
       s"for $entityType" should {
         s"write all posted files to a temporary file on disk from $entityType entity" in {
@@ -517,19 +527,9 @@ class FileUploadDirectivesSpec extends RoutingSpec with Eventually {
           Map("filename" -> "data2.txt"))))
 
     "reject the file upload if the field name is missing" in {
-      val route =
-        extractRequestContext { ctx =>
-          fileUpload("missing") {
-            case (info, bytes) =>
-              // stream the bytes somewhere
-              val allBytesF = bytes.runFold(ByteString.empty) { (all, bytes) => all ++ bytes }
-
-              // sum all individual file sizes
-              onSuccess(allBytesF) { allBytes =>
-                complete(allBytes)
-              }
-          }
-        }
+      val route = fileUploadAll("missing") { files =>
+        complete(files.size.toString)
+      }
 
       val str1 = "some data"
       val multipartForm =
