@@ -39,6 +39,7 @@ trait FileUploadDirectives {
   import BasicDirectives._
   import FutureDirectives._
   import MarshallingDirectives._
+  import RouteDirectives._
 
   /**
    * Streams the bytes of the file submitted using multipart with the given file name into a designated file on disk.
@@ -101,7 +102,10 @@ trait FileUploadDirectives {
 
         val uploadedF = uploaded.runWith(Sink.seq[(FileInfo, File)])
 
-        onSuccess(uploadedF)
+        onSuccess(uploadedF).flatMap { files =>
+          if (files.isEmpty) reject(MissingFormFieldRejection(fieldName)): Directive1[Seq[(FileInfo, File)]]
+          else provide(files)
+        }
       }
     }
 
